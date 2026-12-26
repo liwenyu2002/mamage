@@ -5,6 +5,7 @@ const { createOidcClient, error } = require('../lib/oidc_client');
 const { createSharedStore } = require('../lib/shared_runtime_state');
 const { createRateLimit } = require('../lib/shared_rate_limit');
 const { assertSession, issueToken } = require('../lib/iam_account_guard');
+const { findFederatedIdentityBinding, findRequestUser, findSessionPrincipal } = require('../lib/queries/users');
 const { returnPath } = require('./auth_iam');
 const COOKIE = '__Host-mamage_oidc';
 const cookieOptions = { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 10 * 60000 };
@@ -88,10 +89,9 @@ function createOidcAuthRouter({ db, config = oidcConfig, store = createSharedSto
           userId: user.id, provider: 'oidc', profile, claims: { name: profile.name, email: profile.email, studentNo: profile.preferred_username } });
       } else {
         // 关闭资料匹配时只放行已绑定身份，避免新 IdP 仅凭邮箱/学工号 claim 关联（甚至接管）存量账号。
-        const [[bound]] = await database().query(
-          'SELECT user_id FROM iam_login_identities WHERE source_key = ? AND subject_id = ?', [cfg.sourceKey, claims.sub]);
+        const bound = await findFederatedIdentityBinding(database(), { sourceKey: cfg.sourceKey, subjectId: claims.sub });
         if (!bound) throw error('IAM_ACCOUNT_LINK_REQUIRED', 403);
-        const [[linked]] = await database().query('SELECT id, role, organization_id FROM users WHERE id = ?', [bound.user_id]);
+        const linked = await findRequestUser(database(), bound.user_id);
         if (!linked || Number(linked.organization_id) !== cfg.orgId) throw error('IAM_ACCOUNT_LINK_INVALID', 403);
         user = linked;
       }
@@ -112,7 +112,7 @@ function createOidcAuthRouter({ db, config = oidcConfig, store = createSharedSto
       if (req.get('origin') !== cfg.publicOrigin || !req.is('application/json')) throw error('OIDC_ORIGIN_DENIED', 403);
       const item = await consume(req.body?.code, req, cfg, 'handoff');
       await assertSession(item.userId, { iav: item.version }, database());
-      const [[user]] = await database().query('SELECT id, role FROM users WHERE id = ?', [item.userId]);
+      const user = await findSessionPrincipal(database(), item.userId);
       if (!user) throw error('OIDC_ACCOUNT_NOT_AUTHORIZED', 403);
       const token = await issueToken({ id: user.id, role: user.role }, secret(), database());
       res.clearCookie(cookieName(cfg), optionsFor(cfg)); res.json({ token, returnTo: item.returnTo });

@@ -1,7 +1,6 @@
 ﻿const express = require('express');
 const router = express.Router();
 const { pool } = require('../db');
-const { LIVE_RECIPIENT_GRANT } = require('../lib/queries/internal_shares');
 const facesDao = require('../lib/queries/faces');
 const { findPublicFolderAccess, isPublicShareExpired } = require('../lib/queries/share_links');
 const { buildMediaUrl } = require('../lib/media_access');
@@ -14,7 +13,7 @@ const {
 const { detectFacesForPhoto } = require('../lib/face_detector');
 const { getFaceAvatarDataUrl } = require('../lib/face_avatar');
 const { thumbnailRegion } = require('../lib/editor_shared/faceAvatarRegion.mjs');
-const { CURRENT_FACE_REVISION, usableFaceSql, faceReviewReason } = require('../lib/face_result_policy');
+const { CURRENT_FACE_REVISION, faceReviewReason } = require('../lib/face_result_policy');
 const {
   hasProtectedFaces, recordIdentityFeedback, recordSeparation, remapMergedFeedback,
 } = require('../lib/face_feedback');
@@ -85,38 +84,6 @@ const safeJsonObject = value => {
   try { const data = typeof value === 'string' ? JSON.parse(value) : value; return data && typeof data === 'object' ? data : null; } catch { return null; }
 };
 
-function appendOrgScope(sqlBase, alias, orgId, params) {
-  if (orgId === null) {
-    return `${sqlBase} AND ${alias}.organization_id IS NULL`;
-  }
-  params.push(orgId);
-  return `${sqlBase} AND ${alias}.organization_id = ?`;
-}
-
-function appendVisiblePhotoScope(sql, workspace, params) {
-  if (!workspace?.enabled) return sql;
-  if (!workspace.unitId) return `${sql} AND COALESCE(pr.unit_id, p.unit_id) IS NULL`;
-  if (!workspace.collegeAdmin) {
-    sql += ' AND (pr.restricted_to_user_id IS NULL OR pr.restricted_to_user_id = ?)';
-    params.push(workspace.userId);
-  }
-  params.push(workspace.unitId, workspace.orgId, workspace.unitId, workspace.userId);
-  return `${sql} AND (
-    COALESCE(pr.unit_id, p.unit_id) IS NULL
-    OR COALESCE(pr.unit_id, p.unit_id) = ?
-    OR EXISTS (
-      SELECT 1 FROM internal_shares s
-      WHERE s.organization_id = ? AND s.target_unit_id = ?
-        AND (s.target_user_id IS NULL OR s.target_user_id = ?)
-        AND s.mode IN ('read', 'collaborate') AND ${LIVE_RECIPIENT_GRANT}
-        AND ((s.share_type = 'album' AND s.project_id = p.project_id)
-          OR (s.share_type = 'collection' AND EXISTS (
-            SELECT 1 FROM internal_share_items si
-            WHERE si.share_id = s.id AND si.photo_id = p.id)))
-    )
-  )`;
-}
-
 function schemaErrorResponse(res, err, endpointTag) {
   const code = err && err.code;
   if (code === 'ER_NO_SUCH_TABLE' || code === 'ER_BAD_FIELD_ERROR') {
@@ -148,14 +115,6 @@ function recordIds(input) {
   const ids = values.map(parseRecordId);
   if (ids.includes(null)) throw Object.assign(new Error('记录编号须为正整数，请重新选择'), { status: 400 });
   return [...new Set(ids)];
-}
-
-function faceColumns(compact) {
-  if (!compact) return 'pf.*';
-  return `pf.id, pf.face_no, pf.photo_id, pf.project_id, pf.person_id, pf.bbox_x, pf.bbox_y, pf.bbox_w, pf.bbox_h,
-    pf.bbox_unit, pf.image_width, pf.image_height, pf.detection_score, pf.quality_score, pf.model_name,
-    pf.model_version, pf.status, pf.created_at, pf.updated_at, pf.organization_id,
-    JSON_UNQUOTE(JSON_EXTRACT(pf.extra, '$.clusterDecision')) AS cluster_decision`;
 }
 
 function mapFaceRow(row, compact = false) {
@@ -219,56 +178,8 @@ function mapRelatedPhoto(row, userId = null) {
 }
 
 async function listFacesByPhotoId(photoId, orgId, db = pool, compact = false) {
-  const params = [photoId];
-  let sql = `
-    SELECT
-      ${faceColumns(compact)},
-      fp.name AS person_name
-    FROM photo_faces pf
-    LEFT JOIN face_persons fp ON pf.person_id = fp.id
-    WHERE pf.photo_id = ? AND ${usableFaceSql('pf')}
-  `;
-  sql = appendOrgScope(sql, 'pf', orgId, params);
-  sql += ' ORDER BY pf.face_no ASC, pf.id ASC';
-  const rows = await facesDao.queryRows(db, { sql, params });
-  return (rows || []).map(row => mapFaceRow(row, compact));
-}
-
-async function getFaceWithPerson(faceId, orgId, workspace = null, compact = false, reviewCandidates = false) {
-  const params = [faceId];
-  let sql = `
-    SELECT
-      ${faceColumns(compact)},
-      ${reviewCandidates && compact ? "CASE WHEN pf.status='suspect' AND pf.person_id IS NULL THEN JSON_EXTRACT(pf.extra,'$.clusterCandidates') END AS review_candidates," : ''}
-      fp.name AS person_name,
-      fp.note AS person_note,
-      fp.person_no AS person_no,
-      p.url AS photo_url,
-      p.thumb_url AS photo_thumb_url,
-      p.title AS photo_title,
-      p.description AS photo_description
-    FROM photo_faces pf
-    LEFT JOIN face_persons fp ON pf.person_id = fp.id
-    JOIN photos p ON p.id = pf.photo_id
-    LEFT JOIN projects pr ON pr.id = p.project_id
-    WHERE pf.id = ? AND ${usableFaceSql('pf')}
-  `;
-  sql = appendOrgScope(sql, 'pf', orgId, params);
-  sql = appendVisiblePhotoScope(sql, workspace, params);
-  sql += ' LIMIT 1';
-  const rows = await facesDao.queryRows(pool, { sql, params });
-  return rows && rows.length ? rows[0] : null;
-}
-
-function personFaceScope(personId, orgId, workspace) {
-  const params = [personId];
-  let sql = `FROM photo_faces pf
-    JOIN photos p ON pf.photo_id = p.id
-    LEFT JOIN projects pr ON p.project_id = pr.id
-    WHERE pf.person_id ${Array.isArray(personId) ? 'IN (?)' : '= ?'} AND ${usableFaceSql('pf')}`;
-  sql = appendOrgScope(sql, 'pf', orgId, params);
-  sql = appendVisiblePhotoScope(sql, workspace, params);
-  return { sql, params };
+  const rows = await facesDao.listPhotoFaces(db, { photoId, orgId, compact });
+  return rows.map(row => mapFaceRow(row, compact));
 }
 
 async function visibleReviewCandidates(db, face, orgId, workspace) {
@@ -276,34 +187,12 @@ async function visibleReviewCandidates(db, face, orgId, workspace) {
   const ranked = safeJsonArray(face.review_candidates ?? safeJsonObject(face.extra)?.clusterCandidates);
   const ids = [...new Set(ranked.slice(0, 2).map(candidate => parseRecordId(candidate?.personId)).filter(Boolean))];
   if (!ids.length) return [];
-  return facesDao.listReviewCandidates(db, ids, orgId, personFaceScope(ids, orgId, workspace));
+  return facesDao.listReviewCandidates(db, { ids, orgId, workspace });
 }
 
-async function listRelatedPhotosByPersonId(personId, orgId, limit = null, userId = null, workspace = null, offset = null) {
-  const hasLimit = Number.isFinite(Number(limit)) && Number(limit) > 0;
-  const safeLimit = hasLimit ? Math.max(1, Math.min(5000, Number(limit))) : null;
-  const scope = personFaceScope(personId, orgId, workspace);
-  const params = [...scope.params];
-  let sql = `
-    SELECT DISTINCT
-      p.id,
-      p.project_id AS projectId,
-      pr.name AS projectName,
-      p.url,
-      p.thumb_url AS thumbUrl,
-      p.title,
-      p.description,
-      p.created_at AS createdAt
-    ${scope.sql}
-  `;
-  sql += ' ORDER BY p.created_at DESC, p.id DESC';
-  if (safeLimit) {
-    sql += ' LIMIT ?';
-    params.push(safeLimit);
-    if (offset !== null) { sql += ' OFFSET ?'; params.push(offset); }
-  }
-  const rows = await facesDao.queryRows(pool, { sql, params });
-  return (rows || []).map((row) => mapRelatedPhoto(row, userId));
+async function listRelatedPhotosByPersonId(personId, orgId, limit = null, userId = null, workspace = null) {
+  const rows = await facesDao.listRelatedPhotos(pool, { personId, orgId, workspace, limit });
+  return rows.map(row => mapRelatedPhoto(row, userId));
 }
 
 function profileReadOptions(req) {
@@ -314,12 +203,12 @@ function profileReadOptions(req) {
 }
 
 async function relatedPhotosPage(personId, orgId, userId, workspace, page, pageSize) {
-  const scope = personFaceScope(personId, orgId, workspace);
-  const [photos, total] = await Promise.all([
-    listRelatedPhotosByPersonId(personId, orgId, pageSize, userId, workspace, (page - 1) * pageSize),
+  const scope = { personId, orgId, workspace };
+  const [rows, total] = await Promise.all([
+    facesDao.listRelatedPhotos(pool, { ...scope, limit: pageSize, offset: (page - 1) * pageSize }),
     facesDao.countRelatedPhotos(pool, scope),
   ]);
-  return { photos, total, page, pageSize, hasMore: page * pageSize < total };
+  return { photos: rows.map(row => mapRelatedPhoto(row, userId)), total, page, pageSize, hasMore: page * pageSize < total };
 }
 
 function normalizeIncomingFace(face, idx) {
@@ -500,7 +389,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   let targetPersonId = Number.isFinite(Number(personId)) && Number(personId) > 0 ? Number(personId) : null;
 
   if (parseRecordId(faceId)) {
-    faceRow = await getFaceWithPerson(Number(faceId), orgId, workspace, compact, reviewCandidates);
+    faceRow = await facesDao.findVisibleFaceWithPerson(pool, { faceId: Number(faceId), orgId, workspace, compact, reviewCandidates });
     if (!faceRow) return null;
     targetPersonId = faceRow.person_id ? Number(faceRow.person_id) : null;
   }
@@ -510,40 +399,8 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   let photoPage = null;
 
   if (targetPersonId) {
-    const pParams = [targetPersonId];
-    let pSql = `
-      SELECT
-        id,
-        organization_id AS organizationId,
-        person_no AS personNo,
-        name,
-        note,
-        alias,
-        employee_no AS employeeNo,
-        department,
-        title,
-        email,
-        phone,
-        tags,
-        profile,
-        summary,
-        importance,
-        status,
-        merged_into AS mergedInto,
-        CASE WHEN EXISTS (SELECT 1 FROM photo_faces cover
-          WHERE cover.id = face_persons.cover_face_id AND cover.person_id = face_persons.id
-            AND ${usableFaceSql('cover')}) THEN cover_face_id ELSE NULL END AS coverFaceId,
-        created_at AS createdAt,
-        updated_at AS updatedAt
-      FROM face_persons
-      WHERE id = ?
-    `;
-    pSql = appendOrgScope(pSql, 'face_persons', orgId, pParams);
-    pSql += ' LIMIT 1';
-    const pRows = await facesDao.queryRows(pool, { sql: pSql, params: pParams });
-
-    if (pRows && pRows.length) {
-      const p = pRows[0];
+    const p = await facesDao.findPersonProfile(pool, { personId: targetPersonId, orgId });
+    if (p) {
       person = {
         id: String(p.id),
         personId: String(p.id),
@@ -619,7 +476,7 @@ async function buildFaceProfile({ faceId, personId, orgId, userId = null, worksp
   let avatarFaceRow = faceRow;
   const coverId = person && person.coverFaceId ? Number(person.coverFaceId) : null;
   if (coverId && (!faceRow || Number(faceRow.id) !== coverId)) {
-    const coverRow = await getFaceWithPerson(coverId, orgId, workspace, true);
+    const coverRow = await facesDao.findVisibleFaceWithPerson(pool, { faceId: coverId, orgId, workspace, compact: true });
     if (coverRow) avatarFaceRow = coverRow;
   }
   const avatarDataUrl = includeAvatar && avatarFaceRow ? await getFaceAvatarDataUrl(avatarFaceRow) : null;
@@ -660,20 +517,8 @@ router.get('/faces', requirePermission('photos.view'), async (req, res) => {
     }
 
     if (personId && Number.isFinite(personId) && personId > 0) {
-      const params = [personId];
-      let sql = `
-        SELECT pf.*, fp.name AS person_name
-        FROM photo_faces pf
-        LEFT JOIN face_persons fp ON pf.person_id = fp.id
-        JOIN photos p ON p.id = pf.photo_id
-        LEFT JOIN projects pr ON pr.id = p.project_id
-        WHERE pf.person_id = ? AND ${usableFaceSql('pf')}
-      `;
-      sql = appendOrgScope(sql, 'pf', orgId, params);
-      sql = appendVisiblePhotoScope(sql, req.workspace, params);
-      sql += ' ORDER BY pf.created_at DESC, pf.id DESC LIMIT 500';
-      const rows = await facesDao.queryRows(pool, { sql, params });
-      const faces = (rows || []).map(row => mapFaceRow(row));
+      const rows = await facesDao.listRecentVisiblePersonFaces(pool, { personId, orgId, workspace: req.workspace });
+      const faces = rows.map(row => mapFaceRow(row));
       return res.json({ personId: String(personId), faces, list: faces, total: faces.length });
     }
 
@@ -727,7 +572,7 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
 
     if (!Number.isFinite(faceId) || faceId <= 0) return res.status(400).json({ error: 'faceId is required' });
 
-    const faceRow = await getFaceWithPerson(faceId, orgId, req.workspace, true);
+    const faceRow = await facesDao.findVisibleFaceWithPerson(pool, { faceId, orgId, workspace: req.workspace, compact: true });
     if (!faceRow) return res.status(404).json({ error: 'face not found' });
 
     let targetPersonId = null;
@@ -749,7 +594,7 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
         const pid = Number(personIdRaw);
         if (!parseRecordId(personIdRaw)) { await conn.rollback(); return res.status(400).json({error: 'invalid personId'}); }
 
-        const personRow = await facesDao.findPersonIdForLabel(conn, { personId: pid, orgId, appendOrgScope, activeOnly: reviewing });
+        const personRow = await facesDao.findPersonIdForLabel(conn, { personId: pid, orgId, activeOnly: reviewing });
         if (!personRow) { await conn.rollback(); return res.status(404).json({error: 'person not found'}); }
         targetPersonId = pid;
       } else if (personName) {
@@ -761,7 +606,7 @@ router.post('/faces/label', requirePermission('photos.view'), async (req, res) =
         if (candidates.length) {
           targetPersonId = Number(candidates[0].personId);
         } else {
-          const nextNo = await facesDao.nextPersonNoScoped(conn, { orgId, appendOrgScope });
+          const nextNo = await facesDao.nextPersonNoScoped(conn, { orgId });
           const ins = await facesDao.insertFacePersonSimple(conn, { orgId, personNo: nextNo, name: personName,
             createdBy: req.user && req.user.id ? Number(req.user.id) : null });
           targetPersonId = ins.insertId;
@@ -822,7 +667,7 @@ router.get('/faces/:faceId/avatar', requirePermission('photos.view'), async (req
   try {
     const faceId = Number(req.params.faceId);
     if (!Number.isSafeInteger(faceId) || faceId <= 0) return res.status(400).json({ error: 'invalid faceId' });
-    const row = await getFaceWithPerson(faceId, getOrgIdFromReq(req), req.workspace, true);
+    const row = await facesDao.findVisibleFaceWithPerson(pool, { faceId, orgId: getOrgIdFromReq(req), workspace: req.workspace, compact: true });
     if (!row) return res.status(404).json({ error: 'face not found' });
     res.set('Cache-Control', 'private, no-store');
     return res.json({ faceId: String(faceId), avatarDataUrl: await getFaceAvatarDataUrl(row) });
@@ -871,47 +716,8 @@ router.get('/persons', requirePermission('faces.view'), async (req, res) => {
     const offset = (Math.floor(page) - 1) * pageSize;
 
     const q = req.query.q ? String(req.query.q).trim() : '';
-    const where = ['fp.organization_id = ?', `EXISTS (SELECT 1 FROM photo_faces active
-      WHERE active.person_id = fp.id AND ${usableFaceSql('active')})`];
-    const params = [orgId];
-    if (q) {
-      const like = `%${q}%`;
-      where.push(`(fp.name LIKE ? OR fp.note LIKE ? OR fp.alias LIKE ? OR fp.employee_no LIKE ?
-        OR fp.department LIKE ? OR fp.title LIKE ? OR CAST(fp.id AS CHAR) LIKE ? OR CAST(fp.person_no AS CHAR) LIKE ?)`);
-      params.push(like, like, like, like, like, like, like, like);
-    }
-
-    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
-    const countRows = await facesDao.queryRows(pool, { sql: `SELECT COUNT(*) AS total FROM face_persons fp ${whereSql}`, params });
-    const total = countRows && countRows[0] ? Number(countRows[0].total) || 0 : 0;
-
-    const rows = await facesDao.queryRows(pool, { sql:
-      `SELECT
-         fp.id,
-         fp.person_no AS personNo,
-         fp.name,
-         fp.note,
-         fp.alias,
-         fp.employee_no AS employeeNo,
-         fp.department,
-         fp.title,
-         fp.importance,
-         fp.status,
-         fp.tags,
-         fp.summary,
-         CASE WHEN EXISTS (SELECT 1 FROM photo_faces cover
-           WHERE cover.id = fp.cover_face_id AND cover.person_id = fp.id AND ${usableFaceSql('cover')})
-           THEN fp.cover_face_id ELSE NULL END AS coverFaceId,
-         fp.created_at AS createdAt,
-         fp.updated_at AS updatedAt,
-         (SELECT COUNT(*) FROM photo_faces pf WHERE pf.person_id = fp.id AND ${usableFaceSql('pf')}) AS faceCount
-       FROM face_persons fp
-       ${whereSql}
-       ORDER BY fp.updated_at DESC, fp.id DESC
-       LIMIT ? OFFSET ?`,
-      params: [...params, pageSize, offset] });
-
-    const list = (rows || []).map((r) => ({
+    const { rows, total } = await facesDao.readPersonDirectoryPage(pool, { orgId, keyword: q, pageSize, offset });
+    const list = rows.map((r) => ({
       id: String(r.id),
       personId: String(r.id),
       personNo: r.personNo || null,
@@ -1119,16 +925,6 @@ async function attachAvatars(items, rowsById, budget) {
   return avatars.filter(Boolean).length;
 }
 
-async function getPersonRow(connOrPool, personId, orgId, lock = false) {
-  const params = [personId];
-  let sql = 'SELECT id, person_no, name, note, cover_face_id FROM face_persons WHERE id = ?';
-  sql = appendOrgScope(sql, 'face_persons', orgId, params);
-  sql += ' LIMIT 1';
-  if (lock) sql += ' FOR UPDATE';
-  const [rows] = await connOrPool.query(sql, params);
-  return rows && rows.length ? rows[0] : null;
-}
-
 // 拆分选择器：该人物名下所有脸（分页 + 服务端裁好的头像），用于人工勾种子
 router.get('/persons/:personId/faces', requirePermission('faces.view'), async (req, res) => {
   try {
@@ -1140,9 +936,9 @@ router.get('/persons/:personId/faces', requirePermission('faces.view'), async (r
     const page = Math.min(parseRecordId(req.query.page) || 1, 1000000);
     const pageSize = Math.max(compact ? 1 : 12, Math.min(120, parseRecordId(req.query.pageSize) || 48));
     const offset = (page - 1) * pageSize;
-    const scope = personFaceScope(personId, orgId, req.workspace);
+    const scope = { personId, orgId, workspace: req.workspace };
     const [pageRows, total] = await Promise.all([
-      facesDao.listPersonFacePage(pool, scope, pageSize, offset, req.query.order),
+      facesDao.listPersonFacePage(pool, { ...scope, pageSize, offset, order: req.query.order }),
       facesDao.countPersonFaces(pool, scope),
     ]);
     const items = pageRows.map((row) => toSplitFaceItem(row, null, req.user.id));
@@ -1171,16 +967,16 @@ router.post('/persons/:personId/split-preview', requirePermission('faces.merge')
     const personId = parseRecordId(req.params.personId);
     if (!Number.isFinite(personId) || personId <= 0) return res.status(400).json({ error: 'invalid personId' });
 
-    const person = await getPersonRow(pool, personId, orgId);
+    const person = await facesDao.findPersonForSplit(pool, { personId, orgId });
     if (!person) return res.status(404).json({ error: 'person not found' });
 
     const seedFaceIds = recordIds(req.body && req.body.seedFaceIds);
     if (!seedFaceIds.length) return res.status(400).json({ error: 'seedFaceIds is required' });
 
     if (seedFaceIds.length >= SPLIT_PREVIEW_LIMIT) return res.status(400).json({ error: '单次拆分预览最多可选择 4999 张种子人脸' });
-    const scope = personFaceScope(personId, orgId, req.workspace);
+    const scope = { personId, orgId, workspace: req.workspace };
     const [rows, visibleTotal] = await Promise.all([
-      facesDao.listSplitPreviewFaces(pool, scope, seedFaceIds, SPLIT_PREVIEW_LIMIT),
+      facesDao.listSplitPreviewFaces(pool, { ...scope, seedFaceIds, limit: SPLIT_PREVIEW_LIMIT }),
       facesDao.countPersonFaces(pool, scope),
     ]);
     if (rows.length < 2) return res.status(400).json({ error: '该人物脸太少，无法拆分' });
@@ -1259,17 +1055,11 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
       ? String(body.newPersonName).trim().slice(0, 80)
       : '';
     if (newPersonName) {
-      const dupParams = [newPersonName, personId];
-      let dupSql = `SELECT id FROM face_persons WHERE name = ? AND id <> ?
-        AND EXISTS (SELECT 1 FROM photo_faces active
-          WHERE active.person_id = face_persons.id AND ${usableFaceSql('active')})`;
-      dupSql = appendOrgScope(dupSql, 'face_persons', orgId, dupParams);
-      dupSql += ' LIMIT 1';
-      const dupRows = await facesDao.queryRows(pool, { sql: dupSql, params: dupParams });
-      if (dupRows && dupRows.length) return res.status(409).json({
+      const duplicate = await facesDao.findActivePersonWithName(pool, { name: newPersonName, excludedPersonId: personId, orgId });
+      if (duplicate) return res.status(409).json({
         error: 'person name already exists',
         message: '该姓名已被其他有效人物使用，请先搜索并确认是否需要合并人物。',
-        existingPersonId: String(dupRows[0].id),
+        existingPersonId: String(duplicate.id),
       });
     }
 
@@ -1279,11 +1069,11 @@ router.post('/persons/:personId/split', requirePermission('faces.merge'), async 
     try {
       await conn.beginTransaction();
 
-      const person = await getPersonRow(conn, personId, orgId, true);
+      const person = await facesDao.findPersonForSplit(conn, { personId, orgId, lock: true });
       if (!person) throw Object.assign(new Error('person not found'), { status: 404 });
 
-      const scope = personFaceScope(personId, orgId, req.workspace);
-      const rows = await facesDao.lockSplitAssignments(conn, scope, [...moveFaceIds, ...keepIds]);
+      const scope = { personId, orgId, workspace: req.workspace };
+      const rows = await facesDao.lockSplitAssignments(conn, { ...scope, faceIds: [...moveFaceIds, ...keepIds] });
       const ownedIds = new Set((rows || []).map((r) => Number(r.id)));
       const foreign = moveFaceIds.filter((id) => !ownedIds.has(id));
       if (foreign.length) {

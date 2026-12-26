@@ -12,13 +12,14 @@ process.env.AI_TEXT_API_KEY = 'local-test-not-a-key';
 const { generateFromPrompt } = require('../ai_function/ai_for_news/ai_for_news');
 const { completeSelectedPhotos } = require('../lib/news_photo_coverage');
 
-test('generated WeChat draft includes every selected photo when the model omits photos', async () => {
+test('generated WeChat draft keeps only pictures inserted by the model', async () => {
   const result = await generateFromPrompt({ prompt: '校园交流活动', options: {
     channelKey: 'wechat_article', channelTemplate: { channel_key: 'wechat_article', prompt_fragments: {} },
     selectedPhotos: [1, 2, 3].map(id => ({ id, description: '现场照片' })),
   } });
-  assert.deepEqual([...result.markdown.matchAll(/PHOTO:(\d+)/g)].map(match => Number(match[1])).sort(), [1, 2, 3]);
-  assert.deepEqual(result.placeholders.map(photo => Number(photo.id)).sort(), [1, 2, 3]);
+  assert.deepEqual([...result.markdown.matchAll(/PHOTO:(\d+)/g)].map(match => Number(match[1])), [1]);
+  assert.deepEqual(result.placeholders.map(photo => Number(photo.id)), [1]);
+  assert.deepEqual(result.extra.photoCoverage, { selected: 3, included: 1, completed: 0 });
 });
 
 test('30 selected photos survive partial output, duplicate and invented IDs and appear before credits', () => {

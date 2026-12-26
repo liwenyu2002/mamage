@@ -40,6 +40,10 @@ async function main() {
       'INSERT INTO projects (uuid, name, organization_id, unit_id) VALUES (UUID(), ?, ?, ?)',
       ['Shared album', ids.org, ids.unit]);
     ids.project = project.insertId;
+    const [otherProject] = await pool.query(
+      'INSERT INTO projects (uuid, name, organization_id, unit_id) VALUES (UUID(), ?, ?, ?)',
+      ['Unshared album', ids.org, ids.unit]);
+    ids.otherProject = otherProject.insertId;
     const makePhoto = async (name) => {
       const [photo] = await pool.query(
         `INSERT INTO photos
@@ -77,23 +81,31 @@ async function main() {
     process.env.FACE_DETECTOR_SERVICE_URL = origin;
     const vector = [1, 0];
     let onDetect;
+    let detections = 0;
     app.post('/detect', async (_req, res) => {
+      detections++;
       if (onDetect) await onDetect();
       return res.json({modelName: 'buffalo_l', faces: [{normalizedEmbedding: vector}]});
     });
     app.use('/api', require('../routes/faces'));
     const image = await require('sharp')({create: {width: 10, height: 10, channels: 3, background: 'white'}}).jpeg().toBuffer();
-    const findMatches = async (projectId = ids.project) => {
+    const findMe = async (projectId = ids.project) => {
       const form = new FormData();
       form.append('photo', new Blob([image], {type: 'image/jpeg'}), 'fixture.jpg');
       form.append('shareCode', 'share-' + suffix);
       form.append('projectId', String(projectId));
       const response = await fetch(origin + '/api/faces/find-me/share', {method: 'POST', body: form});
-      assert.equal(response.status, 200);
-      return (await response.json()).matches.map(photo => photo.photoId);
+      return { status: response.status, body: await response.json() };
+    };
+    const findMatches = async () => {
+      const { status, body } = await findMe();
+      assert.equal(status, 200);
+      return body.matches.map(photo => photo.photoId);
     };
     assert.deepEqual(await findMatches(), [ids.approved]);
-    assert.deepEqual(await findMatches(ids.project + 1), []);
+    const beforeWrongAlbum = detections;
+    assert.deepEqual(await findMe(ids.otherProject), { status: 404, body: { error: 'NOT_FOUND' } });
+    assert.equal(detections, beforeWrongAlbum, 'A share for a different album must not start face detection');
     const response = await fetch(`http://127.0.0.1:${server.address().port}/api/share/share-${suffix}`);
     assert.equal(response.status, 200);
     const body = await response.json();
@@ -138,7 +150,8 @@ async function main() {
     const [partial] = await pool.query("SELECT id FROM share_links WHERE organization_id = ? AND share_type = 'collection'", [ids.org]);
     assert.equal(partial.length, 0, 'A collection with a missing photo ID must not publish a partial selection');
     onDetect = () => pool.query('UPDATE share_links SET revoked_at=NOW() WHERE id=?', [ids.share]);
-    assert.deepEqual(await findMatches(), [], 'revocation while inference is in flight stops candidate lookup');
+    assert.deepEqual(await findMe(), { status: 410, body: { error: 'REVOKED' } },
+      'revocation while inference is in flight must not return matches');
     onDetect = null;
     await pool.query('UPDATE share_links SET revoked_at=NULL WHERE id=?', [ids.share]);
     const revokedResponse = await fetch(`${base}/share-${suffix}/revoke`, { method: 'POST', headers });
@@ -160,6 +173,7 @@ async function main() {
     if (ids.project) await pool.query('DELETE FROM photo_faces WHERE project_id = ?', [ids.project]);
     if (ids.project) await pool.query('DELETE FROM photos WHERE project_id = ?', [ids.project]);
     if (ids.project) await pool.query('DELETE FROM projects WHERE id = ?', [ids.project]);
+    if (ids.otherProject) await pool.query('DELETE FROM projects WHERE id = ?', [ids.otherProject]);
     if (ids.unit) await pool.query('DELETE FROM organization_unit_memberships WHERE unit_id = ?', [ids.unit]);
     if (ids.unit) await pool.query('DELETE FROM organization_units WHERE id = ?', [ids.unit]);
     if (ids.user) await pool.query('DELETE FROM users WHERE id = ?', [ids.user]);

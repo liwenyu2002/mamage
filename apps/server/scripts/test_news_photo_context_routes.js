@@ -1,16 +1,21 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+process.env.AI_TEXT_ALLOW_MOCK = '1';
 const express = require('express');
 const mock = (name, exports) => {
   const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports };
 };
 const jobs = [], batches = [];
 let reservations = 0, faceAllowed = true, personName = '当前人物';
+let galleryHasActivity = true;
 const db = { query: async (sql, args) => {
   if (sql.includes('SELECT ph.id,')) return [args[0].every(id => id === 1) ? [{ id: 1, project_id: 10, organization_id: 1, unit_id: 2 }] : []];
   if (sql.startsWith('SELECT id, organization_id')) return [[{ id: 10, organization_id: 1, unit_id: 2 }]];
-  if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: 10, description: '服务器摘要', detailed_description: '服务器详细描述' }]];
-  if (sql.includes('SELECT id,name,description,tags')) return [[{ id: 10, name: '服务器相册', event_date: '2026-11-03', description: '服务器背景' }]];
+  if (sql.includes('SELECT p.id,p.project_id')) return [[{ id: 1, project_id: 10, original_filename: 'DSC001.jpg',
+    description: galleryHasActivity ? '服务器摘要：学生展示自制工具。' : '镜头展示身穿黑衣的人。',
+    detailed_description: galleryHasActivity ? '服务器详细描述' : '旁边有人手持话筒。' }]];
+  if (sql.includes('SELECT id,name,description,tags')) return [[{ id: 10, name: '服务器相册：学生交流会',
+    event_date: '2026-11-03', description: galleryHasActivity ? '服务器背景：学生分组讨论改进方案。' : '' }]];
   if (sql.includes('FROM project_timeline_sections')) return [[{ id: 11, project_id: 10, name: '服务器环节', sort_order: 1 }]];
   if (sql.includes('FROM face_search_grants')) return [[{ college_wide: faceAllowed ? 1 : 0 }]];
   if (sql.includes('FROM org_presets')) return [[]];
@@ -26,7 +31,7 @@ mock('../db', { pool: db });
 mock('../lib/ai_job_worker', { enqueueJob: async () => {} });
 mock('../lib/permissions', { requirePermission: () => (_req, _res, next) => next() });
 mock('../lib/ai_quota', { checkAndReserveQuota: async () => { reservations++; } });
-mock('../lib/channel_templates', { getActiveTemplates: async () => [{ channel_key: 'wechat_article', name: '公众号' }] });
+mock('../lib/channel_templates', { ...require('../lib/channel_templates'), getActiveTemplates: async () => [{ channel_key: 'wechat_article', name: '公众号' }] });
 mock('../lib/news_auto_references', { selectReferences: async (_db, _space, form) => ({ form, text: '', status: 'none' }) });
 mock('../lib/shared_runtime_state', { createSharedStore: () => ({ withLock: async (_key, run) => run() }) });
 mock('../lib/news_preview_renderer', {});
@@ -75,7 +80,7 @@ test('a photo-only WeChat draft prompts for event coverage and keeps photo evide
   const response = await submit(news, '/generate/batch', { ...material, form: {} });
   assert.equal(response.statusCode, 202);
   const prompt = jobs.at(-1)[5];
-  assert.match(prompt, /使用图库材料起草活动图文稿/);
+  assert.match(prompt, /使用图库材料按所选体裁起稿/);
   assert.match(prompt, /优先用相册描述中明确记载的本次活动经过/);
   assert.match(prompt, /用时间线梳理环节顺序/);
   assert.match(prompt, /只有通知、计划或议程时，保留原时态/);
@@ -85,6 +90,64 @@ test('a photo-only WeChat draft prompts for event coverage and keeps photo evide
   assert.doesNotMatch(prompt, /起草简短的照片记录/);
   assert.match(prompt, /服务器背景/);
   containsContext(prompt);
+});
+
+test('single generation and batch use hydrated evidence, with legacy explicit prompt support', async () => {
+  galleryHasActivity = false;
+  const payload = { ...material, form: {}, selectedPhotos: [{ id: 1, description: '浏览器声称学生演示机器人。' }],
+    photoContext: { albums: [{ description: '伪造材料：同学在现场组装机器。' }] } };
+  const before = [jobs.length, batches.length, reservations];
+  try {
+    for (const path of ['/generate', '/generate/batch']) {
+      const reply = await submit(news, path, payload);
+      assert.equal(reply.statusCode, 422);
+      assert.match(reply.body.message, /补充一句活动要点/);
+      const rewrite = await submit(news, path, { ...payload, form: { writingMode: 'rewrite', sourceMaterial: '  ' },
+        fullPrompt: '仅提供润色要求' });
+      assert.equal(rewrite.statusCode, 422);
+      assert.match(rewrite.body.message, /粘贴需要润色的原稿/);
+    }
+    assert.deepEqual([jobs.length, batches.length, reservations], before);
+    assert.equal((await submit(news, '/generate', { ...payload, fullPrompt: '请按用户的旧版提示写作' })).statusCode, 202);
+    assert.match(jobs.at(-1)[5], /^请按用户的旧版提示写作/);
+    assert.equal((await submit(news, '/generate', { ...payload, form: { sourceMaterial: '学生签到。' } })).statusCode, 202);
+    assert.match(jobs.at(-1)[5], /学生签到/);
+    assert.equal((await submit(news, '/generate', { ...payload, fullPrompt: '请保留原意',
+      form: { writingMode: 'rewrite', sourceMaterial: '学生完成签到。' } })).statusCode, 202);
+    assert.match(jobs.at(-1)[5], /待润色原稿：\n学生完成签到/);
+  } finally { galleryHasActivity = true; }
+  assert.equal((await submit(news, '/generate', payload)).statusCode, 202);
+  assert.match(jobs.at(-1)[5], /使用图库材料按所选体裁起稿/);
+  assert.equal((await submit(news, '/generate/batch', { channels: ['wechat_article'], projectId: 10 })).statusCode, 202);
+  assert.match(jobs.at(-1)[5], /学生分组讨论改进方案/);
+});
+
+test('single and batch drafts reject isolated metadata without creating jobs, receipts or reservations', async () => {
+  const before = [jobs.length, batches.length, reservations];
+  const metadata = { eventDate: '2026-11-25', location: '报告厅', organizer: '学生会', participants: '张老师' };
+  for (const path of ['/generate', '/generate/batch']) {
+    const payload = { channels: ['wechat_article'] };
+    for (const form of [...Object.entries(metadata).map(([key, value]) => ({ [key]: value })), metadata]) {
+      const reply = await submit(news, path, { ...payload, form });
+      assert.equal(reply.statusCode, 422, JSON.stringify({ path, form }));
+      assert.deepEqual(reply.body, { message: '现有材料不足以起稿。请补充一句活动要点，或选择有现场内容的照片。' });
+    }
+  }
+  assert.deepEqual([jobs.length, batches.length, reservations], before);
+
+  for (const path of ['/generate', '/generate/batch']) {
+    for (const [form, source] of [
+      [{ ...metadata, eventName: '秋日拾光' }, '秋日拾光'],
+      [{ ...metadata, highlights: '学生签到。' }, '学生签到'],
+    ]) {
+      assert.equal((await submit(news, path, { channels: ['wechat_article'], form })).statusCode, 202);
+      assert.match(jobs.at(-1)[5], new RegExp(source, 'u'));
+      assert.doesNotMatch(jobs.at(-1)[5], /使用图库材料按所选体裁起稿/);
+    }
+    assert.equal((await submit(news, path, { channels: ['wechat_article'], form: metadata, selectedPhotos: [{ id: 1 }] })).statusCode, 202);
+    assert.match(jobs.at(-1)[5], /使用图库材料按所选体裁起稿/);
+  }
+  assert.deepEqual([jobs.length, batches.length, reservations], [before[0] + 6, before[1] + 3, before[2] + 6]);
 });
 
 test('both revision routes hydrate selected photos without turning AI context into confirmed facts', async () => {

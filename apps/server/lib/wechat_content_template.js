@@ -32,6 +32,15 @@ function prepareReviewPlaceholders(markdown, template) {
 }
 function addReviewPlaceholders(markdown, template) { return prepareReviewPlaceholders(markdown, template).markdown; }
 
+function omitReviewPlaceholders(markdown) {
+  return markdownLines(markdown).filter(entry => {
+    if (!reviewRole(entry)) return true;
+    const value = entry.line.slice(entry.line.search(/[：:|｜]/) + 1).trim()
+      .replace(/^[*_`]+|[*_`]+$/g, '').trim();
+    return !/^(?:待填写|待补充|待确认|未填写)?$/.test(value);
+  }).map(entry => entry.line).join('\n');
+}
+
 function buildTemplateRequest(body) {
   const material = typeof body.material === 'string' ? body.material.trim() : '';
   const reference = typeof body.reference === 'string' ? body.reference.trim() : '';
@@ -57,4 +66,5 @@ async function generateContentTemplate({ options }, dependencies = {}) {
     extra: { plan: { outline: raw.outline.trim() }, fingerprint: options.inputFingerprint }, tokens: response.tokens, cost: 0 };
 }
 
-module.exports = { CONTENT_TEMPLATES, normalizeContentTemplate, addReviewPlaceholders, prepareReviewPlaceholders, buildTemplateRequest, generateContentTemplate };
+module.exports = { CONTENT_TEMPLATES, normalizeContentTemplate, addReviewPlaceholders, prepareReviewPlaceholders,
+  omitReviewPlaceholders, buildTemplateRequest, generateContentTemplate };

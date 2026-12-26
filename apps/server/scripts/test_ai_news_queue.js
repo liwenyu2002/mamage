@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { DatabaseSync } = require('node:sqlite');
+process.env.AI_TEXT_ALLOW_MOCK = '1';
 
 function mock(name, exports) {
   const id = require.resolve(name);
@@ -8,12 +9,21 @@ function mock(name, exports) {
 }
 
 let fixture;
-mock('../db', { pool: { query: (...args) => fixture.query(...args) } });
+const query = (...args) => fixture.query(...args);
+mock('../db', { pool: { query, getConnection: async () => ({
+  query, beginTransaction: async () => {}, commit: async () => {}, rollback: async () => {}, release() {},
+}) } });
+mock('../lib/channel_templates', { ...require('../lib/channel_templates'), getTemplateByKey: async () => ({}) });
+mock('../lib/ai_quota', { checkAndReserveQuota: async () => {} });
 mock('../lib/ai_job_worker', {
   getOrgIdForUser: async () => null,
   enqueueJob: async id => fixture.claim(id),
 });
 mock('../lib/news_preview_renderer', {});
+mock('../lib/news_activity_evidence', {
+  ...require('../lib/news_activity_evidence'),
+  loadActivityEvidence: async () => { fixture.evidenceReads++; return null; },
+});
 mock('../lib/workspace_access', {
   ...require('../lib/workspace_access'),
   resolveWorkspace: async req => req.workspace,
@@ -22,6 +32,7 @@ const router = require('../routes/ai_news');
 
 function setup(t) {
   const db = new DatabaseSync(':memory:');
+  db.function('NOW', () => new Date().toISOString());
   t.after(() => db.close());
   db.exec(`
     CREATE TABLE users (id INTEGER, role TEXT);
@@ -38,6 +49,21 @@ function setup(t) {
       (13, 1, 7, 'weibo', 'failed', 'previous error', 'old start', 'old finish'),
       (21, 2, 7, 'wechat_article', 'succeeded', NULL, NULL, NULL),
       (31, NULL, 7, NULL, 'succeeded', NULL, NULL, NULL);
+    ALTER TABLE ai_job_batches ADD COLUMN organization_id INTEGER NOT NULL DEFAULT 10;
+    ALTER TABLE ai_jobs ADD COLUMN organization_id INTEGER NOT NULL DEFAULT 10;
+    ALTER TABLE ai_jobs ADD COLUMN unit_id INTEGER NOT NULL DEFAULT 20;
+    ALTER TABLE ai_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE ai_job_batches ADD COLUMN created_at TEXT DEFAULT 'batch time';
+    ALTER TABLE ai_job_batches ADD COLUMN finished_at TEXT;
+    ALTER TABLE ai_job_batches ADD COLUMN form_snapshot TEXT;
+    ALTER TABLE ai_job_batches ADD COLUMN selected_photo_ids TEXT;
+    ALTER TABLE ai_jobs ADD COLUMN created_at TEXT DEFAULT 'job time';
+    ALTER TABLE ai_jobs ADD COLUMN options TEXT;
+    ALTER TABLE ai_jobs ADD COLUMN prompt_text TEXT;
+    CREATE TABLE org_presets (org_id INTEGER, is_default INTEGER, forbidden_words TEXT);
+    CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER);
+    CREATE TABLE photos (id INTEGER, project_id INTEGER, organization_id INTEGER, photographer_id INTEGER, unit_id INTEGER,
+      url TEXT, playback_url TEXT, type TEXT, ocr_text TEXT);
     CREATE TABLE ai_results (id INTEGER PRIMARY KEY, job_id INTEGER, title TEXT, markdown TEXT, placeholders TEXT, extra TEXT);
     INSERT INTO ai_results VALUES
       (1, 11, '旧新闻稿', '旧稿。', NULL, NULL),
@@ -46,12 +72,17 @@ function setup(t) {
       (4, 13, '上次的微博稿', '微博正文。', NULL, NULL),
       (5, 31, '旧的独立稿件', '旧稿。', NULL, NULL),
       (6, 31, '独立稿件', '独立稿件正文。', '[{"id":46}]', NULL);
+    ALTER TABLE ai_results ADD COLUMN subtitle TEXT;
+    ALTER TABLE ai_results ADD COLUMN html TEXT;
+    UPDATE ai_job_batches SET form_snapshot='{"sourceMaterial":"恢复材料","referenceSelectionStatus":"none"}',
+      selected_photo_ids='[42]' WHERE id=2;
   `);
   const resultReads = [];
   const enqueued = [];
   fixture = {
-    resultReads,
-    enqueued,
+    db, resultReads, enqueued,
+    sqlReads: [],
+    evidenceReads: 0,
     job: id => db.prepare('SELECT * FROM ai_jobs WHERE id = ?').get(id),
     claim(id) {
       enqueued.push(id);
@@ -59,8 +90,9 @@ function setup(t) {
     },
     async query(sql, values = []) {
       const params = values.flat();
+      fixture.sqlReads.push(sql);
       if (sql.includes('FROM ai_results')) resultReads.push(params);
-      const expandedSql = sql.replace('IN (?)', () => {
+      const expandedSql = sql.replaceAll('<=>', 'IS').replace('IN (?)', () => {
         const ids = values.find(Array.isArray);
         return ids ? `IN (${ids.map(() => '?').join(', ')})` : 'IN (?)';
       });
@@ -74,10 +106,10 @@ function setup(t) {
   return fixture;
 }
 
-async function request(method, path, params, { userId = 7, role = 'contributor', unitId = 20, query = {} } = {}) {
+async function request(method, path, params, { userId = 7, role = 'contributor', unitId = 20, orgId = 10, query = {}, body, ownPhotosOnly = false } = {}) {
   const layer = router.stack.find(item => item.route?.path === path && item.route.methods[method]);
-  const req = { params, query, user: { id: userId }, workspace: { enabled: true, orgId: 10, unitId, role, userId } };
-  const res = { statusCode: 200, set() {}, status(code) { this.statusCode = code; return this; },
+  const req = { params, query, body, user: { id: userId }, workspace: { enabled: true, orgId, unitId, role, userId, ownPhotosOnly } };
+  const res = { statusCode: 200, set() {}, setHeader() {}, status(code) { this.statusCode = code; return this; },
     json(body) { this.body = body; return this; } };
   const run = index => layer.route.stack[index].handle(req, res, () => run(index + 1));
   await run(0);
@@ -112,6 +144,97 @@ test('batch polling reads latest channel results together and preserves missing 
   assert.equal(empty.statusCode, 200);
   assert.deepEqual(empty.body.jobs, []);
   assert.deepEqual(resultReads, [[11, 12, 13], [21]]);
+});
+
+test('three unchanged progress polls read only scope and status metadata', async t => {
+  const queue = setup(t);
+  let legacy;
+  for (let i = 0; i < 3; i++) {
+    legacy = await poll('1');
+    assert.equal(legacy.statusCode, 200);
+  }
+  assert.equal(queue.sqlReads.length, 18);
+  assert.equal(queue.evidenceReads, 3);
+  assert.deepEqual(queue.resultReads, [[11, 12, 13], [11, 12, 13], [11, 12, 13]]);
+
+  queue.sqlReads.length = queue.resultReads.length = queue.evidenceReads = 0;
+  for (let i = 0; i < 3; i++) {
+    const progress = await poll('1', { query: { progress: '1', received: '11' } });
+    assert.equal(progress.statusCode, 200);
+    assert.deepEqual(progress.body, { ...legacy.body, jobs: legacy.body.jobs.map(job => ({ ...job, result: null })) });
+  }
+  assert.equal(queue.sqlReads.length, 12);
+  assert.equal(queue.evidenceReads, 0);
+  assert.deepEqual(queue.resultReads, []);
+  for (const sql of queue.sqlReads) {
+    assert.doesNotMatch(sql, /SELECT \*|form_snapshot|selected_photo_ids|prompt_text|options|org_presets|ai_results/);
+  }
+});
+
+test('progress delivers only new successful drafts and recovery ignores acknowledgements', async t => {
+  const queue = setup(t);
+  const initial = await poll('1', { query: { progress: '1', received: '21, 13, bad' } });
+  assert.equal(initial.statusCode, 200);
+  assert.deepEqual(queue.resultReads, [[11]]);
+  assert.equal(initial.body.jobs[0].result.title, '最新新闻稿');
+  assert.equal(initial.body.jobs[0].result.factCheck.reviewRequired, true);
+  assert.equal(initial.body.jobs[1].result, null);
+  assert.equal(initial.body.jobs[2].result, null);
+
+  queue.db.exec(`UPDATE ai_jobs SET status='succeeded' WHERE id=12;
+    INSERT INTO ai_results (job_id, title, markdown) VALUES (12, '新完成稿件', '新正文。')`);
+  const advanced = await poll('1', { query: { progress: '1', received: '11,11,21' } });
+  assert.equal(advanced.body.status, 'partial');
+  assert.deepEqual(queue.resultReads, [[11], [12]]);
+  assert.deepEqual(advanced.body.jobs.map(job => job.result?.title ?? null), [null, '新完成稿件', null]);
+
+  const recovered = await poll('2', { query: { recover: '1', progress: '1', received: '21' } });
+  assert.equal(recovered.statusCode, 200);
+  assert.equal(recovered.body.jobs[0].result.title, '单渠道稿件');
+  assert.deepEqual(recovered.body.recovery.selectedPhotoIds, [42]);
+  assert.equal(recovered.body.recovery.form.sourceMaterial, '恢复材料');
+});
+
+test('progress acknowledgements cannot bypass owner, organization or child job scope checks', async t => {
+  const queue = setup(t);
+  const query = { progress: '1', received: '11,12,13' };
+  for (const scope of [{ userId: 8 }, { orgId: 12 }, { unitId: 30 }]) {
+    assert.equal((await poll('1', { ...scope, query })).statusCode, 404);
+  }
+  queue.db.exec('UPDATE ai_jobs SET unit_id = 30 WHERE id = 11');
+  assert.equal((await poll('1', { query })).statusCode, 404);
+  assert.deepEqual(queue.resultReads, []);
+  assert.equal(queue.evidenceReads, 0);
+});
+
+test('recovery keeps legacy WeChat opt-outs without returning job options or modifying saved drafts', async t => {
+  const { db } = setup(t);
+  db.prepare('UPDATE ai_job_batches SET form_snapshot=? WHERE id=2').run(JSON.stringify({
+    sourceMaterial: '恢复材料', noteMode: '', targetWords: 560, privateFlag: 'internal',
+  }));
+  db.prepare('UPDATE ai_jobs SET options=? WHERE id=21').run(JSON.stringify({
+    contentTemplate: { reviewCredits: false }, internalToken: 'fixture-private',
+  }));
+  const original = '稿件正文\n\n初审：待填写\n终审：待填写';
+  db.prepare('UPDATE ai_results SET markdown=? WHERE job_id=21').run(original);
+  const query = { recover: '1' };
+  const recovered = await poll('2', { query });
+  assert.equal(recovered.statusCode, 200);
+  assert.deepEqual(recovered.body.recovery.form, {
+    sourceMaterial: '恢复材料', noteMode: '', targetWords: 560, reviewCredits: false,
+  });
+  assert.equal(recovered.body.recovery.channelSettings, undefined);
+  assert.doesNotMatch(JSON.stringify(recovered.body), /fixture-private|internal/);
+  assert.doesNotMatch(recovered.body.jobs[0].result.markdown, /初审|终审/);
+  const progress = await poll('2', { query: { progress: '1' } });
+  assert.equal(progress.statusCode, 200);
+  assert.equal(progress.body.jobs[0].result.markdown, recovered.body.jobs[0].result.markdown);
+  assert.equal(db.prepare('SELECT markdown FROM ai_results WHERE job_id=21').get().markdown, original);
+  for (const scope of [{ userId: 8 }, { orgId: 12 }, { unitId: 30 }]) {
+    const denied = await poll('2', { ...scope, query });
+    assert.equal(denied.statusCode, 404);
+    assert.equal(denied.body.recovery, undefined);
+  }
 });
 
 test('batch results and retry stay behind role, owner and draft recovery workspace checks', async t => {
@@ -156,4 +279,55 @@ test('a concurrent retry cannot overwrite a job already claimed by the worker', 
   assert.deepEqual(queue.enqueued, [13]);
   const { status, error, started_at, finished_at } = queue.job(13);
   assert.deepEqual([status, error, started_at, finished_at], ['running', null, 'new start', null]);
+});
+
+test('batch delivery and edited review use only currently readable gallery image OCR', async t => {
+  const queue = setup(t);
+  queue.db.exec(`
+    INSERT INTO projects VALUES (1, 20, NULL);
+    INSERT INTO photos VALUES
+      (42, 1, 10, 7, 20, 'allowed.jpg', NULL, 'image', '到场人数120人。不可回传的 OCR 原文。'),
+      (43, 1, 11, 7, 20, 'other-org.jpg', NULL, 'image', '到场人数130人。'),
+      (44, 1, 10, 8, 20, 'other-owner.jpg', NULL, 'image', '到场人数140人。'),
+      (45, 1, 10, 7, 20, 'video.jpg', 'file.mp4', 'image', '到场人数150人。');
+    UPDATE ai_jobs SET status='succeeded' WHERE id=12;
+    UPDATE ai_job_batches SET selected_photo_ids='[42,43,44,45]' WHERE id=1;
+    UPDATE ai_results SET markdown='到场人数120人。' WHERE id=3;
+    INSERT INTO ai_results (job_id, title, markdown) VALUES (12, '渠道二', '到场人数120人。');
+  `);
+  const workspace = { ownPhotosOnly: true };
+  const pollOptions = { ...workspace, query: { progress: '1' } };
+  const check = body => request('post', '/check', {}, { ...workspace, body });
+  const markdown = '到场人数120人。';
+  const photoIds = [42, 43, 44, 45, 42];
+  const first = await poll('1', pollOptions);
+  assert.equal(first.statusCode, 200);
+  const reviews = first.body.jobs.filter(job => job.status === 'succeeded').map(job => job.result.factCheck);
+  assert.equal(reviews.length, 2);
+  assert.equal(queue.sqlReads.filter(sql => sql.includes('AS ocrText')).length, 1);
+  for (const review of reviews) {
+    assert.deepEqual(review.issues.map(issue => issue.evidenceStatus), ['ocr_unverified']);
+    assert.doesNotMatch(JSON.stringify(review), /不可回传/);
+  }
+  assert.deepEqual((await check({ markdown, photoIds })).body.issues, reviews[0].issues);
+
+  const fakeOcr = '到场人数120人。';
+  for (const [number, ids] of [[120, []], [130, [43]], [140, [44]], [150, [45]]]) {
+    const response = await check({ markdown: `到场人数${number}人。`, photoIds: ids,
+      photoOcr: [fakeOcr], selectedPhotos: [{ id: 42, ocrText: fakeOcr }], form: { ocrText: fakeOcr } });
+    assert.equal(response.statusCode, 200);
+    assert.deepEqual(response.body.issues.map(issue => issue.type), ['unsupported_number']);
+  }
+  const conflict = await check({ markdown, photoIds, form: { highlights: '到场人数130人。' } });
+  assert.deepEqual(conflict.body.issues.map(issue => [issue.type, issue.expect]), [['number', '130人']]);
+  queue.db.exec('UPDATE projects SET restricted_to_user_id=8 WHERE id=1');
+  assert.deepEqual((await check({ markdown, photoIds })).body.issues.map(issue => issue.type), ['unsupported_number']);
+  const withdrawn = await poll('1', pollOptions);
+  assert.deepEqual(withdrawn.body.jobs[0].result.factCheck.issues.map(issue => issue.type), ['unsupported_number']);
+
+  queue.sqlReads.length = 0;
+  const received = await poll('1', { ...workspace, query: { progress: '1', received: '11,12' } });
+  assert.equal(received.statusCode, 200);
+  assert.ok(received.body.jobs.every(job => job.result === null));
+  assert.ok(queue.sqlReads.every(sql => !sql.includes('ocrText') && !sql.includes('FROM photos')));
 });

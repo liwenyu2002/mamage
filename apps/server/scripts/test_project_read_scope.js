@@ -2,6 +2,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { test } = require('node:test');
 
+const dbModule = require.resolve('../db');
+require.cache[dbModule] = { id: dbModule, filename: dbModule, loaded: true, exports: {} };
+
 const source = fs.readFileSync(require.resolve('../routes/projects'), 'utf8');
 const photoIds = [11, 12];
 const photos = [
@@ -53,7 +56,6 @@ function fixture({ ownPhotosOnly, search = true }) {
     '../lib/face_access': { getFacePermissions: async () => ({ search }) },
     '../lib/workspace_access': {
       resolveWorkspace: async () => workspace,
-      projectListScope: () => ({ sql: 'p.unit_id = ?', params: [3] }),
       requireProjectAccess: async () => ({ id: 9, organization_id: 2, unit_id: 3 }),
       canAccessProject: async () => false,
       metadataEditScope: () => 'none',
@@ -87,8 +89,13 @@ test('首页、分页和详情仅在允许查看全相册时读取并返回存�
     }
     assert.equal(reads.projects.length, 3);
     assert.ok(reads.projects.every(read => read.hasStoredIds === !ownPhotosOnly));
-    assert.match(reads.projects[1].sql, /p\.photo_ids LIKE \?/);
-    assert.deepEqual(reads.projects[1].params, [...Array(6).fill('%11%'), 2, 3, 6, 0]);
+    const listRead = reads.projects[1];
+    assert.match(listRead.sql, /p\.unit_id = \? AND \(p\.restricted_to_user_id IS NULL OR p\.restricted_to_user_id = \?\)/);
+    assert.doesNotMatch(listRead.sql, /p\.photo_ids LIKE \?/);
+    assert.match(listRead.sql, /p\.id = \(SELECT ph\.project_id FROM photos ph WHERE ph\.id = \?\s+AND ph\.organization_id = \?/);
+    if (ownPhotosOnly) assert.match(listRead.sql, /ph\.photographer_id = \?/);
+    else assert.doesNotMatch(listRead.sql, /ph\.photographer_id = \?/);
+    assert.deepEqual(listRead.params, [...Array(5).fill('%11%'), 11, 2, ...(ownPhotosOnly ? [7] : []), 2, 3, 7, 6, 0]);
   }
 });
 

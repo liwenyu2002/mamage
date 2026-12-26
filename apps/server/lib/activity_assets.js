@@ -6,7 +6,8 @@ const { hash, invalid } = require('./wechat_monitor_content');
 const { id, field, date, assetValues, normalizeUrl, materialText } = require('./activity_values');
 const { albumClues, findCandidates, readCandidate, rankCandidates } = require('./activity_candidates');
 const { suggestions } = require('./activity_intel_matches');
-const { loadArchives, archiveLinked } = require('./activity_article_archive');
+const { loadExclusions, wasExcluded } = require('./activity_candidate_feedback');
+const { loadArchives, archiveLinked, imageSource, legacySearchText } = require('./activity_article_archive');
 
 const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
 const denied = () => invalid('ACTIVITY_READ_ONLY', '需要所有关联相册的信息编辑权限', 403);
@@ -59,7 +60,7 @@ async function list(db, ctx, options) {
   if (options.eventId) return events;
   const ids = events.map(e => e.id);
   const counts = await dao.counts(db, ctx.scope, ids);
-  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query, options.preview);
+  const reports = options.reports && await dao.reportsByEvent(db, ctx.scope, ids, options.query, options.legacyBodies);
   return events.map(event => ({ ...event, linkedCount: counts.get(event.id) || 0,
     ...(reports && { reports: reports.get(event.id) || [] }) }));
 }
@@ -76,13 +77,21 @@ function withSource(ctx, item) {
   return report ? { ...item, ...(item.reportKey && { channel: report.channel }), sourceLabel: report.sourceLabel } : item;
 }
 
-async function localCandidates(db, ctx, event, excluded = new Set()) {
-  const rows = await findCandidates(db, ctx.scope, event, excluded);
+async function localCandidates(db, ctx, event, excluded = new Set(), { exclusions, manualUrl } = {}) {
+  const prior = exclusions?.get(event.id);
+  const eligible = (item, copyText) => manualUrl ? item.url === manualUrl : !wasExcluded(prior, { ...item, copyText });
+  const rows = await findCandidates(db, ctx.scope, event, excluded, {
+    withCopyText: Boolean(prior?.size),
+    accept: (item, row) => eligible(item, row.copyText),
+  });
   if (ctx.reports?.size) {
-    const reports = rankCandidates(event, ctx.reports.values(), excluded);
+    const reports = rankCandidates(event, ctx.reports.values(), excluded, {
+      accept: (item, row) => eligible(item, row.blocks?.map(block => block.text).filter(Boolean).join('\n')),
+    });
     rows.push(...withoutDuplicates(reports.map(item => withSource(ctx, item)), rows));
   }
-  const found = await web.recommendations(db, ctx, event.id ? { eventId: event.id } : { projectId: event.projectId, eventId: 0 });
+  const targets = event.id ? { eventId: event.id } : { projectId: event.projectId, eventId: 0 };
+  const found = await web.recommendations(db, ctx, targets, { manualUrl, exclusions });
   return [...rows, ...withoutDuplicates(found.filter(row => !excluded.has(row.url)), rows)];
 }
 
@@ -163,6 +172,40 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
   return { scope: ctx.scope, projectId, articles: rows, photos };
 }
 
+async function articleMatchInput(db, ctx, projectId, assetId) {
+  await album(db, ctx, projectId);
+  const eventId = await dao.linkedArticleEvent(db, ctx.scope, projectId, assetId);
+  if (!eventId) throw missing();
+  const event = await getEvent(db, ctx, eventId);
+  const [article] = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
+  if (!article) throw missing();
+  const binding = event.albums.find(album => album.projectId === projectId);
+  if (!binding || binding.needsReview) return { scope: ctx.scope, projectId, articles: [], photos: [] };
+  await loadArchives(db, ctx, [article], { persist: false });
+  article.sectionId = binding.sectionId;
+  const photos = await dao.albumThumbnails(db, ctx.workspace, projectId, [binding.sectionId]);
+  return { scope: ctx.scope, projectId, articles: [article], photos };
+}
+
+async function articleImage(db, ctx, projectId, assetId, key) {
+  await album(db, ctx, projectId);
+  const eventId = await dao.linkedArticleEvent(db, ctx.scope, projectId, assetId);
+  if (!eventId) throw missing();
+  await getEvent(db, ctx, eventId);
+  if (/^[0-9a-f]{64}$/.test(key)) {
+    const image = await dao.archivedImage(db, assetId, key);
+    if (image?.url) return image.url;
+    if (!image) {
+      // Old linked assets can resolve through their pinned revision or
+      // stored feed snapshot before an archive exists.
+      const rows = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
+      await loadArchives(db, ctx, rows);
+      if (rows.length) return imageSource(rows[0], key);
+    }
+  }
+  throw invalid('IMAGE_NOT_FOUND', '找不到对应配图', 404);
+}
+
 async function attach(db, ctx, projectId, body) {
   const sectionId = body.sectionId == null || body.sectionId === '' ? null : id(body.sectionId);
   const project = await album(db, ctx, projectId, true);
@@ -205,8 +248,25 @@ async function detach(db, ctx, projectId, eventId) {
 async function search(db, ctx, value, { reports = false, attachMode = false, preview = false } = {}) {
   let query = field(value, '搜索词', reports ? 8192 : 200, !reports);
   if (reports && /^https?:\/\//i.test(query)) query = normalizeUrl(query);
-  const events = await list(db, ctx, { query, reports, recovery: attachMode, preview });
-  if (preview) return { events: events.filter(event => event.reports.length) };
+  let legacyBodies;
+  if (reports && !/^https?:\/\//i.test(query)) {
+    // Only read local, approved legacy WeChat copies with missing text. Search
+    // uses the same edition/image checks as the reader, without writing archives.
+    const catalog = [...(ctx.reports?.values() || [])].filter(report => report.publisher);
+    const previewCatalog = preview ? catalog.map(({ url, title, publishedAt, blocks }) => ({
+      url, title, publishedAt, text: blocks.map(block => block.text || block.alt).filter(Boolean).join('\n'),
+    })) : undefined;
+    const catalogUrls = preview ? [] : catalog.map(report => report.url);
+    const candidates = await dao.legacyReportCandidates(db, ctx, query, catalogUrls, previewCatalog);
+    legacyBodies = candidates.flatMap(article => {
+      const text = legacySearchText(article, ctx.reports?.get(article.url));
+      return text ? [{ id: article.id, text }] : [];
+    });
+  }
+  if (reports && preview) {
+    return { events: await dao.previewReports(db, ctx, query, legacyBodies) };
+  }
+  const events = await list(db, ctx, { query, reports, recovery: attachMode, legacyBodies });
   return { events: attachMode ? events.filter(e => e.canEdit) : events };
 }
 
@@ -223,13 +283,16 @@ async function candidates(db, ctx, eventId) {
   return { candidates: await eventCandidates(db, ctx, event) };
 }
 
-async function eventCandidates(db, ctx, event) {
-  const local = await candidatesForReview(db, ctx, event);
-  const intel = await suggestions(db, ctx, { eventIds: [event.id] });
+async function eventCandidates(db, ctx, event, manualUrl) {
+  const eventIds = [event.id];
+  const exclusions = manualUrl ? new Map() : await loadExclusions(db, ctx.scope, eventIds);
+  const local = await candidatesForReview(db, ctx, event, { exclusions, manualUrl });
+  const intel = await suggestions(db, ctx, { eventIds }, { exclusions, manualUrl });
   return [...local, ...withoutDuplicates(intel.get(event.id) || [], local)];
 }
 
-async function candidatesForReview(db, ctx, event) {
+async function candidatesForReview(db, ctx, event, { exclusions, manualUrl } = {}) {
+  exclusions ??= await loadExclusions(db, ctx.scope, [event.id]);
   const assets = await dao.assets(db, ctx.scope, event.id);
   const urls = new Set(assets.map(a => a.url));
   const articles = new Set(assets.map(a => a.articleId).filter(Boolean));
@@ -238,7 +301,8 @@ async function candidatesForReview(db, ctx, event) {
   const rows = await localCandidates(db, ctx, { id: event.id, name: event.name, date: event.date || whole?.albumDate,
     albumDescription: whole?.albumDescription,
     albumTitle: event.albums.map(a => a.title).join(' '),
-    sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls);
+    sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls,
+  { exclusions, manualUrl });
   return rows.filter(c => !articles.has(c.articleId));
 }
 
@@ -276,7 +340,11 @@ async function addToEvent(db, ctx, event, body, selected) {
     revisionId = id(body.revisionId);
     if (!['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
     state = body.state;
-    source = await readCandidate(db, ctx.scope, articleId, revisionId);
+    const exclusions = selected ? null : (await loadExclusions(db, ctx.scope, [eventId])).get(eventId);
+    source = await readCandidate(db, ctx.scope, articleId, revisionId, {
+      withCopyText: Boolean(exclusions?.size),
+      accept: (item, row) => !wasExcluded(exclusions, { ...item, copyText: row.copyText }),
+    });
     if (!source) throw changed();
   }
   return insertAsset(db, ctx, eventId, assetValues(source), state, {
@@ -346,7 +414,7 @@ async function linkArticle(db, ctx, projectId, body) {
   }
   // Reuse a matching source's snapshot and provenance. Never fetch a pasted URL
   // or accept source IDs, HTML, or image URLs from the form.
-  const match = (await eventCandidates(db, ctx, event)).find(item => item.url === url);
+  const match = (await eventCandidates(db, ctx, event, url)).find(item => item.url === url);
   if (match) return addToEvent(db, ctx, event, { ...match, state: 'linked' }, match);
   return insertAsset(db, ctx, eventId, assetValues(body), 'linked');
 }
@@ -366,5 +434,5 @@ async function material(db, ctx, eventId) {
   return { text: materialText(event, event.assets) };
 }
 
-module.exports = { forAlbum, articles, linkArticle, unlinkArticle, attach, detach, search, detail, candidates, add, update, material,
+module.exports = { forAlbum, articles, articleImage, articleMatchInput, linkArticle, unlinkArticle, attach, detach, search, detail, candidates, add, update, material,
   album, list, getEvent, canSuggestAlbums };

@@ -108,46 +108,90 @@ const externalImportsDao = require('../lib/queries/external_imports');
 const internalSharesDao = require('../lib/queries/internal_shares');
 const organizationsDao = require('../lib/queries/organizations');
 
-test('projects.listProjectsPage 把分页参数追加在业务参数之后', async () => {
-  const { calls, db } = fakeDb(() => [[{ id: 1 }], null]);
-  await projectsDao.listProjectsPage(db, { whereSql: 'WHERE p.organization_id = ?', params: [2], orderBySql: 'p.id DESC', pageSize: 24, offset: 48 });
-  const [{ sql, params }] = calls;
-  assert.equal(placeholders(sql), params.length);
-  assert.deepEqual(params, [2, 24, 48], '业务参数 → pageSize → offset');
-  assert.match(sql, /ORDER BY p\.id DESC/);
+test('projects.listProjectsPage 的计数与分页共用筛选和权限范围', async () => {
+  const rows = [{ id: 1 }];
+  const { calls, db } = fakeDb(sql => [/^SELECT COUNT/.test(sql) ? [{ total: '60' }] : rows, null]);
+  const page = await projectsDao.listProjectsPage(db, {
+    orgId: 2, workspace: { enabled: true, unitId: 3, userId: 7, collegeAdmin: false, ownPhotosOnly: true },
+    keyword: '活动', dateFrom: '2026-11-01', dateTo: '2026-11-30',
+    sortKey: 'eventDate', ascending: true, pageSize: 24, offset: 48,
+  });
+  assert.deepEqual(page, { rows, total: 60 });
+  assert.equal(calls.length, 2);
+  const [count, list] = calls;
+  assert.match(count.sql, /^SELECT COUNT\(\*\)/);
+  assert.match(count.sql, /p\.organization_id = \? AND p\.unit_id = \? AND \(p\.restricted_to_user_id IS NULL OR p\.restricted_to_user_id = \?\)/);
+  assert.match(count.sql, /COALESCE\(p\.event_date, DATE\(p\.created_at\)\) >= \?/);
+  assert.match(count.sql, /< DATE_ADD\(\?, INTERVAL 1 DAY\)/);
+  const where = count.sql.split(' WHERE ')[1];
+  assert.ok(list.sql.includes(' WHERE ' + where + ' ORDER BY '), '计数和列表必须共用范围');
+  assert.doesNotMatch(list.sql, /p\.photo_ids (?:AS photoIds|LIKE)/, '仅看本人上传时不能返回或搜索整册照片 ID');
+  assert.match(list.sql, /ORDER BY p\.event_date ASC, p\.created_at DESC, p\.id DESC LIMIT \? OFFSET \?$/);
+  const scope = [...Array(5).fill('%活动%'), '2026-11-01', '2026-11-30', 2, 3, 7];
+  assert.deepEqual(count.params, scope);
+  assert.deepEqual(list.params, [...scope, 24, 48], '业务参数 → pageSize → offset');
+  for (const { sql, params } of calls) assert.equal(placeholders(sql), params.length);
 });
 
-test('photos.queryWithDegradedFallback 命中缺列错误时改用降级 SQL', async () => {
-  const { calls, db } = fakeDb((sql) => {
-    if (sql.includes('ai_score')) throw Object.assign(new Error("Unknown column 'ai_score'"), { code: 'ER_BAD_FIELD_ERROR' });
-    return [[{ id: 1 }], null];
-  });
-  const rows = await photosDao.queryWithDegradedFallback(db, {
-    sql: 'SELECT p.ai_score FROM photos p', degradedSql: 'SELECT p.id FROM photos p', params: [],
-  });
-  assert.deepEqual(rows, [{ id: 1 }]);
-  assert.equal(calls.length, 2, '主查询失败后必须重试降级 SQL');
+test('photos.listGalleryPhotos 缺列或缺表时只降级可选分析字段，保留权限及游标', async () => {
+  const options = {
+    orgId: 2, workspace: { enabled: true, unitId: 4, userId: 7, collegeAdmin: false, ownPhotosOnly: true },
+    album: { unit_id: 3 }, projectId: 9, type: 'normal', paged: true, cursor: 120, limit: 24, includeVideoAnalysis: true,
+  };
+  for (const code of ['ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE']) {
+    const { calls, db } = fakeDb(sql => {
+      if (sql.includes('p.ai_score')) throw Object.assign(new Error('旧库缺少分析字段或表'), { code });
+      return [[{ id: 119 }], null];
+    });
+    assert.deepEqual(await photosDao.listGalleryPhotos(db, options), [{ id: 119 }]);
+    assert.equal(calls.length, 2, '主查询失败后只重试一次');
+    const [primary, degraded] = calls;
+    assert.match(primary.sql, /p\.ai_score AS aiScore/);
+    assert.match(primary.sql, /p\.ai_quality AS aiQuality/);
+    assert.match(primary.sql, /JOIN photo_video_semantics pvs/);
+    assert.match(primary.sql, /pvs\.analysis_json AS videoAnalysis/);
+    assert.doesNotMatch(degraded.sql, /\b(?:ai_score|ai_quality|photo_video_semantics|videoAnalysis)\b/);
+    for (const { sql, params } of calls) {
+      assert.match(sql, /WHERE p\.organization_id <=> \? AND p\.unit_id <=> \?/);
+      assert.match(sql, /NOT EXISTS \(\s*SELECT 1 FROM projects restricted\s+WHERE restricted\.id = p\.project_id\s+AND restricted\.restricted_to_user_id IS NOT NULL\s+AND restricted\.restricted_to_user_id <> \?\)/);
+      assert.match(sql, /AND p\.type = \? AND p\.project_id = \? AND p\.id < \? AND p\.photographer_id = \?/);
+      assert.match(sql, /ORDER BY p\.id DESC LIMIT \?$/);
+      assert.deepEqual(params, [2, 3, 7, 'normal', 9, 120, 7, 25]);
+      assert.equal(placeholders(sql), params.length);
+    }
+  }
 });
 
-test('photos.queryWithDegradedFallback 对非缺列错误继续抛出', async () => {
-  const { db } = fakeDb(() => { throw Object.assign(new Error('boom'), { code: 'ER_LOCK_DEADLOCK' }); });
-  await assert.rejects(() => photosDao.queryWithDegradedFallback(db, { sql: 'SELECT 1', degradedSql: 'SELECT 2', params: [] }), /boom/);
+test('photos.listGalleryPhotos 遇到死锁原样抛出且不降级', async () => {
+  const deadlock = Object.assign(new Error('deadlock'), { code: 'ER_LOCK_DEADLOCK' });
+  const { calls, db } = fakeDb(() => { throw deadlock; });
+  await assert.rejects(() => photosDao.listGalleryPhotos(db, {
+    orgId: 2, workspace: { enabled: false }, limit: 10,
+  }), error => error === deadlock);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].params, [2, 10]);
 });
 
 test('wechat_monitor.listArticles 把协议版本放在参数最前、offset 最后', async () => {
   const { calls, db } = fakeDb(() => [[], null]);
-  await wechatMonitorDao.listArticles(db, { clauses: ['a.scope_key=?'], params: ['scope-1'], protocolVersion: 3, offset: 30 });
+  await wechatMonitorDao.listArticles(db, { scopeKey: 'scope-1', protocolVersion: 3, offset: 30 });
   const [{ sql, params }] = calls;
   assert.equal(placeholders(sql), params.length);
   assert.deepEqual(params, [3, 'scope-1', 30]);
 });
 
-test('ai_news.requeueJob 只重置失败任务的状态字段', async () => {
-  const { calls, db } = fakeDb();
-  await aiNewsDao.requeueJob(db, 42);
-  const [{ sql, params }] = calls;
-  assert.match(sql, /started_at = NULL/);
-  assert.deepEqual(params, ['pending', 42]);
+test('ai_news.requeueJob 只接纳失败任务的当前重试版本', async () => {
+  const { calls, db } = fakeDb((_sql, params) => [{ affectedRows: params[1] === 3 ? 1 : 0 }, null]);
+  assert.equal(await aiNewsDao.requeueJob(db, 42, 3), 1);
+  assert.equal(await aiNewsDao.requeueJob(db, 42, 2), 0);
+  assert.deepEqual(calls.map(call => call.params), [['pending', 3, 42], ['pending', 2, 42]]);
+  for (const { sql, params } of calls) {
+    assert.equal(placeholders(sql), params.length);
+    assert.match(sql, /SET status = \?, error = NULL, started_at = NULL, finished_at = NULL/);
+    assert.match(sql, /retry_count = retry_count \+ 1/);
+    assert.match(sql, /WHERE status = 'failed' AND retry_count = \? AND id = \?/);
+    assert.doesNotMatch(sql, /tokens_used|cost_estimate/);
+  }
 });
 
 test('workspaces.listUnitMembers 不把管理员标记塞进 SQL 参数', async () => {
@@ -165,14 +209,24 @@ test('album_desktop.lockSnapshot 两条查询都带 FOR UPDATE', async () => {
   for (const call of calls) assert.match(call.sql, /FOR UPDATE/);
 });
 
-test('external_imports.listAttributedSources 保留 owner 过滤片段', async () => {
-  const { calls, db } = fakeDb(() => [[], null]);
-  await externalImportsDao.listAttributedSources(db, {
-    projectId: 9, ownerSql: ' AND j.requested_by = ?', args: [9, 7],
-  });
-  const [{ sql, params }] = calls;
-  assert.match(sql, /j\.requested_by = \?/, '受限用户只能看到自己的转存来源');
-  assert.equal(placeholders(sql), params.length);
+test('external_imports.listAttributedSources 按业务范围限制转存来源', async () => {
+  const rows = [{ id: 21, photo_count: 2 }];
+  const { calls, db } = fakeDb(() => [rows, null]);
+  for (const ownPhotosOnly of [true, false]) {
+    assert.deepEqual(await externalImportsDao.listAttributedSources(db, { projectId: 9, ownPhotosOnly, userId: 7 }), rows);
+  }
+  assert.equal(calls.length, 2);
+  const [own, all] = calls;
+  assert.match(own.sql, /j\.project_id = \? AND j\.requested_by = \?/, '受限用户只能看到自己的转存来源');
+  assert.deepEqual(own.params, [9, 7]);
+  assert.doesNotMatch(all.sql, /j\.requested_by/);
+  assert.deepEqual(all.params, [9]);
+  for (const { sql, params } of calls) {
+    assert.match(sql, /i\.status IN \('done','skipped'\) AND i\.error_code IS NULL/);
+    assert.match(sql, /ph\.project_id = j\.project_id/);
+    assert.match(sql, /WHERE j\.project_id = \?.* AND j\.attribution_visible = 1/);
+    assert.equal(placeholders(sql), params.length);
+  }
 });
 
 test('internal share details look up by id and college, leaving sender/recipient checks to the route', async () => {

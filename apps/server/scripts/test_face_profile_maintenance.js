@@ -35,14 +35,13 @@ async function main() {
     const grid = await pool.getConnection();
     try {
       await grid.beginTransaction();
-      const scope = {sql: 'FROM photo_faces pf JOIN photos p ON p.id=pf.photo_id LEFT JOIN projects pr ON pr.id=p.project_id WHERE pf.person_id=? AND pf.organization_id=?',
-        params:[ids.person1,ids.org]};
+      const scope = { personId: ids.person1, orgId: ids.org };
       for (let first = 2; first <= 5003; first += 400) {
         const values = Array.from({length:Math.min(400, 5004 - first)}, (_, i) => [ids.photo,ids.project,ids.org,ids.person1,first+i,0,0,1,1]);
         await grid.query('INSERT INTO photo_faces(photo_id,project_id,organization_id,person_id,face_no,bbox_x,bbox_y,bbox_w,bbox_h) VALUES ?', [values]);
       }
       assert.equal(await countPersonFaces(grid, scope), 5003);
-      const last = await listPersonFacePage(grid, scope, 4, 5000);
+      const last = await listPersonFacePage(grid, { ...scope, pageSize: 4, offset: 5000 });
       assert.equal(last.length, 3); assert.equal(last[2].id, ids.face); assert(!('embedding' in last[0]));
       const extraAlbums = [];
       for (const title of ['Early event', 'Other event']) {
@@ -52,19 +51,18 @@ async function main() {
           VALUES(?,?,?,?,1,0,0,1,1,'2020-01-01')`, [photo.insertId, project.insertId, ids.org, ids.person1]);
         extraAlbums.push(project.insertId);
       }
-      const recent = await listPersonFacePage(grid, scope, 4, 0);
+      const recent = await listPersonFacePage(grid, { ...scope, pageSize: 4, offset: 0 });
       assert(recent.every(face => face.photo_project_id === ids.project));
-      const diverse = await listPersonFacePage(grid, scope, 4, 0, 'albums');
+      const diverse = await listPersonFacePage(grid, { ...scope, pageSize: 4, offset: 0, order: 'albums' });
       assert.deepEqual(new Set(diverse.map(face => face.photo_project_id)), new Set([ids.project, ...extraAlbums]));
-      const more = await listPersonFacePage(grid, scope, 4, 4, 'albums');
+      const more = await listPersonFacePage(grid, { ...scope, pageSize: 4, offset: 4, order: 'albums' });
       assert.equal(new Set([...diverse, ...more].map(face => face.id)).size, 8);
-      const sample = await listSplitPreviewFaces(grid, scope, [ids.face], 4);
+      const sample = await listSplitPreviewFaces(grid, { ...scope, seedFaceIds: [ids.face], limit: 4 });
       assert.equal(sample.length, 4); assert.equal(sample[0].id, ids.face);
       assert('normalized_embedding' in sample[0]);
-      const chosen = await lockSplitAssignments(grid, scope, [ids.face, sample[1].id]);
+      const chosen = await lockSplitAssignments(grid, { ...scope, faceIds: [ids.face, sample[1].id] });
       assert.deepEqual(chosen.map(face => face.id), [ids.face, sample[1].id]);
-      const other = {...scope, params:[ids.person2,ids.org]};
-      assert.equal((await lockSplitAssignments(grid, other, [ids.face])).length, 0);
+      assert.equal((await lockSplitAssignments(grid, { ...scope, personId: ids.person2, faceIds: [ids.face] })).length, 0);
     } finally { await grid.rollback(); grid.release(); }
     // A partial profile edit uses the saved name and staff number when resolving namesakes.
     const save = (personId, fields) => updatePersonProfile(pool, {personId, orgId:ids.org, userId:1, fields});

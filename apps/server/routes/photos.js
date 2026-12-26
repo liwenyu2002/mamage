@@ -21,8 +21,7 @@ const { requirePermission, hasPermissionForUserId } = require('../lib/permission
 const { searchPhotos: runPhotoSearch } = require('../lib/photo_search');
 const { recordSearchTelemetry } = require('../lib/search_telemetry');
 const { createPhotoSearchStream } = require('../lib/photo_search_stream');
-const { readAlbumAnalysisProgress, resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
-const { photoOwnerFilter } = require('../lib/access_policy');
+const { revalidateSearchScope, readAlbumAnalysisProgress, resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
 const photosDao = require('../lib/queries/photos');
 const { parseRecordId } = require('../lib/record_id');
 const { listPhotoTransferTargets, transferPhotos } = require('../lib/photo_album_transfer');
@@ -69,6 +68,9 @@ const ZIP_TICKET_TTL_MS = Math.max(15000, Number(process.env.PHOTO_ZIP_TICKET_TT
 const { getMediaKind, isImageUrl, mediaFileExtension } = require('../lib/editor_shared/mediaKind.mjs');
 const { storedVideoFile } = require('../lib/video_semantic_source');
 const { createVideoDownloads, parseZipIds, archiveName, archiveRevision } = require('../lib/video_download');
+const { readPhotoDeliverySources } = require('../lib/photo_delivery');
+const { readStationItems } = require('../lib/photo_station');
+const { parseRecoveryIds, readRecoveryPhotos } = require('../lib/photo_recovery');
 const videoDownloads = createVideoDownloads({
   pool, storage: cosStorage, requirePhotosAccess, buildMediaUrl, maxIds: MAX_ZIP_PHOTOS,
 });
@@ -363,11 +365,11 @@ async function allowAiSearchForUser(userId) {
 const missingPhotoSvg = `<svg xmlns='http://www.w3.org/2000/svg' width='300' height='200'><rect width='100%' height='100%' fill='#f3f3f3'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' font-size='20' fill='#999'>占位图</text></svg>`;
 const missingPhotoUrl = 'data:image/svg+xml;utf8,' + encodeURIComponent(missingPhotoSvg);
 
-function listMediaUrl(raw, userId, photoId) {
+function listMediaUrl(raw, userId, photoId, workspaceId) {
   if (!raw) return null;
-  if (skipLocalFileCheck || /^https?:\/\//i.test(raw)) return buildMediaUrl(raw, { userId, photoId });
+  if (skipLocalFileCheck || /^https?:\/\//i.test(raw)) return buildMediaUrl(raw, { userId, photoId, workspaceId });
   const file = localUploadPath(raw);
-  return file && fs.existsSync(file) ? buildMediaUrl(raw, { userId, photoId }) : missingPhotoUrl;
+  return file && fs.existsSync(file) ? buildMediaUrl(raw, { userId, photoId, workspaceId }) : missingPhotoUrl;
 }
 
 function readAnalysisJson(value) {
@@ -375,8 +377,8 @@ function readAnalysisJson(value) {
   try { return JSON.parse(value); } catch { return null; }
 }
 
-function presentListPhoto(photo, userId) {
-  const resolve = raw => listMediaUrl(raw, userId, photo.id);
+function presentListPhoto(photo, userId, workspaceId) {
+  const resolve = raw => listMediaUrl(raw, userId, photo.id, workspaceId);
   return { ...photo, ...photoMediaFields(photo, resolve), ...photoMetadata(photo), description: photo.description || null };
 }
 
@@ -459,6 +461,14 @@ function getRenderedContentType(format) {
 // GET /api/photos - require permission and organization scope
 router.get('/', requirePermission('photos.view'), async (req, res) => {
   try {
+    if (req.query.ids !== undefined) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.vary('Authorization');
+      res.vary('x-mamage-unit-id');
+      const ids = parseRecoveryIds(req.query.ids);
+      return res.json({ list: await readRecoveryPhotos(pool, req, ids) });
+    }
+
     let limit = parseInt(req.query.limit, 10);
     if (Number.isNaN(limit) || limit <= 0 || limit > 100) {
       limit = 10;
@@ -478,112 +488,15 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
     const workspace = await resolveWorkspace(req);
     const scopedProject = projectId ? await requireProjectAccess(req, projectId, 'read') : null;
 
-    let sql = `
-      SELECT
-        p.id,
-        p.uuid,
-        p.project_id      AS projectId,
-        p.timeline_section_id AS timelineSectionId,
-        p.url,
-        p.thumb_url       AS thumbUrl,
-        p.playback_url    AS playbackUrl,
-        p.title,
-        p.original_filename AS originalFilename,
-        p.description,
-        p.description_source AS descriptionSource,
-        p.tags_source AS tagsSource,
-        p.adjustments,
-        p.tags,
-        p.ai_status       AS aiStatus,
-        p.ai_score        AS aiScore,
-        p.ai_quality      AS aiQuality,
-        p.ai_error        AS aiError,
-        p.ai_started_at   AS aiStartedAt,
-        p.ai_finished_at  AS aiFinishedAt,
-        ${includeVideoAnalysis ? 'pvs.analysis_json AS videoAnalysis,' : ''}
-        p.type,
-        p.photographer_id AS photographerId,
-        u.name            AS photographerName,
-        pts.name          AS timelineSectionName,
-        pts.section_time  AS timelineSectionTime,
-        p.created_at      AS createdAt,
-        p.updated_at      AS updatedAt
-      FROM photos p
-      LEFT JOIN users u ON p.photographer_id = u.id
-      LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
-      ${includeVideoAnalysis ? 'LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id' : ''}
-    `;
-    const conds = [];
-    const params = [];
-    if (workspace.ownPhotosOnly) {
-      conds.push('p.photographer_id = ?');
-      params.push(workspace.userId);
-    }
-
-    const mediaCondition = photosDao.mediaTypeWhere(req.query.mediaType);
-    if (mediaCondition) conds.push(mediaCondition);
-    if (paged && cursor) { conds.push('p.id < ?'); params.push(cursor); }
-    if (type) {
-      conds.push('p.type = ?');
-      params.push(type);
-    }
-    if (!Number.isNaN(projectId) && projectId) {
-      conds.push('p.project_id = ?');
-      params.push(projectId);
-    }
-
-    // organization scoping: only return photos for user's organization
-    const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    if (orgId === null) {
-      conds.push('p.organization_id IS NULL');
-    } else {
-      conds.push('p.organization_id = ?');
-      params.push(orgId);
-    }
-    if (scopedProject && scopedProject.unit_id) {
-      conds.push('p.unit_id = ?');
-      params.push(scopedProject.unit_id);
-    } else if (scopedProject) {
-      conds.push('p.unit_id IS NULL');
-    } else if (workspace.enabled && workspace.unitId) {
-      conds.push('p.unit_id = ?');
-      params.push(workspace.unitId);
-    } else if (workspace.enabled) {
-      conds.push('p.unit_id IS NULL');
-    }
-    if (workspace.enabled && !workspace.collegeAdmin) {
-      conds.push(`NOT EXISTS (
-        SELECT 1 FROM projects restricted
-        WHERE restricted.id = p.project_id
-          AND restricted.restricted_to_user_id IS NOT NULL
-          AND restricted.restricted_to_user_id <> ?)`);
-      params.push(workspace.userId);
-    }
-
-    if (conds.length > 0) {
-      sql += ' WHERE ' + conds.join(' AND ');
-    }
-
-    if (random) {
-      sql += ' ORDER BY RAND()';
-    } else {
-      sql += paged ? ' ORDER BY p.id DESC' : ' ORDER BY p.created_at DESC, p.id DESC';
-    }
-
-    sql += ' LIMIT ?';
-    params.push(paged ? limit + 1 : limit);
-
-    // 缺列/新语义表未迁移时降级，不让普通素材读取直接变成 500。
-    const degradedSql = sql
-      .replace('p.ai_score        AS aiScore,', '')
-      .replace('p.ai_quality      AS aiQuality,', '')
-      .replace('pvs.analysis_json AS videoAnalysis,', '')
-      .replace('LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id', '');
-    const rows = await photosDao.queryWithDegradedFallback(pool, { sql, degradedSql, params });
+    const orgId = req.user?.organization_id == null ? null : parseInt(req.user.organization_id, 10);
+    const rows = await photosDao.listGalleryPhotos(pool, {
+      orgId, workspace, album: scopedProject, projectId, type, mediaType: req.query.mediaType,
+      paged, cursor, random, limit, includeVideoAnalysis,
+    });
 
     const hasMore = paged && rows.length > limit;
     const mapped = (hasMore ? rows.slice(0, limit) : rows).map(photo => ({
-      ...presentListPhoto(photo, req.user?.id),
+      ...presentListPhoto(photo, req.user?.id, workspace.unitId),
       ...(req.query.mediaType === 'video' ? { mediaType: 'video' } : {}),
       aiScore: photo.aiScore ?? null,
       aiQuality: readAnalysisJson(photo.aiQuality),
@@ -636,77 +549,10 @@ router.get('/scenery/random', requirePermission('photos.view'), async (req, res)
     }
     const random = req.query.random === '1' || req.query.random === 'true' || req.query.random === undefined;
 
-    // organization scoping: only return photos for user's organization
-    const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
+    const orgId = req.user?.organization_id == null ? null : parseInt(req.user.organization_id, 10);
     const workspace = await resolveWorkspace(req);
-
-    let sql = `
-      SELECT
-        p.id,
-        p.uuid,
-        p.project_id      AS projectId,
-        p.timeline_section_id AS timelineSectionId,
-        p.url,
-        p.thumb_url       AS thumbUrl,
-        p.playback_url    AS playbackUrl,
-        p.title,
-        p.original_filename AS originalFilename,
-        p.description,
-        p.description_source AS descriptionSource,
-        p.tags_source AS tagsSource,
-        p.adjustments,
-        p.tags,
-        p.ai_status       AS aiStatus,
-        p.ai_error        AS aiError,
-        p.ai_started_at   AS aiStartedAt,
-        p.ai_finished_at  AS aiFinishedAt,
-        p.type,
-        p.photographer_id AS photographerId,
-        u.name            AS photographerName,
-        pts.name          AS timelineSectionName,
-        pts.section_time  AS timelineSectionTime,
-        p.created_at      AS createdAt,
-        p.updated_at      AS updatedAt
-      FROM photos p
-      LEFT JOIN users u ON p.photographer_id = u.id
-      INNER JOIN projects pr ON p.project_id = pr.id
-      LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
-      WHERE pr.type = 'scenery'
-    `;
-
-    const params = [];
-    if (orgId === null) {
-      sql += ' AND p.organization_id IS NULL';
-    } else {
-      sql += ' AND p.organization_id = ?';
-      params.push(orgId);
-    }
-    if (workspace.enabled && workspace.unitId) {
-      sql += ' AND pr.unit_id = ?';
-      params.push(workspace.unitId);
-    } else if (workspace.enabled) {
-      sql += ' AND pr.unit_id IS NULL';
-    }
-    if (workspace.enabled && !workspace.collegeAdmin) {
-      sql += ' AND (pr.restricted_to_user_id IS NULL OR pr.restricted_to_user_id = ?)';
-      params.push(workspace.userId);
-    }
-
-    const owner = photoOwnerFilter(workspace, 'p');
-    sql += owner.sql;
-    params.push(...owner.params);
-    if (random) {
-      sql += ' ORDER BY RAND()';
-    } else {
-      sql += ' ORDER BY p.created_at DESC';
-    }
-
-    sql += ' LIMIT ?';
-    params.push(limit);
-
-    const rows = await photosDao.queryDynamic(pool, { sql, params });
-
-    res.json((rows || []).map(photo => presentListPhoto(photo, req.user?.id)));
+    const rows = await photosDao.listSceneryAlbumPhotos(pool, { orgId, workspace, random, limit });
+    res.json(rows.map(photo => presentListPhoto(photo, req.user?.id)));
   } catch (err) {
     console.error('GET /api/photos/scenery/random error:', err && err.stack ? err.stack : err);
     res.status(500).json({ error: 'Internal server error' });
@@ -719,6 +565,7 @@ router.get('/scenery/random', requirePermission('photos.view'), async (req, res)
 // GET /api/photos/search?q=xxx&page=1&pageSize=20&projectId=1&sort=relevance|newest&smart=1
 router.get('/search', async (req, res) => {
   const startedAt = performance.now();
+  const authorizedAt = Date.now();
   let telemetryContext = null;
   let stream = null;
   try {
@@ -732,7 +579,7 @@ router.get('/search', async (req, res) => {
     }
 
     const mediaType = req.query.mediaType;
-    if (mediaType !== undefined && !photosDao.mediaTypeWhere(mediaType)) {
+    if (mediaType !== undefined && mediaType !== 'image' && mediaType !== 'video') {
       return res.status(400).json({ error: 'invalid mediaType' });
     }
     const hasProjectIdParam = req.query.projectId !== undefined && req.query.projectId !== null && String(req.query.projectId).trim() !== '';
@@ -776,12 +623,18 @@ router.get('/search', async (req, res) => {
       userId,
       ownPhotosOnly: workspace.ownPhotosOnly,
       unitId: scopedProject ? scopedProject.unit_id : workspace.unitId,
+      mediaWorkspaceId: userId ? workspace.unitId : undefined,
       workspaceEnabled: workspace.enabled || process.env.ORGANIZATION_UNITS_ACTIVE === '1',
       collegeAdmin: workspace.collegeAdmin,
       faceSearchAllowed,
       // 公开演示口禁用付费模型，登录用户显式 smart=1 才调用；无论如何都有增强检索兜底。
       enableAi: Boolean(userId && smart && await allowAiSearchForUser(userId)),
-      ...(stream ? { signal: stream.signal, onProgress: stream.send } : {}),
+      ...(stream ? {
+        signal: stream.signal, onProgress: stream.send, snapshot: req.query.snapshot === '1',
+        revalidateScope: () => revalidateSearchScope(req, {
+          workspace, project: scopedProject, searchScope, faceSearchAllowed, startedAt: authorizedAt,
+        }),
+      } : {}),
     });
     if (stream) {
       const { list, ...metadata } = result;
@@ -862,16 +715,7 @@ router.post('/delete', requirePermission('photos.delete'), async (req, res) => {
     try {
       await conn.beginTransaction();
 
-      let selSql = 'SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl, playback_url AS playbackUrl, adjustments FROM photos WHERE id IN (?)';
-      const selParams = [ids];
-      if (orgId === null) {
-        selSql += ' AND organization_id IS NULL';
-      } else {
-        selSql += ' AND organization_id = ?';
-        selParams.push(orgId);
-      }
-      const selectedRows = await photosDao.lockRowsDynamic(conn, { sql: selSql, params: selParams });
-      rows = selectedRows || [];
+      rows = await photosDao.lockPhotosForDeletion(conn, ids, orgId);
 
       if (rows.length === 0) {
         await conn.rollback();
@@ -962,12 +806,8 @@ router.post('/assign-section', requirePermission('photos.edit'), async (req, res
     conn = await pool.getConnection();
     await conn.beginTransaction();
 
-    let selSql = 'SELECT id, project_id AS projectId FROM photos WHERE id IN (?)';
-    const selParams = [ids];
-    if (orgId === null) selSql += ' AND organization_id IS NULL';
-    else { selSql += ' AND organization_id = ?'; selParams.push(orgId); }
-    const rows = await photosDao.lockRowsDynamic(conn, { sql: selSql, params: selParams });
-    if (!rows || !rows.length) return res.status(404).json({ error: 'photos not found' });
+    const rows = await photosDao.lockPhotosForSectionAssignment(conn, ids, orgId);
+    if (!rows.length) return res.status(404).json({ error: 'photos not found' });
     await requirePhotosAccess(req, ids, 'metadata', conn);
 
     if (sectionId !== null) {
@@ -981,17 +821,13 @@ router.post('/assign-section', requirePermission('photos.edit'), async (req, res
     }
 
     const foundIds = rows.map((r) => r.id);
-    let updSql = 'UPDATE photos SET timeline_section_id = ? WHERE id IN (?)';
-    const updParams = [sectionId, foundIds];
-    if (orgId === null) updSql += ' AND organization_id IS NULL';
-    else { updSql += ' AND organization_id = ?'; updParams.push(orgId); }
-    const result = await photosDao.executeDynamic(conn, { sql: updSql, params: updParams });
+    const updated = await photosDao.assignPhotosToTimelineSection(conn, { ids: foundIds, orgId, sectionId });
     await conn.commit();
     committed = true;
 
     return res.json({
       ok: true,
-      updated: result.affectedRows || 0,
+      updated,
       timelineSectionId: sectionId,
       notFoundIds: ids.filter((id) => !foundIds.includes(id)),
     });
@@ -1018,6 +854,30 @@ for (const [endpoint, handler] of [['manifest', videoDownloads.manifest], ['sour
     }
   });
 }
+
+router.post('/delivery-sources', requirePermission('photos.view'), async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.vary('Authorization');
+  try {
+    res.json({ items: await readPhotoDeliverySources(pool, req) });
+  } catch (error) {
+    if (sendWorkspaceError(res, error)) return;
+    res.status(error.status || 500).json({ error: error.status ? error.message : 'PHOTO_DELIVERY_FAILED' });
+  }
+});
+
+router.post('/station-items', requirePermission('photos.view'), async (req, res) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.vary('Authorization');
+  res.vary('X-Mamage-Unit-Id');
+  try {
+    res.json({ items: await readStationItems(pool, req) });
+  } catch (error) {
+    if (sendWorkspaceError(res, error)) return;
+    console.error('[photo-station] lookup failed:', error.code || error.name);
+    res.status(500).json({ error: 'PHOTO_STATION_FAILED' });
+  }
+});
 
 function readZipIds(req, res) {
   try {
@@ -1386,20 +1246,10 @@ router.get('/:id/pixel-source', requirePermission('photos.view'), async (req, re
     if (Number.isNaN(id)) return res.status(400).json({ error: 'invalid id' });
 
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    let sql = 'SELECT id, url, thumb_url AS thumbUrl FROM photos WHERE id = ?';
-    const params = [id];
-    if (orgId === null) {
-      sql += ' AND organization_id IS NULL';
-    } else {
-      sql += ' AND organization_id = ?';
-      params.push(orgId);
-    }
-    sql += ' LIMIT 1';
+    const photo = await photosDao.readPhotoMediaInOrganization(pool, id, orgId);
+    if (!photo) return res.status(404).json({ error: 'photo not found' });
 
-    const rows = await photosDao.queryDynamic(pool, { sql, params });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: 'photo not found' });
-
-    const row = rows[0];
+    const row = { id: photo.id, url: photo.url, thumbUrl: photo.thumb_url };
     const variant = String(req.query.variant || 'thumb').toLowerCase();
     if (!['thumb', 'original', 'working'].includes(variant)) return res.status(400).json({ error: 'invalid variant' });
     if (variant === 'working') {
@@ -1522,60 +1372,8 @@ router.get('/:id', requirePermission('photos.view'), async (req, res) => {
     if (Number.isNaN(id)) return res.status(400).json({ error: 'invalid id' });
 
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    let sql = `
-      SELECT
-        p.id,
-        p.uuid,
-        p.project_id AS projectId,
-        p.timeline_section_id AS timelineSectionId,
-        pts.name AS timelineSectionName,
-        pts.section_time AS timelineSectionTime,
-        p.url,
-        p.thumb_url AS thumbUrl,
-        p.public_download_url AS publicDownloadUrl,
-        p.playback_url AS playbackUrl,
-        p.title,
-        p.original_filename AS originalFilename,
-        p.description,
-        p.description_source AS descriptionSource,
-        p.tags_source AS tagsSource,
-        p.detailed_description AS detailedDescription,
-        p.ocr_text AS ocrText,
-        p.source_attribution AS sourceAttribution,
-        p.adjustments,
-        p.tags,
-        p.ai_status AS aiStatus,
-        p.ai_score AS aiScore,
-        p.ai_quality AS aiQuality,
-        p.ai_error AS aiError,
-        p.ai_started_at AS aiStartedAt,
-        p.ai_finished_at AS aiFinishedAt,
-        pvs.analysis_json AS videoAnalysis,
-        p.type,
-        p.photographer_id AS photographerId,
-        u.name AS photographerName,
-        p.created_at AS createdAt,
-        p.updated_at AS updatedAt
-      FROM photos p
-      LEFT JOIN users u ON p.photographer_id = u.id
-      LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
-      LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id
-      WHERE p.id = ?`;
-
-    // apply organization scoping for single photo
-    const params = [id];
-    if (orgId === null) {
-      sql += ' AND p.organization_id IS NULL';
-    } else {
-      sql += ' AND p.organization_id = ?';
-      params.push(orgId);
-    }
-    sql += ' LIMIT 1';
-
-    const rows = await photosDao.queryDynamic(pool, { sql, params });
-    if (!rows || rows.length === 0) return res.status(404).json({ error: 'photo not found' });
-
-    const p = rows[0];
+    const p = await photosDao.findPhotoForDisplay(pool, id, orgId);
+    if (!p) return res.status(404).json({ error: 'photo not found' });
 
     function resolveUrl(raw) {
       if (!raw) return null;

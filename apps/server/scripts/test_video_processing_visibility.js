@@ -38,6 +38,7 @@ async function albumSnapshot(ownPhotosOnly = false) {
     photoOwnerFilter: require('../lib/access_policy').photoOwnerFilter,
     sendWorkspaceError: (_res, err) => { throw err; },
     require: name => { assert.equal(name, '../lib/photo_tone/artifacts.cjs'); return require(name); },
+    projectReadAccess: Symbol('projectReadAccess'),
     requireProjectAccess: async () => ({ id: 9, organization_id: 2, unit_id: 1 }),
     canAccessProject: async () => true, metadataEditScope: () => 'organization', hasInternalShare: async () => false,
     chooseCoverFromPhotos: () => ({}),

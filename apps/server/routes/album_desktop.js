@@ -1,10 +1,12 @@
 const express = require('express');
 const desktopDao = require('../lib/queries/album_desktop');
+const { listProjectPreviewPhotos } = require('../lib/queries/projects');
 const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
-const { resolveWorkspace, projectListScope, positiveId, unitRoleAllows, metadataEditScope, sendWorkspaceError } = require('../lib/workspace_access');
+const { resolveWorkspace, positiveId, unitRoleAllows, metadataEditScope, sendWorkspaceError } = require('../lib/workspace_access');
 const { buildMediaUrl } = require('../lib/media_access');
-const { photoOwnerFilter } = require('../lib/access_policy');
+const { readPhotoTags } = require('../lib/photo_tags');
+const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
 const { listSharedAlbums } = require('../lib/shared_albums');
 const { syncFolderShares, listFolderShares } = require('../lib/folder_shares');
 const { desktopSharingStatuses } = require('../lib/card_sharing_status');
@@ -25,32 +27,54 @@ async function context(req, db) {
       : ['admin', 'superadmin'].includes(workspace.userRole) };
 }
 
-async function catalog(workspace, db = pool, full = true) {
-  const scope = projectListScope(workspace, 'p');
-  const params = [workspace.orgId, ...scope.params];
-  const where = `p.organization_id = ?${scope.sql ? ` AND ${scope.sql}` : ''}`;
-  if (!full) {
-    return desktopDao.listCatalogIds(db, { where, params });
+// Match /api/projects/list, including its legacy tag decoding on unranked reads.
+function chooseCover(rows) {
+  let cover, bestRank = -1;
+  for (const photo of rows) {
+    if (getMediaKind(photo) === 'video') continue;
+    const tags = readPhotoTags(photo.tags);
+    const rank = (tags.includes('合影') ? 2 : 0) + (tags.includes('推荐') ? 1 : 0);
+    if (rank <= bestRank) continue;
+    cover = photo;
+    bestRank = rank;
+    if (rank === 3) break;
   }
-  // 每本相册的封面/张数用一次聚合 + 窗口函数算出，避免逐行相关子查询（45 本相册时从 ~600ms 降到 ~2ms）。
-  const owner = photoOwnerFilter(workspace);
-  const rows = await desktopDao.queryCatalogRows(db, { sql:
-    `SELECT p.id, p.name, p.description, p.meta, p.admin_id AS adminId,
-    p.created_at AS createdAt, p.updated_at AS updatedAt, CAST(p.event_date AS CHAR) AS eventDate,
-    COALESCE(cn.count, 0) AS count,
-    ph.id AS photoId, ph.thumb_url AS coverThumb, ph.url AS coverUrl
-    FROM projects p
-    LEFT JOIN (SELECT project_id, COUNT(*) count FROM photos WHERE organization_id = ?${owner.sql} GROUP BY project_id) cn
-      ON cn.project_id = p.id
-    LEFT JOIN (
-      SELECT id, project_id, thumb_url, url FROM (
-        SELECT id, project_id, thumb_url, url,
-          ROW_NUMBER() OVER (PARTITION BY project_id ORDER BY created_at DESC, id DESC) rn
-        FROM photos WHERE organization_id = ?${owner.sql} AND (type IS NULL OR type <> 'video')
-      ) ranked WHERE rn = 1
-    ) ph ON ph.project_id = p.id
-    WHERE ${where} ORDER BY COALESCE(p.updated_at, p.created_at) DESC, p.id DESC`,
-    params: [workspace.orgId, ...owner.params, workspace.orgId, ...owner.params, ...params] });
+  return cover;
+}
+
+async function readAlbumMedia(conn, workspace, projectIds) {
+  try {
+    const photos = await listProjectPreviewPhotos(conn, { projectIds, orgId: workspace.orgId, workspace });
+    return { previews: Object.groupBy(photos, photo => photo.projectId) };
+  } catch (error) {
+    console.warn('[album-desktop] previews unavailable:', error.message);
+    const covers = await desktopDao.listWorkspaceAlbumFallbackCovers(conn, workspace, projectIds).catch(fallbackError => {
+      console.warn('[album-desktop] fallback covers unavailable:', fallbackError.message);
+      return [];
+    });
+    return { covers: new Map(covers.map(cover => [Number(cover.projectId), cover])) };
+  }
+}
+
+function presentAlbumMedia(id, { previews, covers }, userId) {
+  const sign = (path, photoId) => path ? buildMediaUrl(path, { userId, photoId }) : null;
+  if (!previews) {
+    const cover = covers.get(id);
+    return { image: sign(cover?.thumbUrl || cover?.url, cover?.id) };
+  }
+  const rows = previews[id] || [];
+  const cover = chooseCover(rows);
+  const coverUrl = sign(cover?.url, cover?.id);
+  const coverThumbUrl = sign(cover?.thumbUrl, cover?.id);
+  const previewImages = rows.slice(0, 6).map(photo => {
+    const thumbUrl = photo === cover ? coverThumbUrl : sign(photo.thumbUrl, photo.id);
+    return { id: photo.id, url: photo === cover ? coverUrl : sign(photo.url, photo.id),
+      thumbUrl, fullThumbUrl: thumbUrl, type: photo.type || null };
+  }).filter(photo => photo.url || photo.thumbUrl);
+  return { image: coverThumbUrl || coverUrl, coverUrl, coverThumbUrl, previewImages };
+}
+
+function presentAlbumCards(rows, workspace, albumMedia) {
   const editScope = metadataEditScope(workspace);
   return rows.map(row => ({ id: Number(row.id), name: row.name, title: row.name, adminId: row.adminId || null,
     canEdit: ['unit', 'organization'].includes(editScope) || (editScope === 'own' && Number(row.adminId) === workspace.userId),
@@ -58,7 +82,7 @@ async function catalog(workspace, db = pool, full = true) {
     originLabel: (() => { const lineage = json(row.meta, {}).shareLineage; const last = Array.isArray(lineage) ? lineage[lineage.length-1] : null; return [last?.organizationName,last?.unitName].filter(Boolean).join(' / '); })(),
     createdAt: row.createdAt, updatedAt: row.updatedAt, eventDate: row.eventDate,
     year: albumActivityYear(row),
-    image: row.coverThumb || row.coverUrl ? buildMediaUrl(row.coverThumb || row.coverUrl, { userId: workspace.userId, photoId: row.photoId }) : null }));
+    ...presentAlbumMedia(Number(row.id), albumMedia, workspace.userId) }));
 }
 
 function fail(res, error) {
@@ -75,7 +99,9 @@ router.get('/', async (req, res) => {
     conn = await pool.getConnection();
     await desktopDao.setRepeatableRead(conn);
     await conn.beginTransaction();
-    const ownedAlbums = await catalog(workspace, conn);
+    const albumRows = await desktopDao.listWorkspaceAlbumCards(conn, workspace);
+    const albumMedia = await readAlbumMedia(conn, workspace, albumRows.map(row => Number(row.id)));
+    const ownedAlbums = presentAlbumCards(albumRows, workspace, albumMedia);
     const sharedAlbums = await listSharedAlbums(workspace, conn);
     const sharedFolderRows = await listFolderShares(workspace, conn);
     const sharedFolders = sharedFolderRows.map(folder => ({ ...folder,
@@ -144,10 +170,10 @@ router.put('/state', async (req, res) => {
     const { shared, personal } = await desktopDao.lockSnapshot(conn, { orgId: workspace.orgId, unitKey: workspace.unitKey, userId: workspace.userId });
     if ((changesGroups && Number(body.workspaceRevision) !== Number(shared.revision))
       || (body.preferences && Number(body.userRevision) !== Number(personal.revision))) throw invalid('桌面已在其他页面更新，请重新加载后再操作', 409);
-    const albums = await catalog(workspace, conn, false);
+    const workspaceAlbumIds = await desktopDao.listWorkspaceAlbumIds(conn, workspace);
     const sharedAlbums = await listSharedAlbums(workspace, conn, { referencesOnly: true });
     const sharedIds = new Set(sharedAlbums.map(a => Number(a.id)));
-    const ids = new Set([...albums.map(a => Number(a.id)), ...sharedIds]);
+    const ids = new Set([...workspaceAlbumIds, ...sharedIds]);
     const storedGroups = json(shared.state, {}).groups || [];
     const hiddenGroups = storedGroups.filter(group => !canReadFolder(group, workspace));
     const hiddenIds = new Set(hiddenGroups.map(group => group.id));

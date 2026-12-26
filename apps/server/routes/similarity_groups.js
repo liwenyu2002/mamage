@@ -6,7 +6,6 @@ const { pool } = require('../db');
 const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const { requirePermission, hasPermissionForUserId } = require('../lib/permissions');
 const { resolveWorkspace, requireProjectAccess, sendWorkspaceError } = require('../lib/workspace_access');
-const { photoOwnerFilter } = require('../lib/access_policy');
 const { createSimilarityGroupReader } = require('../lib/similarity_group_cache');
 const readSimpleGroups = createSimilarityGroupReader(pool, raw => {
     try { return l2Normalize(tryParseEmbedding(raw) || []); } catch { return []; }
@@ -48,15 +47,26 @@ function tryParseEmbedding(raw) {
     return null;
 }
 
+function projectPhotoSimilarityScope(workspace, project, orgId = workspace.orgId, scoped = workspace.enabled) {
+    return {
+        orgId, scoped,
+        unitId: scoped ? project?.unit_id || null : null,
+        photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
+    };
+}
+
+async function requireProjectPhotoSimilarityScope(req, projectId) {
+    const project = await requireProjectAccess(req, projectId, 'read');
+    const workspace = await resolveWorkspace(req);
+    return projectPhotoSimilarityScope(workspace, project);
+}
+
 // GET /api/similarity/groups?projectId=12&threshold=0.8&minSize=2&mode=connected|clique&modelName=resnet50
 router.get('/groups', requirePermission('photos.view'), async (req, res) => {
     try {
         const projectId = req.query.projectId ? Number(req.query.projectId) : null;
         if (!projectId) return res.status(400).json({ error: 'projectId is required' });
-        const project = await requireProjectAccess(req, projectId, 'read');
-        const workspace = await resolveWorkspace(req);
-        const unitId = workspace.enabled ? Number(project.unit_id) || null : null;
-        const owner = photoOwnerFilter(workspace, 'p');
+        const scope = await requireProjectPhotoSimilarityScope(req, projectId);
 
         const threshold = req.query.threshold ? Number(req.query.threshold) : 0.6;
         const minSize = req.query.minSize ? Math.max(1, Number(req.query.minSize)) : 2;
@@ -65,16 +75,7 @@ router.get('/groups', requirePermission('photos.view'), async (req, res) => {
 
         const modelName = req.query.modelName || 'resnet50';
         // fetch embeddings for photos in this project
-        const sql = `
-            SELECT p.id AS photo_id, e.embedding
-            FROM ai_image_embeddings e
-            JOIN photos p ON e.photo_id = p.id
-            WHERE p.project_id = ? AND e.model_name = ? AND p.organization_id = ?
-              ${workspace.enabled ? (unitId ? 'AND p.unit_id = ?' : 'AND p.unit_id IS NULL') : ''}
-              ${owner.sql}
-        `;
-        const rows = await simDao.queryEmbeddings(pool, { sql, params: [projectId, modelName, workspace.orgId,
-            ...(unitId ? [unitId] : []), ...owner.params] });
+        const rows = await simDao.listProjectPhotoEmbeddings(pool, { projectId, modelName, ...scope });
 
         if (!rows.length) return res.json({ groups: [] });
 
@@ -197,23 +198,11 @@ router.get('/pairs', requirePermission('photos.view'), async (req, res) => {
     try {
         const projectId = req.query.projectId ? Number(req.query.projectId) : null;
         if (!projectId) return res.status(400).json({ error: 'projectId is required' });
-        const project = await requireProjectAccess(req, projectId, 'read');
-        const workspace = await resolveWorkspace(req);
-        const unitId = workspace.enabled ? Number(project.unit_id) || null : null;
-        const owner = photoOwnerFilter(workspace, 'p');
+        const scope = await requireProjectPhotoSimilarityScope(req, projectId);
         const modelName = req.query.modelName || 'resnet50';
         const minScore = req.query.minScore ? Number(req.query.minScore) : 0.0;
 
-        const sql = `
-            SELECT p.id AS photo_id, e.embedding
-            FROM ai_image_embeddings e
-            JOIN photos p ON e.photo_id = p.id
-            WHERE p.project_id = ? AND e.model_name = ? AND p.organization_id = ?
-              ${workspace.enabled ? (unitId ? 'AND p.unit_id = ?' : 'AND p.unit_id IS NULL') : ''}
-              ${owner.sql}
-        `;
-        const rows = await simDao.queryEmbeddings(pool, { sql, params: [projectId, modelName, workspace.orgId,
-            ...(unitId ? [unitId] : []), ...owner.params] });
+        const rows = await simDao.listProjectPhotoEmbeddings(pool, { projectId, modelName, ...scope });
         if (!rows.length) return res.json({ pairs: [] });
 
         const ids = [];
@@ -263,10 +252,11 @@ router.get('/groups/simple', async (req, res) => {
         const workspace = await resolveWorkspace(req);
         const project = workspace.enabled ? await requireProjectAccess(req, projectId, 'read') : null;
         const orgId = getScopedOrgIdFromReq(req);
-        if (!isAuthed && process.env.ORGANIZATION_UNITS_ACTIVE === '1') {
-          const projects = await simDao.findProjectUnit(pool, { projectId, orgId });
-          if (!projects.length || projects[0].unit_id) return res.status(404).json({ error: 'Project not found' });
+        const anonymousLegacyScope = !isAuthed && process.env.ORGANIZATION_UNITS_ACTIVE === '1';
+        if (anonymousLegacyScope && !await simDao.isLegacyProjectInOrganization(pool, { projectId, orgId })) {
+            return res.status(404).json({ error: 'Project not found' });
         }
+        const scope = projectPhotoSimilarityScope(workspace, project, orgId, workspace.enabled || anonymousLegacyScope);
 
         // 推荐默认值
         const modelName = 'resnet50';
@@ -274,10 +264,7 @@ router.get('/groups/simple', async (req, res) => {
         const minSize = 2;
         const mode = 'clique';
 
-        const groups = await readSimpleGroups({ projectId, orgId, modelName,
-          unitId: project?.unit_id || null,
-          photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
-          scoped: workspace.enabled || (!isAuthed && process.env.ORGANIZATION_UNITS_ACTIVE === '1') });
+        const groups = await readSimpleGroups({ projectId, modelName, ...scope });
         res.set('Cache-Control', 'private, no-store');
         res.json({ modelName, threshold, minSize, mode, groups });
     } catch (e) {

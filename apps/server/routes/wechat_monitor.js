@@ -59,11 +59,11 @@ function createRouter(dependencies = {}) {
   }));
   router.get('/articles', wrap(async (req, res) => {
     const page = Math.min(10000, Math.max(1, Number(req.query.page) || 1));
-    const clauses = ['a.scope_key=?'], params = [req.monitorScope];
-    if (req.query.accountId) { clauses.push('a.account_id=?'); params.push(id(req.query.accountId)); }
-    if (req.query.scene) { if (!Object.hasOwn(SCENES, req.query.scene)) throw invalid('INVALID_SCENE', '场景无效'); clauses.push('n.scene=?'); params.push(req.query.scene); }
-    if (req.query.q) { clauses.push('a.title LIKE ?'); params.push('%' + String(req.query.q).slice(0, 100).replace(/[\\%_]/g, '\\$&') + '%'); }
-    const rows = await monitorDao.listArticles(db, { clauses, params, protocolVersion: PROTOCOL_VERSION,
+    const accountId = req.query.accountId ? id(req.query.accountId) : undefined;
+    const { scene, q } = req.query;
+    if (scene && !Object.hasOwn(SCENES, scene)) throw invalid('INVALID_SCENE', '场景无效');
+    const rows = await monitorDao.listArticles(db, {
+      scopeKey: req.monitorScope, accountId, scene, titleQuery: q ? String(q) : undefined, protocolVersion: PROTOCOL_VERSION,
       offset: (Math.floor(page) - 1) * 30 });
     res.json({ items: rows.slice(0, 30).map(row => ({ id: Number(row.id), accountId: Number(row.account_id), title: row.title,
       author: row.author, sourceUrl: row.source_url, publishedAt: Number(row.published_at), scene: row.scene,
@@ -103,14 +103,13 @@ function createRouter(dependencies = {}) {
       members: members.map(row => ({ id: row.id, title: row.title, publishedAt: Number(row.published_at) })) });
   }));
   router.get('/jobs', wrap(async (req, res) => {
-    const params = [req.monitorScope], where = ['j.scope_key=?'];
-    if (req.query.accountId) { where.push('j.account_id=?'); params.push(id(req.query.accountId)); }
-    if (req.query.status) {
-      if (!['pending', 'running', 'retry', 'succeeded', 'blocked', 'failed', 'skipped'].includes(req.query.status)) throw invalid('INVALID_STATUS', '任务状态无效');
-      where.push('j.status=?'); params.push(req.query.status);
+    const accountId = req.query.accountId ? id(req.query.accountId) : undefined;
+    const { status } = req.query;
+    if (status && !['pending', 'running', 'retry', 'succeeded', 'blocked', 'failed', 'skipped'].includes(status)) {
+      throw invalid('INVALID_STATUS', '任务状态无效');
     }
-    if (req.query.before) { where.push('j.id<?'); params.push(id(req.query.before)); }
-    const rows = await monitorDao.listJobs(db, { where, params });
+    const before = req.query.before ? id(req.query.before) : undefined;
+    const rows = await monitorDao.listJobs(db, { scopeKey: req.monitorScope, accountId, status, before });
     res.json({ items: rows.slice(0, 50).map(row => { let sourceOrigin = null;
       try { sourceOrigin = new URL(parsed(row.payload, {}).url).origin; } catch { /* Analysis jobs have no remote source. */ }
       return { id: Number(row.id), accountId: Number(row.account_id), kind: row.kind, status: row.status,

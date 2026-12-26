@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const express = require('express');
+const dbModule = require.resolve('../db');
+require.cache[dbModule] = { id: dbModule, filename: dbModule, loaded: true, exports: { pool: {} } };
 const { registerNewsParagraphRoutes } = require('../routes/news_paragraphs');
 const { paragraphsFromMarkdown } = require('../lib/news_paragraphs');
 
@@ -9,7 +11,7 @@ test('paragraph jobs are durable, idempotent, owner-only and quota-bound', async
   let reservations = 0, enqueues = 0, reads = 0;
   const pool = { query: async (sql, params) => {
     reads++;
-    if (sql.startsWith('SELECT id,options')) return [jobs.filter(job => job.userId === params[0] && job.clientId === params[1]).map(job => ({ id: job.id, options: job.options }))];
+    if (sql.startsWith('SELECT id,options')) return [jobs.filter(job => job.userId === params[0] && job.clientId === params[1]).map(job => ({ id: job.id, options: job.options, unit_id: 1, organization_id: 2 }))];
     if (sql.startsWith('INSERT INTO ai_jobs')) {
       jobs.push({ id: jobs.length + 1, userId: params[0], options: JSON.parse(params[4]), clientId: params[5], prompt: params[3] });
       return [{ insertId: jobs.length }];
@@ -17,14 +19,17 @@ test('paragraph jobs are durable, idempotent, owner-only and quota-bound', async
     if (sql.startsWith('SELECT j.id')) return [jobs.filter(job => job.userId === params[0] && job.clientId === params[1]).map(job => ({ id: job.id, status: 'pending' }))];
     throw new Error('Unexpected query');
   } };
+  pool.getConnection = async () => ({ query: pool.query, beginTransaction: async () => {},
+    commit: async () => {}, rollback: async () => {}, release() {} });
   const app = express(); app.use(express.json());
   app.use((req, _res, next) => { req.user = { id: Number(req.get('x-user') || 7), organization_id: 2 }; next(); });
   const router = express.Router();
   registerNewsParagraphRoutes(router, { pool,
     requirePermission: () => (req, res, next) => req.get('x-role') === 'viewer' ? res.sendStatus(403) : next(),
+    resolveWorkspace: async () => ({ enabled: true, unitId: 1, orgId: 2 }),
     hydrateNewsPhotoContext: async (_req, body) => {
       if (body.projectId === 999) throw Object.assign(new Error('Not found'), { status: 404 });
-      return { workspace: { enabled: true, unitId: 1 }, photoContext: null };
+      return { workspace: { enabled: true, unitId: 1, orgId: 2 }, photoContext: null };
     },
     checkAndReserveQuota: async () => { reservations++; }, enqueueJob: async () => { enqueues++; } });
   app.use('/api/ai/news', router);

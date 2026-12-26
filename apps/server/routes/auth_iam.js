@@ -6,6 +6,7 @@ const { createSharedStore } = require('../lib/shared_runtime_state');
 const { createIamDirectory } = require('../lib/iam_directory');
 const { createRateLimit } = require('../lib/shared_rate_limit');
 const { assertSession, issueToken } = require('../lib/iam_account_guard');
+const { findSessionPrincipal } = require('../lib/queries/users');
 const { mountIamQr } = require('./iam_qr');
 const COOKIE = '__Host-mamage_iam';
 const cookieOptions = { httpOnly: true, secure: true, sameSite: 'lax', path: '/', maxAge: 10 * 60000 };
@@ -127,7 +128,7 @@ function createIamAuthRouter({ db, config = iamConfig, store = createSharedStore
       if (req.get('origin') !== cfg.publicOrigin || !req.is('application/json')) throw error('IAM_ORIGIN_DENIED', 403);
       const item = await consume(req.body?.code, req, cfg, 'handoff');
       await assertSession(item.userId, { iav: item.version }, database());
-      const [[user]] = await database().query('SELECT id, role FROM users WHERE id = ?', [item.userId]);
+      const user = await findSessionPrincipal(database(), item.userId);
       if (!user) throw error('IAM_ACCOUNT_NOT_AUTHORIZED', 403);
       const token = await issueToken({ id: user.id, role: user.role }, secret(), database());
       res.clearCookie(cookieName(cfg), optionsFor(cfg)); res.json({ token, returnTo: item.returnTo });

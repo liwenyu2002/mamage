@@ -261,9 +261,9 @@ function limitPhotoReads(limit, timeoutMs) {
     try {
       if (!timeoutMs) return await read(signal);
       const deadline = new AbortController();
-      timer = setTimeout(() => deadline.abort(new DOMException('Photo read timed out', 'TimeoutError')), timeoutMs);
+      timer = setTimeout(() => deadline.abort(new globalThis.DOMException('Photo read timed out', 'TimeoutError')), timeoutMs);
       timer.unref();
-      const readSignal = AbortSignal.any([signal, deadline.signal]);
+      const readSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
       const bytes = await read(readSignal);
       readSignal.throwIfAborted();
       return bytes;
@@ -285,20 +285,37 @@ async function matchBeforeDeadline(input, deps, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
+function articleMatchKey(scope, projectId, article, photoManifest) {
+  return hash([scope, projectId, article.id, article.revisionId, article.intelId, article.version,
+    article.reportKey, article.url, article.sectionId, article.unavailable, article.illustrationUrls,
+    article.archive?.blocks.filter(block => block.type === 'image').map(block => block.url),
+    article.archive?.partial, photoManifest]);
+}
+
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
 // Each request has already rechecked access and supplied its own visible photo manifest.
 function createMatcher(overrides = {}) {
   const readTimeout = overrides.readTimeoutMs ?? READ_TIMEOUT;
   const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides,
     readIllustration: limitPhotoReads(6, readTimeout), readGallery: limitPhotoReads(8, readTimeout) };
-  const cache = new Map();
+  const cache = new Map(), articleMatches = new Map();
   let active = 0;
-  return async (input, { background = false } = {}) => {
+  return async (input, { background = false, cachedOnly = false } = {}) => {
     const { scope, projectId, photos } = input;
     const articles = input.articles.map(prepareArticle);
-    const key = hash([scope, projectId, !!input.readImage, articles.map(a =>
-      [a.id, a.revisionId, a.intelId, a.version, a.reportKey, a.url, a.sectionId, a.unavailable, a.illustrationUrls,
-        a.archive?.blocks.filter(b => b.type === 'image').map(b => b.url), a.archive?.partial]), photos]);
+    const manifests = new Map();
+    const cacheKey = article => {
+      const section = article.sectionId;
+      if (!manifests.has(section)) {
+        manifests.set(section, hash(section == null ? photos : photos.filter(photo => photo.sectionId === section)));
+      }
+      return articleMatchKey(scope, projectId, article, manifests.get(section));
+    };
+    if (cachedOnly) return { matches: articles.flatMap(article => {
+      const entry = articleMatches.get(cacheKey(article));
+      return entry?.expires > Date.now() ? [entry.match] : [];
+    }) };
+    const key = hash([scope, projectId, !!input.readImage, articles.map(cacheKey), photos]);
     let item = cache.get(key);
     if (!item || item.expires <= Date.now()) {
       if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
@@ -316,6 +333,13 @@ function createMatcher(overrides = {}) {
       const budget = background ? Math.min(MAX_JOB_MS, TIMEOUT + extraBatches * 30_000) : TIMEOUT;
       item.result = matchBeforeDeadline({ ...input, articles }, deps, AbortSignal.timeout(budget)).then(result => {
         item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
+        for (const [index, match] of result.matches.entries()) {
+          if (!match.imageMatches || !Object.keys(match.imageMatches).length) continue;
+          const articleKey = cacheKey(articles[index]);
+          articleMatches.delete(articleKey);
+          articleMatches.set(articleKey, { match, expires: item.expires });
+          if (articleMatches.size > 256) articleMatches.delete(articleMatches.keys().next().value);
+        }
         return result;
       }).catch(() => {
         // Keep a terminal failure long enough for polling readers to observe it.

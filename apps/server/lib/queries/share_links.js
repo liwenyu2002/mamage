@@ -1,5 +1,5 @@
 // 公开分享（share_links / share_link_items）dao。
-// 权限与错误码留在 routes/share.js；公开读接口的 SQL 片段（scope.sql）由调用方传入。
+// 权限与错误码留在 routes/share.js；照片范围由分享记录决定。
 async function insertShareLink(conn, row) {
   const [result] = await conn.query(
     `INSERT INTO share_links
@@ -28,17 +28,19 @@ async function findManageableShare(db, { code, orgId, unitId }) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function listPendingPhotos(db, { shareId, scope, limit = 500 }) {
+async function listPendingPhotos(db, { share, limit = 500 }) {
+  const scope = sharePhotoScope(share);
   const [rows] = await db.query(
     `SELECT p.id, p.title, p.thumb_url AS thumbUrl, p.created_at AS createdAt
        FROM photos p LEFT JOIN share_link_items si ON si.share_id = ? AND si.photo_id = p.id
       WHERE ${scope.sql} AND si.photo_id IS NULL
       ORDER BY p.created_at DESC LIMIT ?`,
-    [shareId, ...scope.params, limit]);
+    [share.id, ...scope.params, limit]);
   return rows || [];
 }
 
-async function findPhotosInScope(db, { ids, scope }) {
+async function findPhotosForApproval(db, { share, ids }) {
+  const scope = sharePhotoScope(share);
   const [rows] = await db.query(`SELECT p.id FROM photos p WHERE p.id IN (?) AND ${scope.sql}`, [ids, ...scope.params]);
   return rows || [];
 }
@@ -49,7 +51,7 @@ async function insertShareItemsIgnore(db, rows) {
 }
 
 module.exports = {
-  insertShareLink, revokeByCode, findManageableShare, listPendingPhotos, findPhotosInScope, insertShareItemsIgnore,
+  insertShareLink, revokeByCode, findManageableShare, listPendingPhotos, findPhotosForApproval, insertShareItemsIgnore,
 };
 
 // ---- 创建流程内的校验与条目写入 ----
@@ -97,6 +99,15 @@ async function listTimelineSections(db, projectId) {
   return rows || [];
 }
 
+function sharePhotoScope(share) {
+  if (share.folder_share_id) return require('../folder_shares').publicFolderPhotoScope(share);
+  const sql = 'p.organization_id = ? AND p.unit_id <=> ?';
+  const params = [share.organization_id, share.unit_id ?? null];
+  if (share.share_type === 'collection') return { sql, params };
+  return { sql: sql + (share.share_type === 'project' ? ' AND p.project_id = ?' : ' AND 1 = 0'),
+    params: share.share_type === 'project' ? [...params, share.project_id] : params };
+}
+
 // Membership is shared by listing, single-photo previews and selfie results.
 // Every caller uses p for photos. Collections preserve the editor's selection order.
 function publicPhotoSelection(share, { projectId, photoId } = {}) {
@@ -106,15 +117,9 @@ function publicPhotoSelection(share, { projectId, photoId } = {}) {
   const restrictToItems = collection || approved;
   const from = 'photos p' + (restrictToItems
     ? ' JOIN share_link_items selected ON selected.photo_id = p.id AND selected.share_id = ?' : '');
-  const scope = folder ? require('../folder_shares').publicFolderPhotoScope(share)
-    : { sql: 'p.organization_id = ? AND p.unit_id <=> ?', params: [share.organization_id, share.unit_id ?? null] };
+  const scope = sharePhotoScope(share);
   const conditions = [scope.sql];
-  if (!folder && !collection && share.share_type !== 'project') conditions.push('1 = 0');
   const params = [...(restrictToItems ? [share.id] : []), ...scope.params];
-  if (!folder && !collection) {
-    conditions.push('p.project_id = ?');
-    params.push(share.project_id);
-  }
   if (projectId != null) { conditions.push('p.project_id = ?'); params.push(projectId); }
   if (photoId != null) { conditions.push('p.id = ?'); params.push(photoId); }
   return { from, where: conditions.join(' AND '), params, collection, folder };

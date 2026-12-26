@@ -1,14 +1,14 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const { spawn, execFileSync } = require('node:child_process');
 const { createHash, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
 const { Readable } = require('node:stream');
 const express = require('express');
 const mysql = require('mysql2/promise');
 const sharp = require('sharp');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
+const options = mysqlFixtureOptions();
 process.env.JWT_SECRET = randomBytes(32).toString('hex');
 process.env.UPLOAD_BASE_URL = 'http://127.0.0.1:1/api/image';
 process.env.MAMAGE_DISTRIBUTED_RUNTIME = '1';
@@ -40,8 +40,6 @@ const folderState = { groups: [
   { id: 'cycle2', name: '循环上级', parentId: 'cycle1' },
 ] };
 const schema = `
-  CREATE DATABASE mamage_college_window_test CHARACTER SET utf8mb4;
-  USE mamage_college_window_test;
   CREATE TABLE users(id INT UNSIGNED PRIMARY KEY, organization_id INT UNSIGNED, role VARCHAR(32));
   CREATE TABLE role_permissions(role VARCHAR(32), permission VARCHAR(50));
   CREATE TABLE organization_units(id INT UNSIGNED PRIMARY KEY, organization_id INT UNSIGNED, archived_at DATETIME NULL);
@@ -507,25 +505,9 @@ async function verify(db, legacyBytes) {
 }
 
 async function main() {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-qa-'));
-  const data = path.join(root, 'data');
-  const socketPath = path.join(root, 'db.sock');
-  const mysqld = process.env.MAMAGE_TEST_MYSQLD || '/opt/homebrew/bin/mysqld';
-  assert.ok(path.isAbsolute(mysqld));
-  fs.mkdirSync(data);
-  let server, startupError, connection, db;
+  const connection = await mysql.createConnection(options);
+  let db;
   try {
-    execFileSync(mysqld, ['--no-defaults', '--initialize-insecure', '--datadir=' + data], { stdio: 'ignore', timeout: 90000 });
-    server = spawn(mysqld, ['--no-defaults', '--datadir=' + data, '--socket=' + socketPath,
-      '--skip-networking', '--mysqlx=OFF', '--skip-log-bin'], { stdio: 'ignore' });
-    server.on('error', error => { startupError = error; });
-    for (let i = 0; i < 100; i++) {
-      if (startupError) throw startupError;
-      if (server.exitCode !== null) throw Error('Disposable MySQL failed to start');
-      try { connection = await mysql.createConnection({ socketPath, user: 'root', multipleStatements: true, connectTimeout: 1000 }); break; }
-      catch (_) { await new Promise(resolve => setTimeout(resolve, 150)); }
-    }
-    assert.ok(connection, 'Disposable MySQL is required');
     await connection.query(schema);
     const migrations = ['20261013_002_album_desktop.sql', '20261013_003_shared_runtime.sql', '20261017_001_runtime_task_failures.sql',
       '20261126_001_college_window.sql', '20261126_002_college_window_direct_imports.sql']
@@ -565,7 +547,7 @@ async function main() {
     for (let attempt = 0; attempt < 2; attempt++) {
       for (const stmt of splitStatements(lockMigration)) await connection.query(stmt);
     }
-    db = mysql.createPool({ socketPath, user: 'root', database: 'mamage_college_window_test', connectionLimit: 4 });
+    db = mysql.createPool({ ...options, connectionLimit: 4 });
     await verify(db, legacyBytes);
     await db.query('ALTER TABLE projects ADD COLUMN photo_ids JSON NULL');
     await db.query("INSERT INTO projects (id, organization_id, unit_id, name) VALUES (80,2,1,'Uploading album')");
@@ -585,14 +567,7 @@ async function main() {
     }
     console.log('College Window: original links without storage I/O, legacy renditions, exclusions, cancellation and revocation passed on isolated MySQL.');
   } finally {
-    await db?.end();
-    await connection?.end();
-    if (server?.pid && server.exitCode === null && server.signalCode === null) {
-      const exited = once(server, 'exit');
-      server.kill('SIGTERM');
-      await exited;
-    }
-    fs.rmSync(root, { recursive: true, force: true });
+    await Promise.all([db?.end(), connection.end(), applicationPool.end()]);
   }
 }
 

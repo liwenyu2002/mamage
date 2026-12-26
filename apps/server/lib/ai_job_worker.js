@@ -1,27 +1,15 @@
 const { pool } = require('../db');
-const { generateFromPrompt } = require('../ai_function/ai_for_news/ai_for_news');
+const { generateFromPrompt, NEWS_CHANNEL_UNAVAILABLE_MESSAGE } = require('../ai_function/ai_for_news/ai_for_news');
 const { getTemplateByKey } = require('./channel_templates');
 const { acquire, release, recordTokens } = require('./ai_quota');
 const { acquireJobLock } = require('./job_lock');
+const { addJobTokens } = require('./queries/ai_news');
+const { assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('./news_activity_evidence');
 const running = new Set();
 let started = false;
 let pumping = false;
 let ticker;
 let stopping = false;
-
-// job.user_id 不带组织信息；配额记账按组织维度，这里按需查一次 users 表。
-// 查不到（用户已删除/无 organization_id 列）时按 null 处理，recordTokens 会归到 org_id=0。
-async function getOrgIdForUser(userId) {
-  if (!userId) return null;
-  try {
-    const [rows] = await pool.query('SELECT organization_id FROM users WHERE id = ? LIMIT 1', [userId]);
-    if (!rows || !rows[0] || rows[0].organization_id === null || rows[0].organization_id === undefined) return null;
-    const org = Number(rows[0].organization_id);
-    return Number.isFinite(org) ? org : null;
-  } catch (e) {
-    return null;
-  }
-}
 
 async function processJob(jobId, heldLock = null) {
   const lock = heldLock || await acquireJobLock(pool, `ai-news:${jobId}`);
@@ -56,26 +44,58 @@ async function processJob(jobId, heldLock = null) {
     // options 里也就不带 channelTemplate，generateFromPrompt 内部自动回退到 LEGACY_SYSTEM_PROMPT。
     if (job.channel_key) {
       const template = await getTemplateByKey(job.channel_key);
-      if (template) options = { ...options, channelTemplate: template };
+      if (!template) throw new Error(NEWS_CHANNEL_UNAVAILABLE_MESSAGE);
+      options = { ...options, channelTemplate: template };
     }
 
-    // 全局并发池只包裹真正打第三方模型 API 的这一段：DB 读写不占外部速率限制，没必要占着槽位排队。
+    let usageRecorded = false;
+    const recordUsage = async tokens => {
+      // Legacy jobs with unproven provenance use the unassigned ledger.
+      const orgId = job.organization_id;
+      await lock.assertOwned();
+      await db.beginTransaction();
+      try {
+        await addJobTokens(db, jobId, tokens);
+        await recordTokens(orgId, tokens, db);
+        await db.commit();
+        usageRecorded = true;
+      } catch (error) {
+        await db.rollback().catch(() => null);
+        throw error;
+      }
+    };
+
+    // Recheck after the global model wait so a withdrawal during that wait takes effect.
     await acquire();
     let result;
     try {
+      try {
+        await assertJobActivitySources(db, job, options);
+      } catch (error) {
+        if (error.code === ACTIVITY_SOURCE_UNAVAILABLE) throw error;
+        console.warn('[ai_job_worker] activity source check failed', jobId, error.code || error.name);
+        throw new Error('暂时无法核验活动报道，请稍后重试。');
+      }
       result = options.purpose === 'wechat-layout'
         ? await require('./wechat_layout').generateLayout({ options })
         : options.purpose === 'wechat-revision' ? await require('./news_revision').generateRevision({ options })
         : options.purpose === 'wechat-content-template' ? await require('./wechat_content_template').generateContentTemplate({ options })
-        : await generateFromPrompt({ prompt: job.prompt_text, options });
+        : await generateFromPrompt({ prompt: job.prompt_text, options, onUsage: recordUsage });
       if (!options.purpose && Array.isArray(options.newsPlainTextEmoji)) {
         require('./news_plain_text').cleanGeneratedDraft(result, options.newsPlainTextEmoji);
       }
-      if (!options.purpose && job.channel_key === 'wechat_article' && options.contentTemplate) {
-        const prepared = require('./wechat_content_template').prepareReviewPlaceholders(result.markdown, options.contentTemplate);
-        result.markdown = prepared.markdown;
-        if (prepared.reviewNotes.length) result.extra = { ...(result.extra || {}),
-          reviewNotes: [...(Array.isArray(result.extra?.reviewNotes) ? result.extra.reviewNotes : []), ...prepared.reviewNotes] };
+      if (!options.purpose && job.channel_key === 'wechat_article') {
+        const { omitReviewPlaceholders, prepareReviewPlaceholders } = require('./wechat_content_template');
+        if (options.reviewCredits === false || options.contentTemplate?.reviewCredits === false) {
+          result.markdown = omitReviewPlaceholders(result.markdown);
+          if (!result.markdown.trim()) throw new Error('模型未返回有效正文，请重试');
+          if (typeof result.html === 'string') result.html = result.markdown.replace(/\n/g, '<br/>');
+        } else if (options.contentTemplate?.reviewCredits) {
+          const prepared = prepareReviewPlaceholders(result.markdown, options.contentTemplate);
+          result.markdown = prepared.markdown;
+          if (prepared.reviewNotes.length) result.extra = { ...(result.extra || {}),
+            reviewNotes: [...(Array.isArray(result.extra?.reviewNotes) ? result.extra.reviewNotes : []), ...prepared.reviewNotes] };
+        }
       }
       if (options.purpose === 'paragraph-rewrite') {
         result.markdown = require('./news_paragraphs').validateParagraphRewrite(result.markdown, options.rewrite || {});
@@ -85,6 +105,7 @@ async function processJob(jobId, heldLock = null) {
       release();
     }
 
+    if (!usageRecorded && result.tokens) await recordUsage(result.tokens);
     await lock.assertOwned();
     await db.beginTransaction();
     await db.query(
@@ -100,16 +121,9 @@ async function processJob(jobId, heldLock = null) {
       ]
     );
 
-    await db.query('UPDATE ai_jobs SET status = ?, finished_at = NOW(), tokens_used = ?, cost_estimate = ? WHERE id = ?', ['succeeded', result.tokens || 0, result.cost || 0, jobId]);
+    await db.query('UPDATE ai_jobs SET status = ?, finished_at = NOW(), cost_estimate = ? WHERE id = ?',
+      ['succeeded', result.cost || 0, jobId]);
     await db.commit();
-
-    if (result.tokens) {
-      const orgId = await getOrgIdForUser(job.user_id);
-      recordTokens(orgId, result.tokens).catch((e) => {
-        // 配额记账失败不影响已经成功的 job，只记日志
-        console.error('[ai_job_worker] recordTokens failed', jobId, e && e.stack ? e.stack : e);
-      });
-    }
 
     console.log('[ai_job_worker] job succeeded', jobId);
     return result;
@@ -167,12 +181,10 @@ async function runJobNow(jobId) {
   return processJob(jobId);
 }
 
-// getOrgIdForUser 同时供 routes/ai_news.js 复用（GET /batches/:batchId 按 batch 创建者的组织取企业预设做禁用词校验），
-// 避免在两个文件里各写一份同样的 users 表查询。
 async function stop() {
   stopping = true;
   clearInterval(ticker);
   await require('./runtime_lifecycle').waitForIdle(() => !pumping && running.size === 0);
 }
 
-module.exports = { enqueueJob, runJobNow, processJob, getOrgIdForUser, start, pump, stop };
+module.exports = { enqueueJob, runJobNow, processJob, start, pump, stop };

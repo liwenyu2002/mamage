@@ -86,10 +86,37 @@ async function setRepeatableRead(conn) {
   await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
 }
 
-async function listShareAlbums(conn, { sql, params }) {
-  const [rows] = await conn.query(sql, params);
+async function listReceivedFolderAlbums(conn, {
+  folderShareId, orgId, sourceUnitId, targetUnitId, targetUserId, photographerId,
+}) {
+  const ownerFilter = photographerId == null ? '' : 'AND ph.photographer_id = ?';
+  const [rows] = await conn.query(
+    `WITH eligible_albums AS (
+       SELECT DISTINCT p.id
+       FROM internal_shares s JOIN projects p ON p.id = s.project_id
+       WHERE s.folder_share_id = ? AND s.organization_id = ? AND s.source_unit_id = ?
+         AND s.target_unit_id = ? AND (s.target_user_id IS NULL OR s.target_user_id = ?)
+         AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at > NOW())
+         AND p.organization_id = ? AND p.unit_id = ? AND p.restricted_to_user_id IS NULL
+     ), photo_stats AS (
+       SELECT ph.project_id, COUNT(*) AS photo_count,
+              MAX(CASE WHEN ph.type IS NULL OR ph.type <> 'video' THEN ph.id END) AS cover_id
+       FROM eligible_albums a JOIN photos ph ON ph.project_id = a.id
+       WHERE ph.organization_id = ? ${ownerFilter}
+       GROUP BY ph.project_id
+     )
+     SELECT p.id, p.name, p.description, p.unit_id AS unitId,
+            p.created_at AS createdAt, p.updated_at AS updatedAt,
+            COALESCE(stats.photo_count, 0) AS count,
+            cover.id AS photoId, cover.thumb_url AS coverThumb, cover.url AS coverUrl
+     FROM eligible_albums a JOIN projects p ON p.id = a.id
+     LEFT JOIN photo_stats stats ON stats.project_id = a.id
+     LEFT JOIN photos cover ON cover.id = stats.cover_id`,
+    [folderShareId, orgId, sourceUnitId, targetUnitId, targetUserId, orgId, sourceUnitId, orgId,
+      ...(photographerId == null ? [] : [photographerId])],
+  );
   return rows || [];
 }
 
 module.exports.setRepeatableRead = setRepeatableRead;
-module.exports.listShareAlbums = listShareAlbums;
+module.exports.listReceivedFolderAlbums = listReceivedFolderAlbums;

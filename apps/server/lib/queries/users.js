@@ -72,6 +72,17 @@ module.exports = {
 };
 
 // ---- 鉴权与个人页 ----
+async function findSessionPrincipal(db, userId) {
+  const [[user]] = await db.query('SELECT id, role FROM users WHERE id = ?', [userId]);
+  return user || null;
+}
+
+async function findFederatedIdentityBinding(db, { sourceKey, subjectId }) {
+  const [[binding]] = await db.query(
+    'SELECT user_id FROM iam_login_identities WHERE source_key = ? AND subject_id = ?', [sourceKey, subjectId]);
+  return binding || null;
+}
+
 async function hasPasswordColumn(db) {
   const [rows] = await db.query(
     "SELECT COUNT(*) as cnt FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'password_hash'");
@@ -122,6 +133,8 @@ async function findPasswordHashWithRole(db, { where, value }) {
   return rows && rows.length ? rows[0] : null;
 }
 
+module.exports.findSessionPrincipal = findSessionPrincipal;
+module.exports.findFederatedIdentityBinding = findFederatedIdentityBinding;
 module.exports.hasPasswordColumn = hasPasswordColumn;
 module.exports.findForAuth = findForAuth;
 module.exports.findForAuthLegacy = findForAuthLegacy;

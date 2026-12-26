@@ -1,54 +1,63 @@
-// 渠道模板读取。
-// 约束：批量矩阵生成会在同一次请求里对多个渠道各查一次模板，60s 内存缓存避免打穿 DB；
-// 缓存粒度是"全部活跃模板列表"一次性加载，getTemplateByKey 只是对同一份内存数据过滤，
-// 保证 getActiveTemplates() 与 getTemplateByKey() 在同一缓存周期内看到的是同一个快照。
-
 const { readJsonColumn } = require('./json_column');
-const { pool } = require('../db');
 
-const CACHE_TTL_MS = 60 * 1000;
-let cache = { data: null, expiresAt: 0 };
+const MAX_CHANNEL_PHOTOS = 30;
 
+const CHANNEL_POLICIES = {
+  press_release: { name: '新闻稿', usage: '官网正式报道', tone: '第三人称、客观正式', targetWords: '500-800', defaultTokens: 1600,
+    rules: ['按标题、导语、正文组织；围绕新闻点展开。', '按正文需要选配图片。'] },
+  report_brief: { name: '工作简报', usage: '向上级报送', tone: '简洁规范、突出行动和结果', targetWords: '500-1000', defaultTokens: 1400,
+    rules: ['按实际材料说明事项、做法和已有成效。政策依据、量化数据及下一步计划只有材料明确提供时才写。', '材料有明确落款时保留。'] },
+  wechat_article: { name: '公众号推文', usage: '微信公众号图文', tone: '清晰有节奏的新媒体报道', targetWords: '800-1800', defaultTokens: 2400,
+    rules: ['用具体事实开篇，按内容分段，可用简短小标题。', '段落与配图按活动环节组织，结尾自然收束。'] },
+  xiaohongshu: { name: '小红书笔记', usage: '小红书图文笔记', tone: '自然、适合图文阅读，可以用少量表情', targetWords: '随素材与写法，可短可长', defaultTokens: 1200,
+    rules: ['按用户选择的写法组织，可以写活动记录、预告、互动或视频说明。只有作者明确提供亲历材料时才用第一人称，不虚构体验或感受。', '有依据的话题放在 extra.hashtags，话题数量随内容。'] },
+  weibo: { name: '微博', usage: '机构微博短讯', tone: '简洁直接', targetWords: '短讯可参考约140字，有需要可展开', defaultTokens: 600,
+    rules: ['先写最值得发布的一条事实，可写成一段短讯。', '有依据的话题放在 extra.hashtags。'] },
+};
 
-function normalizeTemplateRow(row) {
-  return {
-    ...row,
-    output_schema: readJsonColumn(row.output_schema, {}),
-    prompt_fragments: readJsonColumn(row.prompt_fragments, {}),
-  };
+function getChannelPolicy(key) {
+  return Object.hasOwn(CHANNEL_POLICIES, key) ? CHANNEL_POLICIES[key] : null;
 }
 
-async function loadActiveTemplatesFromDb() {
+function getChannelPhotoLimit(template) {
+  const configured = template?.prompt_fragments?.maxPhotos;
+  if (!['number', 'string'].includes(typeof configured) || String(configured).trim() === '') return MAX_CHANNEL_PHOTOS;
+  const limit = Number(configured);
+  return Number.isSafeInteger(limit) && limit >= 0 ? Math.min(limit, MAX_CHANNEL_PHOTOS) : MAX_CHANNEL_PHOTOS;
+}
+
+const BUILTIN_TEMPLATES = Object.entries(CHANNEL_POLICIES).map(([channel_key, policy]) => ({
+  channel_key, name: policy.name, version: 1,
+  output_schema: { title: 'string', subtitle: 'string', markdown: 'string', photos: 'array', extra: 'object?' },
+  prompt_fragments: { systemRules: policy.rules },
+  render_target: 'markdown', default_max_tokens: policy.defaultTokens, is_active: 1,
+}));
+
+async function getActiveTemplates() {
+  const { pool } = require('../db');
   const [rows] = await pool.query(
     `SELECT id, channel_key, name, version, output_schema, prompt_fragments,
             render_target, default_max_tokens, is_active
        FROM channel_templates
-      WHERE is_active = 1
       ORDER BY channel_key ASC, version DESC`
   );
+  if (!rows.length && process.env.NODE_ENV !== 'production') return BUILTIN_TEMPLATES;
 
-  // 同一 channel_key 理论上不该有多条同时 active，但防御性地只保留版本号最大的一条，避免上游拿到重复渠道
-  const byKey = new Map();
-  (rows || []).forEach((row) => {
-    const existing = byKey.get(row.channel_key);
-    if (!existing || Number(row.version) > Number(existing.version)) {
-      byKey.set(row.channel_key, normalizeTemplateRow(row));
-    }
-  });
-  return Array.from(byKey.values());
-}
-
-async function getActiveTemplates() {
-  const now = Date.now();
-  if (cache.data && now < cache.expiresAt) return cache.data;
-  const data = await loadActiveTemplatesFromDb();
-  cache = { data, expiresAt: now + CACHE_TTL_MS };
-  return data;
+  // A disabled latest revision takes the channel offline, including its older revisions.
+  const latestByKey = new Map();
+  for (const row of rows) {
+    const existing = latestByKey.get(row.channel_key);
+    if (!existing || Number(row.version) > Number(existing.version)) latestByKey.set(row.channel_key, row);
+  }
+  return [...latestByKey.values()].filter(row => Number(row.is_active) === 1).map(row => ({
+    ...row,
+    output_schema: readJsonColumn(row.output_schema, {}),
+    prompt_fragments: readJsonColumn(row.prompt_fragments, {}),
+  }));
 }
 
 async function getTemplateByKey(key) {
-  const templates = await getActiveTemplates();
-  return templates.find((t) => t.channel_key === key) || null;
+  return (await getActiveTemplates()).find(template => template.channel_key === key) || null;
 }
 
-module.exports = { getActiveTemplates, getTemplateByKey };
+module.exports = { BUILTIN_TEMPLATES, MAX_CHANNEL_PHOTOS, getChannelPolicy, getChannelPhotoLimit, getActiveTemplates, getTemplateByKey };

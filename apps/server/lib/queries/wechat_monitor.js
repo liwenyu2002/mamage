@@ -23,15 +23,22 @@ async function countAnalyzedArticles(db, { scopeKey, accountId }) {
   return Number(row && row.count) || 0;
 }
 
-/** 文章列表分页（clauses 由路由拼装） */
-async function listArticles(db, { clauses, params, protocolVersion, offset }) {
+async function listArticles(db, { scopeKey, accountId, scene, titleQuery, protocolVersion, offset }) {
+  const where = ['a.scope_key=?'];
+  const params = [protocolVersion, scopeKey];
+  if (accountId != null) { where.push('a.account_id=?'); params.push(accountId); }
+  if (scene) { where.push('n.scene=?'); params.push(scene); }
+  if (titleQuery) {
+    where.push('a.title LIKE ?');
+    params.push('%' + titleQuery.slice(0, 100).replace(/[\\%_]/g, '\\$&') + '%');
+  }
   const [rows] = await db.query(
     `SELECT a.id,a.account_id,a.title,a.author,a.source_url,a.published_at,a.identity_status,a.current_revision_id,
        n.revision_id AS analyzed_revision_id,n.scene,n.analysis,j.status AS analysis_job_status FROM wechat_monitor_articles a
      LEFT JOIN wechat_monitor_analyses n ON n.id=a.current_analysis_id
      LEFT JOIN wechat_monitor_jobs j ON j.scope_key=a.scope_key AND j.dedupe_key=SHA2(CONCAT(a.account_id,':analyze:',a.current_revision_id,':',?),256)
-     WHERE ${clauses.join(' AND ')} ORDER BY a.published_at DESC,a.id DESC LIMIT 31 OFFSET ?`,
-    [protocolVersion, ...params, offset]);
+     WHERE ${where.join(' AND ')} ORDER BY a.published_at DESC,a.id DESC LIMIT 31 OFFSET ?`,
+    [...params, offset]);
   return rows || [];
 }
 
@@ -60,7 +67,12 @@ async function findGroup(db, { scopeKey, groupId }) {
   return row || null;
 }
 
-async function listJobs(db, { where, params }) {
+async function listJobs(db, { scopeKey, accountId, status, before }) {
+  const where = ['j.scope_key=?'];
+  const params = [scopeKey];
+  if (accountId != null) { where.push('j.account_id=?'); params.push(accountId); }
+  if (status) { where.push('j.status=?'); params.push(status); }
+  if (before != null) { where.push('j.id<?'); params.push(before); }
   const [rows] = await db.query(
     `SELECT j.id,j.account_id,j.kind,j.status,j.attempts,j.next_run_at,j.error_code,j.error_message,j.result,j.created_at,j.payload
        FROM wechat_monitor_jobs j WHERE ${where.join(' AND ')} ORDER BY j.id DESC LIMIT 51`, params);

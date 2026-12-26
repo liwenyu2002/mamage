@@ -8,7 +8,6 @@ const shareDao = require('../lib/queries/share_links');
 const { pool } = require('../db');
 const { buildMediaUrl, publicPhotoMedia } = require('../lib/media_access');
 const { loadPublicFolderShare } = require('../lib/public_folder_share');
-const { publicFolderPhotoScope } = require('../lib/folder_shares');
 const { registerPublicShareDownload } = require('../lib/public_share_download');
 const { requirePermission } = require('../lib/permissions');
 const {
@@ -248,17 +247,16 @@ async function requireShareManager(req, code) {
     }
     const share = await shareDao.findManageableShare(pool, { code, orgId: workspace.orgId, unitId: workspace.unitId });
     if (!share) throw new WorkspaceAccessError('SHARE_NOT_FOUND', 404);
-    return { share, workspace };
+    return share;
 }
 
 router.get('/:code/pending', requirePermission('photos.view'), async (req, res) => {
     try {
-        const { share, workspace } = await requireShareManager(req, String(req.params.code || ''));
+        const share = await requireShareManager(req, String(req.params.code || ''));
         if ((!share.folder_share_id && share.share_type !== 'project') || share.sync_mode !== 'approval') {
             return res.json({ photos: [] });
         }
-        const scope = share.folder_share_id ? publicFolderPhotoScope(share) : { sql: 'p.project_id = ? AND p.organization_id = ? AND p.unit_id = ?', params: [share.project_id, workspace.orgId, workspace.unitId] };
-        const rows = await shareDao.listPendingPhotos(pool, { shareId: share.id, scope, limit: 500 });
+        const rows = await shareDao.listPendingPhotos(pool, { share });
         res.json({ photos: rows.map((photo) => ({ ...photo,
             thumbUrl: photo.thumbUrl ? buildMediaUrl(photo.thumbUrl,
                 { userId: req.user.id, photoId: photo.id }) : null })) });
@@ -269,15 +267,14 @@ router.get('/:code/pending', requirePermission('photos.view'), async (req, res) 
 
 router.post('/:code/approve', requirePermission('photos.view'), async (req, res) => {
     try {
-        const { share, workspace } = await requireShareManager(req, String(req.params.code || ''));
+        const share = await requireShareManager(req, String(req.params.code || ''));
         if ((!share.folder_share_id && share.share_type !== 'project') || share.sync_mode !== 'approval') {
             throw new WorkspaceAccessError('SHARE_NOT_APPROVAL_MODE', 400);
         }
         const ids = Array.from(new Set((req.body?.photoIds || [])
             .map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)));
         if (!ids.length || ids.length > 500) throw new WorkspaceAccessError('INVALID_PHOTO_IDS', 400);
-        const scope = share.folder_share_id ? publicFolderPhotoScope(share) : { sql: 'p.project_id = ? AND p.organization_id = ? AND p.unit_id = ?', params: [share.project_id, workspace.orgId, workspace.unitId] };
-        const rows = await shareDao.findPhotosInScope(pool, { ids, scope });
+        const rows = await shareDao.findPhotosForApproval(pool, { share, ids });
         if (rows.length !== ids.length) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
         await shareDao.insertShareItemsIgnore(pool, ids.map((id, index) => [share.id, id, index]));
         res.json({ approved: ids.length });
@@ -353,7 +350,7 @@ router.get('/:code', async (req, res) => {
         }
 
         let timelineSections = [];
-        if (share.share_type === 'project' && !photoId) {
+        if (share.share_type === 'project' && !photoId && req.query.includeTimeline !== '0') {
             timelineSections = await shareDao.listTimelineSections(pool, share.project_id).catch(() => []);
         }
         const { photos, hasMore, nextCursor } = await shareDao.listPublicPhotos(pool, share, { photoId, limit, offset, cursor });

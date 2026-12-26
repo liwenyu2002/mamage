@@ -77,10 +77,14 @@ test('writing uses the full approved archive and preserves the original notes', 
   const original = '报道正文'.repeat(6000) + '末段';
   const article = { id: 8, state: 'linked', title: '旧标题', channel: '公众号', url: 'https://example.org/a',
     summary: '要点', publishedAt: null, stale: true };
-  const db = { async query(sql) {
+  const db = { async query(sql, params) {
     if (sql.includes('AS eventId')) return [[{ eventId: 1, eventName: '活动', id: 1, bindingCount: 1 }]];
-    if (sql.includes('AS archiveText')) return [[{ archiveText: original, partial: 1, revisionText: '其他版本' }]];
-    if (sql.includes('AS stale')) return [[article, { ...article, id: 9, state: 'pending', title: '待确认' }]];
+    if (sql.includes('AS archiveText')) {
+      assert.match(sql, /a.state='linked'.*a.id=\?/);
+      return [params.at(-1) === 8 ? [{ ...article, archiveText: original, partial: 1, revisionText: '其他版本' }] : []];
+    }
+    if (sql.includes('AS stale')) return [sql.includes("a.state='linked'") ? [article]
+      : [article, { ...article, id: 9, state: 'pending', title: '待确认' }]];
     assert.fail(sql);
   } };
   const notes = await material(db, ctx, 1, {});

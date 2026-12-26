@@ -47,12 +47,23 @@ function compatible(current, source) {
   return source.layout && !source.partial && signature(current.blocks) === signature(source.blocks);
 }
 
-async function restoreLayout(db, article, current, snapshot, report) {
+function verifiedRecovery(article, current, snapshot, report) {
   const sources = [];
-  if (snapshot && snapshot.url === article.url) sources.push(fromRevision(article, snapshot));
+  if (snapshot?.url === article.url) sources.push(fromRevision(article, snapshot));
   if (report?.publisher && report.title === article.title && report.publishedAt === article.publishedAt) sources.push(report);
   const matches = sources.filter(item => compatible(current, item));
-  const source = matches.find(item => item.layout) || matches[0];
+  return matches.find(item => item.layout) || matches[0];
+}
+
+function legacySearchText(article, report) {
+  const current = { blocks: parsed(article.savedBlocks, []) };
+  const snapshot = article.revisionBlocks && { url: article.url, blocks: article.revisionBlocks };
+  const source = verifiedRecovery(article, current, snapshot, report);
+  return source ? plainText(source.blocks) : '';
+}
+
+async function restoreLayout(db, article, current, snapshot, report) {
+  const source = verifiedRecovery(article, current, snapshot, report);
   if (!source) return current;
   const { blocks, layout, partial = false } = source;
   const [result] = await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
@@ -64,7 +75,7 @@ async function restoreLayout(db, article, current, snapshot, report) {
 
 // The caller has already checked every album binding and the linked state.
 // No external reads inside this transaction, including during confirmation.
-async function loadArchives(db, ctx, articles, { includeLayout = false } = {}) {
+async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true } = {}) {
   if (!articles.length) return;
   const [rows] = await db.query(`SELECT a.id,c.blocks,c.partial,${includeLayout ? 'c.wechat_layout AS layout,' : ''}
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
@@ -102,8 +113,8 @@ async function loadArchives(db, ctx, articles, { includeLayout = false } = {}) {
     else if (report?.blocks) content = { blocks: report.blocks, partial: false, ...(report.layout && { layout: report.layout }) };
     else if (row.feedText && row.feedText !== article.summary) content = { blocks: paragraphs(row.feedText), partial: true };
     if (!content?.blocks.length) continue;
-    if (!row.blocks) await save(db, article.id, content);
-    if (!content.layout && needsLayout(article)) {
+    if (!row.blocks && persist) await save(db, article.id, content);
+    if (persist && !content.layout && needsLayout(article)) {
       content = await restoreLayout(db, article, content, row.blocks ? snapshot : null, report);
     }
     article.archive = content;
@@ -141,4 +152,4 @@ function imageSource(article, key) {
   return block.url;
 }
 
-module.exports = { loadArchives, archiveLinked, enrich, imageSource };
+module.exports = { loadArchives, archiveLinked, enrich, imageSource, legacySearchText };

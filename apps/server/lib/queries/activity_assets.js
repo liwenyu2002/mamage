@@ -2,6 +2,7 @@
 // A detached last binding keeps a recovery path for the editor who removed it.
 const { projectListScope } = require('../workspace_access');
 const { mediaTypeWhere } = require('./photos');
+const { parsed } = require('../wechat_monitor_content');
 
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
@@ -11,14 +12,85 @@ const body = "COALESCE(NULLIF(archive.plain_text,''),r.plain_text,'')";
 
 // Keep pasted links and long quotations intact. Short terms must agree on
 // one linked report: two different articles cannot jointly satisfy a query.
-function reportFilter(query, preview) {
+function reportFilter(query, preview, searchableBody = body) {
   const words = query.split(/\s+/);
   const terms = /^https?:\/\//i.test(query) || words.length > 6 ? [query] : [...new Set(words)];
-  const fields = ['a.title', 'a.summary', 'a.source_url', body];
+  const fields = ['a.title', 'a.summary', 'a.source_url', searchableBody];
   if (preview || terms.length > 1) fields.push('e.name');
   const clause = '(' + fields.map(column => `LOCATE(?,${column})>0`).join(' OR ') + ')';
   return { terms, sql: terms.map(() => clause).join(' AND '), params: terms.flatMap(term => fields.map(() => term)) };
 }
+function reportBody(legacyBodies) {
+  if (!legacyBodies?.length) return { joins: reportSearch, text: body, params: [] };
+  return {
+    joins: `${reportSearch} LEFT JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+      assetId BIGINT PATH '$.id', plainText MEDIUMTEXT PATH '$.text'
+    )) AS legacy ON legacy.assetId=a.id`,
+    text: "COALESCE(NULLIF(archive.plain_text,''),NULLIF(r.plain_text,''),legacy.plainText,'')",
+    params: [JSON.stringify(legacyBodies)],
+  };
+}
+
+function visibleEvents(workspace, eventIds) {
+  const visible = projectListScope(workspace, 'p');
+  return {
+    sql: `SELECT e.id FROM activity_events e
+      JOIN activity_albums b ON b.event_id=e.id AND b.detached=0
+      JOIN projects p ON p.id=b.project_id
+      WHERE e.scope_key=? AND p.organization_id=? AND ${visible.sql}${eventIds ? ' AND e.id IN (?)' : ''}
+      GROUP BY e.id
+      HAVING COUNT(*)=(SELECT COUNT(*) FROM activity_albums x WHERE x.event_id=e.id AND x.detached=0)`,
+    params: [workspace.orgId, ...visible.params, ...(eventIds ? [eventIds] : [])],
+  };
+}
+
+function legacyPreviewCatalog(query, catalog) {
+  if (!catalog.length) return { join: '', condition: '', params: [], terms: [] };
+  const filter = reportFilter(query, true, 'catalog.plainText');
+  const bodyHit = filter.terms.map(() => 'LOCATE(?,catalog.plainText)>0').join(' OR ');
+  // A pinned HTML revision may encode text that raw LOCATE cannot see. Only
+  // trivial image-only revisions are safe to rule out in that fallback.
+  return {
+    join: `JOIN activity_events e ON e.id=a.event_id
+    LEFT JOIN JSON_TABLE(?, '$[*]' COLUMNS (
+      url VARCHAR(2048) PATH '$.url', title VARCHAR(255) PATH '$.title',
+      publishedAt DATE PATH '$.publishedAt', plainText MEDIUMTEXT PATH '$.text'
+    )) AS catalog ON BINARY catalog.url=BINARY a.source_url`,
+    condition: `(catalog.url IS NOT NULL AND (
+      (BINARY catalog.title=BINARY a.title AND catalog.publishedAt=a.published_at AND (${bodyHit}) AND ${filter.sql})
+      OR EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
+        WHERE NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$','i'))
+    )) OR `,
+    params: [JSON.stringify(catalog)],
+    terms: [...filter.terms, ...filter.params],
+  };
+}
+
+async function legacyReportCandidates(db, { scope, workspace }, query, catalogUrls, previewCatalog) {
+  const visible = visibleEvents(workspace);
+  const { terms } = reportFilter(query, false);
+  const blockMatch = terms.map(() => 'LOCATE(?,r.blocks)>0').join(' OR ');
+  // The explicit search keeps its legacy lookup. For preview, only send image
+  // manifests to JS when a catalog body or pinned revision can contain a hit.
+  const source = previewCatalog ? legacyPreviewCatalog(query, previewCatalog) : {
+    join: '', condition: catalogUrls.length ? 'a.source_url IN (?) OR ' : '',
+    params: [], terms: catalogUrls.length ? [catalogUrls] : [],
+  };
+  const [rows] = await db.query(`WITH visible_events AS (${visible.sql})
+    SELECT a.id,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
+      archive.blocks AS savedBlocks,r.blocks AS revisionBlocks
+    FROM visible_events v JOIN activity_assets a ON a.event_id=v.id ${reportSearch} ${source.join}
+    WHERE a.state='linked' AND ${available} AND a.source_url LIKE 'https://mp.weixin.qq.com/s%'
+      AND archive.plain_text='' AND COALESCE(r.plain_text,'')=''
+      AND JSON_LENGTH(archive.blocks)>0
+      AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
+        kind VARCHAR(24) PATH '$.type', alt TEXT PATH '$.alt'
+      )) AS block WHERE block.kind IS NULL OR block.kind<>'image' OR COALESCE(block.alt,'')<>'')
+      AND (${source.condition}${blockMatch})`,
+  [scope, ...visible.params, scope, ...source.params, ...source.terms, ...terms]);
+  return rows;
+}
+
 const albumFields = 'p.id, p.name, p.organization_id, p.unit_id, p.restricted_to_user_id, p.admin_id';
 
 async function project(db, projectId, lock = false) {
@@ -95,13 +167,18 @@ async function setAssetState(db, eventId, assetId, state) {
   await db.query('UPDATE activity_assets SET state=? WHERE id=? AND event_id=?', [state, assetId, eventId]);
 }
 
-async function eventRows(db, ctx, { eventId, projectId, projectIds, query, reports, recovery, lock, unrestricted, preview } = {}) {
+async function eventRows(db, ctx, { eventId, eventIds, projectId, projectIds, query, reports, recovery, lock, unrestricted, legacyBodies } = {}) {
   const { workspace, scope } = ctx;
   const visible = projectListScope(workspace, 'p');
   const params = [scope, workspace.orgId, ...visible.params];
   const where = ['e.scope_key=?', 'p.organization_id=?', visible.sql];
   if (unrestricted) where.push('p.restricted_to_user_id IS NULL');
   if (eventId) { where.push('e.id=?'); params.push(eventId); }
+  if (eventIds) {
+    if (!eventIds.length) return [];
+    where.push('e.id IN (?)');
+    params.push(eventIds);
+  }
   if (projectId) {
     where.push('EXISTS (SELECT 1 FROM activity_albums j WHERE j.event_id=e.id AND j.project_id=? AND j.detached=0)');
     params.push(projectId);
@@ -116,11 +193,12 @@ async function eventRows(db, ctx, { eventId, projectId, projectIds, query, repor
     params.push(workspace.userId);
   } else where.push('b.detached=0');
   if (reports) {
-    const filter = reportFilter(query, preview);
-    where.push(`EXISTS (SELECT 1 FROM activity_assets a ${reportSearch}
+    const prepared = reportBody(legacyBodies);
+    const filter = reportFilter(query, false, prepared.text);
+    where.push(`EXISTS (SELECT 1 FROM activity_assets a ${prepared.joins}
       WHERE a.event_id=e.id AND a.state='linked' AND ${available}
       AND ${filter.sql})`);
-    params.push(scope, ...filter.params);
+    params.push(scope, ...prepared.params, ...filter.params);
   } else if (query) {
     where.push('LOCATE(?,e.name)>0');
     params.push(query);
@@ -142,27 +220,90 @@ async function counts(db, scope, eventIds) {
   return new Map(rows.map(row => [Number(row.event_id), Number(row.n)]));
 }
 
-async function reportsByEvent(db, scope, eventIds, query, preview) {
-  const result = new Map();
-  if (!eventIds.length) return result;
-  const filter = reportFilter(query, preview);
-  // Never send whole archives to the search page. Locate the most specific
-  // (last) available keyword in the stored text, falling back to the summary.
-  const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${body}),0)`).join(',');
-  const extra = preview ? `,a.id,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
-    SUBSTRING(${body},GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35),120) AS excerpt,
-    LEFT(a.summary,120) AS summary` : '';
-  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel${extra}
-    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id ${reportSearch}
+async function reportsByEvent(db, scope, eventIds, query, legacyBodies) {
+  if (!eventIds.length) return new Map();
+  const prepared = reportBody(legacyBodies);
+  const filter = reportFilter(query, false, prepared.text);
+  const [rows] = await db.query(`SELECT a.event_id, a.title, a.source_url AS url, a.channel
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id ${prepared.joins}
     WHERE a.event_id IN (?) AND a.state='linked' AND ${available} AND ${filter.sql}
-    ORDER BY ${preview ? 'a.published_at DESC,' : ''}a.id DESC${preview ? ' LIMIT 24' : ''}`,
-  [...(preview ? [...filter.terms].reverse() : []), scope, eventIds, ...filter.params]);
+    ORDER BY a.id DESC`, [scope, ...prepared.params, eventIds, ...filter.params]);
+  return groupReports(rows);
+}
+
+function groupReports(rows) {
+  const result = new Map();
   for (const { event_id, ...report } of rows) {
     const key = Number(event_id);
     if (!result.has(key)) result.set(key, []);
     result.get(key).push(report);
   }
   return result;
+}
+
+async function previewReports(db, { scope, workspace }, query, legacyBodies) {
+  const visible = visibleEvents(workspace);
+  const prepared = reportBody(legacyBodies);
+  const filter = reportFilter(query, true, prepared.text);
+  // Limit authorized reports before projecting excerpts and album destinations.
+  const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
+  const [rows] = await db.query(`WITH visible_events AS (${visible.sql}), matches AS (
+    SELECT a.id,a.event_id FROM visible_events v JOIN activity_events e ON e.id=v.id
+    JOIN activity_assets a ON a.event_id=e.id ${prepared.joins}
+    WHERE a.state='linked' AND ${available} AND ${filter.sql}
+    ORDER BY a.published_at DESC,a.id DESC LIMIT 24
+  ), album_destinations AS (
+    SELECT b.event_id, JSON_ARRAYAGG(JSON_OBJECT('projectId',p.id,'title',p.name,
+      'sectionId',b.section_id,'sectionName',s.name)) AS albums
+    FROM (SELECT DISTINCT event_id FROM matches) selected
+    JOIN activity_albums b ON b.event_id=selected.event_id AND b.detached=0
+    JOIN projects p ON p.id=b.project_id
+    LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=p.id
+    GROUP BY b.event_id
+  )
+  SELECT a.event_id, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
+    IF(ROW_NUMBER() OVER (PARTITION BY a.event_id ORDER BY a.published_at DESC,a.id DESC)=1,
+      destinations.albums,NULL) AS albums,
+    a.id, a.title, a.source_url AS url, a.channel,
+    DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
+    SUBSTRING(${prepared.text},GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35),120) AS excerpt,
+    LEFT(a.summary,120) AS summary
+  FROM matches JOIN activity_assets a ON a.id=matches.id
+  JOIN activity_events e ON e.id=matches.event_id
+  JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
+  ORDER BY e.event_date DESC,e.id DESC,a.published_at DESC,a.id DESC`,
+  [scope, ...visible.params, scope, ...prepared.params, ...filter.params,
+    ...filter.terms.slice().reverse(), scope, ...prepared.params]);
+  const events = new Map();
+  for (const { event_id, eventName, eventDate, albums, ...report } of rows) {
+    const id = Number(event_id);
+    if (!events.has(id)) events.set(id, { id, name: eventName, date: eventDate, reports: [],
+      albums: parsed(albums, []).sort((a, b) => a.projectId - b.projectId).map(album => {
+        const needsReview = album.sectionId != null && album.sectionName == null;
+        return { ...album, needsReview, sectionName: needsReview ? '原环节已删除，待重新选定' : album.sectionName };
+      }),
+    });
+    events.get(id).reports.push(report);
+  }
+  return [...events.values()];
+}
+
+async function linkedArticleEvent(db, scope, projectId, assetId) {
+  const [rows] = await db.query(`SELECT a.event_id AS eventId
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id ${articleJoin}
+    JOIN activity_albums b ON b.event_id=e.id AND b.project_id=? AND b.detached=0
+    WHERE e.scope_key=? AND a.id=? AND a.state='linked' AND ${available}`,
+  [scope, projectId, scope, assetId]);
+  return rows[0]?.eventId;
+}
+
+async function archivedImage(db, assetId, key) {
+  const [rows] = await db.query(`SELECT image.url FROM activity_article_archives c
+    LEFT JOIN JSON_TABLE(c.blocks, '$[*]' COLUMNS (
+      kind VARCHAR(24) PATH '$.type', url TEXT PATH '$.url'
+    )) AS image ON CAST(image.kind AS BINARY)=CAST('image' AS BINARY) AND SHA2(image.url,256)=?
+    WHERE c.asset_id=? LIMIT 1`, [key, assetId]);
+  return rows[0];
 }
 
 async function assets(db, scope, eventId, assetId = null, lock = false) {
@@ -178,6 +319,27 @@ async function assets(db, scope, eventId, assetId = null, lock = false) {
     WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
     ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, scope, eventId, ...(assetId ? [assetId] : [])]);
   return rows.map(({ webId, ...a }) => ({ ...a, ...(webId && { sourceLabel: '全网报道' }), stale: Boolean(a.stale) }));
+}
+
+// Read the pinned edition, including decisions whose observation revision is
+// no longer current. An editor's typed summary is never a copy fingerprint.
+async function excludedCandidateSources(db, scope, eventIds) {
+  if (!eventIds.length) return [];
+  const [rows] = await db.query(`SELECT a.event_id AS eventId,a.source_url AS url,a.article_id AS articleId,
+      ir.intel_id AS intelId,wr.candidate_key AS reportKey,
+      LEFT(COALESCE(NULLIF(IF(c.partial=0,c.plain_text,NULL),''),
+        NULLIF(r.plain_text,''),NULLIF(i.original_text,''),
+        IF(CHAR_LENGTH(i.plain_text) BETWEEN 201 AND 1999,i.plain_text,NULL),
+        IF(w.partial=0,w.plain_text,NULL)),12001) AS copyText
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
+    ${articleJoin}
+    LEFT JOIN activity_article_archives c ON c.asset_id=a.id
+    LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    LEFT JOIN activity_intel_articles i ON i.id=ir.intel_id AND i.version=ir.version AND i.scope_key=e.scope_key
+    LEFT JOIN activity_web_reviews wr ON wr.asset_id=a.id
+    LEFT JOIN activity_web_candidates w ON w.candidate_key=wr.candidate_key AND w.scope_key=e.scope_key
+    WHERE e.scope_key=? AND a.event_id IN (?) AND a.state='excluded'`, [scope, scope, eventIds]);
+  return rows;
 }
 
 async function linkedArticles(db, scope, eventIds, assetId = null, lock = false) {
@@ -228,6 +390,7 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
     VALUES (?,?,?,?,?,?)`, [eventId, ctx.workspace.userId, action, projectId, sectionId, assetId]);
 }
 
-module.exports = { project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
+module.exports = { visibleEvents, project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
   byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
-  eventRows, counts, reportsByEvent, assets, record, linkedArticles, articleSnapshots, albumThumbnails };
+  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage,
+  assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumThumbnails };

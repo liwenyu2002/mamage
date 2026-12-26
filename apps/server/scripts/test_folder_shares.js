@@ -12,7 +12,7 @@ function load(file, deps) {
     require: key => Object.hasOwn(deps, key) ? deps[key] : actual(key) }, { filename: file });
   return module.exports;
 }
-function fixture() {
+function fixture({ planFor = () => false } = {}) {
   const db = new DatabaseSync(':memory:');
   db.function('NOW', () => '2026-10-22 00:00:00');
   db.function('UUID', () => require('crypto').randomUUID());
@@ -60,7 +60,7 @@ function fixture() {
     { id: 'outside', name: 'Outside', kind: 'manual', parentId: null, projectIds: [78], createdBy: 7 }];
   db.prepare('INSERT INTO album_desktop_workspaces(organization_id,unit_key,state) VALUES (2,1,?)').run(JSON.stringify({ groups }));
   let wakes = 0, failure = null;
-  const queries = [];
+  const queries = [], queryPlans = [];
   const query = async (raw, params = []) => {
     queries.push(raw);
     if (/^SET TRANSACTION/.test(raw)) return [[]];
@@ -74,6 +74,7 @@ function fixture() {
       if (Array.isArray(param)) { bound.push(...param); return param.map(() => '?').join(','); }
       bound.push(Object.prototype.toString.call(param) === '[object Date]' ? param.toISOString().slice(0,19).replace('T',' ') : param === undefined ? null : typeof param === 'boolean' ? Number(param) : param); return '?';
     });
+    if (planFor(raw)) queryPlans.push(db.prepare('EXPLAIN QUERY PLAN ' + sql).all(...bound));
     const statement = db.prepare(sql);
     if (/^\s*(SELECT|WITH)\b/i.test(sql)) return [statement.all(...bound)];
     const result = statement.run(...bound);
@@ -115,7 +116,7 @@ function fixture() {
       ownPhotosOnly: req.get('x-own-only') === '1' };
     req.user = { id: userId, organization_id: req.workspace.orgId }; next(); });
   app.use('/folder-shares', folderRouter); app.use('/desktop', desktopRouter); app.use('/share', shareRouter);
-  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, downloadedKeys,
+  return { db, conn, pool, access, folders, shared, groups, app, mediaAcl, queries, queryPlans, downloadedKeys,
     get wakes() { return wakes; }, inject: value => { failure = value; } };
 }
 async function serve(f, run) {
@@ -216,6 +217,74 @@ test('own-only covers and counts stay scoped in the desktop, shared album, and r
     const shared = await f.shared.listSharedAlbums({ ...scope(2), ownPhotosOnly: true }, f.pool);
     assert.deepEqual(shared.map(album => [album.id, album.count, album.image]).sort((a,b) => a[0]-b[0]), [[76, 1, '/collab-thumb.jpg'], [77, 0, null]]);
     assert.equal((await call('/folder-shares', { ownOnly: true, method: 'POST', body: { folderId: 'root', mode: 'read', targetUnitId: 2 } })).status, 403);
+  });
+});
+
+test('desktop cover fallback skips newer videos, other uploaders and foreign albums', async () => {
+  const f = fixture();
+  f.db.exec(`INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,url,thumb_url,playback_url,created_at)
+    VALUES(10,2,1,76,7,'video/mp4','/typed.jpg','/typed-thumb.jpg',NULL,'2026-01-03'),
+          (11,2,1,76,7,'normal','/original.MOV?variant=1#video','/original-thumb.jpg',NULL,'2026-01-03'),
+          (12,2,1,76,7,'normal','/poster.jpg','/poster-thumb.jpg','/playback', '2026-01-03'),
+          (13,2,1,76,68,'normal','/peer.jpg','/peer-thumb.jpg',NULL,'2026-01-04'),
+          (14,3,1,76,7,'normal','/foreign.jpg','/foreign-thumb.jpg',NULL,'2026-01-04');
+    INSERT INTO projects(id,organization_id,unit_id,admin_id,restricted_to_user_id,name)
+    VALUES(110,2,1,68,68,'Peer private album');`);
+  f.inject('ROW_NUMBER() OVER');
+  await serve(f, async call => {
+    const desktop = await call('/desktop', { ownOnly: true });
+    assert.equal(desktop.status, 200);
+    const album = desktop.body.albums.find(album => album.id === 76);
+    assert.equal(album.count, 4);
+    assert.equal(album.image, '/uploads/units/1/thumb.jpg');
+    assert.ok(!desktop.body.albums.some(album => album.id === 110));
+    assert.ok(f.queries.some(sql => sql.includes('FROM projects album JOIN photos p')));
+  });
+});
+
+test('received folder batches counts and covers for live albums and their visible photos', async () => {
+  const f = fixture({ planFor: sql => sql.includes('AS coverThumb') });
+  f.db.exec(`
+    INSERT INTO projects(id,organization_id,unit_id,admin_id,name) VALUES
+      (102,2,1,7,'Empty'),(103,2,1,7,'Video only');
+    INSERT INTO photos(id,organization_id,unit_id,project_id,photographer_id,type,url,thumb_url,created_at) VALUES
+      (10,2,1,76,67,'normal','/newer-date.jpg','/newer-thumb.jpg','2026-01-02'),
+      (12,2,1,76,67,NULL,'/higher-id.jpg',NULL,'2026-01-01'),
+      (13,2,1,76,67,'video','/video.mp4','/video-poster.jpg','2026-01-03'),
+      (14,3,1,76,67,'normal','/foreign-org.jpg','/foreign-thumb.jpg','2026-01-03'),
+      (15,2,1,76,68,'normal','/other-upload.jpg','/other-thumb.jpg','2026-01-03'),
+      (16,2,1,103,67,'video','/only-video.mp4','/only-poster.jpg','2026-01-03');`);
+  f.groups[0].projectIds.push(102, 103);
+  f.db.prepare('UPDATE album_desktop_workspaces SET state=? WHERE unit_key=1').run(JSON.stringify({ groups: f.groups }));
+  await serve(f, async call => {
+    const created = await create(call, { mode: 'collaborate', targetUserId: 67 });
+    assert.equal(created.status, 201);
+    const { id } = created.body;
+    f.db.prepare("UPDATE internal_shares SET expires_at='2020-01-01' WHERE folder_share_id=? AND project_id=77").run(id);
+    const addGrant = f.db.prepare(`INSERT INTO internal_shares(organization_id,source_unit_id,target_unit_id,target_user_id,
+      share_type,mode,project_id,folder_share_id,revoked_at) VALUES(2,1,2,?,'album','read',?,?,?)`);
+    addGrant.run(67, 76, id, null);
+    addGrant.run(68, 78, id, null);
+    addGrant.run(67, 78, id, '2020-01-01');
+    addGrant.run(67, 81, id, null);
+    addGrant.run(67, 99, id, null);
+    const url = '/folder-shares/' + id;
+    for (const options of [{ user: 68 }, { user: 67, unit: 3 }, { user: 90 }]) {
+      assert.equal((await call(url, options)).status, 404);
+    }
+    assert.deepEqual(f.queryPlans, []);
+    const own = await call(url, { user: 67, ownOnly: true });
+    assert.equal(own.status, 200);
+    const summarize = result => result.body.albums.map(({ id, count, image }) => [id, count, image]).sort((a, b) => a[0] - b[0]);
+    assert.deepEqual(summarize(own), [[76, 3, '/higher-id.jpg'], [102, 0, null], [103, 1, null]]);
+    assert.deepEqual(own.body.groups.map(group => [group.id, group.projectIds]), [['root', [76, 102, 103]], ['child', []]]);
+    const full = await call(url, { user: 67 });
+    assert.equal(full.status, 200);
+    assert.deepEqual(summarize(full), [[76, 5, '/other-thumb.jpg'], [102, 0, null], [103, 1, null]]);
+    assert.equal(f.queryPlans.length, 2, 'one album query per authorized detail request');
+    for (const plan of f.queryPlans) {
+      assert.ok(plan.every(row => !row.detail.includes('CORRELATED')), 'counts and covers must not run correlated subqueries per album');
+    }
   });
 });
 
@@ -361,6 +430,41 @@ test('share pagination keeps its place through inserts and deletes and counts a 
   });
 });
 
+test('public share photo-only pages skip the timeline query and keep cursor and access checks', async () => {
+  const f = fixture();
+  f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+    VALUES(90,'timeline-page','project',76,2,1,'approval','2099-01-01');
+    INSERT INTO project_timeline_sections VALUES(10,76,'Opening','2026-01-01',0);
+    UPDATE photos SET created_at='2026-01-01 00:00:00', timeline_section_id=10 WHERE id=1;
+    INSERT INTO photos(id,organization_id,unit_id,project_id,type,timeline_section_id,created_at) VALUES
+      (11,2,1,76,'normal',10,'2026-01-02 00:00:00'),(12,2,1,76,'normal',10,'2026-01-03 00:00:00');
+    INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0),(90,11,1);`);
+  await serve(f, async call => {
+    const first = await call('/share/timeline-page?limit=1', { user: null });
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body.photos.map(photo => photo.id), [11]);
+    assert.deepEqual(first.body.timelineSections.map(section => section.id), [10]);
+    assert.ok(first.body.nextCursor);
+    const next = '/share/timeline-page?limit=1&cursor=' + first.body.nextCursor;
+    const legacy = await call(next, { user: null });
+    assert.deepEqual(legacy.body.timelineSections, first.body.timelineSections);
+
+    for (const path of [next, '/share/timeline-page?limit=1&offset=1']) {
+      f.queries.length = 0;
+      const photoOnly = await call(path + '&includeTimeline=0', { user: null });
+      assert.equal(photoOnly.status, 200);
+      assert.deepEqual(photoOnly.body.timelineSections, []);
+      assert.deepEqual(photoOnly.body.photos.map(photo => [photo.id, photo.timelineSectionId, photo.timelineSectionName]), [[1, 10, 'Opening']]);
+      assert.equal(photoOnly.body.hasMore, false);
+      assert.equal(f.queries.length, 2);
+      assert.ok(f.queries.every(sql => !/FROM project_timeline_sections WHERE/.test(sql)));
+    }
+    assert.equal((await call('/share/timeline-page?cursor=oops&includeTimeline=0', { user: null })).status, 400);
+    f.db.exec("UPDATE share_links SET revoked_at=NOW() WHERE id=90");
+    assert.equal((await call(next + '&includeTimeline=0', { user: null })).status, 410);
+  });
+});
+
 test('public previews keep the album, approval, collection and selected folder album scopes', async () => {
   const f = fixture(); await serve(f, async call => {
     f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
@@ -490,6 +594,30 @@ test('public folder links preserve approval, bounded browsing, safe metadata and
   });
 });
 
+test('project share approval and public reads use the same project, organization and unit', async () => {
+  const f = fixture();
+  f.db.exec(`INSERT INTO share_links(id,code,share_type,project_id,organization_id,unit_id,sync_mode,expires_at)
+    VALUES(90,'project-approval-test','project',76,2,1,'approval','2099-01-01');
+    INSERT INTO photos(id,organization_id,unit_id,project_id,type,title) VALUES
+      (4,2,1,76,'normal','Pending'), (5,2,2,76,'normal','Wrong unit'), (6,3,1,76,'normal','Wrong college');
+    INSERT INTO share_link_items(share_id,photo_id,sort_order) VALUES(90,1,0);`);
+  await serve(f, async call => {
+    const root = '/share/project-approval-test';
+    const pending = () => call(root + '/pending', { role: 'manager' });
+    const approve = photoIds => call(root + '/approve', { method: 'POST', role: 'manager', body: { photoIds } });
+    const publicIds = async () => (await call(root, { user: null })).body.photos.map(photo => photo.id).sort();
+
+    assert.deepEqual((await pending()).body.photos.map(photo => photo.id), [4]);
+    assert.equal((await call(root + '/pending', { role: 'manager', unit: 2 })).status, 404);
+    for (const outside of [2, 5, 6]) assert.equal((await approve([4, outside])).status, 404);
+    assert.deepEqual(await publicIds(), [1]);
+    assert.equal((await approve([4])).status, 200);
+    assert.equal((await approve([4])).status, 200, 'approving an eligible photo twice stays idempotent');
+    assert.deepEqual((await pending()).body.photos, []);
+    assert.deepEqual(await publicIds(), [1, 4]);
+  });
+});
+
 test('pending counts only include photos from folder albums that still have a live grant', async () => {
   const f = fixture();
   await serve(f, async call => {
@@ -507,6 +635,9 @@ test('pending counts only include photos from folder albums that still have a li
     const mine = await call('/share/mine?folderId=root');
     assert.equal(mine.status, 200);
     assert.deepEqual(mine.body.map(link => [link.code, link.pendingCount]), [[code, 1]]);
+    const approve = await call('/share/' + code + '/approve', { role: 'manager', method: 'POST', body: { photoIds: [4, 5] } });
+    assert.equal(approve.status, 404);
+    assert.deepEqual((await call('/share/' + code + '/pending', { role: 'manager' })).body.photos.map(photo => photo.id), [4]);
     f.db.exec("UPDATE folder_shares SET expires_at='2020-01-01'");
     assert.equal((await call('/share/' + code, { user: null })).status, 404);
     assert.deepEqual((await call('/share/mine?folderId=root')).body, []);

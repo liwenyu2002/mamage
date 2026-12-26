@@ -11,11 +11,18 @@ const { createVideoDownloads, parseVideoIds, parseZipIds, archiveName, videoFile
 
 async function fixture(options = {}) {
   const rows = options.rows || [1, 2, 3].map(id => ({ id, type: 'video', title: 'same-name', url: `uploads/units/1/videos/${id}.mp4` }));
-  const calls = { reads: [], heads: [], auth: [] };
+  const calls = { reads: [], heads: [], auth: [], proxyScopes: [] };
   const handlers = createVideoDownloads({
     pool: { query: async () => [rows] },
-    requirePhotosAccess: async (_req, ids, action) => { calls.auth.push({ ids, action }); if (options.denied) throw Object.assign(Error('DENIED'), { status: 403 }); },
-    buildMediaUrl: (_url, context) => `/api/image/safe?id=${context.photoId}`,
+    requirePhotosAccess: async (req, ids, action) => {
+      calls.auth.push({ ids, action });
+      if (options.denied) throw Object.assign(Error('DENIED'), { status: 403 });
+      req.workspace = { unitId: options.unitId ?? null };
+    },
+    buildMediaUrl: (_url, context) => {
+      calls.proxyScopes.push(context.workspaceId);
+      return `/api/image/safe?id=${context.photoId}`;
+    },
     storage: { keyFromUrlOrPath: url => url, isSafeKey: key => !key.includes('..'),
       signedGetUrl: async () => ({ signedUrl: 'http://storage.invalid/private?short-signature=1' }),
       headObject: async (key, input) => {
@@ -79,8 +86,8 @@ test('download manifests and ZIPs use the same video file as the gallery for his
   } finally { await f.close(); }
 });
 
-test('manifest is metadata-only, preserves selected order, and source never returns mixed HTTP to HTTPS', async () => {
-  const f = await fixture();
+test('manifest is metadata-only, preserves selected order, and source falls back to the authorized workspace proxy on HTTPS', async () => {
+  const f = await fixture({ unitId: 23 });
   try {
     const response = await post(f.base, '/manifest', { photoIds: [3, 1] });
     const data = await response.json();
@@ -91,6 +98,7 @@ test('manifest is metadata-only, preserves selected order, and source never retu
     assert.equal(f.calls.reads.length, 0); assert.equal(f.calls.auth[0].action, 'read');
     const source = await post(f.base, '/source', { photoId: 1 }, { headers: { 'Content-Type': 'application/json', 'x-forwarded-proto': 'https' } });
     const info = await source.json(); assert.equal(info.url, info.fallbackUrl); assert.ok(info.url.startsWith('/api/image/'));
+    assert.deepEqual(f.calls.proxyScopes, [23]);
   } finally { await f.close(); }
 });
 

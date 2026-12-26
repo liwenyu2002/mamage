@@ -682,7 +682,7 @@ test('streaming exposes authorized photos before the total-count query starts', 
   assert.equal(result.total, 1);
   assert.equal(progress.filter(event => event.type === 'results').length, 1);
   const select = queries.find(query => query.sql.includes('AS relevanceScore'));
-  assert.equal(select.params.at(-2), 8, 'first batch is small');
+  assert.equal(select.params.at(-2), 24, 'ranking reads a single page');
   assert.deepEqual(select.params.slice(-6, -2), [2, 7, 47, [11]], 'streaming retains organization, unit, ACL and identity');
 });
 
@@ -729,8 +729,39 @@ test('streaming infers the exact total after reaching the end in a later batch',
     assert.equal(result.total, total);
     assert.equal(result.hasMore, false);
     const countQueries = queries.filter(query => query.sql.startsWith('SELECT COUNT(*) AS total'));
-    assert.equal(countQueries.length, total === 32 ? 1 : 0, 'an empty batch at a nonzero offset still needs COUNT');
+    assert.equal(countQueries.length, 0, 'a nonempty short page establishes its end');
   }
+});
+
+test('video streaming keeps the ranked page when a prior row disappears after the first frame', async () => {
+  reset({ mustTerms: ['校准'], mediaType: 'video' });
+  streamPhotos = Array.from({ length: 20 }, (_, index) => ({ id: index + 1, type: 'video' }));
+  const originalIds = streamPhotos.map(photo => photo.id);
+  const chunks = [];
+  const result = await searchPhotos({ ...options, q: '校准 视频', mediaType: 'video', projectId: 42, pageSize: 24,
+    onProgress(event) {
+      if (event.type !== 'results') return;
+      chunks.push(event.data.list.map(photo => photo.id));
+      if (chunks.length === 1) streamPhotos = streamPhotos.filter(photo => photo.id !== 1);
+    },
+  });
+  assert.deepEqual(chunks.map(chunk => chunk.length), [8, 12]);
+  assert.deepEqual(result.list.map(photo => photo.id), originalIds);
+  assert.equal(result.total, 20);
+  assert.equal(queries.filter(query => query.sql.includes('AS relevanceScore')).length, 1);
+});
+
+test('a streamed album verification snapshot only enriches the matching page once', async () => {
+  reset({ people: ['甲老师'] }, { counts: [24] });
+  streamPhotos = Array.from({ length: 24 }, (_, index) => ({ id: index + 1, type: 'image', projectId: 42 }));
+  const chunks = [];
+  const result = await searchPhotos({ ...options, q: '甲老师', projectId: 42, pageSize: 24, snapshot: true,
+    onProgress(event) { if (event.type === 'results') chunks.push(event.data.list.length); },
+  });
+  assert.deepEqual(chunks, [8, 16]);
+  assert.deepEqual(result.list.map(photo => photo.id), streamPhotos.map(photo => photo.id));
+  assert.equal(queries.filter(query => query.sql.includes('AS relevanceScore')).length, 1);
+  assert.equal(queries.filter(query => query.sql.includes('SELECT DISTINCT pf.photo_id AS photoId')).length, 1);
 });
 
 test('playback aliases share one signed URL from the current search request', async () => {

@@ -64,11 +64,16 @@ test('回顾、筹备、出席别校活动、委员会编号和分论坛均不�
 
 test('仅核对明确的举办日期，优先保留同篇报道原句，不以发稿时间为依据', () => {
   const report = { ...congress, publishedAt: '2026-07-17', text: '发布时间：7月17日。' + congress.text };
-  for (const markdown of ['7月17日上午，团代会召开。', '本次大会于2026年7月13日举行。', '活动时间：2025-07-14']) {
+  for (const markdown of ['7月17日上午，团代会召开。', '本次大会于2026年7月13日举行。']) {
     const issue = one(check(markdown, [report]), 'activity_date', 31);
     assert.equal(issue.expect, '2026-07-14');
     assert.ok(issue.evidence.includes('7月14日下午，共青团春山学院第一次代表大会在报告厅召开。'));
   }
+  const [wrongYear] = check('活动时间：2025-07-14', [report]);
+  assert.equal(wrongYear.type, 'activity_date');
+  assert.equal(wrongYear.expect, '2026-07-14');
+  assert.equal(wrongYear.evidenceSource, 'activity_record');
+  assert.equal(wrongYear.assetId, undefined);
   for (const markdown of [
     '7月14日，团代会举行。', '7月17日发布了团代会召开的报道。', '报名日期：7月11日。',
     '7月13日至15日，团代会举行。', '7月13日、14日，团代会举行。', '7月11日，筹备会议举行。',
@@ -168,7 +173,11 @@ test('重复差异去重，提示数量与证据片段有界', () => {
 test('举办单位前置或后置时都能核对日期，发稿页眉与配套论坛不参与', () => {
   const report = { ...forum, eventDate: '2026-07-14' };
   for (const draft of ['7月15日，海岚大学举办第16期云海论坛。', '第十六期云海论坛于7月15日在海岚大学举行。']) {
-    one(check(draft, [report]), 'activity_date', 32);
+    const [issue] = check(draft, [report]);
+    assert.equal(issue.type, 'activity_date');
+    assert.equal(issue.found, '7月15日');
+    assert.equal(issue.evidenceSource, 'activity_record');
+    assert.equal(issue.assetId, undefined);
   }
   assert.deepEqual(check('7月15日，专题论坛举行。', [report]), []);
   const header = { ...forum, text: '2026-07-17 第16期云海论坛举办。' };
@@ -222,4 +231,47 @@ test('同一主体的本次举办句可同时提示届次、日期，往届回�
   assert.deepEqual(check('回顾往届，' + draft), []);
   assert.deepEqual(check('回顾上届共青团春山学院第二次代表大会于7月15日召开。'), []);
   one(check(draft.replace('春山学院', '云洲大学')), 'activity_name', 31);
+});
+
+test('人工原始材料可核对发言，往届、摘要和过期报道不替代当次归属', () => {
+  const markdown = '李华表示：“' + speech + '。”';
+  const original = '王芳表示：“' + speech + '。”';
+  const manual = checkActivityClaims({ markdown, sourceMaterials: [original] });
+  assert.equal(manual[0]?.type, 'activity_speaker');
+  assert.equal(manual[0]?.evidence, original);
+  assert.equal(manual[0]?.assetId, undefined);
+  for (const report of [article('去年，' + original), { ...article(original), summaryOnly: true },
+    { ...article(original), stale: true }]) {
+    const issues = checkActivityClaims({ markdown, sourceMaterials: [markdown], reports: [report] });
+    assert.ok(!issues.some(issue => issue.expect === '王芳'));
+  }
+  const disagreement = checkActivityClaims({ markdown, sourceMaterials: [markdown, original], reports: [article(original)] });
+  assert.equal(disagreement[0]?.type, 'activity_speaker_uncertain');
+  assert.equal(disagreement[0]?.expect, undefined);
+});
+
+test('档案日期与报道原文各自保留出处', () => {
+  const report = { ...forum, eventDate: '2026-07-14', text: '师生参加现场交流。' };
+  const draft = '7月15日，云海论坛举行。';
+  const [metadata] = check(draft, [report]);
+  assert.equal(metadata?.type, 'activity_date');
+  assert.equal(metadata?.assetId, undefined);
+  assert.equal(metadata?.evidenceSource, 'activity_record');
+  assert.match(metadata?.message, /活动档案.*2026-07-14/);
+  const original = '7月14日，云海论坛举行。';
+  assert.equal(one(check(draft, [{ ...report, text: original }]), 'activity_date', report.assetId).evidence, original);
+});
+
+test('同名不同单位及共同发言只提示核对，不给替代署名', () => {
+  const spoken = '表示：“' + speech + '。”';
+  for (const [markdown, source] of [
+    ['云洲大学校长王芳' + spoken, '海岚大学校长王芳' + spoken],
+    ['李华' + spoken, '王芳、李华共同' + spoken],
+    ['她' + spoken, '王芳' + spoken],
+  ]) {
+    const [issue] = checkActivityClaims({ markdown, sourceMaterials: [source] });
+    assert.equal(issue?.type, 'activity_speaker_uncertain');
+    assert.equal(issue?.expect, undefined);
+    assert.equal(issue?.assetId, undefined);
+  }
 });

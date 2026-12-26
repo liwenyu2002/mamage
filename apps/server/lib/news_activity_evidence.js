@@ -2,7 +2,12 @@
 // Evidence is read once per check (once per batch response across all channels).
 const { withTransaction } = require('./db_transaction');
 const { scopeFor } = require('./wechat_monitor_store');
-const { resolveWorkspace } = require('./workspace_access');
+const { resolveWorkspace, WorkspaceAccessError } = require('./workspace_access');
+const { workspacePermission } = require('./access_policy');
+const { readJsonColumn } = require('./json_column');
+const { visibleConfirmedSources } = require('./queries/activity_writing');
+const { findLegacyJobActivitySources } = require('./queries/ai_news');
+const { findRequestUser } = require('./queries/users');
 const { detail } = require('./activity_assets');
 const { forPhotos, archivedSource } = require('./activity_writing');
 
@@ -11,6 +16,66 @@ const MAX_CHARS = 20000;
 const positive = value => (typeof value === 'string' || typeof value === 'number') &&
   /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
 const unavailable = () => ({ status: 'unavailable', reports: [] });
+
+const ACTIVITY_SOURCE_UNAVAILABLE = 'ACTIVITY_SOURCE_UNAVAILABLE';
+function sourceUnavailable() {
+  return Object.assign(new Error('有活动报道无法用于写稿，请删除旧报道及引用，或重新选取可用报道后提交。'), {
+    code: ACTIVITY_SOURCE_UNAVAILABLE,
+  });
+}
+
+// Validate every explicit reference, even if its URL was edited out of the
+// prose. The selection rules below only control post-generation evidence.
+function explicitActivitySources(raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) throw sourceUnavailable();
+  const refs = new Map();
+  for (const ref of raw) {
+    if (!positive(ref?.eventId) || !positive(ref.assetId) || typeof ref.url !== 'string' ||
+        !ref.url.trim() || ref.url.length > 2048) throw sourceUnavailable();
+    const eventId = Number(ref.eventId), assetId = Number(ref.assetId);
+    refs.set(JSON.stringify([eventId, assetId, ref.url]), { eventId, assetId, url: ref.url });
+  }
+  return [...refs.values()];
+}
+
+async function assertActivitySources(db, workspace, refs) {
+  if (!refs.length) return;
+  if (!workspace.orgId || (workspace.enabled && !workspace.unitId)) throw sourceUnavailable();
+  const eventIds = [...new Set(refs.map(ref => ref.eventId))];
+  const assetIds = [...new Set(refs.map(ref => ref.assetId))];
+  const rows = await visibleConfirmedSources(db, { workspace, scope: scopeFor(workspace) }, { eventIds, assetIds });
+  const assets = new Map(rows.map(row => [Number(row.id), row]));
+  if (refs.some(ref => {
+    const row = assets.get(ref.assetId);
+    return !row || Number(row.eventId) !== ref.eventId || row.url !== ref.url;
+  })) throw sourceUnavailable();
+}
+
+async function assertJobActivitySources(db, job, options, workspace) {
+  let raw = options?.activitySources;
+  if (raw === undefined && job.batch_id) {
+    const legacy = await findLegacyJobActivitySources(db, job);
+    if (!legacy) throw sourceUnavailable();
+    raw = readJsonColumn(legacy.activitySources, undefined);
+  }
+  const refs = explicitActivitySources(raw);
+  if (!refs.length) return;
+  if (!workspace) {
+    const user = await findRequestUser(db, job.user_id);
+    if (!user || Number(user.organization_id) !== Number(job.organization_id)) throw sourceUnavailable();
+    try {
+      workspace = await resolveWorkspace({ user, get: () => String(job.unit_id ?? 'legacy') }, db);
+    } catch (error) {
+      if (error instanceof WorkspaceAccessError && error.status < 500) throw sourceUnavailable();
+      throw error;
+    }
+    if (!workspacePermission(workspace, 'ai.generate', false)) throw sourceUnavailable();
+  }
+  if (Number(workspace.orgId) !== Number(job.organization_id) ||
+      (workspace.unitId ?? null) !== (job.unit_id == null ? null : Number(job.unit_id))) throw sourceUnavailable();
+  await assertActivitySources(db, workspace, refs);
+}
 
 // IDs are hints, not authorization. The link must still be a separate line in
 // the editable material and match the database record at review time.
@@ -77,4 +142,5 @@ async function loadActivityEvidence(pool, req, form, photoIds, batch) {
   }
 }
 
-module.exports = { loadActivityEvidence, evidenceFor, selectedSources };
+module.exports = { loadActivityEvidence, evidenceFor, selectedSources, explicitActivitySources, assertActivitySources,
+  assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE };

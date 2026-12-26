@@ -4,6 +4,7 @@ const cheerio = require('cheerio');
 const { parsePublicHttpsUrl, openPublicHttps } = require('./public_remote_fetch');
 const { normalizeUrl } = require('./activity_values');
 const { downloadImage, isWechatImageSource } = require('./activity_article_photos');
+const placeholder = /(^|[/.=_-])(beacon|spacer|blank|tracking|pixel|loading|transparent|placeholder|1x1)([/.?=_-]|$)/i;
 
 function publicUrl(input) {
   const clean = normalizeUrl(input);
@@ -26,19 +27,68 @@ function assetUrl(src, page) {
   // are for static images only. Check redirects against the same rule.
   if (url.origin !== new URL(page).origin && !/\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname)
     && !isWechatImageSource(url)) throw Error('NOT_AN_IMAGE');
-  if (/(^|[/.=_-])(beacon|spacer|blank|tracking|pixel|loading|transparent|placeholder|1x1)([/.?=_-]|$)/i.test(url.pathname)) return '';
+  if (placeholder.test(url.pathname)) return '';
   return url.href;
 }
 
-function lazySrc(node) {
+function srcsetUrls(value) {
+  const results = [];
+  const spacing = /[\s,]*/y, url = /\S+/y, descriptor = /[^,]*/y;
+  let pos = 0;
+  while (pos < value.length) {
+    spacing.lastIndex = pos;
+    spacing.exec(value);
+    url.lastIndex = spacing.lastIndex;
+    const match = url.exec(value);
+    if (!match) break;
+    pos = url.lastIndex;
+    const raw = match[0], src = raw.replace(/,+$/, '');
+    let size = 1;
+    if (src === raw) {
+      descriptor.lastIndex = pos;
+      size = parseFloat(descriptor.exec(value)[0]) || 1;
+      pos = descriptor.lastIndex;
+    }
+    if (src) results.push({ src, size });
+  }
+  return results.sort((a, b) => b.size - a.size).map(({ src }) => src);
+}
+
+function* imageCandidates(node) {
   const attrs = node.attribs || {};
-  const picture = node.parent?.name === 'picture' && node.parent.children.find(n => n.name === 'source');
-  const set = attrs['data-srcset'] || attrs.srcset || picture?.attribs?.srcset || '';
-  const best = set.split(',').map(token => token.trim().split(/\s+/))
-    .filter(([url]) => url && !/^data:/i.test(url))
-    .sort((a, b) => (parseFloat(b[1]) || 1) - (parseFloat(a[1]) || 1))[0]?.[0];
-  return attrs['data-original'] || attrs['data-src'] || attrs['data-lazy-src'] ||
-    attrs['data-actualsrc'] || attrs['data-url'] || best || attrs.src;
+  yield* [attrs['data-original'], attrs['data-src'], attrs['data-lazy-src'], attrs['data-actualsrc'],
+    attrs['data-url'], attrs['data-backurl'], attrs['data-cacheurl']];
+  const sources = node.parent?.name === 'picture' ? node.parent.children.filter(child => child.name === 'source') : [];
+  for (const item of [attrs, ...sources.map(source => source.attribs)]) {
+    if (item['data-srcset']) yield* srcsetUrls(item['data-srcset']);
+    if (item.srcset) yield* srcsetUrls(item.srcset);
+  }
+  yield* node.name === 'image' ? [attrs.href, attrs['xlink:href']] : [attrs.src];
+}
+
+function lazySrc(node, validate = src => src) {
+  let failure;
+  for (const candidate of imageCandidates(node)) {
+    const src = candidate?.trim();
+    if (!src || /^data:/i.test(src)) continue;
+    const pathname = src.replace(/^(?:[a-z][a-z0-9+.-]*:)?\/\/[^/?#]*/i, '').split(/[?#]/, 1)[0];
+    if (placeholder.test(pathname)) continue;
+    try {
+      const url = validate(src);
+      if (url) return url;
+    } catch (error) { failure = error; }
+  }
+  if (failure) throw failure;
+}
+
+function imageDimensions(attrs) {
+  const pixels = value => /^[1-9]\d{0,4}(?:px)?$/i.test(String(value ?? '').trim()) ? parseInt(value, 10) : 0;
+  const width = pixels(attrs['data-width'] || attrs['data-w']) || pixels(attrs.width);
+  const ratio = Number(attrs['data-ratio']);
+  const height = pixels(attrs['data-height'] || attrs['data-h']) ||
+    (ratio > 0 ? Math.round(width * ratio) : pixels(attrs.height));
+  // Use dimensions only as a bounded layout hint. Downloads still validate the actual bytes.
+  return width > 0 && height > 0 && Math.max(width, height) <= 32768 ? { width, height } : {};
 }
 
 async function fetchPage(url, open = openPublicHttps) {
@@ -80,4 +130,4 @@ async function downloadWebImage(url, signal) {
   });
 }
 
-module.exports = { publicUrl, assetUrl, lazySrc, fetchPage, downloadWebImage };
+module.exports = { publicUrl, assetUrl, lazySrc, imageDimensions, fetchPage, downloadWebImage };

@@ -366,7 +366,7 @@ function mentionsAlbum({ title, day }, article, sentences) {
   });
 }
 
-function rank(clue, rows, excludedUrls = new Set(), { captureDays, duplicate } = {}) {
+function rank(clue, rows, excludedUrls = new Set(), { captureDays, duplicate, accept } = {}) {
   if (!clue) return [];
   const matches = [];
   for (const row of rows) {
@@ -374,7 +374,7 @@ function rank(clue, rows, excludedUrls = new Set(), { captureDays, duplicate } =
     if (!evidence) continue;
     const item = candidate(row, evidence.reason);
     if (item && evidence.captureDay) item.captureDay = evidence.captureDay;
-    if (item && !excludedUrls.has(item.url)) matches.push({ ...evidence, item, row });
+    if (item && !excludedUrls.has(item.url) && (!accept || accept(item, row))) matches.push({ ...evidence, item, row });
   }
   matches.sort((a, b) => a.fallback - b.fallback || b.score - a.score || a.distance - b.distance ||
     (b.item.publishedAt || '').localeCompare(a.item.publishedAt || '') ||
@@ -397,6 +397,7 @@ function rank(clue, rows, excludedUrls = new Set(), { captureDays, duplicate } =
 // 先用 (scope_key, published_at, id) 索引限量，再取当前版本正文。观察库的文风分析不作事实摘要。
 const COLUMNS = `a.id AS articleId, a.current_revision_id AS revisionId, a.title, a.source_url AS url,
   a.published_at AS publishedMs, SUBSTR(r.plain_text, 1, ${TEXT_LIMIT}) AS plainText`;
+const copyColumn = withCopyText => withCopyText ? ', SUBSTR(r.plain_text, 1, 12001) AS copyText' : '';
 const CURRENT = `JOIN wechat_monitor_revisions r ON r.id = a.current_revision_id AND r.article_id = a.id
   WHERE (a.source_url LIKE 'https://mp.weixin.qq.com/s%' OR a.source_url LIKE 'http://mp.weixin.qq.com/s%')`;
 
@@ -404,8 +405,8 @@ function monitorRow(row) {
   return { ...row, channel: '公众号', publishedAt: chinaDay(Number(row.publishedMs)) };
 }
 
-function windowQuery(order, limit) {
-  return `SELECT ${COLUMNS}
+function windowQuery(order, limit, withCopyText) {
+  return `SELECT ${COLUMNS}${copyColumn(withCopyText)}
     FROM (SELECT id, current_revision_id, title, source_url, published_at FROM wechat_monitor_articles
       WHERE scope_key = ? AND published_at >= ? AND published_at <= ?
       ORDER BY published_at ${order}, id ${order} LIMIT ${limit}) a
@@ -413,26 +414,26 @@ function windowQuery(order, limit) {
 }
 
 // 预告与回顾各自从活动日向外读，避免高发稿量时一侧挤掉另一侧。
-const NEAR_EVENT = windowQuery('DESC', 70) + ' UNION ALL ' + windowQuery('ASC', 130);
-const RECENT = windowQuery('DESC', 200);
-
-async function findCandidates(db, scope, event, excludedUrls) {
+async function findCandidates(db, scope, event, excludedUrls, { accept, withCopyText } = {}) {
   const clue = clues(event);
   if (!clue || typeof scope !== 'string' || !scope) return [];
   const { day, from } = clue;
   const until = Math.min(Date.now(), clue.until);
   if (from > until) return [];
-  const [rows] = day == null ? await db.query(RECENT, [scope, from, until])
-    : await db.query(NEAR_EVENT, [scope, from, Math.min(day - 1, until), scope, day, until]);
-  return rank(clue, rows.map(monitorRow), excludedUrls);
+  const [rows] = day == null ? await db.query(windowQuery('DESC', 200, withCopyText), [scope, from, until])
+    : await db.query(windowQuery('DESC', 70, withCopyText) + ' UNION ALL ' + windowQuery('ASC', 130, withCopyText),
+      [scope, from, Math.min(day - 1, until), scope, day, until]);
+  return rank(clue, rows.map(monitorRow), excludedUrls, { accept });
 }
 
-async function readCandidate(db, scope, articleId, revisionId) {
+async function readCandidate(db, scope, articleId, revisionId, { accept, withCopyText } = {}) {
   if (typeof scope !== 'string' || !scope || !validId(articleId) || !validId(revisionId)) return null;
-  const [[row]] = await db.query(`SELECT ${COLUMNS} FROM wechat_monitor_articles a ${CURRENT}
+  const [[row]] = await db.query(`SELECT ${COLUMNS}${copyColumn(withCopyText)} FROM wechat_monitor_articles a ${CURRENT}
     AND a.scope_key = ? AND a.id = ? AND a.current_revision_id = ?
       AND a.published_at > 0 AND a.published_at <= ? LIMIT 1`, [scope, articleId, revisionId, Date.now()]);
-  return row ? candidate(monitorRow(row), '当前工作空间的公众号文章，版本已核对') : null;
+  if (!row) return null;
+  const item = candidate(monitorRow(row), '当前工作空间的公众号文章，版本已核对');
+  return item && (!accept || accept(item, row)) ? item : null;
 }
 
 module.exports = { findCandidates, readCandidate, rankCandidates, mentionsAlbum, albumClues, chinaDay,

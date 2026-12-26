@@ -1,6 +1,7 @@
 const { hash, parsed } = require('../wechat_monitor_content');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess } = require('../activity_web_policy');
+const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
 const { MIN_POLL_MS } = require('../activity_web_schedule');
 const { albumSample } = require('./activity_web_album');
 const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
@@ -147,27 +148,33 @@ async function finish(db, job, now, nextRun, accepted, charged) {
 
 // Use the same candidate predicate for the badge and for review, including
 // suggestions found on an album before an editor attached the same event.
-async function listPending(db, ctx, options) {
+async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
   if (!ctx.web) return [];
   const jobs = await targets(db, ctx.scope, ctx.web, options);
   if (!jobs.length) return [];
   const [rows] = await db.query(`SELECT t.eventId,t.projectId,w.candidate_key AS reportKey,w.title,w.source_url AS url,
     DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText,
+    IF(w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000,1,0) AS completeText,
     v.photo_refs AS photoRefs FROM (` +
     jobs.map(() => 'SELECT ? AS scopeKey, ? AS projectId, ? AS eventId, ? AS fingerprint').join(' UNION ALL ') +
     `) t JOIN activity_web_candidates w ON w.project_id=t.projectId AND w.scope_key=t.scopeKey
       AND w.event_id IN (0,t.eventId) AND w.fingerprint=t.fingerprint
       LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
       WHERE NOT EXISTS (SELECT 1 FROM activity_assets a WHERE a.event_id=t.eventId AND a.source_url=w.source_url)
-      ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`, jobs.flatMap(values));
-  const confirmed = await confirmedByEvent(db, ctx.scope, [...new Set(rows.map(r => r.eventId).filter(Boolean))]);
+      ${manualUrl ? 'AND w.source_url=?' : ''}
+      ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`,
+  [...jobs.flatMap(values), ...(manualUrl ? [manualUrl] : [])]);
+  const eventIds = [...new Set(rows.map(r => Number(r.eventId)).filter(Boolean))];
+  const confirmed = await confirmedByEvent(db, ctx.scope, eventIds);
+  if (!manualUrl) exclusions ??= await loadExclusions(db, ctx.scope, eventIds);
   // A newly confirmed edition can invalidate earlier hits. Recheck the stored
   // literal quote against today's references before counting, listing or saving.
   const seen = new Set(), pending = [], contexts = new Map();
-  for (const { eventId: rawId, projectId, evidence, plainText, photoRefs, ...item } of rows) {
+  for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, ...item } of rows) {
     const eventId = Number(rawId);
     const key = eventId + ':' + item.url;
-    if (seen.has(key)) continue;
+    if (seen.has(key) || (!manualUrl && wasExcluded(exclusions.get(eventId),
+      { ...item, copyText: completeText ? plainText : null }))) continue;
     const job = jobs.find(j => j.eventId === eventId && j.projectId === Number(projectId));
     if (!job) continue;
     let event = job.event, signals;
@@ -199,8 +206,8 @@ async function pendingCounts(db, ctx, events) {
   return counts;
 }
 
-async function recommendations(db, ctx, options) {
-  const rows = await listPending(db, ctx, options);
+async function recommendations(db, ctx, options, review) {
+  const rows = await listPending(db, ctx, options, review);
   return rows.slice(0, 20).map(item => ({ ...item, fromWeb: true, channel: '其他', sourceLabel: '全网报道' }));
 }
 

@@ -1,6 +1,7 @@
 const { BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT, chinaDay, albumClues, rankCandidates } = require('./activity_candidates');
 const { hash, dateTimestamp, parsed } = require('./wechat_monitor_content');
 const { isDuplicate } = require('./activity_web_policy');
+const { loadExclusions, wasExcluded } = require('./activity_candidate_feedback');
 
 const DAY = 86400000;
 const shift = (day, delta) => chinaDay(dateTimestamp(day) + delta * DAY);
@@ -79,20 +80,29 @@ function repeated(row, prior) {
   return row.plainText?.length >= 200 && isDuplicate(row, prior.filter(other => other.plainText?.length >= 200));
 }
 
-// Read a bounded excerpt per article. Keep the two sides of the event date
-// separate so that frequent notices cannot crowd all follow-up reports out.
-async function recommend(db, scope, keys, target) {
+// Older feeds omit original_text when it equals the complete ranking text.
+const copyColumn = `LEFT(COALESCE(NULLIF(original_text,''),
+  IF(CHAR_LENGTH(plain_text) BETWEEN 201 AND 1999,plain_text,NULL)),12001) AS copyText`;
+
+// Keep the two sides of the event date separate so notices cannot crowd out follow-ups.
+async function recommend(db, scope, keys, target, { manualUrl, excluded } = {}) {
   const { event, from, to } = target;
   const columns = `SELECT id AS intelId,version,channel,title,source_url AS url,
     DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text, 1, ${TEXT_LIMIT}) AS plainText
-    FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?`;
+    ${excluded?.size ? ', ' + copyColumn : ''}
+    FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?
+    ${manualUrl ? 'AND source_url=?' : ''}`;
+  const params = (start, end) => [scope, keys, start, end, ...(manualUrl ? [manualUrl] : [])];
   const [rows] = event.date
     ? await db.query(`(${columns} ORDER BY published_at DESC,id DESC LIMIT 90)
         UNION ALL (${columns} ORDER BY published_at ASC,id ASC LIMIT 180)`,
-    [scope, keys, from, shift(event.date, -1), scope, keys, event.date, to])
-    : await db.query(`${columns} ORDER BY published_at DESC,id DESC LIMIT 270`, [scope, keys, from, to]);
+    [...params(from, shift(event.date, -1)), ...params(event.date, to)])
+    : await db.query(`${columns} ORDER BY published_at DESC,id DESC LIMIT 270`, params(from, to));
   if (!rows.length) return [];
-  return rankCandidates(event, rows, undefined, { captureDays: await laterDays(db, target), duplicate: repeated });
+  return rankCandidates(event, rows, undefined, {
+    captureDays: await laterDays(db, target), duplicate: repeated,
+    accept: (item, row) => !wasExcluded(excluded, { ...item, copyText: row.copyText }),
+  });
 }
 
 async function refresh(db, scope, keys, pending, limit = 50) {
@@ -113,18 +123,23 @@ async function refresh(db, scope, keys, pending, limit = 50) {
 
 // The API only passes events for which the caller can edit every linked album.
 // Revalidate source, binding, version, and previous decisions inside its transaction.
-async function suggestions(db, ctx, options) {
+async function suggestions(db, ctx, options, { exclusions, manualUrl } = {}) {
   const { scope, intelKeys: keys } = ctx;
   const groups = new Map();
   if (!keys?.length) return groups;
   const selected = await targets(db, scope, keys, chinaDay(Date.now()), options);
-  const ids = new Set(), eventIds = new Set();
+  const ids = new Set();
+  const eventIds = [...new Set(selected.map(target => target.eventId).filter(Boolean))];
+  if (!manualUrl) exclusions ??= await loadExclusions(db, scope, eventIds);
   for (const target of selected) {
-    if (target.eventId) eventIds.add(target.eventId);
     // A just-created event can immediately reuse the previously downloaded
     // reports. Never issue an external request on behalf of an album reader.
-    if (!target.cached) target.cached = await recommend(db, scope, keys, target);
-    else if (target.cached.some(item => item.captureDay)) {
+    // Cached ranking may have collapsed an independent article into the excluded
+    // article's cluster. Apply feedback before deduplication and the result cap.
+    const excluded = exclusions?.get(target.eventId);
+    if (manualUrl || excluded?.size || !target.cached) {
+      target.cached = await recommend(db, scope, keys, target, { manualUrl, excluded });
+    } else if (target.cached.some(item => item.captureDay)) {
       // Deletion or EXIF correction can leave the last photo ID unchanged.
       const days = await laterDays(db, target);
       target.cached = target.cached.filter(item => !item.captureDay || days.includes(item.captureDay));
@@ -134,27 +149,29 @@ async function suggestions(db, ctx, options) {
   if (!ids.size) return groups;
   const [articles] = await db.query(`SELECT id AS intelId, version, channel, title, source_url AS url,
     DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text,1,${TEXT_LIMIT}) AS plainText
+    ${exclusions?.size ? ', ' + copyColumn : ''}
     FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND id IN (?)`, [scope, keys, [...ids]]);
   const index = new Map(articles.map(item => [Number(item.intelId), item]));
-  const [known] = eventIds.size ? await db.query(
-    `SELECT a.event_id,a.source_url AS url,a.title,
+  const [known] = eventIds.length ? await db.query(
+    `SELECT a.event_id,a.source_url AS url,a.title,a.state,
        SUBSTR(COALESCE(r.plain_text,i.plain_text),1,${TEXT_LIMIT}) AS plainText
      FROM activity_assets a LEFT JOIN activity_article_archives r ON a.id=r.asset_id
      LEFT JOIN activity_intel_reviews v ON v.asset_id=a.id
      LEFT JOIN activity_intel_articles i ON i.id=v.intel_id AND i.version=v.version AND i.scope_key=? AND i.feed_key IN (?)
-     WHERE a.event_id IN (?)`, [scope, keys, [...eventIds]]) : [[]];
+     WHERE a.event_id IN (?)`, [scope, keys, eventIds]) : [[]];
   const seen = new Set(known.map(row => row.event_id + ':' + row.url));
   const history = new Map();
   for (const { eventId, cached } of selected) {
     const group = groups.get(eventId) || [];
-    if (!history.has(eventId)) history.set(eventId, known.filter(row => row.event_id === eventId));
+    if (!history.has(eventId)) history.set(eventId, known.filter(row => Number(row.event_id) === eventId && row.state !== 'excluded'));
     const prior = history.get(eventId);
     for (const { intelId, version, reason } of cached) {
       const row = index.get(intelId);
       if (!row || row.version !== version || group.length === 20) continue;
+      if (manualUrl ? row.url !== manualUrl : wasExcluded(exclusions.get(eventId), row)) continue;
       const key = eventId + ':' + row.url;
-      if (seen.has(key) || repeated(row, prior)) continue;
-      const { plainText, ...preview } = row;
+      if (seen.has(key) || (!manualUrl && repeated(row, prior))) continue;
+      const { plainText, copyText, ...preview } = row;
       group.push({ ...preview, reason });
       prior.push(row);
       seen.add(key);

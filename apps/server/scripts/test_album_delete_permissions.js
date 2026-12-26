@@ -28,7 +28,7 @@ function fixture({ role = 'editor', collegeAdmin = false, authenticated = true, 
     if (sql.startsWith('SELECT id, organization_id, unit_id, restricted_to_user_id, admin_id FROM projects')) {
       return [state.projects.filter(p => p.id === params[0]).map(p => ({ ...p }))];
     }
-    if (sql.startsWith('SELECT id FROM projects WHERE')) {
+    if (sql.startsWith('SELECT p.id FROM projects p WHERE p.id = ?')) {
       assert.ok(sql.endsWith('FOR UPDATE'));
       state.locked = true;
       if (race) state.projects.find(p => p.id === 9).unit_id = 3;

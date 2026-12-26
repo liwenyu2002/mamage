@@ -4,6 +4,8 @@ const { albumActivityYear, canReadFolder, validProjectIds, json } = require('./a
 const { WorkspaceAccessError, projectListScope, requireProjectAccess, resolveWorkspace } = require('./workspace_access');
 const { photoOwnerFilter } = require('./access_policy');
 const { listSharedAlbums } = require('./shared_albums');
+const { currentMediaUser } = require('./media_access');
+const { getFacePermissions } = require('./face_access');
 
 function folderProjectIds(groups, folderId) {
   if (!Array.isArray(groups) || !groups.some(group => group.id === folderId && group.kind !== 'smart')) {
@@ -75,4 +77,37 @@ async function readAlbumAnalysisProgress(req, projectId, db = pool) {
   return Number(row.pendingPhotos) ? { visiblePhotos: Number(row.visiblePhotos), pendingPhotos: Number(row.pendingPhotos) } : null;
 }
 
-module.exports = { readAlbumAnalysisProgress, folderProjectIds, resolveFolderSearchScope, resolveWorkspaceSearchScope };
+async function revalidateSearchScope(req, { workspace, project, searchScope, faceSearchAllowed, startedAt }, db = pool) {
+  // For demo requests only the live result predicates apply, with no user grants.
+  if (!workspace.userId) return;
+  const changed = () => new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
+  const user = await currentMediaUser(workspace.userId, startedAt, db, 'photos.view');
+  if (!user || Number(user.organization_id) !== Number(workspace.orgId)) throw changed();
+  const fresh = { user, get: name => req.get(name) };
+  try {
+    const current = await resolveWorkspace(fresh, db);
+    const keys = ['enabled', 'unitId', 'role', 'collegeAdmin', 'ownPhotosOnly'];
+    if (keys.some(key => current[key] !== workspace[key])) throw changed();
+    if (project) {
+      const currentProject = await requireProjectAccess(fresh, project.id, 'read', db);
+      if (currentProject.unit_id !== project.unit_id) throw changed();
+    }
+    if (searchScope?.scope?.type === 'folder') {
+      const currentScope = await resolveFolderSearchScope(current, searchScope.scope.id, db);
+      const sameIds = (before = [], after = []) => {
+        const ids = new Set(after);
+        return before.length === ids.size && before.every(id => ids.has(id));
+      };
+      if (!sameIds(searchScope.projectIds, currentScope.projectIds)
+        || !sameIds(searchScope.sharedProjectIds, currentScope.sharedProjectIds)) throw changed();
+    }
+    if (faceSearchAllowed && !(await getFacePermissions(current, db)).search) throw changed();
+  } catch (error) {
+    if (error instanceof WorkspaceAccessError && error.status < 500) throw changed();
+    throw error;
+  }
+}
+
+module.exports = {
+  revalidateSearchScope, readAlbumAnalysisProgress, folderProjectIds, resolveFolderSearchScope, resolveWorkspaceSearchScope,
+};

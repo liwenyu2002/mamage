@@ -2,6 +2,11 @@
 // 约定同 lib/queries/photos.js：只放 SQL 与行整形，不做权限判断与错误码。
 
 const { usableFaceSql } = require('../face_result_policy');
+const { exactPhotoTag } = require('../photo_tags');
+const { mediaTypeWhere } = require('./photos');
+const { photoOwnerFilter } = require('../access_policy');
+const { projectListScope } = require('../workspace_access');
+const { parseRecordId } = require('../record_id');
 
 const SECTION_COLUMNS = 'id, project_id AS projectId, name, section_time AS sectionTime, sort_order AS sortOrder';
 
@@ -62,10 +67,13 @@ async function nextTimelineSortOrder(db, projectId) {
   return Number(row && row.maxOrder) + 1;
 }
 
-async function updateTimelineSectionFields(db, { sets, params, sectionId, projectId }) {
+async function updateTimelineSectionFields(db, { name, sectionTime, sortOrder, sectionId, projectId }) {
+  const fields = { name, section_time: sectionTime, sort_order: sortOrder };
+  const entries = Object.entries(fields).filter(([, value]) => value !== undefined);
+  const assignments = entries.map(([column]) => `${column} = ?`);
   await db.query(
-    `UPDATE project_timeline_sections SET ${sets.join(', ')}, updated_at = NOW() WHERE id = ? AND project_id = ?`,
-    [...params, sectionId, projectId]);
+    `UPDATE project_timeline_sections SET ${assignments.join(', ')}, updated_at = NOW() WHERE id = ? AND project_id = ?`,
+    [...entries.map(([, value]) => value), sectionId, projectId]);
 }
 
 async function findTimelineSectionRow(db, sectionId, projectId) {
@@ -105,14 +113,22 @@ async function reorderTimelineSections(conn, projectId, ids) {
 }
 
 // ---- 相册删除 ----
-async function lockScopedProject(conn, { id, orgId }) {
-  let sql = 'SELECT id FROM projects WHERE id = ?';
-  const params = [id];
-  if (orgId === null) sql += ' AND organization_id IS NULL';
-  else { sql += ' AND organization_id = ?'; params.push(orgId); }
-  sql += ' FOR UPDATE';
-  const [rows] = await conn.query(sql, params);
+function organizationScope(orgId, alias = 'p') {
+  return orgId === null ? { sql: `${alias}.organization_id IS NULL`, params: [] }
+    : { sql: `${alias}.organization_id = ?`, params: [orgId] };
+}
+
+async function lockScopedProject(conn, { id, orgId }, includeMeta = false) {
+  const org = organizationScope(orgId);
+  const [rows] = await conn.query(
+    `SELECT p.id${includeMeta ? ', p.meta' : ''} FROM projects p WHERE p.id = ? AND ${org.sql} FOR UPDATE`,
+    [id, ...org.params]);
   return rows || [];
+}
+
+async function lockProjectMetadata(conn, scope) {
+  const [row] = await lockScopedProject(conn, scope, true);
+  return row || null;
 }
 
 async function findForeignPhotosInProject(conn, { projectId, userId }) {
@@ -141,6 +157,7 @@ module.exports.deleteTimelineSection = deleteTimelineSection;
 module.exports.unassignPhotosFromSection = unassignPhotosFromSection;
 module.exports.reorderTimelineSections = reorderTimelineSections;
 module.exports.lockScopedProject = lockScopedProject;
+module.exports.lockProjectMetadata = lockProjectMetadata;
 module.exports.findForeignPhotosInProject = findForeignPhotosInProject;
 module.exports.lockProjectPhotos = lockProjectPhotos;
 module.exports.deletePhotosInProject = deletePhotosInProject;
@@ -153,42 +170,261 @@ function projectReadColumns(includePhotoIds) {
     p.created_at AS createdAt, p.updated_at AS updatedAt`;
 }
 
+function visibleProjectScope(orgId, workspace) {
+  const org = organizationScope(orgId);
+  const unit = projectListScope(workspace);
+  return { sql: `${org.sql} AND ${unit.sql}`, params: [...org.params, ...unit.params] };
+}
+
 /** 最新若干相册（首页用），orgId 为 null 时取"无组织"相册 */
-async function listLatestProjects(db, { orgId, unitScope, limit, includePhotoIds = true }) {
-  let sql = `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p WHERE `;
-  const params = [];
-  if (orgId === null) sql += 'p.organization_id IS NULL';
-  else { sql += 'p.organization_id = ?'; params.push(orgId); }
-  if (unitScope && unitScope.sql) { sql += ` AND ${unitScope.sql}`; params.push(...unitScope.params); }
-  sql += ' ORDER BY p.created_at DESC LIMIT ?';
-  params.push(limit);
-  const [rows] = await db.query(sql, params);
+async function listLatestProjects(db, { orgId, workspace, limit }) {
+  const scope = visibleProjectScope(orgId, workspace);
+  const [rows] = await db.query(`SELECT ${projectReadColumns(!workspace.ownPhotosOnly)}
+    FROM projects p WHERE ${scope.sql} ORDER BY p.created_at DESC LIMIT ?`, [...scope.params, limit]);
   return rows || [];
 }
 
-async function countProjects(db, { whereSql, params }) {
-  const [rows] = await db.query(`SELECT COUNT(*) AS total FROM projects p ${whereSql}`, params);
-  return Number(rows && rows[0] && rows[0].total) || 0;
-}
+async function listProjectsPage(db, { orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset }) {
+  const conditions = [], params = [];
+  if (keyword) {
+    const matches = ['p.name LIKE ?', 'p.description LIKE ?', 'p.meta LIKE ?', 'p.tags LIKE ?', 'p.event_date LIKE ?'];
+    const like = `%${keyword}%`;
+    params.push(...matches.map(() => like));
+    const photoId = parseRecordId(keyword);
+    if (photoId) {
+      const photoOrg = organizationScope(orgId, 'ph');
+      const owner = photoOwnerFilter(workspace, 'ph');
+      matches.push(`p.id = (SELECT ph.project_id FROM photos ph WHERE ph.id = ?
+        AND ${photoOrg.sql}${owner.sql})`);
+      params.push(photoId, ...photoOrg.params, ...owner.params);
+    }
+    conditions.push(`(${matches.join(' OR ')})`);
+  }
+  if (dateFrom) {
+    conditions.push('COALESCE(p.event_date, DATE(p.created_at)) >= ?');
+    params.push(dateFrom);
+  }
+  if (dateTo) {
+    conditions.push('COALESCE(p.event_date, DATE(p.created_at)) < DATE_ADD(?, INTERVAL 1 DAY)');
+    params.push(dateTo);
+  }
+  const scope = visibleProjectScope(orgId, workspace);
+  conditions.push(scope.sql);
+  params.push(...scope.params);
+  const where = conditions.join(' AND ');
+  const [[count]] = await db.query(`SELECT COUNT(*) AS total FROM projects p WHERE ${where}`, params);
+  const total = Number(count?.total) || 0;
+  if (!total) return { rows: [], total };
 
-async function listProjectsPage(db, { whereSql, params, orderBySql, pageSize, offset, includePhotoIds = true }) {
+  const order = ascending ? 'ASC' : 'DESC';
+  const orderBy = sortKey === 'eventDate'
+    ? `p.event_date ${order}, p.created_at DESC, p.id DESC`
+    : `p.created_at ${order}, p.id ${order}`;
   const [rows] = await db.query(
-    `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p ${whereSql} ORDER BY ${orderBySql} LIMIT ? OFFSET ?`,
+    `SELECT ${projectReadColumns(!workspace.ownPhotosOnly)} FROM projects p WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]);
-  return rows || [];
+  return { rows: rows || [], total };
 }
 
 module.exports.listLatestProjects = listLatestProjects;
-module.exports.countProjects = countProjects;
 module.exports.listProjectsPage = listProjectsPage;
 
+function projectListPhotoScope(projectIds, orgId, workspace) {
+  const org = organizationScope(orgId);
+  const owner = photoOwnerFilter(workspace, 'p');
+  return { sql: `p.project_id IN (?) AND ${org.sql}${owner.sql}`, params: [projectIds, ...org.params, ...owner.params] };
+}
+
+async function listProjectPreviewPhotos(db, { projectIds, orgId, workspace, latestLimit = 6 }) {
+  const ids = projectIds.map(Number).filter(id => Number.isFinite(id) && id > 0);
+  if (!ids.length) return [];
+
+  const limit = Math.max(1, Math.min(12, Number(latestLimit) || 6));
+  const scope = projectListPhotoScope(ids, orgId, workspace);
+  const group = exactPhotoTag('p', '合影');
+  const pick = exactPhotoTag('p', '推荐');
+  const columns = 'p.id, p.project_id AS projectId, p.url, p.thumb_url AS thumbUrl, p.tags, p.type, p.created_at';
+  const where = `${scope.sql} AND ${mediaTypeWhere('image')}`;
+  try {
+    const [rows] = await db.query(`
+      SELECT ranked.id, ranked.projectId, ranked.url, ranked.thumbUrl, ranked.tags, ranked.type, ranked.created_at
+      FROM (
+        SELECT ${columns},
+          ROW_NUMBER() OVER (PARTITION BY p.project_id ORDER BY p.created_at DESC, p.id DESC) AS latestRank,
+          ROW_NUMBER() OVER (PARTITION BY p.project_id
+            ORDER BY (${group.sql}) DESC, (${pick.sql}) DESC, p.created_at DESC, p.id DESC) AS coverRank
+        FROM photos p WHERE ${where}
+      ) ranked
+      WHERE ranked.latestRank <= ? OR ranked.coverRank = 1
+      ORDER BY ranked.projectId ASC, ranked.created_at DESC, ranked.id DESC`,
+    [...group.params, ...pick.params, ...scope.params, limit]);
+    return rows || [];
+  } catch (error) {
+    // Keep the unranked read for servers that lack window functions.
+    console.warn('[projects] preview window query fallback:', error?.message || error);
+    const [rows] = await db.query(`SELECT ${columns} FROM photos p WHERE ${where}
+      ORDER BY p.created_at DESC, p.id DESC`, scope.params);
+    return rows || [];
+  }
+}
+
+async function listSceneryProjects(db, { orgId, workspace }) {
+  const scope = visibleProjectScope(orgId, workspace);
+  const columns = projectReadColumns(!workspace.ownPhotosOnly);
+  try {
+    const [rows] = await db.query(`SELECT ${columns} FROM projects p
+      WHERE p.type = 'scenery' AND ${scope.sql} ORDER BY p.created_at DESC`, scope.params);
+    return rows || [];
+  } catch {
+    // Older project schemas may lack a type column.
+    const [rows] = await db.query(`SELECT ${columns} FROM projects p
+      WHERE (p.name LIKE ? OR p.tags LIKE ?) AND ${scope.sql}`, ['%scenery%', '%scenery%', ...scope.params]);
+    return rows || [];
+  }
+}
+
+async function listSceneryProjectPhotos(db, { projectIds, orgId, workspace }) {
+  if (!projectIds.length) return [];
+  const scope = projectListPhotoScope(projectIds, orgId, workspace);
+  const [rows] = await db.query(`SELECT p.id, p.project_id AS projectId, p.url, p.thumb_url AS thumbUrl,
+    p.title, p.type, p.tags, p.photographer_id AS photographerId, p.created_at
+    FROM photos p WHERE ${scope.sql} ORDER BY p.created_at DESC, p.id DESC`, scope.params);
+  return rows || [];
+}
+
+async function listProjectImportStatuses(db, { projectIds, orgId, workspace }) {
+  if (!projectIds.length) return [];
+  const scope = visibleProjectScope(orgId, workspace);
+  const ownImports = workspace.ownPhotosOnly ? ' AND requested_by = ?' : '';
+  const [rows] = await db.query(`SELECT p.id AS projectId, j.status, j.scan_status AS scanStatus,
+      j.discovered_count AS discoveredCount, j.reported_total AS reportedTotal,
+      j.selected_count AS selectedCount,
+      (SELECT COUNT(*) FROM external_import_items i WHERE i.job_id = j.id AND i.status = 'done') AS doneCount
+    FROM projects p JOIN external_import_jobs j ON j.id = (
+      SELECT MAX(id) FROM external_import_jobs WHERE project_id = p.id${ownImports}
+    ) WHERE p.id IN (?) AND ${scope.sql} AND j.status <> 'completed'`,
+  [...(workspace.ownPhotosOnly ? [workspace.userId] : []), projectIds, ...scope.params]);
+  return rows || [];
+}
+
+module.exports.listProjectPreviewPhotos = listProjectPreviewPhotos;
+module.exports.listSceneryProjects = listSceneryProjects;
+module.exports.listSceneryProjectPhotos = listSceneryProjectPhotos;
+module.exports.listProjectImportStatuses = listProjectImportStatuses;
+
 async function findProjectDetail(db, { id, orgId, includePhotoIds }) {
-  const orgFilter = orgId === null ? 'p.organization_id IS NULL' : 'p.organization_id = ?';
-  const params = orgId === null ? [id] : [id, orgId];
+  const org = organizationScope(orgId);
   const [[row]] = await db.query(
-    `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p WHERE p.id = ? AND ${orgFilter}`, params);
+    `SELECT ${projectReadColumns(includePhotoIds)} FROM projects p WHERE p.id = ? AND ${org.sql}`, [id, ...org.params]);
   return row || null;
 }
+
+function projectPhotoScope({ projectId, orgId, photographerId }, alias = 'ph') {
+  const org = organizationScope(orgId, alias);
+  const conditions = [`${alias}.project_id = ?`, org.sql];
+  const params = [projectId, ...org.params];
+  if (photographerId != null) {
+    conditions.push(`${alias}.photographer_id = ?`);
+    params.push(photographerId);
+  }
+  return { where: conditions.join(' AND '), params };
+}
+
+const projectPhotoOrder = 'ph.created_at ASC, ph.id ASC';
+
+async function listProjectDetailPhotos(db, scope, { pageSize, cursor } = {}) {
+  const { where, params } = projectPhotoScope(scope);
+  const seek = cursor ? ' AND (ph.created_at > ? OR (ph.created_at = ? AND ph.id > ?))' : '';
+  if (cursor) params.push(cursor.createdAt, cursor.createdAt, cursor.photoId);
+  if (pageSize) params.push(pageSize + 1);
+  const sql = `
+    SELECT
+      ph.id,
+      ph.uuid,
+      ph.project_id AS projectId,
+      ph.timeline_section_id AS timelineSectionId,
+      ph.url,
+      ph.thumb_url AS thumbUrl,
+      ph.public_download_url AS publicDownloadUrl,
+      ph.playback_url AS playbackUrl,
+      /* local_path column removed from schema; do not select it */
+      ph.title,
+      ph.original_filename AS originalFilename,
+      ph.description,
+      ph.description_source AS descriptionSource,
+      ph.tags_source AS tagsSource,
+      ph.adjustments,
+      ph.tags,
+      ph.ai_status AS aiStatus,
+      ph.ai_score AS aiScore,
+      ph.ai_quality AS aiQuality,
+      ph.ai_error AS aiError,
+      ph.ai_started_at AS aiStartedAt,
+      ph.ai_finished_at AS aiFinishedAt,
+      ph.type,
+      ph.photographer_id AS photographerId,
+      pts.name AS timelineSectionName,
+      pts.section_time AS timelineSectionTime,
+      u.name AS photographerName,
+      ph.created_at AS createdAt,
+      ph.updated_at AS updatedAt${pageSize ? ", DATE_FORMAT(ph.created_at, '%Y-%m-%d %H:%i:%s.%f') AS cursorCreatedAt" : ''}
+    FROM photos ph
+    LEFT JOIN users u ON ph.photographer_id = u.id
+    LEFT JOIN project_timeline_sections pts ON ph.timeline_section_id = pts.id
+    WHERE ${where}${seek}
+    ORDER BY ${projectPhotoOrder}${pageSize ? ' LIMIT ?' : ''}`;
+  try {
+    const [rows] = await db.query(sql, params);
+    return rows || [];
+  } catch (error) {
+    // Older schemas may not yet have the AI quality fields.
+    if (error.code !== 'ER_BAD_FIELD_ERROR' && !String(error.message || '').includes('Unknown column')) throw error;
+    const degraded = sql.replace('ph.ai_score AS aiScore,', '').replace('ph.ai_quality AS aiQuality,', '');
+    const [rows] = await db.query(degraded, params);
+    return rows || [];
+  }
+}
+
+async function countProjectDetailPhotos(db, scope) {
+  const { where, params } = projectPhotoScope(scope);
+  const [[row]] = await db.query(`SELECT COUNT(*) AS total FROM photos ph WHERE ${where}`, params);
+  return Number(row.total);
+}
+
+async function listProjectDetailPhotoIds(db, scope) {
+  const { where, params } = projectPhotoScope(scope);
+  const [rows] = await db.query(`SELECT ph.id FROM photos ph WHERE ${where} ORDER BY ${projectPhotoOrder}`, params);
+  return rows.map(row => Number(row.id));
+}
+
+async function findProjectDetailCover(db, scope) {
+  const { IMAGE_EXTENSION_PATTERN, VIDEO_EXTENSION_PATTERN } = require('../editor_shared/mediaKind.mjs');
+  const { where, params } = projectPhotoScope(scope, 'p');
+  const group = exactPhotoTag('p', '合影');
+  const pick = exactPhotoTag('p', '推荐');
+  // Match the whole-album viewer's media hints and ordered URL fallbacks.
+  const trim = value => `REGEXP_REPLACE(${value}, '^[[:space:]]+|[[:space:]]+$', '')`;
+  const path = value => `LOWER(SUBSTRING_INDEX(SUBSTRING_INDEX(${trim(value)}, '?', 1), '#', 1))`;
+  const playback = trim("COALESCE(p.playback_url, '')");
+  const original = `COALESCE(NULLIF(p.url, ''), NULLIF(p.public_download_url, ''),
+    NULLIF(p.playback_url, ''), p.thumb_url, '')`;
+  const [[row]] = await db.query(`SELECT p.id, p.url, p.thumb_url AS thumbUrl
+    FROM photos p WHERE ${where}
+      AND NOT (
+        REGEXP_LIKE(${trim("COALESCE(p.type, '')")}, '^video($|[/-])', 'i')
+        OR (${playback} <> '' AND LOWER(${playback}) NOT LIKE 'data:image/%'
+          AND ${path(playback)} NOT REGEXP '${IMAGE_EXTENSION_PATTERN}')
+        OR ${path(original)} REGEXP '${VIDEO_EXTENSION_PATTERN}'
+      )
+    ORDER BY (2 * (${group.sql}) + (${pick.sql})) DESC, p.created_at DESC, p.id DESC LIMIT 1`,
+  [...params, ...group.params, ...pick.params]);
+  return row || null;
+}
+
+module.exports.listProjectDetailPhotos = listProjectDetailPhotos;
+module.exports.countProjectDetailPhotos = countProjectDetailPhotos;
+module.exports.listProjectDetailPhotoIds = listProjectDetailPhotoIds;
+module.exports.findProjectDetailCover = findProjectDetailCover;
 
 async function listProjectFaceNames(db, { projectId, orgId, photographerId }) {
   const orgFilter = orgId === null ? 'pf.organization_id IS NULL' : 'pf.organization_id = ?';
@@ -234,27 +470,6 @@ async function clearOrphanSectionAssignments(conn, projectId) {
 }
 
 module.exports.clearOrphanSectionAssignments = clearOrphanSectionAssignments;
-
-/** 通用执行：动态 SQL 由路由拼接，dao 只负责执行 */
-async function queryRows(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return rows || [];
-}
-
-async function lockRows(conn, { sql, params }) {
-  const [rows] = await conn.query(`${sql} FOR UPDATE`, params);
-  return rows || [];
-}
-
-async function executeDynamic(conn, { sql, params }) {
-  const [result] = await conn.query(sql, params);
-  return result;
-}
-
-module.exports.queryRows = queryRows;
-module.exports.lockRows = lockRows;
-module.exports.executeDynamic = executeDynamic;
-
 
 async function findProjectUnitId(db, projectId) {
   const [rows] = await db.query('SELECT unit_id FROM projects WHERE id = ? LIMIT 1', [projectId]);

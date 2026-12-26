@@ -19,6 +19,10 @@ function known(row, previous) {
   return isDuplicate(row, previous.slice(0, 60)) || isDuplicate(row, previous.slice(60));
 }
 
+function anchoredPhotos({ photos, repeated, steps, inOrder }) {
+  return photos >= 2 && (repeated || steps >= 2 || inOrder);
+}
+
 async function discover({ db, job, event, context, photos, query, history, now, provider, fetchArticle, comparePhotos, active }) {
   const { previous, confirmed } = history;
   const results = await provider.search(query);
@@ -49,10 +53,7 @@ async function discover({ db, job, event, context, photos, query, history, now, 
   });
   if (!active()) return [];
   if (!fetched.some(Boolean)) throw Error('NO_READABLE_PAGES');
-  const pages = [];
-  for (const page of fetched) {
-    if (page && !known(page, previous) && !isDuplicate(page, pages)) pages.push(page);
-  }
+  const pages = fetched.filter(page => page && !known(page, previous));
   if (!pages.length) return [];
   // Compare all pages in a single bounded local batch. No query contains an
   // image, OCR fragment, path or photographer. Image outages leave text intact.
@@ -64,18 +65,22 @@ async function discover({ db, job, event, context, photos, query, history, now, 
     } catch { /* No positive visual evidence. */ }
   }
   if (!active()) return [];
-  const support = pages.map(row => supportFor(context, row.plainText, matches.get(row.url) || [], event.date));
-  const evidence = pages.map(({ title, plainText, publishedAt }, i) => {
-    const { signals } = support[i];
-    return { title, plainText, publishedAt, ...(signals.photos && { signals }) };
-  });
+  // Compare reprints before choosing a source. A copy can have a different
+  // gallery, so its images and local references must stay with its own URL.
+  const sources = pages.map(row => ({ row, ...supportFor(context, row.plainText, matches.get(row.url) || [], event.date) }));
+  sources.sort((a, b) => Number(anchoredPhotos(b.signals)) - Number(anchoredPhotos(a.signals)) ||
+    b.signals.photos - a.signals.photos || Number(b.signals.inOrder) - Number(a.signals.inOrder) ||
+    Number(Boolean(a.row.partial)) - Number(Boolean(b.row.partial)));
+  const evidence = sources.map(({ row: { title, plainText, publishedAt }, signals }) =>
+    ({ title, plainText, publishedAt, ...(signals.photos && { signals }) }));
   const verdicts = await provider.verify(event, confirmed, evidence);
   const accepted = [];
-  for (const vote of verdicts) {
-    const row = pages[vote.index];
-    const decision = row && assess(event, confirmed, row, vote, support[vote.index].signals);
+  for (const vote of verdicts.toSorted((a, b) => a.index - b.index)) {
+    const source = sources[vote.index];
+    if (!source) continue;
+    const { row, refs, signals } = source;
+    const decision = assess(event, confirmed, row, vote, signals);
     if (!decision || isDuplicate(row, accepted)) continue;
-    const { refs } = support[vote.index];
     const inferredDate = !job.event.date && event.date;
     accepted.push({ ...row, evidence: vote.evidence, ...((refs.length || inferredDate) && { photoRefs: refs }) });
   }
@@ -103,8 +108,10 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
         stats.searched++;
         try {
           accepted = await discover({ db, job, event, context, photos, query, history, now, provider, fetchArticle, comparePhotos, active });
-          // Backfills and syndicated copies should not restart the high-frequency window.
-          if (job.lastSuccess && accepted.some(row => row.publishedAt && row.publishedAt >= chinaDay(job.lastSuccess))) {
+          // A verified, previously unseen report without a publication date
+          // uses its discovery time for cadence only. A body date could refer
+          // to the event, and known backfills still keep their slower cadence.
+          if (job.lastSuccess && accepted.some(row => !row.publishedAt || row.publishedAt >= chinaDay(job.lastSuccess))) {
             job.lastNovelAt = now;
           }
           job.round++;

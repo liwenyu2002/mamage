@@ -3,6 +3,7 @@
 // 若未来多实例部署，并发池需要换成基于 Redis 的实现，配额校验已经用 DB 事务兜底不受此限制。
 
 const { pool } = require('../db');
+const { withTransaction } = require('./db_transaction');
 
 // ---------------------------------------------------------------------------
 // 全局并发池：文本模型调用是唯一需要限流的段落（避免同时打满第三方 API 速率限制）。
@@ -56,54 +57,46 @@ function currentPeriod() {
 
 // 校验 + 预占：单事务内 SELECT ... FOR UPDATE 行锁读当月已用量，超限则回滚并 throw（statusCode=429），
 // 否则原子加上 jobsCount，防止同一 org 并发提交多个 batch 时都在校验通过后才写入导致超发。
-async function checkAndReserveQuota(orgId, jobsCount) {
+function checkAndReserveQuota(orgId, jobsCount, connection) {
+  if (!connection) return withTransaction(pool, conn => checkAndReserveQuota(orgId, jobsCount, conn));
+  return reserveQuota(connection, orgId, jobsCount);
+}
+
+async function reserveQuota(conn, orgId, jobsCount) {
   const org = normalizeOrgId(orgId);
   const period = currentPeriod();
   const limitRaw = Number(process.env.AI_MONTHLY_JOB_LIMIT);
   const limit = Number.isFinite(limitRaw) && limitRaw >= 0 ? Math.floor(limitRaw) : 500;
   const count = Math.max(1, Math.floor(Number(jobsCount) || 1));
 
-  const conn = await pool.getConnection();
-  try {
-    await conn.beginTransaction();
-    await conn.query(
-      'INSERT INTO ai_usage_quota (org_id, period, tokens_used, jobs_used) VALUES (?, ?, 0, 0) ON DUPLICATE KEY UPDATE org_id = org_id',
-      [org, period]
-    );
-    const [rows] = await conn.query(
-      'SELECT jobs_used FROM ai_usage_quota WHERE org_id = ? AND period = ? FOR UPDATE',
-      [org, period]
-    );
-    const used = rows && rows[0] ? Number(rows[0].jobs_used) : 0;
-    if (used + count > limit) {
-      const err = new Error(`本月 AI 生成任务已达上限（${limit}），请下月再试或联系管理员`);
-      err.statusCode = 429;
-      throw err;
-    }
-    await conn.query(
-      'UPDATE ai_usage_quota SET jobs_used = jobs_used + ? WHERE org_id = ? AND period = ?',
-      [count, org, period]
-    );
-    await conn.commit();
-  } catch (e) {
-    try { await conn.rollback(); } catch (_) {}
-    throw e;
-  } finally {
-    conn.release();
+  await conn.query(
+    'INSERT INTO ai_usage_quota (org_id, period, tokens_used, jobs_used) VALUES (?, ?, 0, 0) ON DUPLICATE KEY UPDATE org_id = org_id',
+    [org, period]
+  );
+  const [rows] = await conn.query(
+    'SELECT jobs_used FROM ai_usage_quota WHERE org_id = ? AND period = ? FOR UPDATE',
+    [org, period]
+  );
+  const used = Number(rows[0]?.jobs_used || 0);
+  if (used + count > limit) {
+    const err = new Error(`本月 AI 生成任务已达上限（${limit}），请下月再试或联系管理员`);
+    err.statusCode = 429;
+    throw err;
   }
+  await conn.query(
+    'UPDATE ai_usage_quota SET jobs_used = jobs_used + ? WHERE org_id = ? AND period = ?',
+    [count, org, period]
+  );
 }
 
-// job 完成后累计 tokens；tokens 缺失（如 mock 模式无 usage 字段）时不记账，避免污染统计。
-async function recordTokens(orgId, tokens) {
+async function recordTokens(orgId, tokens, db = pool) {
   const t = Number(tokens);
   if (!Number.isFinite(t) || t <= 0) return;
-  const org = normalizeOrgId(orgId);
-  const period = currentPeriod();
-  await pool.query(
+  await db.query(
     `INSERT INTO ai_usage_quota (org_id, period, tokens_used, jobs_used)
      VALUES (?, ?, ?, 0)
      ON DUPLICATE KEY UPDATE tokens_used = tokens_used + VALUES(tokens_used)`,
-    [org, period, Math.floor(t)]
+    [normalizeOrgId(orgId), currentPeriod(), Math.floor(t)]
   );
 }
 

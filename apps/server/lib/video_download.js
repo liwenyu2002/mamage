@@ -156,7 +156,9 @@ function createVideoDownloads({ pool, storage, requirePhotosAccess, buildMediaUr
   }
   async function source(req, res) {
     const [row] = await rowsFor(req, [req.body?.photoId]);
-    const proxy = new URL(buildMediaUrl(row.url, { userId: req.user.id, photoId: row.id }), 'http://localhost');
+    const proxy = new URL(buildMediaUrl(row.url, {
+      userId: req.user.id, photoId: row.id, workspaceId: req.workspace?.unitId,
+    }), 'http://localhost');
     const fallbackUrl = proxy.pathname + proxy.search;
     let url = fallbackUrl;
     // HTTPS pages must never be handed an HTTP storage URL. The authorized same-origin proxy is always available.

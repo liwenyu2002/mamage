@@ -5,8 +5,9 @@ const sharp = require('sharp');
 const { hash } = require('../lib/wechat_monitor_content');
 const { createMatcher } = require('../lib/activity_article_photos');
 const { createArticleImages } = require('../lib/activity_article_images');
+const { extractFullArticleFromHtml } = require('../lib/wechat_article_import');
 const { assetUrl } = require('../lib/activity_web_source');
-const { fetchReportBlocks, fetchWebContent, wechatContent, forReader } = require('../lib/activity_article_content');
+const { fetchReportBlocks, fetchWebContent, wechatContent, forReader, validateBlocks } = require('../lib/activity_article_content');
 
 const title = '海岚大学开展海洋观测实践活动';
 const url = 'https://news.example.org/events/1';
@@ -40,6 +41,27 @@ test('a publisher article preserves the sequence of text, lazy images and captio
   await assert.rejects(fetchWebContent({ title, url: 'https://10.1.1.1/post' }, () => assert.fail('unexpected fetch')), /NOT_PUBLIC/);
   for (const src of ['//localhost/path', 'data:image/jpeg;base64,NA', 'opaque'.repeat(12), '//external.example.org/download?id=123',
     'https://bad.example.org/1.jpg?access_token=secret']) assert.throws(() => assetUrl(src, url));
+});
+
+test('unusable lazy candidates do not hide the next verified image or reorder surrounding material', async () => {
+  const page = '<article><h1>' + title + '</h1><p>' + intro + '</p><figure><picture>' +
+    '<source srcset="data:image/gif;base64,AA== 3200w">' +
+    '<source data-srcset="/preview.png 320w, /long.png 1280w">' +
+    '<img data-original="https://127.0.0.1/bad.png" data-src="/placeholder.gif" alt="长图" width="800" height="6400">' +
+    '</picture><figcaption>观测报告长图</figcaption></figure><p>长图之后还有一段正文。</p>' +
+    '<img data-src="data:image/gif;base64,AA==" srcset="data:image/gif;base64,AA== 9999w, /second.png 600w">' +
+    '<img width="1" height="1" data-src="/pixel.png"></article>';
+  const content = await fetchWebContent({ title, url }, async () => response(page));
+  assert.equal(content.partial, false);
+  assert.deepEqual(content.blocks.map(b => b.text || b.url), [
+    intro, 'https://news.example.org/long.png', '观测报告长图', '长图之后还有一段正文。', 'https://news.example.org/second.png',
+  ]);
+  assert.deepEqual(forReader(content).blocks[1], {
+    type: 'image', key: hash('https://news.example.org/long.png'), alt: '长图', width: 800, height: 6400,
+  });
+  const invalid = await fetchWebContent({ title, url }, async () => response(page.replace('/second.png', 'https://127.0.0.1/fail.png')));
+  assert.equal(invalid.partial, true);
+  assert.equal(invalid.blocks.filter(b => b.type === 'image').length, 1);
 });
 
 test('WeChat inline GIFs retain their original placement without admitting arbitrary CDN paths', () => {
@@ -103,6 +125,51 @@ test('plain text survives reverse import and a duplicate title grid cannot leave
   assert.match(decorated.layout, /linear-gradient/);
   assert.doesNotMatch(decorated.layout, /grid|海岚大学/);
   assert.deepEqual(decorated.blocks.map(b => b.text), ['开幕环节']);
+});
+
+test('mixed bare WeChat text survives flattening and prevents drilling past sibling text', () => {
+  const src = 'https://mmbiz.qpic.cn/album/640';
+  const article = body => wechatContent({ title }, '<h1 id="activity-name">' + title + '</h1><div id="js_content">' + body + '</div>');
+  const mixed = article('开头 <strong>重点</strong> 继续。<p style="color:#123456">排版段落</p>' +
+    '<img data-src="data:image/gif;base64,AA==" data-srcset="' + src + ' 640w">结尾 <em>提醒</em>。');
+  assert.equal(mixed.partial, false);
+  assert.deepEqual(mixed.blocks.map(b => b.text || b.url), ['开头 重点 继续。', '排版段落', src, '结尾 提醒。']);
+  assert.match(mixed.layout, /开头.*重点.*排版段落.*<img.*结尾.*提醒/s);
+
+  const wrapped = article('<section>外层开头。<div><p>内层正文。</p></div>外层结尾。</section>');
+  assert.deepEqual(wrapped.blocks.map(b => b.text), ['外层开头。', '内层正文。', '外层结尾。']);
+});
+
+test('standalone SVG posters yield only verified raster URLs and bounded long-image dimensions', async () => {
+  const src = 'https://mmbiz.qpic.cn/poster/640';
+  const article = body => '<h1 id="activity-name">' + title + '</h1><div id="js_content">' + body + '</div>';
+  const body = '<p style="color:red">长图前文</p>' +
+    '<svg viewBox="0 0 800 6400" onload="unsafe()"><title>观测长图</title><defs><image href="https://mmbiz.qpic.cn/hidden/640"></image></defs>' +
+    '<script>unsafe()</script><image data-src="https://example.org/bad.png" href="' + src + '" width="800" height="6400"></image>' +
+    '<animate attributeName="href" values="javascript:unsafe()"></animate></svg>' +
+    '<img src="https://mmbiz.qpic.cn/raster/640" data-w="640" data-ratio="9.5"><p>长图后文</p>';
+  const imported = extractFullArticleFromHtml(article(body));
+  assert.doesNotMatch(imported.blocks.join(''), /<svg|<image\b|animate|unsafe\(|hidden|example.org/);
+  assert.match(imported.blocks.join(''), /<img[^>]+width="800" height="6400"/);
+  const content = wechatContent({ title }, article(body));
+  assert.equal(content.partial, false);
+  assert.deepEqual(content.blocks.map(b => b.text || b.url), ['长图前文', src, 'https://mmbiz.qpic.cn/raster/640', '长图后文']);
+  assert.equal(content.blocks[1].alt, '观测长图');
+  assert.deepEqual(forReader(content).blocks.filter(b => b.type === 'image').map(b => [b.width, b.height]), [
+    [800, 6400], [640, 6080],
+  ]);
+  for (const bad of ['https://mmbiz.qpic.cn.example.org/640', 'https://mmbiz.qpic.cn/active.svg', 'javascript:unsafe()']) {
+    const html = article('<p>正文</p><svg><image href="' + bad + '"></image></svg>');
+    const data = wechatContent({ title }, html);
+    assert.equal(data.partial, true);
+    assert.deepEqual(data.blocks, [{ type: 'paragraph', text: '正文' }]);
+    assert.doesNotMatch(extractFullArticleFromHtml(html).blocks.join(''), /<svg|<img|<image/);
+  }
+  assert.deepEqual(validateBlocks([{ type: 'image', url: src, width: 1, height: 1000000 }]), [{ type: 'image', url: src }]);
+  const synthetic = await sharp({ create: { width: 800, height: 6400, channels: 3, background: '#126' } }).png().toBuffer();
+  const read = createArticleImages({ storage: { isConfigured: () => false }, download: async () => synthetic });
+  const { width, height } = await sharp(await read('10:20', content.blocks[1].url)).metadata();
+  assert.deepEqual([width, height], [800, 6400]);
 });
 
 test('legacy layout cannot request resources, retarget SVG, or replace readable text', () => {

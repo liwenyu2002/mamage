@@ -15,6 +15,7 @@ const { promisify } = require('util');
 const { pipeline } = require('stream/promises');
 const multer = require('multer');
 const sharp = require('sharp');
+const { createHash } = require('node:crypto');
 const { v4: uuidv4 } = require('uuid');
 const { pool } = require('../db');
 const { enqueueLocalSimilarity } = require('../lib/image_similarity_jobs');
@@ -25,6 +26,8 @@ const { requirePermission } = require('../lib/permissions');
 const { createPublicDownloadBuffer, readStreamToBuffer, DEFAULT_MAX_BYTES: DEFAULT_PUBLIC_DOWNLOAD_MAX_BYTES } = require('../lib/public_download_variant');
 const { getMaxVideoUploadBytes, getMaxVideoApiFallbackBytes } = require('../config/video_upload_limits');
 const photoUploadSessions = require('../lib/photo_upload_session');
+const { validCreationKey } = require('../lib/queries/editor_creation');
+const { attachVideoProcessingState } = require('../lib/video_processing_state');
 
 const execFileAsync = promisify(execFile);
 
@@ -459,6 +462,7 @@ function unlinkFileQuiet(filePath) {
 const VIDEO_PLAYBACK_CONCURRENCY = Math.max(1, envNumber(process.env.VIDEO_PLAYBACK_CONCURRENCY, 1));
 let playbackJobsActive = 0;
 const playbackJobsWaiting = [];
+const directVideoPostprocessing = new Set();
 
 // 下载版与视频转码分开排队：图片压缩只跑一条，避免和人脸/视频任务争抢 CPU 与内存。
 let publicDownloadJobsActive = 0;
@@ -468,11 +472,13 @@ let backgroundStopping = false;
 function drainPlaybackQueue() {
   while (!backgroundStopping && playbackJobsActive < VIDEO_PLAYBACK_CONCURRENCY && playbackJobsWaiting.length) {
     const job = playbackJobsWaiting.shift();
+    if (job.directPhotoId) directVideoPostprocessing.add(job.directPhotoId);
     playbackJobsActive += 1;
     Promise.resolve()
       .then(job)
       .catch((err) => console.error('[upload.video] playback job crashed:', err && err.stack ? err.stack : err))
       .finally(() => {
+        if (job.directPhotoId) directVideoPostprocessing.delete(job.directPhotoId);
         playbackJobsActive -= 1;
         drainPlaybackQueue();
       });
@@ -691,6 +697,7 @@ function enqueueDirectVideoPostProcess({ sourceKey, mimeType, thumbKey, thumbRel
     }
   };
   if (execute) return work();
+  work.directPhotoId = Number(insertedId);
   playbackJobsWaiting.push(work);
   drainPlaybackQueue();
   return true;
@@ -804,21 +811,13 @@ async function ensureProjectInScope(db, projectId, orgId, req = null) {
     }
   }
   if (!projectId) return;
-  let sql = 'SELECT id FROM projects WHERE id = ?';
-  const params = [projectId];
-  if (orgId === null) {
-    sql += ' AND organization_id IS NULL';
-  } else {
-    sql += ' AND organization_id = ?';
-    params.push(orgId);
-  }
-  const { rows, degraded } = await uploadDao.findProjectInScope(db, { sql, params, projectId });
-  if (!rows.length) {
+  const { project, degraded } = await uploadDao.findUploadProjectInOrganization(db, { projectId, orgId });
+  if (!project) {
     const err = new Error('PROJECT_NOT_FOUND');
     err.status = 404;
     throw err;
   }
-  if (degraded) return rows[0];
+  if (degraded) return project;
 }
 
 async function ensureTimelineSectionInProject(db, projectId, orgId, timelineSectionId) {
@@ -828,26 +827,13 @@ async function ensureTimelineSectionInProject(db, projectId, orgId, timelineSect
     err.status = 400;
     throw err;
   }
-  let sql = `
-    SELECT pts.id, pts.name, pts.section_time AS sectionTime
-    FROM project_timeline_sections pts
-    INNER JOIN projects p ON pts.project_id = p.id
-    WHERE pts.id = ? AND pts.project_id = ?
-  `;
-  const params = [timelineSectionId, projectId];
-  if (orgId === null) {
-    sql += ' AND p.organization_id IS NULL';
-  } else {
-    sql += ' AND p.organization_id = ?';
-    params.push(orgId);
-  }
-  const rows = await uploadDao.findSectionInProject(db, { sql, params });
-  if (!rows.length) {
+  const section = await uploadDao.findUploadTimelineSection(db, { projectId, orgId, timelineSectionId });
+  if (!section) {
     const err = new Error('INVALID_TIMELINE_SECTION');
     err.status = 400;
     throw err;
   }
-  return rows[0];
+  return section;
 }
 
 async function appendPhotoIdToProject(conn, projectId, insertedId) {
@@ -862,7 +848,16 @@ async function createPhotoRecord(payload) {
   const conn = payload.connection || await pool.getConnection();
   try {
     await conn.beginTransaction();
-    await ensureProjectInScope(conn, payload.projectId, payload.orgId, payload.req);
+    let req = payload.req;
+    if (payload.uploadReceipt) {
+      // Ignore the workspace memoized before potentially slow storage writes.
+      req = Object.assign(Object.create(req), { workspace: null });
+      const workspace = await resolveWorkspace(req, conn);
+      if ((workspace.enabled ? workspace.unitId : null) !== payload.uploadReceipt.unitId) {
+        throw new WorkspaceAccessError('UPLOAD_WORKSPACE_CHANGED', 409);
+      }
+    }
+    await ensureProjectInScope(conn, payload.projectId, payload.orgId, req);
     await ensureTimelineSectionInProject(conn, payload.projectId, payload.orgId, payload.timelineSectionId);
     const unitId = payload.projectId ? (await uploadDao.findProjectUnitId(conn, payload.projectId)) || null : null;
 
@@ -1248,10 +1243,64 @@ function handleVideoUploadMiddleware(req, res, next) {
   });
 }
 
+const uploadRequestBusy = () => Object.assign(new Error('UPLOAD_REQUEST_BUSY'), {
+  status: 409, code: 'UPLOAD_REQUEST_BUSY',
+});
+
 async function processUpload(req, res) {
+  const requestId = req.body?.clientRequestId;
+  if (requestId === undefined) return storePhotoUpload(req, res);
+  if (!validCreationKey(requestId)) return res.status(400).json({ error: 'INVALID_UPLOAD_REQUEST_ID' });
+  if (!req.file?.buffer) return res.status(400).json({ error: 'No file uploaded' });
+
+  try {
+    const userId = Number(req.user?.id);
+    if (!Number.isSafeInteger(userId) || userId < 1) return res.status(401).json({ error: 'UPLOAD_USER_REQUIRED' });
+    const orgId = getOrgId(req);
+    const workspace = await resolveWorkspace(req);
+    const unitId = workspace.enabled ? workspace.unitId : null;
+    const metadata = readPhotoMetadata(req.body);
+    const { projectId, timelineSectionId } = metadata;
+    await ensureProjectInScope(pool, projectId, orgId, req);
+    await ensureTimelineSectionInProject(pool, projectId, orgId, timelineSectionId);
+
+    const scopeKey = createHash('sha256').update(JSON.stringify([userId, orgId, unitId, projectId, requestId])).digest('hex');
+    const originalFilename = normalizeOriginalFilename(req.file.originalname, { multipart: true });
+    const mimeType = inferImageMime(req.file.mimetype, req.file.originalname);
+    const requestHash = createHash('sha256').update(JSON.stringify([metadata, originalFilename, mimeType]))
+      .update(req.file.buffer).digest('hex');
+    const receipt = { scopeKey, requestHash, leaseToken: uuidv4(), unitId };
+    if (!await uploadDao.claimPhotoUpload(pool, receipt)) {
+      const row = await uploadDao.findPhotoUploadReceipt(pool, { scopeKey, projectId, orgId, userId });
+      if (row && row.requestHash !== requestHash) return res.status(409).json({ error: 'UPLOAD_REQUEST_CHANGED' });
+      if (!row?.photoId) throw uploadRequestBusy();
+      if (!row.id) return res.status(410).json({ error: 'UPLOADED_PHOTO_UNAVAILABLE' });
+      return res.json(makeResponsePayload({
+        ...row, insertedId: row.id, projectId, relPath: row.url, thumbRel: row.thumbUrl, photographerId: userId,
+        photographerName: await getPhotographerName(userId),
+      }));
+    }
+
+    try {
+      return await storePhotoUpload(req, res, receipt);
+    } finally {
+      await uploadDao.releasePhotoUpload(pool, receipt).catch(error => {
+        console.warn('[upload] receipt lease release deferred:', error.code || error.name);
+      });
+    }
+  } catch (error) {
+    if (error.code === 'UPLOAD_REQUEST_BUSY') res.set('Retry-After', '2');
+    return res.status(error.status || 500).json({
+      error: error.status ? (error.code || error.message) : 'UPLOAD_RECEIPT_FAILED',
+    });
+  }
+}
+
+async function storePhotoUpload(req, res, uploadReceipt) {
   let uploadedKeys = [];
   const timings = {};
   const startMs = nowMs();
+  if (uploadReceipt) req.photoUploadSignal = AbortSignal.timeout(120000);
   try {
     if (!req.file || !req.file.buffer) {
       return res.status(400).json({ error: 'No file uploaded' });
@@ -1287,14 +1336,18 @@ async function processUpload(req, res) {
     const mimeType = inferImageMime(req.file.mimetype, req.file.originalname);
     const { originalKey, thumbKey, publicDownloadKey, relPath, thumbRel, publicDownloadRel } = buildObjectKeys(metadata.projectId, req.file.originalname, mimeType, 'image', scopedProject?.unit_id);
 
+    // A failed PUT may still have reached storage. Both keys belong only to
+    // this attempt, so cleanup can target either even if its response was lost.
+    if (uploadReceipt) uploadedKeys.push(originalKey, thumbKey);
     let thumbBuffer = null;
     try {
+      req.photoUploadSignal?.throwIfAborted();
       const storageStartMs = nowMs();
       const originalUploadPromise = cosStorage.uploadBuffer(originalKey, req.file.buffer, {
         contentType: mimeType,
-        cacheControl: UPLOAD_CACHE_CONTROL,
+        cacheControl: UPLOAD_CACHE_CONTROL, signal: req.photoUploadSignal,
       }).then((result) => {
-        uploadedKeys.push(originalKey);
+        if (!uploadedKeys.includes(originalKey)) uploadedKeys.push(originalKey);
         return result;
       });
 
@@ -1304,11 +1357,11 @@ async function processUpload(req, res) {
           timings.thumbBytes = buffer.length;
           return cosStorage.uploadBuffer(thumbKey, buffer, {
             contentType: 'image/jpeg',
-            cacheControl: UPLOAD_CACHE_CONTROL,
+            cacheControl: UPLOAD_CACHE_CONTROL, signal: req.photoUploadSignal,
           });
         })
         .then((result) => {
-          uploadedKeys.push(thumbKey);
+          if (!uploadedKeys.includes(thumbKey)) uploadedKeys.push(thumbKey);
           return result;
         });
 
@@ -1332,9 +1385,15 @@ async function processUpload(req, res) {
         photographerId,
         orgId,
         req,
+        uploadReceipt,
+        beforeCommit: uploadReceipt && (async (conn, id) => {
+          if (!await uploadDao.finishPhotoUpload(conn, uploadReceipt, id)) throw uploadRequestBusy();
+        }),
       }, uploadedKeys);
       timings.dbMs = nowMs() - dbStartMs;
     } catch (err) {
+      if (err.code === 'UPLOAD_REQUEST_BUSY') throw err;
+      if (uploadReceipt && err instanceof WorkspaceAccessError) throw err;
       const status = err.status || 500;
       const message = err.publicMessage || err.message || 'DB_INSERT_FAILED';
       console.error('[upload] photo registration failed:', message);
@@ -1379,6 +1438,7 @@ async function processUpload(req, res) {
     }));
   } catch (err) {
     await cosStorage.deleteObjects(uploadedKeys).catch(() => null);
+    if (uploadReceipt && (err.code === 'UPLOAD_REQUEST_BUSY' || err instanceof WorkspaceAccessError)) throw err;
     console.error('POST /api/upload/photo error:', err && err.stack ? err.stack : err);
     return res.status(err.status || 500).json({
       error: err.status ? (err.message || err.code || 'REQUEST_FAILED') : (err.code || 'INTERNAL_ERROR'),
@@ -1871,11 +1931,15 @@ async function completeDirectVideo(req, res, connection) {
     if (row0) {
       const row = row0;
       session.status = 'done';
-      session.response = makeResponsePayload({ insertedId: row.id, projectId: session.metadata.projectId,
+      const photoId = Number(row.id);
+      const playbackQueued = !row.playback_url && (directVideoPostprocessing.has(photoId) ||
+        playbackJobsWaiting.some(job => job.directPhotoId === photoId));
+      const receipt = makeResponsePayload({ insertedId: row.id, projectId: session.metadata.projectId,
         timelineSectionId: session.metadata.timelineSectionId, relPath: session.relPath, thumbRel: row.thumb_url,
-        playbackRel: row.playback_url, playbackQueued: !row.playback_url && (VIDEO_PREVIEW_ENABLED || VIDEO_PLAYBACK_ENABLED),
+        playbackRel: row.playback_url, playbackQueued,
         title: session.metadata.title, originalFilename: session.metadata.originalFilename === undefined ? session.fileName : session.metadata.originalFilename, type: 'video', mediaType: 'video', aiStatus: row.ai_status,
         photographerId: session.userId, photographerName: await getPhotographerName(session.userId) });
+      [session.response] = await attachVideoProcessingState([receipt], { db: connection || pool, enabled: distributed() });
       await directVideoUploads.set(session.id, session);
       return res.json(session.response);
     }

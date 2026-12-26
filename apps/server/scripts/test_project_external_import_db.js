@@ -1,12 +1,15 @@
 const assert = require('node:assert/strict');
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
+mysqlFixtureOptions();
+const worker = require.resolve('../lib/external_import_worker');
+require.cache[worker] = { id: worker, filename: worker, loaded: true, exports: { wake() {} } };
 const { pool } = require('../db');
 const { JWT_SECRET } = require('../config/keys');
 const projectRoutes = require('../routes/projects');
 
 async function main() {
-  if (process.env.TEST_EXTERNAL_IMPORT_DB !== '1') throw new Error('Set TEST_EXTERNAL_IMPORT_DB=1 for the local DB integration test');
   const [users] = await pool.query(
     `SELECT u.id FROM users u
      JOIN role_permissions create_permission ON create_permission.role = u.role AND create_permission.permission = 'projects.create'

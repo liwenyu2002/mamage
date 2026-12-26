@@ -1,0 +1,164 @@
+const assert = require('node:assert/strict');
+const { once } = require('node:events');
+const { DatabaseSync } = require('node:sqlite');
+const { test } = require('node:test');
+const express = require('express');
+
+const secret = 'offline-search-media-scope';
+Object.assign(process.env, {
+  MEDIA_URL_SECRET: secret, ORGANIZATION_UNITS_ACTIVE: '1',
+  IAM_ACCOUNT_GUARD: '1', OIDC_ENABLED: '0', MAMAGE_DISTRIBUTED_RUNTIME: '0',
+});
+
+function stub(name, exports) {
+  const id = require.resolve(name);
+  require.cache[id] = { id, filename: id, loaded: true, exports };
+}
+
+test('stream frames and media links honor the live recipient workspace', async t => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  sqlite.function('NOW', () => '2026-01-02');
+  sqlite.function('GREATEST', (a, b) => Math.max(a, b));
+  sqlite.function('SUBSTRING_INDEX', (value, delimiter, count) => value.split(delimiter).slice(0, count).join(delimiter));
+  sqlite.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
+  sqlite.exec(`
+    CREATE TABLE users (id INTEGER, role TEXT, organization_id INTEGER, active_unit_id INTEGER,
+      view_organization_photos INTEGER, name TEXT, nickname TEXT);
+    INSERT INTO users VALUES (7,'viewer',1,24,1,'viewer',NULL);
+    CREATE TABLE role_permissions (role TEXT, permission TEXT);
+    INSERT INTO role_permissions VALUES ('viewer','photos.view');
+    CREATE TABLE iam_user_state (user_id INTEGER, disabled INTEGER, session_version INTEGER, media_revoked_before INTEGER);
+    INSERT INTO iam_user_state VALUES (7,0,0,0);
+    CREATE TABLE organization_units (id INTEGER, organization_id INTEGER, archived_at TEXT);
+    INSERT INTO organization_units VALUES (23,1,NULL),(24,1,NULL),(29,1,NULL);
+    CREATE TABLE organization_unit_memberships (user_id INTEGER, unit_id INTEGER, role TEXT, removed_at TEXT);
+    INSERT INTO organization_unit_memberships VALUES (7,23,'viewer',NULL),(7,24,'viewer',NULL);
+    CREATE TABLE organization_admin_grants (organization_id INTEGER, user_id INTEGER);
+    CREATE TABLE face_search_grants (organization_id INTEGER, user_id INTEGER, college_wide INTEGER, can_manage INTEGER);
+    CREATE TABLE projects (id INTEGER, organization_id INTEGER, unit_id INTEGER,
+      restricted_to_user_id INTEGER, admin_id INTEGER, name TEXT);
+    INSERT INTO projects VALUES (1,1,29,NULL,8,'shared'),(2,1,29,8,8,'restricted');
+    CREATE TABLE project_timeline_sections (id INTEGER, project_id INTEGER, section_time TEXT, name TEXT);
+    CREATE TABLE ai_image_embeddings (id INTEGER, photo_id INTEGER, embedding TEXT, model_name TEXT);
+    CREATE TABLE photos (
+      id INTEGER, uuid TEXT, organization_id INTEGER, project_id INTEGER, unit_id INTEGER, photographer_id INTEGER,
+      url TEXT, thumb_url TEXT, playback_url TEXT, public_download_url TEXT, type TEXT, description TEXT, tags TEXT,
+      capture_time TEXT, created_at TEXT, updated_at TEXT, timeline_section_id INTEGER, ai_started_at TEXT,
+      ai_finished_at TEXT, title TEXT, original_filename TEXT, description_source TEXT, tags_source TEXT, adjustments TEXT,
+      ocr_text TEXT, ai_status TEXT, ai_error TEXT, ai_score REAL, ai_quality TEXT
+    );
+    CREATE TABLE internal_shares (
+      id INTEGER, organization_id INTEGER, revoked_at TEXT, expires_at TEXT, folder_share_id INTEGER,
+      source_unit_id INTEGER, target_unit_id INTEGER, target_user_id INTEGER, mode TEXT, share_type TEXT, project_id INTEGER
+    );
+    CREATE TABLE internal_share_items (share_id INTEGER, photo_id INTEGER);
+    CREATE TABLE folder_shares (id INTEGER, organization_id INTEGER, source_unit_id INTEGER, target_unit_id INTEGER,
+      target_user_id INTEGER, mode TEXT, revoked_at TEXT, expires_at TEXT);
+    INSERT INTO internal_shares VALUES
+      (1,1,NULL,NULL,NULL,29,23,7,'read','album',1),
+      (2,1,NULL,NULL,NULL,29,23,7,'read','collection',NULL),
+      (3,1,NULL,NULL,NULL,29,23,7,'read','album',2);
+    INSERT INTO internal_share_items VALUES (2,1);
+  `);
+  const addPhoto = sqlite.prepare(`INSERT INTO photos (id, organization_id, project_id, unit_id, photographer_id, url, type)
+    VALUES (?, ?, ?, 29, 8, ?, 'normal')`);
+  for (let id = 1; id <= 16; id++) addPhoto.run(id, 1, 1, `/uploads/units/29/${id}.jpg`);
+  addPhoto.run(17, 1, 2, '/uploads/units/29/17.jpg');
+  addPhoto.run(18, null, 1, '/uploads/units/29/18.jpg');
+
+  const queries = [];
+  const db = {
+    async query(sql, params = []) {
+      assert.match(sql, /^\s*SELECT/i);
+      queries.push({ sql, params });
+      const arrays = params.filter(Array.isArray);
+      let index = 0;
+      const statement = sql.replaceAll('<=>', 'IS').replaceAll('IN (?)', () =>
+        'IN (' + arrays[index++].map(() => '?').join(',') + ')');
+      return [sqlite.prepare(statement).all(...params.flat())];
+    },
+    async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+  };
+  const uploadBase = 'https://gallery.example.test/api/image';
+  stub('../db', { pool: { query: db.query, getConnection: async () => db }, UPLOAD_BASE_URL: uploadBase,
+    buildUploadUrl: raw => uploadBase + raw, buildInternalMediaUrl: raw => raw });
+  stub('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase });
+  const app = express();
+  let onBatch;
+  app.use((req, res, next) => {
+    req.user = { id: 7, role: 'viewer', organization_id: 1 };
+    const write = res.write;
+    res.write = function (chunk, ...args) {
+      const writable = write.call(this, chunk, ...args);
+      if (typeof chunk === 'string' && chunk.includes('"type":"results"')) onBatch?.();
+      return writable;
+    };
+    next();
+  });
+  app.use('/photos', require('../routes/photos'));
+  app.use('/projects', require('../routes/projects'));
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const get = (path, unit = 23) => fetch(`http://127.0.0.1:${server.address().port}${path}`,
+    { headers: { 'x-mamage-unit-id': String(unit) } });
+  const stream = async query => (await (await get(`/photos/search?stream=1&pageSize=20&${query}`)).text())
+    .trim().split('\n').map(line => JSON.parse(line));
+  const resultIds = frames => frames.filter(frame => frame.type === 'results')
+    .map(frame => frame.data.list.map(photo => photo.id));
+  const { authorizeMediaKey, verifyPayload } = require('../lib/media_access');
+  const mediaAccess = raw => {
+    const url = new URL(raw);
+    return authorizeMediaKey(url.pathname.replace('/api/image/', ''), url.searchParams.get('ma'), db);
+  };
+
+  const stable = await stream('snapshot=1');
+  assert.deepEqual(resultIds(stable), [[16, 15, 14, 13, 12, 11, 10, 9], [8, 7, 6, 5, 4, 3, 2, 1]]);
+  assert.equal(stable.at(-1).data.total, 16);
+  assert.equal(queries.filter(({ sql }) => sql.includes(' AS relevanceScore')).length, 1);
+  assert.deepEqual(queries.filter(({ sql }) => sql.includes('SELECT p.id, p.project_id AS projectId'))
+    .map(({ params }) => params[0].length), [8, 8, 16]);
+  const searchPhoto = stable.find(frame => frame.type === 'results').data.list[0].url;
+  const albumSearch = await stream('projectId=1');
+  assert.deepEqual(resultIds(albumSearch), resultIds(stable));
+  const albumSearchPhoto = albumSearch.find(frame => frame.type === 'results').data.list[0].url;
+  const preview = await get('/projects/1/previews');
+  assert.equal(preview.status, 200);
+  const previewPhoto = (await preview.json()).list[0].thumbUrl;
+  const fallbackPreview = await get('/photos?projectId=1&limit=1');
+  assert.equal(fallbackPreview.status, 200);
+  const fallbackPhoto = (await fallbackPreview.json())[0].url;
+  queries.length = 0;
+  const recovery = await (await get('/photos?ids=1,18,16,17,1')).json();
+  assert.deepEqual(recovery.list.map(row => row.id), [1, 16, 1]);
+  assert.equal(queries.filter(({ sql }) => /FROM photos ph\b/.test(sql)).length, 2);
+  assert.deepEqual((await (await get('/photos?ids=1,16', 24)).json()).list, []);
+  for (const raw of [searchPhoto, albumSearchPhoto, previewPhoto, fallbackPhoto, recovery.list[1].url]) {
+    const payload = verifyPayload(new URL(raw).searchParams.get('ma'));
+    assert.equal(payload.workspaceId, 23);
+    assert.ok(payload.e - Math.floor(payload.i / 1000) > 300);
+    assert.equal(await mediaAccess(raw), true);
+  }
+
+  queries.length = 0;
+  onBatch = () => sqlite.exec("UPDATE internal_shares SET revoked_at='2026-01-02' WHERE id=1");
+  const withdrawn = await stream('');
+  onBatch = null;
+  assert.deepEqual(resultIds(withdrawn), [[16, 15, 14, 13, 12, 11, 10, 9]]);
+  assert.deepEqual(withdrawn.at(-1), { type: 'error', status: 403 });
+  assert.equal(queries.filter(({ sql }) => sql.includes(' AS relevanceScore')).length, 1);
+  assert.equal((await get('/projects/1/previews')).status, 404);
+  assert.equal(await mediaAccess(searchPhoto), false);
+  assert.equal(await mediaAccess(recovery.list[1].url), false);
+  assert.equal(await mediaAccess(recovery.list[0].url), true, 'the independent collection grant still applies to recovery');
+  sqlite.exec('UPDATE internal_shares SET revoked_at=NULL WHERE id=1');
+  let sent = 0;
+  onBatch = () => {
+    if (++sent === 2) sqlite.exec("DELETE FROM role_permissions WHERE permission='photos.view'");
+  };
+  const lostPermission = await stream('snapshot=1');
+  assert.equal(resultIds(lostPermission).length, 2);
+  assert.deepEqual(lostPermission.at(-1), { type: 'error', status: 403 }, 'scope is checked before completion too');
+  assert.equal(await mediaAccess(recovery.list[0].url), false);
+});

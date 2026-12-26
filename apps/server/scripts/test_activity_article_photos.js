@@ -229,6 +229,27 @@ test('polls share only identical visible manifests and cannot evict an active jo
   await match(restricted);
 });
 
+test('cached article lookup never starts a comparison and requires the current section manifest', async () => {
+  const { hash } = require('../lib/wechat_monitor_content');
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  let comparisons = 0;
+  const match = createMatcher({ readThumbnail: async () => tiny, async compare(queries) {
+    comparisons++;
+    return queries.map(() => [[.98, true, 1]]);
+  } });
+  const input = { scope: '1:2', projectId: 1, photos: [...photos, { id: 3, sectionId: 12 }], articles: [article], readImage: async () => tiny };
+  const cachedOnly = { cachedOnly: true };
+  assert.deepEqual(await match(input, cachedOnly), { matches: [] });
+  assert.equal(comparisons, 0);
+  const result = await match(input);
+  assert.equal(result.matches[0].imageMatches[hash(src)], 1);
+  assert.deepEqual(await match({ ...input, photos }, cachedOnly), result);
+  assert.deepEqual(await match({ ...input, photos: photos.slice(1) }, cachedOnly), { matches: [] });
+  assert.deepEqual(await match({ ...input, scope: '1:3' }, cachedOnly), { matches: [] });
+  assert.deepEqual(await match({ ...input, articles: [{ ...article, revisionId: 2 }] }, cachedOnly), { matches: [] });
+  assert.equal(comparisons, 1);
+});
+
 test('the job deadline is capped and aborts cannot be cached as negative matches', async t => {
   const controller = new AbortController();
   const deadlines = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
@@ -396,8 +417,23 @@ test('album article endpoints respect workspace, source revision, own photos, vi
     await api('article-photos');
     assert.deepEqual(requests[2].photos, []);
     assert.equal(requests[2].articles[0].unavailable, true);
+
+    const cached = 'article-photos?cached=1&assetId=';
+    assert.equal((await api(cached + '1', { 'x-test-unit': '30' })).status, 404);
+    assert.equal((await api(cached + '1', { 'x-test-denied': '1' })).status, 403);
+    for (const assetId of [2, 3]) assert.equal((await api(cached + assetId)).status, 404);
+    assert.equal(requests.length, 3, 'unreadable assets never reach the cache');
+    assert.deepEqual(await (await api(cached + '1')).json(), { matches: [] });
+    assert.deepEqual(requests[3].articles, [], 'deleted sections cannot return a cached match');
+    await db.query("INSERT INTO project_timeline_sections(id,project_id,name) VALUES (11,1,'已恢复')");
+    await db.query('DELETE FROM activity_article_archives WHERE asset_id=1');
+    assert.deepEqual(await (await api(cached + '1', { 'x-test-own': '1' })).json(), { matches: [] });
+    assert.deepEqual(requests[4].articles.map(article => article.id), [1]);
+    assert.deepEqual(requests[4].photos.map(photo => photo.id), [1]);
+    const [archives] = await db.query('SELECT asset_id FROM activity_article_archives WHERE asset_id=1');
+    assert.deepEqual(archives, [], 'cache reads must not backfill the archive');
   }, new Map(), (input, options) => {
     requests.push(input);
-    return { pending: options.background, matches: [] };
+    return options.cachedOnly ? { matches: [] } : { pending: options.background, matches: [] };
   });
 });

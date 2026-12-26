@@ -5,21 +5,29 @@ async function findJob(db, jobId) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function listProjectJobs(db, { projectId, ownerSql, args }) {
+function projectImportScope({ projectId, ownPhotosOnly, userId }) {
+  return ownPhotosOnly
+    ? { condition: 'j.project_id = ? AND j.requested_by = ?', params: [projectId, userId] }
+    : { condition: 'j.project_id = ?', params: [projectId] };
+}
+
+async function listProjectJobs(db, scope) {
+  const { condition, params } = projectImportScope(scope);
   const [rows] = await db.query(
-    `SELECT * FROM external_import_jobs WHERE project_id = ?${ownerSql} ORDER BY id DESC LIMIT 8`, args);
+    `SELECT j.* FROM external_import_jobs j WHERE ${condition} ORDER BY j.id DESC LIMIT 8`, params);
   return rows || [];
 }
 
-async function listAttributedSources(db, { projectId, ownerSql = '', args }) {
+async function listAttributedSources(db, scope) {
+  const { condition, params } = projectImportScope(scope);
   const [rows] = await db.query(
     `SELECT MAX(j.id) AS id, j.source_url, MAX(j.source_title) AS source_title,
             MIN(j.created_at) AS started_at, COUNT(DISTINCT i.photo_id) AS photo_count
        FROM external_import_jobs j
        JOIN external_import_items i ON i.job_id = j.id AND i.status IN ('done','skipped') AND i.error_code IS NULL
        JOIN photos ph ON ph.id = i.photo_id AND ph.project_id = j.project_id
-      WHERE j.project_id = ?${ownerSql} AND j.attribution_visible = 1
-      GROUP BY j.source_url ORDER BY MAX(j.id) DESC LIMIT 30`, args);
+      WHERE ${condition} AND j.attribution_visible = 1
+      GROUP BY j.source_url ORDER BY MAX(j.id) DESC LIMIT 30`, params);
   return rows || [];
 }
 
@@ -36,7 +44,7 @@ async function findActiveItemName(db, jobId) {
   return rows && rows.length ? rows[0].filename : null;
 }
 
-async function listPhotosPage(db, { projectId, jobId, afterPhotoId, owner, limit = 101 }) {
+async function listPhotosPage(db, { projectId, jobId, afterPhotoId, ownPhotosOnly, userId, limit = 101 }) {
   const [rows] = await db.query(
     `SELECT ph.id, ph.url, ph.thumb_url AS thumbUrl, ph.title, ph.description,
             ph.tags, ph.ai_status AS aiStatus, ph.type, ph.photographer_id AS photographerId,
@@ -45,8 +53,8 @@ async function listPhotosPage(db, { projectId, jobId, afterPhotoId, owner, limit
        FROM external_import_items i
        JOIN photos ph ON ph.id = i.photo_id AND ph.project_id = ?
        LEFT JOIN project_timeline_sections pts ON pts.id = ph.timeline_section_id
-      WHERE i.job_id = ? AND i.status = 'done' AND i.photo_id > ?${owner.sql}
-      ORDER BY i.photo_id LIMIT ?`, [projectId, jobId, afterPhotoId, ...owner.params, limit]);
+      WHERE i.job_id = ? AND i.status = 'done' AND i.photo_id > ?${ownPhotosOnly ? ' AND ph.photographer_id = ?' : ''}
+      ORDER BY i.photo_id LIMIT ?`, [projectId, jobId, afterPhotoId, ...(ownPhotosOnly ? [userId] : []), limit]);
   return rows || [];
 }
 

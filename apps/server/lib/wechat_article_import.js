@@ -78,23 +78,32 @@ function isBgCropPlaceholderImg(el) {
 }
 
 function normalizeImages($, $root) {
+  const { lazySrc, imageDimensions } = require('./activity_web_source');
+  const { wechatImageUrl } = require('./activity_article_photos');
   $root.find('img').each((_, img) => {
     const $img = $(img);
     // 背景裁切控件里的占位 <img>：不提升 data-src（不加载）、不加 object-fit，保持隐藏，
     // 由 cleanHiddenStyles 特判保留其 opacity:0——最终显示的是祖先 background-image（裁切位置/缩放与原文一致）。
     if (isBgCropPlaceholderImg(img)) return;
-    const dataSrc = $img.attr('data-src');
-    const src = $img.attr('src');
-    if (dataSrc) {
-      $img.attr('src', dataSrc);
-    } else if (!src) {
+    let src;
+    try { src = lazySrc(img, wechatImageUrl); }
+    catch { /* Keep legacy external images for the editor; the reader validates them separately. */ }
+    src ||= lazySrc(img, candidate => /^(?:https?:\/\/|\/)/i.test(candidate) ? candidate : '');
+    if (!src) {
       $img.remove();
       return;
     }
-    // 填充容器型图片（style 里 height 非 auto，且非背景裁切控件）默认 object-fit:fill 会拉伸变形。
-    // 补 object-fit:cover 改为等比裁切填充保比例；普通 height:auto 全宽图不动（object-fit 对其无操作）。
+    $img.attr('src', src);
     const style = $img.attr('style') || '';
     const hm = style.match(/(?:^|;)\s*height\s*:\s*([^;]+)/i);
+    const { width, height } = imageDimensions(img.attribs);
+    if (width && height) {
+      // Intrinsic lazy dimensions should reserve space without fixing the height on narrow screens.
+      if (!hm && !$img.attr('height')) $img.attr('style', `${style.replace(/;\s*$/, '')};height:auto`);
+      $img.attr({ width: String(width), height: String(height) });
+    }
+    // 填充容器型图片（style 里 height 非 auto，且非背景裁切控件）默认 object-fit:fill 会拉伸变形。
+    // 补 object-fit:cover 改为等比裁切填充保比例；普通 height:auto 全宽图不动（object-fit 对其无操作）。
     const hasFixedHeight = hm && !/^\s*auto\s*$/i.test(hm[1]);
     if (hasFixedHeight && !/object-fit\s*:/i.test(style)) {
       $img.attr('style', `${style.replace(/;\s*$/, '')};object-fit:cover`);
@@ -259,6 +268,37 @@ function promoteLazyBackgroundImages($, $root) {
   });
 }
 
+function flattenStandaloneSvgPictures($, root) {
+  const { wechatImageUrl } = require('./activity_article_photos');
+  const { lazySrc, imageDimensions } = require('./activity_web_source');
+  let partial = false;
+  root.find('svg').each((_, node) => {
+    const svg = $(node);
+    const images = svg.find('image').filter((_, image) => !$(image).parents('defs,clipPath,mask,pattern,symbol').length);
+    if (!images.length || svg.parents('svg').length || svg.find('text,foreignObject').text().trim() ||
+        svg.find('img,[style*="url("]').addBack('[style*="url("]').length) return;
+    const raster = [];
+    for (const image of images.toArray()) {
+      try {
+        const src = lazySrc(image, candidate => {
+          const url = wechatImageUrl(candidate);
+          if (/\.svgz?$/i.test(new URL(url).pathname)) throw Error('UNSUPPORTED_IMAGE');
+          return url;
+        });
+        if (!src) continue;
+        const { width, height } = imageDimensions(image.attribs);
+        const img = $('<img>').attr('src', src);
+        const alt = image.attribs.alt || (images.length === 1 && svg.children('title').first().text().trim());
+        if (alt) img.attr('alt', alt);
+        if (width && height) img.attr({ width: String(width), height: String(height), style: 'height:auto' });
+        raster.push(img[0]);
+      } catch { partial = true; }
+    }
+    svg.replaceWith(raster);
+  });
+  return partial;
+}
+
 function cleanContainer($, $container) {
   const $clone = $container.clone();
   stripComments($, $clone);
@@ -266,11 +306,12 @@ function cleanContainer($, $container) {
   normalizeImages($, $clone);
   sanitizeLinks($, $clone);
   cleanHiddenStyles($, $clone);
+  const partial = flattenStandaloneSvgPictures($, $clone);
   promoteLazyBackgroundImages($, $clone); // 必须早于属性白名单：data-lazy-bgimg 随后会被白名单删除
   stripAttrsToWhitelist($, $clone);
   addReferrerPolicy($, $clone);
   proxifyBackgroundImages($, $clone);
-  return $clone;
+  return { root: $clone, partial };
 }
 
 // "有效"判定同时用于两处：(1) 巨型单容器下钻时判断当前层是否只有 1 个实体子元素；
@@ -319,6 +360,7 @@ function hasVisualWrapperStyle(styleValue) {
 function drillToContentLevel($container, $) {
   let current = $container;
   for (let depth = 0; depth < MAX_DRILL_DEPTH; depth += 1) {
+    if (current.contents().toArray().some(hasBareText)) break;
     const children = current.children().toArray();
     const effective = children.filter((n) => isEffectiveNode($(n), $));
     if (effective.length !== 1) break;
@@ -328,6 +370,30 @@ function drillToContentLevel($container, $) {
     current = $(effective[0]);
   }
   return current;
+}
+
+const hasBareText = node => node.type === 'text' && /[^\s\u200b\ufeff]/.test(node.data);
+
+function orderedBlockNodes($, root) {
+  const nodes = root.contents().toArray();
+  if (!nodes.some(hasBareText)) return root.children().toArray().filter(node => isEffectiveNode($(node), $));
+  const blocks = [];
+  let inline = [];
+  const flush = () => {
+    if (inline.some(node => hasBareText(node) || (node.type === 'tag' && isEffectiveNode($(node), $)))) {
+      blocks.push($('<p>').append(inline)[0]);
+    }
+    inline = [];
+  };
+  for (const node of nodes) {
+    if (node.type === 'text' || /^(?:a|b|br|em|font|i|mark|s|small|span|strong|sub|sup|u)$/.test(node.name)) inline.push(node);
+    else {
+      flush();
+      if (isEffectiveNode($(node), $)) blocks.push(node);
+    }
+  }
+  flush();
+  return blocks;
 }
 
 // 解析 inline style 的垂直外边距（px 数值，解析不出按 0）。秀米/135 的"大字底纹压标题"层叠
@@ -392,11 +458,11 @@ function extractFullArticleFromHtml(html) {
   const author = ($('#js_name').first().text().trim())
     || ($('meta[name="author"]').attr('content') || '').trim();
 
-  const $cleaned = cleanContainer($, $container);
+  const { root: $cleaned, partial } = cleanContainer($, $container);
   const imageCount = $cleaned.find('img').length;
 
   const $contentRoot = drillToContentLevel($cleaned, $);
-  const blockNodes = $contentRoot.children().toArray().filter((n) => isEffectiveNode($(n), $));
+  const blockNodes = orderedBlockNodes($, $contentRoot);
   // 负边距层叠组（大字底纹压标题等）归并后再计块：一组=一个 raw 块，保住覆盖关系
   const nodeGroups = groupOverlappingNodes(blockNodes, $);
 
@@ -416,7 +482,7 @@ function extractFullArticleFromHtml(html) {
     throw new Error('文章过大，无法导入');
   }
 
-  return { title, author, blocks, imageCount, blockCount: blocks.length };
+  return { title, author, blocks, imageCount, blockCount: blocks.length, ...(partial && { partial: true }) };
 }
 
 module.exports = { extractFullArticleFromHtml };

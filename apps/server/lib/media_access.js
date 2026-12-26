@@ -1,5 +1,5 @@
 const { getMediaKind, isImageUrl, mediaPath } = require('./editor_shared/mediaKind.mjs');
-const { findRequestUser } = require('./queries/users');
+const { findRequestUser, findUserWithPermission } = require('./queries/users');
 const crypto = require('crypto');
 const { pool, buildUploadUrl, UPLOAD_BASE_URL } = require('../db');
 const cosStorage = require('./cos_storage');
@@ -10,10 +10,10 @@ const SECRET = process.env.MEDIA_URL_SECRET || process.env.JWT_SECRET || '';
 const TTL_SECONDS = Math.max(60, Math.min(24 * 3600,
   Number(process.env.WORKSPACE_MEDIA_URL_TTL_SECONDS) || 4 * 3600));
 
-async function currentMediaUser(userId, issuedAt, db = pool) {
+async function currentMediaUser(userId, issuedAt, db = pool, permission) {
   if (!await require('./iam_account_guard').allowMedia(userId, issuedAt, db)) return null;
   if (await require('./oidc_assignment_guard').isOidcAssignmentPending(userId, { db })) return null;
-  return findRequestUser(db, userId);
+  return permission ? findUserWithPermission(db, { userId, permission }) : findRequestUser(db, userId);
 }
 
 function unitIdFromKey(key) {
@@ -63,6 +63,12 @@ function buildMediaUrl(path, context = null) {
     payload.t = 'user';
     payload.u = Number(context.userId);
     payload.i = Date.now();
+    if (context.workspaceId !== undefined) {
+      payload.workspaceId = context.workspaceId;
+    }
+    if (context.maxAgeSeconds) {
+      payload.e = Math.min(payload.e, Math.floor(payload.i / 1000) + context.maxAgeSeconds);
+    }
   } else {
     return buildUploadUrl(path);
   }
@@ -112,10 +118,18 @@ async function authorizeMediaKey(key, token, db = pool, context = null) {
   if (context) context.photo = photo;
 
   if (payload.t === 'user' && Number.isSafeInteger(payload.u)) {
-    const user = await currentMediaUser(payload.u, payload.i, db);
+    const workspaceBound = payload.workspaceId !== undefined;
+    const user = await currentMediaUser(payload.u, payload.i, db, workspaceBound ? 'photos.view' : undefined);
     if (!user || Number(user.organization_id) !== Number(photo.organization_id)) return false;
-    const req = { user, get() { return undefined; } };
-    try { await requirePhotoAccess(req, payload.p, 'read', db); return true; }
+    // Bound links must recheck the tab's workspace even if the user's default changed.
+    const workspace = payload.workspaceId === null ? 'legacy' : payload.workspaceId;
+    const req = { user, get(name) {
+      return name === 'x-mamage-unit-id' && workspace !== undefined ? String(workspace) : undefined;
+    } };
+    try {
+      await requirePhotoAccess(req, payload.p, 'read', db);
+      return !workspaceBound || req.workspace?.unitId === payload.workspaceId;
+    }
     catch (_) { return false; }
   }
 

@@ -22,6 +22,111 @@ function mediaTypeWhere(mediaType) {
   return null;
 }
 
+const PHOTO_BROWSING_COLUMNS = `
+  p.id, p.uuid, p.project_id AS projectId, p.timeline_section_id AS timelineSectionId,
+  p.url, p.thumb_url AS thumbUrl, p.playback_url AS playbackUrl, p.title,
+  p.original_filename AS originalFilename, p.description, p.description_source AS descriptionSource,
+  p.tags_source AS tagsSource, p.adjustments, p.tags, p.ai_status AS aiStatus, p.ai_error AS aiError,
+  p.ai_started_at AS aiStartedAt, p.ai_finished_at AS aiFinishedAt, p.type,
+  p.photographer_id AS photographerId, u.name AS photographerName, pts.name AS timelineSectionName,
+  pts.section_time AS timelineSectionTime, p.created_at AS createdAt, p.updated_at AS updatedAt`;
+const PHOTO_BROWSING_JOINS = `
+  LEFT JOIN users u ON p.photographer_id = u.id
+  LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id`;
+const PHOTO_AI_COLUMNS = ', p.ai_score AS aiScore, p.ai_quality AS aiQuality';
+const VIDEO_ANALYSIS_JOIN = 'LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id';
+
+// Undefined means that a legacy, non-album list has no unit predicate.
+function browsingUnitId(workspace, album) {
+  if (album) return album.unit_id || null;
+  return workspace.enabled ? (workspace.unitId || null) : undefined;
+}
+
+async function listGalleryPhotos(db, {
+  orgId, workspace, album, projectId, type, mediaType, paged, cursor, random, limit, includeVideoAnalysis,
+}) {
+  const where = ['p.organization_id <=> ?'];
+  const params = [orgId];
+  const unitId = browsingUnitId(workspace, album);
+  if (unitId !== undefined) {
+    where.push('p.unit_id <=> ?');
+    params.push(unitId);
+  }
+  if (workspace.enabled && !workspace.collegeAdmin) {
+    where.push(`NOT EXISTS (
+      SELECT 1 FROM projects restricted
+      WHERE restricted.id = p.project_id
+        AND restricted.restricted_to_user_id IS NOT NULL
+        AND restricted.restricted_to_user_id <> ?)`);
+    params.push(workspace.userId);
+  }
+  const media = mediaTypeWhere(mediaType);
+  if (media) where.push(media);
+  if (type) {
+    where.push('p.type = ?');
+    params.push(type);
+  }
+  if (projectId) {
+    where.push('p.project_id = ?');
+    params.push(projectId);
+  }
+  if (paged && cursor) {
+    where.push('p.id < ?');
+    params.push(cursor);
+  }
+  const owner = photoOwnerFilter(workspace, 'p');
+  const order = random ? 'RAND()' : paged ? 'p.id DESC' : 'p.created_at DESC, p.id DESC';
+  params.push(...owner.params, paged ? limit + 1 : limit);
+  const read = async (includeAi, includeVideo) => {
+    const [rows] = await db.query(
+      `SELECT ${PHOTO_BROWSING_COLUMNS}${includeAi ? PHOTO_AI_COLUMNS : ''}${includeVideo ? ', pvs.analysis_json AS videoAnalysis' : ''}
+         FROM photos p
+         ${PHOTO_BROWSING_JOINS}
+         ${includeVideo ? VIDEO_ANALYSIS_JOIN : ''}
+        WHERE ${where.join(' AND ')}${owner.sql}
+        ORDER BY ${order} LIMIT ?`, params);
+    return rows || [];
+  };
+  try {
+    return await read(true, includeVideoAnalysis);
+  } catch (error) {
+    const missingSchema = error && (error.code === 'ER_BAD_FIELD_ERROR' || error.code === 'ER_NO_SUCH_TABLE'
+      || /Unknown column|doesn't exist/i.test(String(error.message || '')));
+    if (!missingSchema) throw error;
+    return read(false, false);
+  }
+}
+
+async function listSceneryAlbumPhotos(db, { orgId, workspace, random, limit }) {
+  const unitId = browsingUnitId(workspace);
+  const restricted = workspace.enabled && !workspace.collegeAdmin;
+  const owner = photoOwnerFilter(workspace, 'p');
+  const [rows] = await db.query(
+    `SELECT ${PHOTO_BROWSING_COLUMNS}
+       FROM photos p
+       JOIN projects pr ON p.project_id = pr.id
+       ${PHOTO_BROWSING_JOINS}
+      WHERE pr.type = 'scenery' AND p.organization_id <=> ?
+        ${unitId === undefined ? '' : 'AND pr.unit_id <=> ?'}
+        ${restricted ? 'AND (pr.restricted_to_user_id IS NULL OR pr.restricted_to_user_id = ?)' : ''}
+        ${owner.sql}
+      ORDER BY ${random ? 'RAND()' : 'p.created_at DESC'} LIMIT ?`,
+    [orgId, ...(unitId === undefined ? [] : [unitId]), ...(restricted ? [workspace.userId] : []), ...owner.params, limit]);
+  return rows || [];
+}
+
+async function findPhotoForDisplay(db, photoId, orgId) {
+  const [rows] = await db.query(
+    `SELECT ${PHOTO_BROWSING_COLUMNS}${PHOTO_AI_COLUMNS}, p.public_download_url AS publicDownloadUrl,
+            p.detailed_description AS detailedDescription, p.ocr_text AS ocrText,
+            p.source_attribution AS sourceAttribution, pvs.analysis_json AS videoAnalysis
+       FROM photos p
+       ${PHOTO_BROWSING_JOINS}
+       ${VIDEO_ANALYSIS_JOIN}
+      WHERE p.id = ? AND p.organization_id <=> ? LIMIT 1`, [photoId, orgId]);
+  return rows?.[0];
+}
+
 /** 取照片原始文件行（同组织范围）；photoId 为空或跨组织时返回 null */
 async function findScopedPhotoSource(db, id, orgId) {
   let sql = 'SELECT id, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl, playback_url AS playbackUrl,'
@@ -34,11 +139,50 @@ async function findScopedPhotoSource(db, id, orgId) {
   return rows && rows.length ? rows[0] : null;
 }
 
+async function listOriginalPhotoSources(db, ids, orgId) {
+  const [rows] = await db.query(
+    'SELECT id, url, type, playback_url FROM photos WHERE id IN (?) AND organization_id <=> ?', [ids, orgId]);
+  return rows;
+}
+
+async function listStationPhotoDetails(db, ids, orgId) {
+  const [rows] = await db.query(
+    `SELECT p.id, p.project_id AS projectId, pr.name AS projectTitle,
+            p.url, p.thumb_url AS thumbUrl, p.playback_url AS playbackUrl, p.original_filename AS originalFilename,
+            p.type, p.description, p.tags, u.name AS photographerName
+       FROM photos p
+       LEFT JOIN projects pr ON pr.id = p.project_id AND pr.organization_id <=> p.organization_id
+       LEFT JOIN users u ON u.id = p.photographer_id AND u.organization_id <=> p.organization_id
+      WHERE p.id IN (?) AND p.organization_id <=> ? AND (p.project_id IS NULL OR pr.id IS NOT NULL)`,
+    [ids, orgId]);
+  return rows;
+}
+
 /** 批量删照片（调用方负责事务与关联表） */
 async function deletePhotosByIds(conn, ids) {
   if (!Array.isArray(ids) || !ids.length) return { affectedRows: 0 };
   const [result] = await conn.query('DELETE FROM photos WHERE id IN (?)', [ids]);
   return result;
+}
+
+async function lockPhotosForDeletion(conn, ids, orgId) {
+  const [rows] = await conn.query(
+    `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, public_download_url AS publicDownloadUrl,
+            playback_url AS playbackUrl, adjustments
+       FROM photos WHERE id IN (?) AND organization_id <=> ? FOR UPDATE`, [ids, orgId]);
+  return rows || [];
+}
+
+async function lockPhotosForSectionAssignment(conn, ids, orgId) {
+  const [rows] = await conn.query(
+    'SELECT id, project_id AS projectId FROM photos WHERE id IN (?) AND organization_id <=> ? FOR UPDATE', [ids, orgId]);
+  return rows || [];
+}
+
+async function assignPhotosToTimelineSection(conn, { ids, orgId, sectionId }) {
+  const [result] = await conn.query(
+    'UPDATE photos SET timeline_section_id = ? WHERE id IN (?) AND organization_id <=> ?', [sectionId, ids, orgId]);
+  return result.affectedRows || 0;
 }
 
 /** 锁住相册行并取 photo_ids，用于删除后回写 */
@@ -109,59 +253,12 @@ async function listSceneryPhotos(db, workspace, { before, limit }) {
 
 module.exports = {
   readPhotoMediaInOrganization, listSceneryPhotos,
-  VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource,
-  deletePhotosByIds,
+  VIDEO_MEDIA_SQL, mediaTypeWhere, findScopedPhotoSource, listOriginalPhotoSources, listStationPhotoDetails,
+  listGalleryPhotos, listSceneryAlbumPhotos, findPhotoForDisplay,
+  deletePhotosByIds, lockPhotosForDeletion, lockPhotosForSectionAssignment, assignPhotosToTimelineSection,
   lockProjectPhotoIds,
   parseProjectPhotoIds, updateProjectPhotoIds,
 };
-
-// ---- 动态条件查询（sql/params 由路由拼接，dao 只执行与整形）----
-async function queryDynamic(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return rows || [];
-}
-
-async function queryDynamicWithFallback(db, { sql, params, fallbackSql }) {
-  try {
-    const [rows] = await db.query(sql, params);
-    return { rows: rows || [], degraded: false };
-  } catch (err) {
-    if (!fallbackSql) throw err;
-    const [rows] = await db.query(fallbackSql, params);
-    return { rows: rows || [], degraded: true };
-  }
-}
-
-async function executeDynamic(conn, { sql, params }) {
-  const [result] = await conn.query(sql, params);
-  return result;
-}
-
-async function lockRowsDynamic(conn, { sql, params }) {
-  const [rows] = await conn.query(`${sql} FOR UPDATE`, params);
-  return rows || [];
-}
-
-module.exports.queryDynamic = queryDynamic;
-module.exports.queryDynamicWithFallback = queryDynamicWithFallback;
-module.exports.executeDynamic = executeDynamic;
-module.exports.lockRowsDynamic = lockRowsDynamic;
-
-/** 素材列表：主查询失败时按降级 SQL 重试（缺列/缺表） */
-async function queryWithDegradedFallback(db, { sql, degradedSql, params }) {
-  try {
-    const [rows] = await db.query(sql, params);
-    return rows || [];
-  } catch (err) {
-    const soft = err && (err.code === 'ER_BAD_FIELD_ERROR' || err.code === 'ER_NO_SUCH_TABLE'
-      || /Unknown column|doesn't exist/i.test(String(err.message || '')));
-    if (soft && degradedSql) {
-      const [rows] = await db.query(degradedSql, params);
-      return rows || [];
-    }
-    throw err;
-  }
-}
 
 /** 环节归属校验（照片分配到时间线环节前） */
 async function findSectionWithProjectScope(conn, { sectionId, orgId }) {
@@ -196,7 +293,6 @@ async function findPhotoDetail(db, photoId) {
   return rows && rows.length ? rows[0] : null;
 }
 
-module.exports.queryWithDegradedFallback = queryWithDegradedFallback;
 module.exports.findSectionWithProjectScope = findSectionWithProjectScope;
 module.exports.lockPhotoForEditing = lockPhotoForEditing;
 module.exports.findPhotoDetail = findPhotoDetail;

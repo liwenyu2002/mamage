@@ -1,16 +1,19 @@
 const crypto = require('node:crypto');
 const aiJobsDao = require('../lib/queries/ai_news');
+const { withTransaction } = require('../lib/db_transaction');
 const { createSharedStore } = require('../lib/shared_runtime_state');
 const { compareParagraphSources, buildParagraphRewrite } = require('../lib/news_paragraphs');
 const { photoContextPrompt } = require('../lib/news_photo_context');
 
-function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateNewsPhotoContext, checkAndReserveQuota, enqueueJob }) {
+function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateNewsPhotoContext, resolveWorkspace, checkAndReserveQuota, enqueueJob }) {
   const lock = createSharedStore('news-paragraph', { db: pool });
   router.get('/rewrites/:clientRequestId', requirePermission('ai.generate'), async (req, res) => {
     const id = String(req.params.clientRequestId || '');
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(id)) return res.status(400).json({ error: 'INVALID_REQUEST_ID' });
     try {
-      const job = await aiJobsDao.findParagraphRewriteJob(pool, { userId: req.user.id, clientRequestId: id });
+      const workspace = await resolveWorkspace(req, pool);
+      const job = await aiJobsDao.findParagraphRewriteJob(pool, { userId: req.user.id, clientRequestId: id,
+        unitId: workspace.enabled ? workspace.unitId : null, organizationId: workspace.orgId });
       if (!job) return res.status(404).json({ error: 'JOB_NOT_FOUND' });
       res.set('Cache-Control', 'no-store').json({ jobId: job.id, status: job.status,
         error: job.status === 'failed' ? '局部改写未完成，原文已保留' : null,
@@ -35,6 +38,8 @@ function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateN
       try { rewrite = buildParagraphRewrite(body); }
       catch { return res.status(400).json({ error: 'INVALID_NEWS_SELECTION', message: '请提供现场材料并选择一个不超过 4000 字的正文段落' }); }
       const { workspace, photoContext } = await hydrateNewsPhotoContext(req, body, { db: pool });
+      const unitId = workspace.enabled ? workspace.unitId : null;
+      const organizationId = workspace.orgId;
       rewrite.prompt += photoContextPrompt(photoContext);
       const fingerprint = crypto.createHash('sha256').update(JSON.stringify([rewrite.documentHash,
         rewrite.selection.start, rewrite.selection.end, rewrite.mode, rewrite.sourceText, photoContext])).digest('hex');
@@ -42,16 +47,20 @@ function registerNewsParagraphRoutes(router, { pool, requirePermission, hydrateN
         const existing = await aiJobsDao.findJobByClientRequestId(pool, { userId: req.user.id, clientRequestId: clientId });
         if (existing) {
           const options = typeof existing.options === 'string' ? JSON.parse(existing.options) : existing.options;
-          if (options?.inputFingerprint !== fingerprint) return null;
+          if (options?.purpose !== 'paragraph-rewrite' || options.inputFingerprint !== fingerprint ||
+              Number(existing.organization_id) !== organizationId || (Number(existing.unit_id) || null) !== unitId) return null;
           return { jobId: existing.id, status: 'pending' };
         }
-        await checkAndReserveQuota(req.user.organization_id, 1);
         const options = { purpose: 'paragraph-rewrite', maxTokens: 2200, inputFingerprint: fingerprint,
           channelTemplate: { prompt_fragments: { systemRules: ['仅改写选中的正文段落，不生成标题、图片或其他段落。'] } },
           rewrite: { sourceText: rewrite.sourceText, original: rewrite.selection.text, documentHash: rewrite.documentHash } };
-        const inserted = await aiJobsDao.insertAiJob(pool, { userId: req.user.id, projectId: body.projectId,
-          unitId: workspace.enabled ? workspace.unitId : null, prompt: rewrite.prompt, options, clientRequestId: clientId });
-        await enqueueJob(inserted.insertId);
+        const inserted = await withTransaction(pool, async conn => {
+          await checkAndReserveQuota(organizationId, 1, conn);
+          return aiJobsDao.insertAiJob(conn, { userId: req.user.id, projectId: body.projectId,
+            unitId, organizationId, prompt: rewrite.prompt, options, clientRequestId: clientId });
+        });
+        try { await enqueueJob(inserted.insertId); }
+        catch (error) { console.error('[news.rewrite] committed job wake failed', error.code || error.name); }
         return { jobId: inserted.insertId, status: 'pending' };
       });
       if (!result) return res.status(409).json({ error: 'REQUEST_CONTENT_CHANGED', message: '这次修改的材料已变化，请重新提交' });

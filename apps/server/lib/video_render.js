@@ -1,4 +1,4 @@
-const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, captionRange, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
+const { clamp, trackClips, buildOffsets, clipDuration, normalizeTransition, clipFraming, videoCanvas, transcriptCaptions, videoCaptionSegments, renderLimitMessage } = require('./editor_shared/videoTimeline.mjs');
 const fs = require('fs');
 const path = require('path');
 const { spawn, execFile } = require('child_process');
@@ -44,21 +44,15 @@ function xfadeTransition(transition) {
   return 'fade';
 }
 
-function parseCanvas(project, options = {}) {
-  const ratio = options.aspectRatio || project.aspectRatio || (project.canvas && project.canvas.aspectRatio) || '16:9';
-  const presets = {
-    '16:9': [1920, 1080],
-    '9:16': [1080, 1920],
-    '1:1': [1080, 1080],
-    '4:3': [1440, 1080],
-  };
-  const preset = presets[ratio] || presets['16:9'];
-  return {
-    width: clamp(options.width || (project.canvas && project.canvas.width) || preset[0], 320, 3840),
-    height: clamp(options.height || (project.canvas && project.canvas.height) || preset[1], 320, 3840),
-    fps: clamp(options.fps || (project.canvas && project.canvas.fps) || 25, 12, 60),
-    ratio,
-  };
+function framingFilter(clip, { width, height }) {
+  const { fit, x, y } = clipFraming(clip);
+  const wider = `gte(dar,${width}/${height})`;
+  if (fit === 'cover') {
+    return `scale=w='if(${wider},2*ceil(${height}*dar/2),${width})':h='if(${wider},${height},2*ceil(${width}/dar/2))',` +
+      `setsar=1,crop=${width}:${height}:(iw-ow)*${x}:(ih-oh)*${y}`;
+  }
+  return `scale=w='if(${wider},${width},max(2,2*floor(${height}*dar/2)))':h='if(${wider},max(2,2*floor(${width}/dar/2)),${height})',` +
+    `setsar=1,pad=${width}:${height}:(ow-iw)*${x}:(oh-ih)*${y}:black`;
 }
 
 async function buildRenderSpec(project, assetRows, options = {}) {
@@ -90,6 +84,8 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     if (outPoint - inPoint < 0.08) throw new Error('视频片段在原片中的有效时长不足 0.08 秒');
     clips.push({
       asset,
+      framing: clip.framing,
+      transcriptCue: clip.transcriptCue,
       inPoint,
       outPoint,
       speed: clamp(clip.speed || 1, 0.25, 4),
@@ -113,25 +109,27 @@ async function buildRenderSpec(project, assetRows, options = {}) {
     if (outPoint - inPoint < 0.08) throw new Error('音频片段的有效时长不足 0.08 秒');
     return { asset, inPoint, outPoint, timelineStart: Math.max(0, Number(clip.timelineStart) || 0), volume: clamp(clip.volume === undefined ? 0.35 : clip.volume, 0, 4) };
   });
-  return { clips, audioClips, canvas: parseCanvas(project, options) };
+  return { clips, audioClips, canvas: videoCanvas(project, options) };
 }
 
-function srtTime(seconds) {
-  const value = Math.max(0, Number(seconds) || 0);
-  const hours = Math.floor(value / 3600);
-  const minutes = Math.floor((value % 3600) / 60);
-  const secs = Math.floor(value % 60);
-  const ms = Math.floor((value % 1) * 1000);
-  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(secs).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+function srtTime(totalMs) {
+  const hours = Math.floor(totalMs / 3600000);
+  const minutes = Math.floor(totalMs / 60000) % 60;
+  const seconds = Math.floor(totalMs / 1000) % 60;
+  const ms = totalMs % 1000;
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function writeCaptionFile(project, outputPath, expectedDuration) {
-  const captions = trackClips(project, 'caption').map((caption, index) => {
-    const { start, end } = captionRange(caption, expectedDuration);
-    if (start >= end) return '';
-    const text = String(caption.text || '').replace(/\r?\n/g, '\n').trim();
-    return text ? `${index + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${text}\n` : '';
-  }).filter(Boolean);
+function writeCaptionFile(project, outputPath, offsets) {
+  const segments = videoCaptionSegments(trackClips(project, 'caption'), transcriptCaptions(offsets), offsets.at(-1).end);
+  const captions = [];
+  for (const segment of segments) {
+    const start = Math.round(segment.start * 1000);
+    const end = Math.round(segment.end * 1000);
+    if (start >= end) continue;
+    const text = String(segment.text).replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
+    captions.push(`${captions.length + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${text}\n`);
+  }
   if (!captions.length) return null;
   const subtitlePath = `${outputPath}.srt`;
   fs.writeFileSync(subtitlePath, captions.join('\n'), 'utf8');
@@ -162,8 +160,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
       filters.push(
         `[${index}:v]trim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},` +
         `setpts=(PTS-STARTPTS)/${clip.speed.toFixed(4)},` +
-        `scale=${canvas.width}:${canvas.height}:force_original_aspect_ratio=decrease,` +
-        `pad=${canvas.width}:${canvas.height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`
+        `${framingFilter(clip, canvas)},fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`
       );
     }
     if (clip.kind !== 'blank' && Number(clip.asset.has_audio)) {
@@ -211,7 +208,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   if (mixedInputs.length > 1) filters.push(`${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`);
   else filters.push('[amain]anull[aout]');
 
-  const subtitlePath = writeCaptionFile(project, outputPath, expectedDuration);
+  const subtitlePath = writeCaptionFile(project, outputPath, offsets);
   const subtitleInputIndex = clips.length + audioClips.length;
   if (subtitlePath) args.push('-f', 'srt', '-i', subtitlePath);
   filters.push('[vbase]null[vout]');

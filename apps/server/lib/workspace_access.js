@@ -171,7 +171,11 @@ function listCopyablePhotos(req, photoIds, db = pool) {
   return photoAccessRows(req, photoIds, 'upload', db, false);
 }
 
-async function photoAccessRows(req, photoIds, action, db, requireAll) {
+function listReadablePhotos(req, photoIds, db = pool, { includeAlbumShares = false } = {}) {
+  return photoIds.length ? photoAccessRows(req, photoIds, 'read', db, false, includeAlbumShares) : [];
+}
+
+async function photoAccessRows(req, photoIds, action, db, requireAll, includeAlbumShares = false) {
   const ids = Array.from(new Set((photoIds || []).map(positiveId).filter(Boolean)));
   if (!ids.length || ids.length > 2000) throw new WorkspaceAccessError('INVALID_PHOTO_IDS', 400);
   const workspace = await resolveWorkspace(req, db);
@@ -223,7 +227,7 @@ async function photoAccessRows(req, photoIds, action, db, requireAll) {
     return rows;
   }
   const [shares] = await db.query(
-    `SELECT DISTINCT ph.id
+    `SELECT DISTINCT ph.id${includeAlbumShares ? ', s.share_type AS shareType, s.source_unit_id AS sourceUnitId' : ''}
      FROM photos ph
      JOIN internal_shares s ON s.organization_id = ph.organization_id
        AND ${LIVE_RECIPIENT_GRANT}
@@ -237,6 +241,15 @@ async function photoAccessRows(req, photoIds, action, db, requireAll) {
   );
   const sharedIds = new Set(shares.map((row) => Number(row.id)));
   retain(row => !outside.has(row.id) || sharedIds.has(Number(row.id)));
+  if (includeAlbumShares) {
+    // Photo access and access to the album's metadata are separate. A grant
+    // from a previous source unit does not identify the current album.
+    const albumShares = new Set(shares.filter(row => row.shareType === 'album')
+      .map(row => `${Number(row.id)}:${positiveId(row.sourceUnitId)}`));
+    for (const row of rows) {
+      if (albumShares.has(`${Number(row.id)}:${positiveId(row.unit_id)}`)) row.hasAlbumShare = true;
+    }
+  }
   return rows;
 }
 
@@ -280,6 +293,7 @@ module.exports = {
   requirePhotoAccess,
   requirePhotosAccess,
   listCopyablePhotos,
+  listReadablePhotos,
   assertNoActiveCopySource,
   sendWorkspaceError,
 };

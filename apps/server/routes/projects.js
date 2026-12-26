@@ -1,10 +1,9 @@
 const { photoMediaFields, photoEditFields } = require('../lib/photo_response_fields');
 const { parseRecordId } = require('../lib/record_id');
-const { readPhotoTags: parseTags, exactPhotoTag } = require('../lib/photo_tags');
+const { readPhotoTags: parseTags } = require('../lib/photo_tags');
 const { getScopedOrgIdFromReq } = require('../lib/gallery_scope');
 // routes/projects.js
 const projectsDao = require('../lib/queries/projects');
-const { mediaTypeWhere } = require('../lib/queries/photos');
 const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
 const express = require('express');
 const { attachVideoProcessingState } = require('../lib/video_processing_state');
@@ -23,10 +22,10 @@ const { requirePermission } = require('../lib/permissions');
 const { PENDING_IMPORT_TITLE_KEY, sourceFromUrl, insertJob } = require('../lib/external_import_jobs');
 const externalImportWorker = require('../lib/external_import_worker');
 const {
-  resolveWorkspace, projectListScope, requireProjectAccess, canAccessProject, metadataEditScope, hasInternalShare, assertNoActiveCopySource, sendWorkspaceError, WorkspaceAccessError,
+  resolveWorkspace, requireProjectAccess, metadataEditScope, hasInternalShare, assertNoActiveCopySource, sendWorkspaceError, WorkspaceAccessError,
 } = require('../lib/workspace_access');
 const { getAlbumSharingStatus } = require('../lib/shared_albums');
-const { photoOwnerFilter } = require('../lib/access_policy');
+const projectReadAccess = Symbol('projectReadAccess');
 
 router.param('id', async (req, res, next, value) => {
   try {
@@ -37,7 +36,8 @@ router.param('id', async (req, res, next, value) => {
       const metadataRoute = /\/(?:update|timeline-sections)(?:\/|$)/.test(req.path);
       const action = req.method === 'GET' ? 'read' : metadataRoute ? 'metadata'
         : req.method === 'DELETE' ? 'manage' : 'edit';
-      await requireProjectAccess(req, Number(value), action);
+      const project = await requireProjectAccess(req, Number(value), action);
+      if (action === 'read') req[projectReadAccess] = project;
     } else if (!req.user) {
       const unitId = await projectsDao.findProjectUnitId(pool, Number(value));
       if (unitId) return res.status(404).json({ error: 'PROJECT_NOT_FOUND' });
@@ -78,95 +78,14 @@ function chooseCoverFromPhotos(rows, oldestFirst = false) {
   return chosen;
 }
 
-function mediaUrl(req, path, photoId) {
-  return path ? buildMediaUrl(path, { userId: req.user && req.user.id, photoId }) : null;
-}
-
-async function fetchProjectPreviewPhotos(projectIds, orgId, workspace, latestLimit = 6) {
-  const ids = (Array.isArray(projectIds) ? projectIds : [])
-    .map((id) => Number(id))
-    .filter((id) => Number.isFinite(id) && id > 0);
-  if (!ids.length) return [];
-
-  const safeLatestLimit = Math.max(1, Math.min(12, Number(latestLimit) || 6));
-  const group = exactPhotoTag('p', '合影');
-  const pick = exactPhotoTag('p', '推荐');
-  let sql = `
-    SELECT
-      ranked.id,
-      ranked.projectId,
-      ranked.url,
-      ranked.thumbUrl,
-      ranked.tags,
-      ranked.type,
-      ranked.created_at AS created_at
-    FROM (
-      SELECT
-        p.id,
-        p.project_id AS projectId,
-        p.url,
-        p.thumb_url AS thumbUrl,
-        p.tags,
-        p.type,
-        p.created_at,
-        ROW_NUMBER() OVER (
-          PARTITION BY p.project_id
-          ORDER BY p.created_at DESC, p.id DESC
-        ) AS latestRank,
-        ROW_NUMBER() OVER (
-          PARTITION BY p.project_id
-          ORDER BY
-            (${group.sql}) DESC,
-            (${pick.sql}) DESC,
-            p.created_at DESC,
-            p.id DESC
-        ) AS coverRank
-      FROM photos p
-      WHERE p.project_id IN (?)
-        AND ${mediaTypeWhere('image')}
-  `;
-  const params = [...group.params, ...pick.params, ids];
-  if (orgId === null) {
-    sql += ' AND p.organization_id IS NULL';
-  } else {
-    sql += ' AND p.organization_id = ?';
-    params.push(orgId);
-  }
-  const owner = photoOwnerFilter(workspace, 'p');
-  sql += owner.sql;
-  params.push(...owner.params);
-  sql += `
-    ) ranked
-    WHERE ranked.latestRank <= ? OR ranked.coverRank = 1
-    ORDER BY ranked.projectId ASC, ranked.created_at DESC, ranked.id DESC
-  `;
-  params.push(safeLatestLimit);
-
-  try {
-    const rows = await projectsDao.queryRows(pool, { sql, params });
-    return rows || [];
-  } catch (err) {
-    // Older MySQL variants may not support window functions. Keep a safe fallback
-    // so deployments do not break, while MySQL 8+ gets bounded per-project reads.
-    console.warn('[projects] preview window query fallback:', err && err.message ? err.message : err);
-    let fallbackSql = `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, tags, type, created_at FROM photos p WHERE project_id IN (?) AND ${mediaTypeWhere('image')}`;
-    const fallbackParams = [ids];
-    if (orgId === null) {
-      fallbackSql += ' AND organization_id IS NULL';
-    } else {
-      fallbackSql += ' AND organization_id = ?';
-      fallbackParams.push(orgId);
-    }
-    const fallbackOwner = photoOwnerFilter(workspace);
-    fallbackSql += fallbackOwner.sql + ' ORDER BY created_at DESC, id DESC';
-    fallbackParams.push(...fallbackOwner.params);
-    const rows = await projectsDao.queryRows(pool, { sql: fallbackSql, params: fallbackParams });
-    return rows || [];
-  }
+function mediaUrl(req, path, photoId, workspaceId) {
+  return path ? buildMediaUrl(path, { userId: req.user && req.user.id, photoId, workspaceId }) : null;
 }
 
 async function attachProjectCovers(list, req, orgId, workspace, includePreviews = false) {
-  const photos = await fetchProjectPreviewPhotos(list.map(project => project.id), orgId, workspace);
+  const photos = await projectsDao.listProjectPreviewPhotos(pool, {
+    projectIds: list.map(project => project.id), orgId, workspace,
+  });
   const byProject = Object.groupBy(photos, photo => photo.projectId);
   for (const project of list) {
     const rows = byProject[project.id] || [];
@@ -332,11 +251,7 @@ router.get('/', async (req, res) => {
     // organization scoping: only show projects for user's organization
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
-    const unitScope = projectListScope(workspace);
-
-    const rows = await projectsDao.listLatestProjects(pool, {
-      orgId, unitScope, limit, includePhotoIds: !workspace.ownPhotosOnly,
-    });
+    const rows = await projectsDao.listLatestProjects(pool, { orgId, workspace, limit });
 
     const list = rows.map((r) => ({
       ...r,
@@ -373,89 +288,10 @@ router.get('/scenery', async (req, res) => {
     await populateReqUserFromAuthIfPresent(req);
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
-    const unitScope = projectListScope(workspace);
-
-    // attempt to query by projects.type first
-    let projSql = `
-      SELECT
-        p.id,
-        p.uuid,
-        p.name AS projectName,
-        p.description,
-        CAST(p.event_date AS CHAR) AS eventDate,
-        p.meta,
-        p.photo_ids AS photoIds,
-        p.tags,
-        p.admin_id AS adminId,
-        p.unit_id AS unitId,
-        p.created_at AS createdAt,
-        p.updated_at AS updatedAt
-      FROM projects p
-      WHERE p.type = 'scenery'
-    `;
-    const projParams = [];
-    if (orgId === null) {
-      projSql += ' AND p.organization_id IS NULL';
-    } else {
-      projSql += ' AND p.organization_id = ?';
-      projParams.push(orgId);
-    }
-    if (unitScope.sql) projSql += ` AND ${unitScope.sql}`;
-    projParams.push(...unitScope.params);
-    projSql += ' ORDER BY p.created_at DESC';
-
-    let projRows;
-    try {
-      const rows = await projectsDao.queryRows(pool, { sql: projSql, params: projParams });
-      projRows = rows || [];
-    } catch (e) {
-      // fallback: maybe projects.type column doesn't exist — search by name or tags
-      const fallbackSql = `
-        SELECT
-          p.id,
-          p.uuid,
-          p.name AS projectName,
-          p.description,
-          CAST(p.event_date AS CHAR) AS eventDate,
-          p.meta,
-          p.photo_ids AS photoIds,
-          p.tags,
-          p.admin_id AS adminId,
-          p.unit_id AS unitId,
-          p.created_at AS createdAt,
-          p.updated_at AS updatedAt
-        FROM projects p
-        WHERE (p.name LIKE ? OR p.tags LIKE ?)
-      `;
-      const like = '%scenery%';
-      const fbParams = [like, like];
-      if (orgId === null) {
-        projRows = await projectsDao.queryRows(pool, { sql: fallbackSql + ' AND p.organization_id IS NULL'
-          + (unitScope.sql ? ` AND ${unitScope.sql}` : ''), params: fbParams.concat(unitScope.params) });
-      } else {
-        projRows = await projectsDao.queryRows(pool, { sql: fallbackSql + ' AND p.organization_id = ?'
-          + (unitScope.sql ? ` AND ${unitScope.sql}` : ''), params: fbParams.concat([orgId], unitScope.params) });
-      }
-    }
-
-    // For each project, fetch photos (respecting org scoping)
-    const projIds = projRows.map(r => r.id).filter(Boolean);
-    let photos = [];
-    if (projIds.length) {
-      let photoSql = `SELECT id, project_id AS projectId, url, thumb_url AS thumbUrl, title, type, tags, photographer_id AS photographerId, created_at FROM photos WHERE project_id IN (?)`;
-      const photoParams = [projIds];
-      if (orgId === null) {
-        photoSql += ' AND organization_id IS NULL';
-      } else {
-        photoSql += ' AND organization_id = ?';
-        photoParams.push(orgId);
-      }
-      const owner = photoOwnerFilter(workspace);
-      photoSql += owner.sql + ' ORDER BY created_at DESC, id DESC';
-      photoParams.push(...owner.params);
-      const rows = await projectsDao.queryRows(pool, { sql: photoSql, params: photoParams });
-      photos = rows || [];
-    }
+    const projRows = await projectsDao.listSceneryProjects(pool, { orgId, workspace });
+    const photos = await projectsDao.listSceneryProjectPhotos(pool, {
+      projectIds: projRows.map(row => row.id).filter(Boolean), orgId, workspace,
+    });
 
     const byProj = Object.groupBy(photos, photo => photo.projectId);
 
@@ -491,25 +327,11 @@ router.get('/list', async (req, res) => {
     const keyword = (req.query.keyword || '').trim();
     // 排序：createdAt=创建时间（默认），eventDate=活动举办时间；order 仅白名单两值
     const sortKey = String(req.query.sort || 'createdAt').trim() === 'eventDate' ? 'eventDate' : 'createdAt';
-    const orderDir = String(req.query.order || 'desc').trim().toLowerCase() === 'asc' ? 'ASC' : 'DESC';
-    const orderBySql = sortKey === 'eventDate'
-      ? `p.event_date ${orderDir}, p.created_at DESC, p.id DESC`
-      : `p.created_at ${orderDir}, p.id ${orderDir}`;
-
+    const ascending = String(req.query.order || 'desc').trim().toLowerCase() === 'asc';
 
     if (!Number.isFinite(page) || page <= 0) page = 1;
     if (!Number.isFinite(pageSize) || pageSize <= 0 || pageSize > 50) {
       pageSize = 6;
-    }
-
-    const whereClauses = [];
-    const params = [];
-
-    if (keyword) {
-
-      const like = `%${keyword}%`;
-      whereClauses.push('(p.name LIKE ? OR p.description LIKE ? OR p.meta LIKE ? OR p.photo_ids LIKE ? OR p.tags LIKE ? OR p.event_date LIKE ?)');
-      params.push(like, like, like, like, like, like);
     }
 
     // 时间筛选（闭区间，YYYY-MM-DD）：作用在"有效时间"上——活动时间优先，没填的回退创建日期
@@ -518,35 +340,12 @@ router.get('/list', async (req, res) => {
     const dateToRaw = String(req.query.dateTo || '').trim();
     const dateFrom = DATE_RE.test(dateFromRaw) ? dateFromRaw : null;
     const dateTo = DATE_RE.test(dateToRaw) ? dateToRaw : null;
-    if (dateFrom) {
-      whereClauses.push('COALESCE(p.event_date, DATE(p.created_at)) >= ?');
-      params.push(dateFrom);
-    }
-    if (dateTo) {
-      whereClauses.push('COALESCE(p.event_date, DATE(p.created_at)) < DATE_ADD(?, INTERVAL 1 DAY)');
-      params.push(dateTo);
-    }
-
-    // add organization scoping to whereClauses
     await populateReqUserFromAuthIfPresent(req);
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
-    const unitScope = projectListScope(workspace);
-    if (orgId === null) {
-      whereClauses.push('p.organization_id IS NULL');
-    } else {
-      whereClauses.push('p.organization_id = ?');
-      params.push(orgId);
-    }
-    if (unitScope.sql) whereClauses.push(unitScope.sql);
-    params.push(...unitScope.params);
-
-    const whereSql = whereClauses.length
-      ? `WHERE ${whereClauses.join(' AND ')}`
-      : '';
-
-    // 1) 先查总数
-    const total = await projectsDao.countProjects(pool, { whereSql, params });
+    const { rows, total } = await projectsDao.listProjectsPage(pool, {
+      orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset: (page - 1) * pageSize,
+    });
 
     if (total === 0) {
       return res.json({
@@ -556,16 +355,9 @@ router.get('/list', async (req, res) => {
         total: 0,
         hasMore: false,
         sort: sortKey,
-        order: orderDir.toLowerCase()
+        order: ascending ? 'asc' : 'desc'
       });
     }
-
-    const offset = (page - 1) * pageSize;
-
-    // 2) 再查当前页
-    const rows = await projectsDao.listProjectsPage(pool, {
-      whereSql, params, orderBySql, pageSize, offset, includePhotoIds: !workspace.ownPhotosOnly,
-    });
 
     const list = rows.map((r) => ({
       ...r,
@@ -604,22 +396,7 @@ router.get('/import-status', async (req, res) => {
     await populateReqUserFromAuthIfPresent(req);
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
-    const unitScope = projectListScope(workspace);
-    const rows = await projectsDao.queryRows(pool, { sql:
-      `SELECT p.id AS projectId, j.status, j.scan_status AS scanStatus,
-              j.discovered_count AS discoveredCount, j.reported_total AS reportedTotal,
-              j.selected_count AS selectedCount,
-              (SELECT COUNT(*) FROM external_import_items i
-               WHERE i.job_id = j.id AND i.status = 'done') AS doneCount
-       FROM projects p
-       JOIN external_import_jobs j ON j.id = (
-         SELECT MAX(id) FROM external_import_jobs WHERE project_id = p.id${workspace.ownPhotosOnly ? ' AND requested_by = ?' : ''}
-       )
-       WHERE p.id IN (?)
-         AND ${orgId === null ? 'p.organization_id IS NULL' : 'p.organization_id = ?'}
-         ${unitScope.sql ? `AND ${unitScope.sql}` : ''}
-         AND j.status <> 'completed'`,
-      params: [...(workspace.ownPhotosOnly ? [workspace.userId] : []), ids, ...(orgId === null ? [] : [orgId]), ...unitScope.params] });
+    const rows = await projectsDao.listProjectImportStatuses(pool, { projectIds: ids, orgId, workspace });
     return res.json({ statuses: Object.fromEntries(rows.map((row) => [row.projectId, {
       status: row.status,
       scanStatus: row.scanStatus,
@@ -649,7 +426,7 @@ router.get('/:id/previews', requirePermission('photos.view'), async (req, res) =
       workspace.ownPhotosOnly ? workspace.userId : null);
     res.set('Cache-Control', 'private, no-store');
     return res.json({ ...summary, list: photos.map(photo => ({
-      id: photo.id, thumbUrl: mediaUrl(req, photo.thumbUrl || photo.url, photo.id),
+      id: photo.id, thumbUrl: mediaUrl(req, photo.thumbUrl || photo.url, photo.id, workspace.unitId),
     })) });
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
@@ -672,6 +449,35 @@ router.get('/:id/sharing-status', async (req, res) => {
   }
 });
 
+function photoCursorScope(projectId, orgId, workspace, accessProject, editScope, editAllPhotos, canEditProject) {
+  return [
+    projectId, orgId, workspace.userId ?? null, workspace.unitId ?? null, Boolean(workspace.enabled),
+    Boolean(workspace.ownPhotosOnly), workspace.role ?? null, workspace.userRole ?? null, Boolean(workspace.collegeAdmin),
+    accessProject?.unit_id ?? null, accessProject?.restricted_to_user_id ?? null, editScope, editAllPhotos, canEditProject,
+  ];
+}
+
+function encodePhotoCursor(scope, photo, total) {
+  return Buffer.from(JSON.stringify([scope, photo.cursorCreatedAt, photo.id, total])).toString('base64url');
+}
+
+function decodePhotoCursor(value) {
+  if (typeof value !== 'string' || value.length > 512 || !/^[A-Za-z0-9_-]+$/.test(value)) return null;
+  try {
+    const bytes = Buffer.from(value, 'base64url');
+    if (bytes.toString('base64url') !== value) return null;
+    const tuple = JSON.parse(bytes.toString('utf8'));
+    if (!Array.isArray(tuple) || tuple.length !== 4) return null;
+    const [scope, createdAt, photoId, total] = tuple;
+    if (!Array.isArray(scope) || !Number.isSafeInteger(photoId) || photoId < 1 || !Number.isSafeInteger(total) || total < 0 ||
+        typeof createdAt !== 'string' || !/^[1-9]\d{3}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(createdAt)) return null;
+    const second = createdAt.slice(0, 19).replace(' ', 'T');
+    const timestamp = new Date(second + 'Z');
+    if (!Number.isFinite(timestamp.getTime()) || timestamp.toISOString().slice(0, 19) !== second) return null;
+    return { scope, createdAt, photoId, total };
+  } catch { return null; }
+}
+
 router.get('/:id', async (req, res) => {
   try {
     const id = parseInt(req.params.id, 10);
@@ -680,141 +486,139 @@ router.get('/:id', async (req, res) => {
     }
     const includeFaces = String(req.query.includeFaces || '').trim().toLowerCase();
     const shouldIncludeFaces = includeFaces === '1' || includeFaces === 'true' || includeFaces === 'yes';
+    const { photoPageSize, photoCursor, photoView } = req.query;
+    // The paged album viewer consumes canonical URLs only and never renders
+    // an album cover. Keep existing clients on the full response by default.
+    const galleryView = photoView === 'gallery' && photoPageSize !== undefined;
+    let page;
+    if (photoPageSize !== undefined || photoCursor !== undefined) {
+      const cursor = photoCursor === undefined ? null : decodePhotoCursor(photoCursor);
+      if (req.query.includeFaces !== '0' || typeof photoPageSize !== 'string' ||
+          !/^[1-9]\d{0,2}$/.test(photoPageSize) || Number(photoPageSize) > 512 || (photoCursor !== undefined && !cursor)) {
+        return res.status(400).json({ error: 'INVALID_PHOTO_PAGE' });
+      }
+      page = { pageSize: Number(photoPageSize), cursor };
+      res.set('Cache-Control', 'private, no-store');
+    }
 
     await populateReqUserFromAuthIfPresent(req);
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
-    const project = await projectsDao.findProjectDetail(pool, { id, orgId, includePhotoIds: !workspace.ownPhotosOnly });
+    const accessProject = workspace.userId && workspace.orgId === orgId
+      ? req[projectReadAccess] ?? await requireProjectAccess(req, id, 'read') : null;
+    const continuation = Boolean(page?.cursor);
+    const project = continuation && accessProject ? { id } : await projectsDao.findProjectDetail(pool, {
+      id, orgId, includePhotoIds: !page && !workspace.ownPhotosOnly,
+    });
     if (!project) {
       return res.status(404).json({ error: 'Project not found' });
     }
 
-    project.meta = parseMeta(project.meta);
-    project.tags = parseTags(project.tags);
-    await attachTimelineToProject(project);
-
-    // 查该项目的所有照片
-    let photoSql = `
-      SELECT
-        ph.id,
-        ph.uuid,
-        ph.project_id AS projectId,
-        ph.timeline_section_id AS timelineSectionId,
-        ph.url,
-        ph.thumb_url AS thumbUrl,
-        ph.public_download_url AS publicDownloadUrl,
-        ph.playback_url AS playbackUrl,
-        /* local_path column removed from schema; do not select it */
-        ph.title,
-        ph.original_filename AS originalFilename,
-        ph.description,
-        ph.description_source AS descriptionSource,
-        ph.tags_source AS tagsSource,
-        ph.adjustments,
-        ph.tags,
-        ph.ai_status AS aiStatus,
-        ph.ai_score AS aiScore,
-        ph.ai_quality AS aiQuality,
-        ph.ai_error AS aiError,
-        ph.ai_started_at AS aiStartedAt,
-        ph.ai_finished_at AS aiFinishedAt,
-        ph.type,
-        ph.photographer_id AS photographerId,
-        pts.name AS timelineSectionName,
-        pts.section_time AS timelineSectionTime,
-        u.name AS photographerName,
-        ph.created_at AS createdAt,
-        ph.updated_at AS updatedAt
-      FROM photos ph
-      LEFT JOIN users u ON ph.photographer_id = u.id
-      LEFT JOIN project_timeline_sections pts ON ph.timeline_section_id = pts.id
-      WHERE ph.project_id = ?
-    `;
-    const photoParams = [id];
-    if (orgId === null) {
-      photoSql += ' AND ph.organization_id IS NULL';
-    } else {
-      photoSql += ' AND ph.organization_id = ?';
-      photoParams.push(orgId);
-    }
-    const owner = photoOwnerFilter(workspace, 'ph');
-    photoSql += owner.sql + ' ORDER BY ph.created_at ASC, ph.id ASC';
-    photoParams.push(...owner.params);
-    let photoRows;
-    try {
-      photoRows = await projectsDao.queryRows(pool, { sql: photoSql, params: photoParams });
-    } catch (colErr) {
-      // 缺列降级（迁移 20260711_001 尚未执行时）：去掉 ai_score/ai_quality 重查，别把详情页打成 500
-      if (colErr && (colErr.code === 'ER_BAD_FIELD_ERROR' || String(colErr.message || '').includes('Unknown column'))) {
-        const degraded = photoSql
-          .replace('ph.ai_score AS aiScore,', '')
-          .replace('ph.ai_quality AS aiQuality,', '');
-        photoRows = await projectsDao.queryRows(pool, { sql: degraded, params: photoParams });
-      } else {
-        throw colErr;
-      }
+    const readEditPermissions = async authorizedProject => {
+      const editScope = metadataEditScope(workspace);
+      const editByScope = editScope === 'organization'
+        || (editScope === 'unit' && Number(authorizedProject?.unit_id) === workspace.unitId);
+      const editAllPhotos = editByScope ||
+        Boolean(authorizedProject && editScope !== 'none' && await hasInternalShare(workspace, authorizedProject, 'edit'));
+      const canEditProject = Boolean(authorizedProject && (editAllPhotos ||
+        (editScope === 'own' && Number(authorizedProject.admin_id) === workspace.userId)));
+      const cursorScope = page && photoCursorScope(id, orgId, workspace, authorizedProject, editScope, editAllPhotos, canEditProject);
+      return { editScope, editAllPhotos, canEditProject, cursorScope };
+    };
+    // Reject mismatched cursors before reading photos, then check again before replying.
+    const matchesCursorScope = scope => !continuation || JSON.stringify(page.cursor.scope) === JSON.stringify(scope);
+    if (continuation && !matchesCursorScope((await readEditPermissions(accessProject)).cursorScope)) {
+      return res.status(400).json({ error: 'INVALID_PHOTO_PAGE' });
     }
 
-    project.photos = photoRows.map(p => {
+    if (!continuation) {
+      project.meta = parseMeta(project.meta);
+      project.tags = parseTags(project.tags);
+      await attachTimelineToProject(project);
+    }
+
+    const photoScope = { projectId: id, orgId, photographerId: workspace.ownPhotosOnly ? workspace.userId : null };
+    const photoRows = await projectsDao.listProjectDetailPhotos(pool, photoScope, page);
+    const photos = page ? photoRows.slice(0, page.pageSize) : photoRows;
+    const hasMore = Boolean(page && photoRows.length > page.pageSize);
+    if (page) {
+      const total = page.cursor?.total ?? (hasMore ? await projectsDao.countProjectDetailPhotos(pool, photoScope) : photos.length);
+      project.photoPage = { nextCursor: null, total };
+      if (continuation && !hasMore) project.photoPage.orderedIds = await projectsDao.listProjectDetailPhotoIds(pool, photoScope);
+    }
+
+    project.photos = photos.map(({ cursorCreatedAt, ...p }) => {
       const resolve = path => mediaUrl(req, path, p.id);
       const media = photoMediaFields(p, resolve);
-      return { ...p, ...media, fullUrl: media.url, fullThumbUrl: media.thumbUrl,
+      const sources = galleryView
+        ? { url: media.url, thumbUrl: media.thumbUrl, playbackUrl: media.playbackUrl }
+        : { ...media, fullUrl: media.url, fullThumbUrl: media.thumbUrl };
+      return { ...p, ...sources,
         ...photoEditFields(p), publicDownloadUrl: resolve(p.publicDownloadUrl),
         description: p.description || null,
       };
     });
 
     project.photos = await attachVideoProcessingState(project.photos, { db: pool });
-    const accessProject = workspace.userId && workspace.orgId === orgId
-      ? await requireProjectAccess(req, id, 'read') : null;
-    project.canEdit = accessProject ? await canAccessProject(workspace, accessProject, 'metadata') : false;
-    const editScope = metadataEditScope(workspace);
-    const collaborativeEdit = accessProject && editScope !== 'none' && await hasInternalShare(workspace, accessProject, 'edit');
-    const editAllPhotos = editScope === 'organization'
-      || (editScope === 'unit' && Number(accessProject?.unit_id) === workspace.unitId) || Boolean(collaborativeEdit);
-    project.photos = project.photos.map(photo => ({ ...photo, canEdit: editAllPhotos
-      || (editScope === 'own' && Number(photo.photographerId) === workspace.userId) }));
-    const faceSearchAllowed = shouldIncludeFaces && (await require('../lib/face_access').getFacePermissions(workspace)).search;
-    if (shouldIncludeFaces && faceSearchAllowed && project.photos.length > 0) {
-      try {
-        const faceRows = await projectsDao.listProjectFaceNames(pool, {
-          projectId: id, orgId, photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
-        });
-        const namesByPhotoId = {};
+    if (!continuation) {
+      const faceSearchAllowed = shouldIncludeFaces && (await require('../lib/face_access').getFacePermissions(workspace)).search;
+      if (shouldIncludeFaces && faceSearchAllowed && project.photos.length > 0) {
+        try {
+          const faceRows = await projectsDao.listProjectFaceNames(pool, {
+            projectId: id, orgId, photographerId: workspace.ownPhotosOnly ? workspace.userId : null,
+          });
+          const namesByPhotoId = {};
 
-        faceRows.forEach((row) => {
-          const pid = row && row.photoId ? String(row.photoId) : '';
-          if (!pid) return;
+          faceRows.forEach((row) => {
+            const pid = row && row.photoId ? String(row.photoId) : '';
+            if (!pid) return;
 
-          let name = row && row.personName ? String(row.personName).trim() : '';
-          if (!name && row && row.personId) {
-            name = `人物#${row.personId}`;
-          }
-          if (!name) return;
+            let name = row && row.personName ? String(row.personName).trim() : '';
+            if (!name && row && row.personId) {
+              name = `人物#${row.personId}`;
+            }
+            if (!name) return;
 
-          if (!namesByPhotoId[pid]) namesByPhotoId[pid] = [];
-          if (!namesByPhotoId[pid].includes(name)) {
-            namesByPhotoId[pid].push(name);
-          }
-        });
+            if (!namesByPhotoId[pid]) namesByPhotoId[pid] = [];
+            if (!namesByPhotoId[pid].includes(name)) {
+              namesByPhotoId[pid].push(name);
+            }
+          });
 
-        project.photos = project.photos.map((p) => {
-          const names = namesByPhotoId[String(p.id)] || [];
-          return {
-            ...p,
-            faceNames: names,
-            personNames: names,
-          };
-        });
-      } catch (e) {
-        console.warn('[GET /api/projects/:id] includeFaces failed:', e && e.message ? e.message : e);
+          project.photos = project.photos.map((p) => {
+            const names = namesByPhotoId[String(p.id)] || [];
+            return {
+              ...p,
+              faceNames: names,
+              personNames: names,
+            };
+          });
+        } catch (e) {
+          console.warn('[GET /api/projects/:id] includeFaces failed:', e && e.message ? e.message : e);
+        }
+      }
+
+      if (page && !galleryView) {
+        const cover = await projectsDao.findProjectDetailCover(pool, photoScope);
+        project.coverFullUrl = cover ? mediaUrl(req, cover.url, cover.id) : null;
+        project.coverFullThumbUrl = cover ? mediaUrl(req, cover.thumbUrl, cover.id) : null;
+      } else if (!page) {
+        const cover = chooseCoverFromPhotos(project.photos, true);
+        project.coverFullUrl = cover?.url || null;
+        project.coverFullThumbUrl = cover?.thumbUrl || null;
       }
     }
 
-    const cover = chooseCoverFromPhotos(project.photos, true);
-    project.coverFullUrl = cover?.url || null;
-    project.coverFullThumbUrl = cover?.thumbUrl || null;
+    // A live grant can be revoked while the album rows or cover are being read.
+    const currentAccess = accessProject ? await requireProjectAccess(req, id, 'read') : null;
+    const { editScope, editAllPhotos, canEditProject, cursorScope } = await readEditPermissions(currentAccess);
+    if (!matchesCursorScope(cursorScope)) return res.status(400).json({ error: 'INVALID_PHOTO_PAGE' });
+    project.photos = project.photos.map(photo => ({ ...photo, canEdit: editAllPhotos
+      || (editScope === 'own' && Number(photo.photographerId) === workspace.userId) }));
+    if (hasMore) project.photoPage.nextCursor = encodePhotoCursor(cursorScope, photos.at(-1), project.photoPage.total);
+    if (continuation) return res.json({ id, photos: project.photos, photoPage: project.photoPage });
 
+    project.canEdit = canEditProject;
     res.json(project);
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
@@ -960,26 +764,18 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
 
     // ensure project belongs to user's organization
     const orgId = req.user && (req.user.organization_id !== undefined && req.user.organization_id !== null) ? parseInt(req.user.organization_id, 10) : null;
-    let ownershipSql = 'SELECT id, meta FROM projects WHERE id = ?';
-    const ownershipParams = [id];
-    if (orgId === null) {
-      ownershipSql += ' AND organization_id IS NULL';
-    } else {
-      ownershipSql += ' AND organization_id = ?';
-      ownershipParams.push(orgId);
-    }
     const workspace = await resolveWorkspace(req);
     let project;
     const conn = await pool.getConnection();
     try {
       await conn.beginTransaction();
-      const ownRows = await projectsDao.lockRows(conn, { sql: ownershipSql, params: ownershipParams });
-      if (!ownRows || ownRows.length === 0) {
+      const locked = await projectsDao.lockProjectMetadata(conn, { id, orgId });
+      if (!locked) {
         await conn.rollback();
         return res.status(404).json({ error: 'Project not found' });
       }
       await requireProjectAccess(req, id, 'metadata', conn);
-      const metaObj = parseMeta(ownRows[0].meta);
+      const metaObj = parseMeta(locked.meta);
       if (eventDate) metaObj.eventDate = eventDate;
       else if (eventDate === null) delete metaObj.eventDate;
       if (timelineConfig) metaObj.timelineEnabled = Boolean(timelineConfig.enabled);
@@ -1003,7 +799,7 @@ router.post('/:id/update', requirePermission('projects.update'), async (req, res
     }
 
     try {
-      const photos = await fetchProjectPreviewPhotos([id], orgId, workspace, 1);
+      const photos = await projectsDao.listProjectPreviewPhotos(pool, { projectIds: [id], orgId, workspace, latestLimit: 1 });
       const cover = chooseCoverFromPhotos(photos);
       project.coverFullUrl = mediaUrl(req, cover?.url, cover?.id);
       project.coverFullThumbUrl = mediaUrl(req, cover?.thumbUrl, cover?.id);
@@ -1073,25 +869,19 @@ router.post('/:id/timeline-sections', requirePermission('projects.update'), time
 }));
 
 router.patch('/:id/timeline-sections/:sectionId', requirePermission('projects.update'), timelineEdit(200, async (conn, projectId, sectionId, body) => {
-  const sets = [];
-  const params = [];
-  if (body.name !== undefined) {
-    params.push(await availableSectionName(conn, projectId, body.name, sectionId));
-    sets.push('name = ?');
-  }
+  const fields = { sectionId, projectId };
+  if (body.name !== undefined) fields.name = await availableSectionName(conn, projectId, body.name, sectionId);
   if (body.sectionTime !== undefined || body.section_time !== undefined) {
-    sets.push('section_time = ?');
-    params.push(String(body.sectionTime ?? body.section_time ?? '').trim().slice(0, 64) || null);
+    fields.sectionTime = String(body.sectionTime ?? body.section_time ?? '').trim().slice(0, 64) || null;
   }
   if (body.sortOrder !== undefined || body.sort_order !== undefined) {
     const order = Math.floor(Number(body.sortOrder ?? body.sort_order));
-    if (Number.isSafeInteger(order) && order >= 0 && order <= 0xffffffff) {
-      sets.push('sort_order = ?');
-      params.push(order);
-    }
+    if (Number.isSafeInteger(order) && order >= 0 && order <= 0xffffffff) fields.sortOrder = order;
   }
-  if (!sets.length) throw new WorkspaceAccessError('NO_FIELDS', 400);
-  await projectsDao.updateTimelineSectionFields(conn, { sets, params, sectionId, projectId });
+  if (fields.name === undefined && fields.sectionTime === undefined && fields.sortOrder === undefined) {
+    throw new WorkspaceAccessError('NO_FIELDS', 400);
+  }
+  await projectsDao.updateTimelineSectionFields(conn, fields);
   const row = await projectsDao.findTimelineSectionRow(conn, sectionId, projectId);
   if (!row) throw new WorkspaceAccessError('Section not found', 404);
   return serializeTimelineSection(row);

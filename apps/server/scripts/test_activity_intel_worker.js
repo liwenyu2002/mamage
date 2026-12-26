@@ -407,3 +407,20 @@ integration('restart resumes the exact cursor, failures back off, inactive leade
   assert.equal(attempts, 3);
   assert.equal(createWorker({ ...options, pool, isLeader: () => false }).pump(), undefined);
 });
+
+integration('excluding an intel copy exposes a distinct article hidden by the old similarity cache', async (pool, api) => {
+  const { id } = await api('/albums/1/events', { name: '零一大讲堂第16期', sectionId: 11, date: '2025-09-23' }, 201);
+  const event = '/events/' + id;
+  const title = '零一大讲堂第十六期现场';
+  const common = article.plainText +
+    '记者跟随参会者记录公开课程的各个环节，讲师系统介绍了创业企业如何核对初始财务记录，并逐项回答听众就筹备开支、票据管理和预算审计提出的问题。'.repeat(5);
+  const different = { ...article, title, url: article.url + '-different', plainText: common + '课堂案例采用公益机构。' };
+  const removed = { ...article, title, plainText: common + '课堂案例采用小型商铺。' };
+  const worker = createWorker({ ...options, pool, clock, pull: async () => page(different, removed) });
+  await worker.pump();
+  const candidates = async () => (await api(event + '/candidates')).candidates.filter(row => row.intelId);
+  const before = await candidates();
+  assert.deepEqual(before.map(row => row.url), [removed.url]);
+  await api(event + '/assets', { intelId: before[0].intelId, version: before[0].version, state: 'excluded' }, 201);
+  assert.deepEqual((await candidates()).map(row => row.url), [different.url]);
+});

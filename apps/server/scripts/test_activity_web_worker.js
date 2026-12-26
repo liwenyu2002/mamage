@@ -6,7 +6,8 @@ const { configuredWebScopes, deepseekKey } = require('../lib/activity_web_config
 const { createDeepseek } = require('../lib/activity_web_deepseek');
 const { fetchWebContent } = require('../lib/activity_article_content');
 const { runBatch } = require('../lib/activity_web_worker');
-const { targets, history } = require('../lib/queries/activity_web');
+const webDao = require('../lib/queries/activity_web');
+const { targets, history } = webDao;
 
 const config = { organization: '海岚大学', projects: [1, 3, 4], dailyLimit: 2 };
 const scopesFor = value => configuredWebScopes({ ACTIVITY_WEB_ENABLED: '1',
@@ -44,6 +45,105 @@ function apiFor(base) {
     return res.json();
   };
 }
+
+function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = now - 140 * 24 * hour }) {
+  const state = { scope: '10:20', projectId: 1, eventId: 1, sectionId: null, fingerprint: 'fixture',
+    round: lastSuccess ? 1 : 0, lastSuccess, failures: 0, lastNovelAt: 0, createdAt, event };
+  const previous = [];
+  t.mock.method(webDao, 'targets', async () => [{ ...state }]);
+  t.mock.method(webDao, 'remaining', async () => 1);
+  t.mock.method(webDao, 'history', async () => ({ previous, confirmed: [] }));
+  t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
+  t.mock.method(webDao, 'reserve', async () => {});
+  t.mock.method(webDao, 'finish', async (_db, job, _now, nextRun, accepted) => {
+    Object.assign(state, job, { nextRun });
+    previous.unshift(...accepted);
+  });
+  const db = { async query(sql) {
+    assert.match(sql, /WITH numbered AS/);
+    return [photos];
+  } };
+  return {
+    state, previous,
+    run: options => runBatch({ db, scopes: scopesFor(config), clock: () => now,
+      comparePhotos: async () => new Map(), ...options }),
+  };
+}
+
+test('reprints compete using their own photo matches within one bounded discovery round', async t => {
+  const photo = (id, sectionId, sectionName) => ({ id, sectionId, sectionName, day: date, thumbUrl: 'fixture-' + id });
+  const now = Date.parse('2026-06-04');
+  const poll = offlinePoll(t, { now, event: { name: '活动现场', date, organization: config.organization },
+    photos: [photo(1, 11, '课程展演'), photo(2, 12, '实验操作'), photo(3, 12, '实验操作')] });
+  const quote = '6月1日，海岚大学举办深海科技交流日';
+  const copy = quote + '。团队展示了深海实验装置，现场演示声学测量。';
+  const links = Array.from({ length: 5 }, (_, i) => 'https://publisher' + i + '.example.org/article');
+  let independentMatches = [2];
+  const downloads = [], checked = [];
+  let comparisons = 0;
+  const provider = {
+    search: async () => links.map((url, i) => ({ url, title: '校园科技日侧记 ' + i, publishedAt: date })),
+    verify: async (_event, _confirmed, rows) => {
+      checked.push(rows);
+      return rows.map((row, index) => ({ index, sameEvent: row.plainText === copy, evidence: quote })).reverse();
+    },
+  };
+  const fetchArticle = async ({ url }) => {
+    downloads.push(url);
+    return { blocks: [{ type: 'paragraph', text: links.indexOf(url) < 2 ? copy : '另一条无关的合成消息。' },
+      { type: 'image', url: url + '/photo.jpg' }] };
+  };
+  const comparePhotos = async ({ pages }) => {
+    comparisons++;
+    assert.equal(pages.length, 4);
+    assert.deepEqual(pages.slice(0, 2).map(row => row.url), links.slice(0, 2));
+    return new Map([[links[0], [1]], [links[1], independentMatches]]);
+  };
+  const run = () => poll.run({ provider, fetchArticle, comparePhotos });
+  assert.deepEqual(await run(), { searched: 1, added: 0, failed: 0 }, 'separate one-photo matches may not be combined');
+  independentMatches = [1, 2];
+  assert.deepEqual(await run(), { searched: 1, added: 1, failed: 0 });
+  assert.equal(checked[1][0].signals.photos, 2);
+  assert.equal(poll.previous[0].url, links[1]);
+  assert.equal(poll.previous[0].blocks[1].url, links[1] + '/photo.jpg');
+  assert.equal(poll.previous[0].photoRefs.length, 2);
+  assert.equal(comparisons, 2);
+  assert.equal(downloads.length, 8);
+  assert.equal(checked.length, 2);
+});
+
+test('a newly verified undated article wakes a 140-day album at 12h without redating or rebumping a reprint', async t => {
+  const now = Date.parse('2026-10-19T02:00:00Z');
+  const poll = offlinePoll(t, { now, lastSuccess: now - 7 * 24 * hour, createdAt: now - 133 * 24 * hour,
+    event: { name, date, organization: config.organization } });
+  const quote = '2026年6月1日，海岚大学举办第十六期潮汐大讲堂。';
+  let result = { url, title, publishedAt: '2026-06-02' };
+  const provider = {
+    search: async () => [result],
+    verify: async () => [{ index: 0, sameEvent: true, evidence: quote }],
+  };
+  const articles = [quote + '实验团队在现场展示了水下测绘的完整步骤。',
+    quote + '参会师生围绕海洋装备的长期监测和维护交换了意见，随后开展了分组交流。'];
+  let article = articles[0];
+  const run = (clock = () => now) => poll.run({ provider, clock, fetchArticle: async () =>
+    ({ blocks: [{ type: 'paragraph', text: article }] }) });
+  assert.equal((await run()).added, 1, 'a verified dated backfill is still retained');
+  assert.equal(poll.state.lastNovelAt, 0);
+  assert.ok(poll.state.nextRun - now >= 150 * hour);
+
+  const later = now + 7 * 24 * hour;
+  result = { url: 'https://publisher.example.org/undated', title };
+  article = articles[1];
+  assert.deepEqual(await run(() => later), { searched: 1, added: 1, failed: 0 });
+  assert.equal(poll.state.lastNovelAt, later);
+  assert.equal(poll.state.nextRun, later + 12 * hour);
+  assert.equal(poll.previous[0].publishedAt, null, 'the verified event date is not a publication date');
+  result = { ...result, url: 'https://syndicated.example.org/undated' };
+  const repeat = later + 3 * 24 * hour;
+  assert.equal((await run(() => repeat)).added, 0);
+  assert.equal(poll.state.lastNovelAt, later);
+  assert.ok(poll.state.nextRun - repeat >= 21 * hour, 'the boost decays even if the same story resurfaces');
+});
 
 test('new albums run immediately, then wait at least 12h even with legacy deadlines', activityDbTest, async () => {
   const scopes = scopesFor(config);

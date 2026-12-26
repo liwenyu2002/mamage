@@ -3,6 +3,7 @@
 // 1) role_permissions baseline
 // 2) default organization
 // 3) default admin user
+// 4) built-in news channels on an empty table (run after migrations)
 //
 // Usage:
 //   node scripts/run_seed_minimal.js
@@ -27,6 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const { pool } = require('../db');
+const { seedChannelTemplates } = require('./seed_channel_templates');
 
 const ROLE_PERM_SQL = path.resolve(__dirname, '..', 'db', 'role_permissions_seed.sql');
 
@@ -298,9 +300,11 @@ async function main() {
     const permInserted = await seedRolePermissions();
     const org = await upsertDefaultOrganization();
     const admin = await upsertDefaultAdminUser(org.id);
+    const channelsInserted = await seedChannelTemplates(pool);
 
     console.log('[seed] done');
     console.log('[seed] role_permissions inserted:', permInserted);
+    console.log('[seed] channel_templates inserted:', channelsInserted);
     console.log('[seed] organization:', org);
     console.log('[seed] admin user:', admin);
     console.log('[seed] login with:', {

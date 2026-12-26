@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 276 条显式路由。
+共 279 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -26,6 +26,7 @@
 | GET | `/api/activity-assets/events/:eventId/material` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/activity-assets/search` | 未由静态检查确认 | `apps/server/routes/activity_assets.js` |
 | GET | `/api/ai/news/batches/:batchId` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
+| GET | `/api/ai/news/capabilities` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/captions` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/check` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/generate` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
@@ -137,6 +138,7 @@
 | GET | `/api/photos/album-transfer-targets` | 权限 photos.view | `apps/server/routes/photos.js` |
 | POST | `/api/photos/assign-section` | 权限 photos.edit | `apps/server/routes/photos.js` |
 | POST | `/api/photos/delete` | 权限 photos.delete | `apps/server/routes/photos.js` |
+| POST | `/api/photos/delivery-sources` | 权限 photos.view | `apps/server/routes/photos.js` |
 | GET | `/api/photos/direct-status` | 权限 photos.view | `apps/server/routes/photos.js` |
 | POST | `/api/photos/group-rescue` | 权限 photos.edit、权限 photos.view | `apps/server/routes/group_rescue.js` |
 | GET | `/api/photos/group-rescue/:jobId` | 权限 photos.edit、权限 photos.view | `apps/server/routes/group_rescue.js` |
@@ -144,6 +146,7 @@
 | GET | `/api/photos/scenery` | 权限 photos.view | `apps/server/routes/photos.js` |
 | GET | `/api/photos/scenery/random` | 权限 photos.view | `apps/server/routes/photos.js` |
 | GET | `/api/photos/search` | 未由静态检查确认 | `apps/server/routes/photos.js` |
+| POST | `/api/photos/station-items` | 权限 photos.view | `apps/server/routes/photos.js` |
 | POST | `/api/photos/video-downloads/manifest` | 权限 photos.view | `apps/server/routes/photos.js` |
 | POST | `/api/photos/video-downloads/source` | 权限 photos.view | `apps/server/routes/photos.js` |
 | POST | `/api/photos/video-downloads/summary` | 权限 photos.view | `apps/server/routes/photos.js` |

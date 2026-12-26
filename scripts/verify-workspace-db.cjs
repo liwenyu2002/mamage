@@ -7,12 +7,42 @@ const { execFileSync, spawn, spawnSync } = require('node:child_process');
 const { createRequire } = require('node:module');
 const root = path.resolve(__dirname, '..');
 const load = createRequire(path.join(root, 'apps/server/package.json'));
-const mysql = load('mysql2/promise');
 const serverRoot = path.join(root, 'apps/server');
 const activitySuite = 'test_activity_assets';
+const activityOfflineFiles = new Set(['test_activity_assets.js', 'test_activity_image_cancellation.js']);
+const collegeWindowSuite = 'test_college_window_mysql';
+const externalImportFixtures = new Set(['test_external_import_jobs_db', 'test_project_external_import_db']);
+const mysqlFixtures = new Map([
+  ['test_ai_news_migration_009_mysql', 'test_ai_news_migration_009_mysql.js'],
+  ['test_photo_upload_receipts_010_mysql', 'test_photo_upload_receipts_010_mysql.js'],
+  ['test_project_photo_page', 'test_project_photo_page.js'],
+  ['test_album_desktop_homepage_mysql', 'test_album_desktop_homepage_mysql.cjs'],
+  ['test_workspace_join_mysql', 'test_workspace_join_mysql.cjs'],
+  [collegeWindowSuite, 'test_college_window_mysql.cjs'],
+  ...[...externalImportFixtures].map(name => [name, name + '.js']),
+]);
 const suites = ['test_migration_recovery_mysql', 'test_workspace_access', 'test_workspace_share', 'test_workspace_copy',
-  'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop',
+  'test_workspace_internal_share_route', 'test_workspace_video_assets', 'test_workspace_desktop', ...mysqlFixtures.keys(),
   'test_photo_album_transfer', 'test_upload_commit_recovery_mysql', 'test_ai_media_revision', 'test_face_profile_maintenance', 'test_face_feedback_mysql', 'test_search_telemetry_mysql', 'test_distributed_runtime', 'test_wechat_archive_mysql', 'test_library_service', activitySuite];
+
+function localDocker(env = process.env, execute = execFileSync) {
+  const { DOCKER_CONTEXT: context, DOCKER_HOST: host, ...localEnv } = env;
+  for (const key of ['DOCKER_TLS', 'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH']) delete localEnv[key];
+  const inspect = ['context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'];
+  // Match Docker's precedence while resolving context metadata without using the daemon.
+  const endpoint = context || !host ? execute('docker', [...inspect, ...(context ? ['--', context] : [])], {
+    env: localEnv, encoding: 'utf8', timeout: 5000,
+  }).trim() : host;
+  const unixSocket = /^unix:\/\/\/(?!\/)[^\0\r\n]+$/;
+  const localPipe = /^npipe:\/\/\/\/\.\/pipe\/[^/\\\0\r\n]+$/i;
+  if (!unixSocket.test(endpoint) && !localPipe.test(endpoint)) {
+    throw Error('Isolated tests require a local Docker Unix socket or Windows named pipe');
+  }
+  return (args, { mysqlRootPassword, ...options } = {}) => execute('docker', ['--host', endpoint, ...args], {
+    encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'inherit'], ...options,
+    env: mysqlRootPassword === undefined ? localEnv : { ...localEnv, MYSQL_ROOT_PASSWORD: mysqlRootPassword },
+  }).trim();
+}
 
 async function unusedPort() {
   const server = net.createServer();
@@ -36,26 +66,78 @@ function activityPythonEnv() {
     ? { PYTHONUSERBASE: userBase, PYTHONDONTWRITEBYTECODE: '1' } : {};
 }
 
+function mysqlFixtureOptions(env = process.env) {
+  const { MAMAGE_MYSQL_FIXTURE_ID: id, DB_HOST: host, DB_PORT, DB_USER: user, DB_PASSWORD: password, DB_NAME: database } = env;
+  const port = Number(DB_PORT);
+  if (env.NODE_ENV !== 'test' || !/^[0-9a-f]{16}$/.test(id) || host !== '127.0.0.1' || !/^\d+$/.test(DB_PORT) ||
+      port < 1024 || port > 65535 || user !== 'fixture_' + id || database !== 'mamage_mysql_fixture_' + id ||
+      !/^[0-9a-f]{48}$/.test(password)) {
+    throw Error('Run this fixture via npm run test:workspace:isolated with a generated local MySQL database.');
+  }
+  return { host, port, user, password, database, charset: 'utf8mb4', multipleStatements: true, connectTimeout: 1000 };
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const containerized = args.includes('--docker');
-  const requested = args.filter(arg => arg !== '--docker');
+  const strictOpenCV = args.includes('--strict-opencv');
+  const requested = args.filter(arg => arg !== '--docker' && arg !== '--strict-opencv');
   if (requested.some(test => !suites.includes(test))) throw Error('Pass workspace suite names or omit them to run all');
-  const tests = requested.length ? requested : suites;
+  const tests = requested.length ? [...new Set(requested)] : suites;
   if (fs.existsSync(path.join(serverRoot, '.env'))) {
     throw Error('Isolated tests refuse apps/server/.env. Run from a clean checkout without production settings.');
   }
+  const pythonEnv = tests.includes(activitySuite) ? activityPythonEnv() : {};
+  if (strictOpenCV) {
+    if (!tests.includes(activitySuite)) throw Error('--strict-opencv requires the ' + activitySuite + ' suite');
+    const probe = spawnSync(pythonEnv.IMAGE_SIMILARITY_PYTHON_PATH || 'python3', ['-c', 'import cv2, numpy'], {
+      env: { PATH: process.env.PATH, ...pythonEnv, PYTHONDONTWRITEBYTECODE: '1' },
+      stdio: 'ignore', timeout: 10000,
+    });
+    if (probe.status !== 0) throw Error('--strict-opencv requires Python with cv2 and numpy');
+  }
+  const execDocker = containerized ? localDocker() : null;
+  const mysql = load('mysql2/promise');
   const scratch = path.join(root, '.local');
   fs.mkdirSync(scratch, { recursive: true });
   const directory = fs.mkdtempSync(path.join(scratch, 'workspace-db-'));
   const datadir = path.join(directory, 'data');
   const log = path.join(directory, 'mysql.log');
-  const binary = process.env.MAMAGE_TEST_MYSQLD || 'mysqld';
   let daemon; let container; let conn; let exit; let socketDirectory; let passed = false;
-  const execDocker = (args, options = {}) => execFileSync('docker', args, {
-    encoding: 'utf8', timeout: 180000, stdio: ['ignore', 'pipe', 'inherit'], ...options,
-  }).trim();
+  const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, TZ: 'UTC', NODE_ENV: 'test', MAMAGE_CONTAINER: '0',
+    MAMAGE_DISTRIBUTED_RUNTIME: '0',
+    DB_HOST: '127.0.0.1', DB_PORT: '1',
+    JWT_SECRET: 'isolated-workspace-verification-only-not-production',
+    COS_SECRET_ID: '', COS_SECRET_KEY: '', COS_BUCKET: '', COS_BASE_URL: '',
+    REDIS_URL: '', AI_VISION_PROVIDER: 'off', VIDEO_TRANSCRIPT_ENABLED: '0',
+    AI_REQUEUE_ON_BOOT: '0', VIDEO_RENDER_RECOVER_ON_BOOT: '0',
+    VIDEO_WORK_DIR: path.join(directory, 'video-work'), UPLOAD_ABS_DIR: path.join(directory, 'uploads'),
+    UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image',
+    INTERNAL_UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image' };
+  async function run(args, testEnv = {}, requireNoSkips = false) {
+    const child = spawn(process.execPath, args, {
+      cwd: serverRoot, env: { ...env, ...testEnv }, stdio: requireNoSkips ? ['ignore', 'pipe', 'inherit'] : 'inherit',
+    });
+    let tapSummary = '';
+    if (requireNoSkips) {
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', chunk => {
+        process.stdout.write(chunk);
+        tapSummary = (tapSummary + chunk).slice(-8192);
+      });
+    }
+    const timer = setTimeout(() => child.kill('SIGKILL'), 180000);
+    try {
+      const status = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+      if (status !== 0) throw Error(`${args.join(' ')} failed with status ${status}`);
+      if (requireNoSkips && (!/^# pass [1-9]\d*$/m.test(tapSummary) || !/^# skipped 0$/m.test(tapSummary))) {
+        throw Error('--strict-opencv requires the activity suite to finish with passing tests and no skips');
+      }
+    } finally { clearTimeout(timer); }
+  }
+
   try {
+    const binary = process.env.MAMAGE_TEST_MYSQLD || 'mysqld';
     let port;
     let socketPath;
     const rootPassword = containerized ? crypto.randomBytes(24).toString('hex') : '';
@@ -65,7 +147,7 @@ async function main() {
       if (!image) throw Error('Expected the pinned MySQL image from Dockerfile.mysql.compat');
       container = execDocker(['run', '--detach', '--rm', '--publish', '127.0.0.1::3306',
         '--env', 'MYSQL_ROOT_HOST=%', '--env', 'MYSQL_ROOT_PASSWORD', image, '--mysqlx=OFF', '--skip-log-bin'],
-      { env: { ...process.env, MYSQL_ROOT_PASSWORD: rootPassword } });
+      { mysqlRootPassword: rootPassword });
       port = Number(execDocker(['port', container, '3306/tcp']).match(/^127\.0\.0\.1:(\d+)$/)?.[1]);
       if (!port) throw Error('Expected an isolated loopback port for the MySQL container');
     } else {
@@ -95,26 +177,9 @@ async function main() {
       if (daemon && (!daemon.pid || daemon.exitCode !== null)) break;
     }
     if (!conn) throw Error(`Isolated MySQL was not ready; inspect ${log}`);
-    const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, TZ: 'UTC', NODE_ENV: 'test', MAMAGE_CONTAINER: '0',
-      MAMAGE_DISTRIBUTED_RUNTIME: '0',
-      DB_HOST: '127.0.0.1', DB_PORT: String(port),
-      JWT_SECRET: 'isolated-workspace-verification-only-not-production',
-      COS_SECRET_ID: '', COS_SECRET_KEY: '', COS_BUCKET: '', COS_BASE_URL: '',
-      REDIS_URL: '', AI_VISION_PROVIDER: 'off', VIDEO_TRANSCRIPT_ENABLED: '0',
-      AI_REQUEUE_ON_BOOT: '0', VIDEO_RENDER_RECOVER_ON_BOOT: '0',
-      VIDEO_WORK_DIR: path.join(directory, 'video-work'), UPLOAD_ABS_DIR: path.join(directory, 'uploads'),
-      UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image',
-      INTERNAL_UPLOAD_BASE_URL: 'http://127.0.0.1:1/api/image' };
-    async function run(args, testEnv) {
-      const child = spawn(process.execPath, args, { cwd: serverRoot, env: { ...env, ...testEnv }, stdio: 'inherit' });
-      const timer = setTimeout(() => child.kill('SIGKILL'), 180000);
-      try {
-        const status = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); });
-        if (status !== 0) throw Error(`${args[0]} failed with status ${status}`);
-      } finally { clearTimeout(timer); }
-    }
+    env.DB_PORT = String(port);
     let workspaceEnv;
-    if (tests.some(test => test !== activitySuite)) {
+    if (tests.some(test => test !== activitySuite && !mysqlFixtures.has(test))) {
       const name = `mamage_${crypto.randomBytes(5).toString('hex')}_workspace_test`;
       const password = crypto.randomBytes(24).toString('hex');
       await conn.query(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4`);
@@ -135,13 +200,41 @@ async function main() {
         const grant = prefix.replaceAll('_', '\\_') + '%';
         await conn.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, password]);
         await conn.query(`GRANT ALL PRIVILEGES ON \`${grant}\`.* TO ?@'%'`, [user]);
-        const files = fs.readdirSync(path.join(serverRoot, 'scripts')).filter(file => /^test_activity_.*\.js$/.test(file)).sort();
+        // The two fixture-only activity files run in scripts/ci.sh.
+        const files = fs.readdirSync(path.join(serverRoot, 'scripts'))
+          .filter(file => /^test_activity_.*\.js$/.test(file) && !activityOfflineFiles.has(file)).sort();
         if (!files.length) throw Error('No activity asset tests found');
         // Any incidental use of the app pool still targets this isolated server and account.
-        await run(['--test', ...files.map(file => `scripts/${file}`)], {
-          ...activityPythonEnv(),
+        await run(['--test', ...(strictOpenCV ? ['--test-reporter=tap'] : []), ...files.map(file => `scripts/${file}`)], {
+          ...pythonEnv,
           MAMAGE_ACTIVITY_TEST_RUN: runId, DB_USER: user, DB_PASSWORD: password, DB_NAME: prefix + 'unused',
-        });
+        }, strictOpenCV);
+      } else if (mysqlFixtures.has(test)) {
+        const id = crypto.randomBytes(8).toString('hex');
+        const database = 'mamage_mysql_fixture_' + id;
+        const user = 'fixture_' + id;
+        const password = crypto.randomBytes(24).toString('hex');
+        await conn.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [database]);
+        await conn.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, password]);
+        // The child owns the fixture tables but cannot access another schema.
+        const migrated = externalImportFixtures.has(test);
+        const triggers = test === collegeWindowSuite || migrated ? ', TRIGGER' : '';
+        await conn.query(`GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers} ON ??.* TO ?@'%'`, [
+          database.replaceAll('_', '\\_'), user,
+        ]);
+        const fixtureEnv = {
+          MAMAGE_MYSQL_FIXTURE_ID: id, DB_NAME: database, DB_USER: user, DB_PASSWORD: password,
+        };
+        if (migrated) {
+          await conn.changeUser({ database });
+          await conn.query(fs.readFileSync(path.join(serverRoot, 'db/mamage_schema_only.sql'), 'utf8'));
+          await run(['scripts/run_migrations.js'], fixtureEnv);
+          const [org] = await conn.query("INSERT INTO organizations (name) VALUES ('External import fixture')");
+          await conn.query(`INSERT INTO users (student_no, name, role, organization_id, view_organization_photos)
+            VALUES ('external-test', 'External import fixture', 'admin', ?, 1)`, [org.insertId]);
+          await conn.query("INSERT IGNORE INTO role_permissions (role, permission) VALUES ('admin','photos.view'), ('admin','projects.create'), ('admin','upload.photo')");
+        }
+        await run(['--test', `scripts/${mysqlFixtures.get(test)}`], fixtureEnv);
       } else {
         await run([`scripts/${test}.js`, ...(test === 'test_face_feedback_mysql' ? ['--temporary-db'] : [])], workspaceEnv);
       }
@@ -166,4 +259,5 @@ async function main() {
   }
 }
 
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
+module.exports = { localDocker, mysqlFixtureOptions };

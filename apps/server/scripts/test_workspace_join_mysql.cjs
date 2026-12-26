@@ -1,35 +1,17 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const cp = require('node:child_process');
 const mysql = require('mysql2/promise');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
+const options = mysqlFixtureOptions();
 const { createWorkspaceJoin } = require('../lib/workspace_join');
 const { saveOrganizationUnit } = require('../lib/user_access_admin');
 
 async function main() {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-join-qa-'));
-  fs.chmodSync(directory, 0o700);
-  const data = path.join(directory, 'data'), socketPath = path.join(directory, 'db.sock');
-  const mysqld = process.env.MAMAGE_TEST_MYSQLD || '/opt/homebrew/bin/mysqld';
-  assert.ok(path.isAbsolute(mysqld), 'Use an explicit local mysqld binary');
-  fs.mkdirSync(data);
-  cp.execFileSync(mysqld, ['--no-defaults', '--initialize-insecure', '--datadir=' + data, '--log-error=' + path.join(directory, 'initialize.log')], { stdio: 'ignore', timeout: 90000 });
-  const server = cp.spawn(mysqld, ['--no-defaults', '--datadir=' + data, '--socket=' + socketPath,
-    '--pid-file=' + path.join(directory, 'mysqld.pid'), '--skip-networking', '--mysqlx=OFF', '--skip-log-bin',
-    '--log-error=' + path.join(directory, 'server.log')], { stdio: 'ignore' });
-  let pool, connection, startupError;
-  server.on('error', error => { startupError = error; });
+  const connection = await mysql.createConnection(options);
+  let pool;
   try {
-    for (let attempt = 0; attempt < 100; attempt++) {
-      if (startupError) throw startupError;
-      if (server.exitCode !== null) throw Error('Isolated mysqld exited; inspect ' + directory);
-      try { connection = await mysql.createConnection({ socketPath, user: 'root', multipleStatements: true, connectTimeout: 1000 }); break; }
-      catch { await new Promise(resolve => setTimeout(resolve, 200)); }
-    }
-    assert.ok(connection, 'Isolated mysqld did not start');
-    await connection.query(`CREATE DATABASE mamage_join_workspace_test;
-      USE mamage_join_workspace_test;
+    await connection.query(`
       CREATE TABLE organizations(id INT UNSIGNED PRIMARY KEY, name VARCHAR(150));
       CREATE TABLE users(id INT UNSIGNED PRIMARY KEY,name VARCHAR(150),email VARCHAR(255),student_no VARCHAR(40),
         role VARCHAR(30),organization_id INT UNSIGNED,active_unit_id INT UNSIGNED NULL);
@@ -59,7 +41,7 @@ async function main() {
     await connection.query(photoMigration);
     const [photoScopes] = await connection.query('SELECT view_organization_photos FROM users WHERE id IN (3, 5) ORDER BY id');
     assert.deepEqual(photoScopes.map(row => row.view_organization_photos), [0, 0], 'Retry preserves explicit revocation; new accounts default to own uploads');
-    pool = mysql.createPool({ socketPath, user: 'root', database: 'mamage_join_workspace_test', connectionLimit: 8 });
+    pool = mysql.createPool({ ...options, connectionLimit: 8 });
     const join = createWorkspaceJoin(pool);
     const submissions = await Promise.all(Array.from({ length: 4 }, () => join.apply(2, { unitId: 1, reason: 'Concurrent local test' })));
     assert.equal(new Set(submissions.map(request => request.id)).size, 1);
@@ -93,18 +75,12 @@ async function main() {
     const [[unchangedGroup]] = await pool.query('SELECT ou.slug, m.role FROM organization_units ou JOIN organization_unit_memberships m ON m.unit_id=ou.id WHERE ou.id=1 AND m.user_id=2');
     assert.deepEqual(unchangedGroup, { slug: media.slug, role: 'editor' });
     const [[version]] = await pool.query('SELECT VERSION() AS version');
-    console.log(JSON.stringify({ passed: true, engine: version.version, isolatedSocket: true, networkingDisabled: true,
+    console.log(JSON.stringify({ passed: true, engine: version.version, isolatedFixture: true,
       migrationAppliedTwice: true, concurrentApplications: 4, createdApplications: 1, concurrentReviewers: 2,
       committedApprovals: 1, membershipRole: membership.role, notificationReadVerified: true, withdrawalVerified: true,
       photoVisibilityMigrationVerified: true, duplicateOrganizationNameRejected: true, renameRetainsMembershipAndApplications: true }));
   } finally {
-    await pool?.end(); await connection?.end();
-    if (server.exitCode === null) {
-      const exited = new Promise(resolve => server.once('exit', resolve));
-      server.kill('SIGTERM');
-      await Promise.race([exited, new Promise(resolve => { const timer = setTimeout(() => { server.kill('SIGKILL'); resolve(); }, 15000); timer.unref(); })]);
-    }
-    if (server.exitCode === 0) fs.rmSync(directory, { recursive: true, force: true });
+    try { await pool?.end(); } finally { await connection.end(); }
   }
 }
 

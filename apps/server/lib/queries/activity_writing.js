@@ -1,6 +1,7 @@
 const { photoOwnerFilter } = require('../access_policy');
 const { projectListScope } = require('../workspace_access');
 const { mediaTypeWhere } = require('./photos');
+const { visibleEvents } = require('./activity_assets');
 
 async function visiblePhotos(db, workspace, ids) {
   const projects = projectListScope(workspace, 'pr');
@@ -13,16 +14,47 @@ async function visiblePhotos(db, workspace, ids) {
   return rows;
 }
 
+const confirmed = `FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
+    LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=e.scope_key
+    LEFT JOIN wechat_monitor_revisions r ON r.article_id=m.id AND r.id=a.revision_id`;
+const usableLink = "a.state='linked' AND (a.article_id IS NULL OR r.id IS NOT NULL)";
+const linked = `e.scope_key=? AND e.id=? AND ${usableLink}`;
+const archiveJoin = 'LEFT JOIN activity_article_archives c ON c.asset_id=a.id';
+const texts = 'c.plain_text AS archiveText, r.plain_text AS revisionText';
+const materialFields = `a.id, a.title, a.source_url AS url, a.channel, a.summary,
+    DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt, a.state,
+    ((a.article_id IS NOT NULL AND NOT (a.revision_id <=> m.current_revision_id))
+      OR (ir.asset_id IS NOT NULL AND NOT (ir.version <=> ia.version))) AS stale`;
+const reviewJoins = `LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=e.scope_key`;
+
 // Never resolve an unpinned URL to today's article, even for a local monitor.
 async function confirmedText(db, scope, eventId, assetId) {
-  const [rows] = await db.query(`SELECT c.plain_text AS archiveText, c.partial, r.plain_text AS revisionText
-    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
-    LEFT JOIN activity_article_archives c ON c.asset_id=a.id
-    LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=e.scope_key
-    LEFT JOIN wechat_monitor_revisions r ON r.article_id=m.id AND r.id=a.revision_id
-    WHERE e.scope_key=? AND e.id=? AND a.id=? AND a.state='linked'
-      AND (a.article_id IS NULL OR r.id IS NOT NULL)`, [scope, eventId, assetId]);
+  const [rows] = await db.query(`SELECT ${texts}, c.partial ${confirmed} ${archiveJoin}
+    WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
   return rows[0];
 }
 
-module.exports = { visiblePhotos, confirmedText };
+async function confirmedMaterial(db, scope, eventId, assetId, { digestOnly = false } = {}) {
+  const content = digestOnly
+    ? 'SHA2(c.plain_text,256) AS archiveDigest, SHA2(r.plain_text,256) AS revisionDigest' : texts;
+  const [rows] = await db.query(`SELECT ${materialFields}, c.partial, ${content}
+    ${confirmed} ${archiveJoin} ${reviewJoins} WHERE ${linked} AND a.id=?`, [scope, eventId, assetId]);
+  return rows[0];
+}
+
+async function linkedSources(db, scope, eventId) {
+  const [rows] = await db.query(`SELECT ${materialFields} ${confirmed} ${reviewJoins}
+    WHERE ${linked} ORDER BY a.published_at DESC,a.id DESC`, [scope, eventId]);
+  return rows;
+}
+
+async function visibleConfirmedSources(db, { scope, workspace }, { eventIds, assetIds }) {
+  const visible = visibleEvents(workspace, eventIds);
+  const [rows] = await db.query(`SELECT a.id, a.event_id AS eventId, a.source_url AS url
+    ${confirmed} JOIN (${visible.sql}) visible ON visible.id=e.id
+    WHERE a.id IN (?) AND ${usableLink}`, [scope, ...visible.params, assetIds]);
+  return rows;
+}
+
+module.exports = { visiblePhotos, confirmedText, confirmedMaterial, linkedSources, visibleConfirmedSources };

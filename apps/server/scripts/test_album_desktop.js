@@ -37,24 +37,51 @@ const calls = [];
 let committed = false, rolledBack = false;
 let readSnapshot;
 let concurrentCatalog = false;
+let previewsUnavailable = false;
 let catalogIds = [1,2,3];
+const catalogPhotos = [
+  { id: 21, projectId: 1, photographerId: 99, url: '/peer.jpg', thumbUrl: '/peer-thumb.jpg', type: 'normal' },
+  { id: 11, projectId: 1, photographerId: 12, url: '/own.jpg', thumbUrl: '/own-thumb.jpg', type: 'normal' },
+];
+function scopeParams(sql, alias = 'p') {
+  assert.ok(sql.includes(`${alias}.organization_id = ? AND ${alias}.unit_id `));
+  if (sql.includes(`${alias}.unit_id IS NULL`)) return [7];
+  assert.ok(sql.includes(`${alias}.unit_id = ?`));
+  return sql.includes(`${alias}.restricted_to_user_id = ?`) ? [7, 9, 12] : [7, 9];
+}
 const db = { async query(sql, params) {
   calls.push({sql,params});
   if(sql.startsWith('SET TRANSACTION ISOLATION LEVEL'))return [{}];
   if (/^\s*SELECT (?:s\.project_id AS projectId|link\.project_id AS projectId|fs\.source_folder_id AS folderId)/.test(sql)) return [[]];
   if(sql.startsWith('INSERT'))return [{}];
-  if(sql.startsWith('SELECT p.id')) {
-    assert(sql.includes('p.organization_id = ? AND p.unit_id = ?'));
+  if(/^SELECT p.id[ ,]/.test(sql) && sql.includes('FROM projects p WHERE')) {
     const full = sql.includes('p.name');
-    const scoped = sql.includes('photographer_id = ?');
-    if (scoped) assert.equal(sql.match(/photographer_id = \?/g).length, 2);
-    assert.deepEqual(params, full ? (scoped ? [7,12,7,12,7,9] : [7,7,7,9]) : [7,9]);
-    const rows=(sql.includes('p.name') ? readSnapshot.ids : catalogIds).map(id=>({id,createdAt:'2026-10-01'}));
-    if(concurrentCatalog && sql.includes('p.name')) {
+    const scoped = sql.includes('ph.photographer_id = ?');
+    assert.deepEqual(params, [...(scoped ? [12] : []), ...scopeParams(sql)]);
+    if (full) assert.match(sql, /ph.organization_id = p.organization_id\s+AND ph.project_id = p.id/);
+    const rows=(full ? readSnapshot.ids : catalogIds).map(id=>({id,createdAt:'2026-10-01',
+      count: catalogPhotos.filter(photo => photo.projectId === id && (!scoped || photo.photographerId === 12)).length}));
+    if(concurrentCatalog && full) {
       concurrentCatalog=false;catalogIds.push(4);
       shared.state={groups:[{...groups[0],projectIds:[1,2,4]}]};shared.revision=3;
     }
     return [rows];
+  }
+  if (sql.includes('FROM photos p WHERE p.project_id IN (?)')) {
+    const scoped = sql.includes('p.photographer_id = ?');
+    assert.ok(sql.includes('p.organization_id = ?'));
+    const filter = [readSnapshot.ids, 7, ...(scoped ? [12] : [])];
+    if (sql.includes('ROW_NUMBER() OVER')) {
+      assert.deepEqual(params.slice(6), [...filter, 6]);
+    } else assert.deepEqual(params, filter);
+    if (previewsUnavailable) throw new Error('injected preview failure');
+    return [catalogPhotos.filter(photo => !scoped || photo.photographerId === 12)];
+  }
+  if (sql.includes('FROM projects album JOIN photos p')) {
+    const scoped = sql.includes('p.photographer_id = ?');
+    assert.ok(sql.includes('p.project_id = album.id AND p.organization_id = album.organization_id'));
+    assert.deepEqual(params, [...scopeParams(sql, 'album'), readSnapshot.ids, ...(scoped ? [12] : [])]);
+    return [catalogPhotos.filter(photo => !scoped || photo.photographerId === 12)];
   }
   if(sql.includes('SELECT state, revision FROM album_desktop_workspaces'))return [[sql.includes('FOR UPDATE') ? shared : readSnapshot.shared]];
   if(sql.includes('SELECT state, revision FROM album_desktop_users'))return [[sql.includes('FOR UPDATE') ? personal : readSnapshot.personal]];
@@ -69,10 +96,10 @@ stub('../lib/media_access',{buildMediaUrl:value=>value});
 stub('../lib/shared_albums',{listSharedAlbums:async()=>[]});
 stub('../lib/folder_shares',{listFolderShares:async()=>[],syncFolderShares:async()=>{}});
 stub('../lib/workspace_access',{
+  ...require('../lib/workspace_access'),
   resolveWorkspace:async req=>({enabled:req.get('x-test-legacy')!=='1',userId:12,orgId:7,unitId:9,
     userRole:req.get('x-test-account-role') || 'admin',collegeAdmin:req.get('x-test-college-admin')==='1',role:req.get('x-test-role') || 'editor',
     ownPhotosOnly:req.get('x-test-own-photos')==='1'}),
-  projectListScope:()=>({sql:'p.unit_id = ?',params:[9]}),
   metadataEditScope:workspace=>workspace.collegeAdmin?'organization':workspace.role==='manager'?'unit':'own',
   unitRoleAllows:(role,action)=>action==='manage'?role==='manager':['editor','manager'].includes(role),sendWorkspaceError:()=>false,
 });
@@ -88,12 +115,31 @@ const server=app.listen(0,'127.0.0.1',async()=>{
   const count=calls.filter(c=>c.sql.startsWith('UPDATE')).length;
   assert.equal((await put({groups:[],workspaceRevision:2,canDeleteFolders:true})).status,403,'ordinary editors must not delete folders by omitting them from a full-state save');
   assert.equal(calls.filter(c=>c.sql.startsWith('UPDATE')).length,count,'denied folder deletion must not write shared or personal state');
-  const desktop=await(await fetch(endpoint.replace('/state',''))).json();
+  const get=async(headers={})=>{
+    const response=await fetch(endpoint.replace('/state',''),{headers});
+    assert.equal(response.status,200,await response.clone().text());
+    return response.json();
+  };
+  const desktop=await get();
   assert.deepEqual(desktop.preferences,preferences,'legacy suggestion fields must not be exposed by the API');
   assert.deepEqual(personal.state.dismissed,[1],'reading desktop state must not migrate stored data');
   assert.equal(desktop.canOrganize,true);assert.equal(desktop.canDeleteFolders,false);
-  assert.equal((await fetch(endpoint.replace('/state',''),{headers:{'x-test-own-photos':'1'}})).status,200);
-  assert(calls.some(call=>call.sql.includes('photographer_id = ?')),'own-only catalog must filter covers and counts');
+  assert.deepEqual([desktop.albums[0].count,desktop.albums[0].image],[2,'/peer-thumb.jpg']);
+  const ownHeaders={'x-test-own-photos':'1'};
+  const own=await get(ownHeaders);
+  assert.deepEqual([own.albums[0].count,own.albums[0].image],[1,'/own-thumb.jpg']);
+  assert.deepEqual(own.albums[0].previewImages.map(photo=>photo.id),[11]);
+  const beforeFallback=calls.length;
+  previewsUnavailable=true;
+  const fallback=await get(ownHeaders);
+  previewsUnavailable=false;
+  assert.deepEqual([fallback.albums[0].count,fallback.albums[0].image],[1,'/own-thumb.jpg']);
+  const fallbackReads=calls.slice(beforeFallback).filter(({sql})=>sql.includes('FROM photos p WHERE p.project_id IN (?)')
+    || sql.includes('FROM projects album JOIN photos p'));
+  assert.equal(fallbackReads.length,3,'ranked, unranked and cover-only reads must stay scoped');
+  assert.match(fallbackReads[0].sql,/ROW_NUMBER/);
+  assert.doesNotMatch(fallbackReads[1].sql,/ROW_NUMBER/);
+  assert.match(fallbackReads[2].sql,/FROM projects album JOIN photos p/);
   assert.equal((await put({groups:[],workspaceRevision:2},{'x-test-role':'manager'})).status,200);
   assert.equal((await put({groups:[],workspaceRevision:2},{'x-test-college-admin':'1'})).status,200);
   assert.equal((await put({groups:[],workspaceRevision:2},{'x-test-legacy':'1','x-test-account-role':'editor'})).status,403);
@@ -120,7 +166,7 @@ const server=app.listen(0,'127.0.0.1',async()=>{
   assert.equal(calls.filter(call=>call.sql.startsWith('UPDATE')).length,writeCount);
   shared.state={groups};shared.revision=2;concurrentCatalog=true;
   const beforeRace=calls.length;
-  const snapshot=await(await fetch(endpoint.replace('/state',''))).json();
+  const snapshot=await get();
   assert.equal(snapshot.workspaceRevision,2,'catalog and folder revisions must use the same snapshot');
   assert(calls.slice(beforeRace).some(call=>call.sql==='SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'));
   assert.equal((await put({groups:snapshot.groups,workspaceRevision:snapshot.workspaceRevision})).status,409);

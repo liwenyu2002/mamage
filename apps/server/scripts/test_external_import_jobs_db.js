@@ -1,13 +1,16 @@
 const assert = require('node:assert/strict');
 const express = require('express');
 const jwt = require('jsonwebtoken');
+const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
+mysqlFixtureOptions();
+const worker = require.resolve('../lib/external_import_worker');
+require.cache[worker] = { id: worker, filename: worker, loaded: true, exports: { wake() {} } };
 const { pool } = require('../db');
 const { JWT_SECRET } = require('../config/keys');
 const { createJob, ingestBatch, updateImportMetadata } = require('../lib/external_import_jobs');
 const externalImportRoutes = require('../routes/external_imports');
 
 async function main() {
-  if (process.env.TEST_EXTERNAL_IMPORT_DB !== '1') throw new Error('Set TEST_EXTERNAL_IMPORT_DB=1 for the local DB integration test');
   const [users] = await pool.query('SELECT id, role, organization_id FROM users WHERE organization_id IS NOT NULL ORDER BY id LIMIT 1');
   assert.ok(users.length, 'test organization user is required');
   const user = users[0];

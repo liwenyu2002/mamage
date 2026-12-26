@@ -152,23 +152,30 @@ module.exports.insertPhotoWithoutPlayback = insertPhotoWithoutPlayback;
 module.exports.insertPhotoLegacy = insertPhotoLegacy;
 module.exports.findCommittedPhotoScoped = findCommittedPhotoScoped;
 
-/** 项目归属校验（缺列时降级为仅 id 校验） */
-async function findProjectInScope(db, { sql, params, projectId }) {
+// Legacy installations without projects.organization_id still check that the project exists.
+async function findUploadProjectInOrganization(db, { projectId, orgId }) {
+  const hasOrg = orgId !== null;
   try {
-    const [rows] = await db.query(sql, params);
-    return { rows: rows || [], degraded: false };
+    const [rows] = await db.query(
+      `SELECT id FROM projects WHERE id = ? AND organization_id ${hasOrg ? '= ?' : 'IS NULL'}`,
+      hasOrg ? [projectId, orgId] : [projectId]);
+    return { project: rows?.[0] || null, degraded: false };
   } catch (err) {
-    if (err && (err.code === 'ER_BAD_FIELD_ERROR' || String(err.message || '').includes('Unknown column'))) {
-      const [rows] = await db.query('SELECT id FROM projects WHERE id = ?', [projectId]);
-      return { rows: rows || [], degraded: true };
-    }
-    throw err;
+    if (err?.code !== 'ER_BAD_FIELD_ERROR' && !String(err?.message || '').includes('Unknown column')) throw err;
+    const [rows] = await db.query('SELECT id FROM projects WHERE id = ?', [projectId]);
+    return { project: rows?.[0] || null, degraded: true };
   }
 }
 
-async function findSectionInProject(db, { sql, params }) {
-  const [rows] = await db.query(sql, params);
-  return rows || [];
+async function findUploadTimelineSection(db, { projectId, orgId, timelineSectionId }) {
+  const hasOrg = orgId !== null;
+  const [rows] = await db.query(
+    `SELECT pts.id, pts.name, pts.section_time AS sectionTime
+       FROM project_timeline_sections pts
+       INNER JOIN projects p ON pts.project_id = p.id
+      WHERE pts.id = ? AND pts.project_id = ? AND p.organization_id ${hasOrg ? '= ?' : 'IS NULL'}`,
+    hasOrg ? [timelineSectionId, projectId, orgId] : [timelineSectionId, projectId]);
+  return rows?.[0] || null;
 }
 
 /** 直传完成时的照片读取（含缩略图/播放地址） */
@@ -182,8 +189,8 @@ async function findPhotoIdByUrl(db, url) {
   return rows && rows.length ? rows[0] : null;
 }
 
-module.exports.findProjectInScope = findProjectInScope;
-module.exports.findSectionInProject = findSectionInProject;
+module.exports.findUploadProjectInOrganization = findUploadProjectInOrganization;
+module.exports.findUploadTimelineSection = findUploadTimelineSection;
 module.exports.findPhotoUrlsByUrl = findPhotoUrlsByUrl;
 module.exports.findPhotoIdByUrl = findPhotoIdByUrl;
 
@@ -196,3 +203,47 @@ async function findCommittedVideoByUrl(db, { url, orgId }) {
 }
 
 module.exports.findCommittedVideoByUrl = findCommittedVideoByUrl;
+
+// A receipt outlives removal of its photo, so an old retry cannot recreate it.
+async function claimPhotoUpload(db, { scopeKey, requestHash, leaseToken }) {
+  await db.query(
+    `INSERT INTO photo_upload_receipts (scope_key, request_hash) VALUES (?, ?)
+     ON DUPLICATE KEY UPDATE scope_key = scope_key`, [scopeKey, requestHash]);
+  const [result] = await db.query(
+    `UPDATE photo_upload_receipts
+        SET lease_token = ?, lease_until = CURRENT_TIMESTAMP(6) + INTERVAL 5 MINUTE
+      WHERE scope_key = ? AND request_hash = ? AND photo_id IS NULL
+        AND (lease_until IS NULL OR lease_until <= CURRENT_TIMESTAMP(6))`,
+    [leaseToken, scopeKey, requestHash]);
+  return result.affectedRows === 1;
+}
+
+async function findPhotoUploadReceipt(db, { scopeKey, projectId, orgId, userId }) {
+  const [[row]] = await db.query(
+    `SELECT r.request_hash AS requestHash, r.photo_id AS photoId, p.id, p.url, p.thumb_url AS thumbUrl,
+            p.timeline_section_id AS timelineSectionId, p.title, p.original_filename AS originalFilename, p.type,
+            p.ai_status AS aiStatus
+       FROM photo_upload_receipts r LEFT JOIN photos p ON p.id = r.photo_id
+        AND p.project_id <=> ? AND p.organization_id <=> ? AND p.photographer_id = ?
+      WHERE r.scope_key = ?`, [projectId, orgId, userId, scopeKey]);
+  return row || null;
+}
+
+async function finishPhotoUpload(db, { scopeKey, leaseToken }, photoId) {
+  const [result] = await db.query(
+    `UPDATE photo_upload_receipts SET photo_id = ?, lease_token = NULL, lease_until = NULL
+      WHERE scope_key = ? AND lease_token = ? AND photo_id IS NULL`,
+    [photoId, scopeKey, leaseToken]);
+  return result.affectedRows === 1;
+}
+
+async function releasePhotoUpload(db, { scopeKey, leaseToken }) {
+  await db.query(
+    `UPDATE photo_upload_receipts SET lease_token = NULL, lease_until = NULL
+      WHERE scope_key = ? AND lease_token = ? AND photo_id IS NULL`, [scopeKey, leaseToken]);
+}
+
+module.exports.claimPhotoUpload = claimPhotoUpload;
+module.exports.findPhotoUploadReceipt = findPhotoUploadReceipt;
+module.exports.finishPhotoUpload = finishPhotoUpload;
+module.exports.releasePhotoUpload = releasePhotoUpload;

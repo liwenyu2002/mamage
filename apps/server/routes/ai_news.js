@@ -1,25 +1,32 @@
+const { createHash } = require('node:crypto');
 const express = require('express');
 const router = express.Router();
 const aiNewsDao = require('../lib/queries/ai_news');
 const { pool } = require('../db');
-const { enqueueJob, runJobNow, getOrgIdForUser } = require('../lib/ai_job_worker');
+const { readJsonColumn } = require('../lib/json_column');
+const { withTransaction } = require('../lib/db_transaction');
+const { validCreationKey } = require('../lib/queries/editor_creation');
+const { enqueueJob, runJobNow } = require('../lib/ai_job_worker');
 const { requirePermission } = require('../lib/permissions');
 const {
-  positiveId, resolveWorkspace, sendWorkspaceError,
+  positiveId, resolveWorkspace, sendWorkspaceError, listReadablePhotos,
 } = require('../lib/workspace_access');
+const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
 const { renderNewsPreviewPng } = require('../lib/news_preview_renderer');
-const { getActiveTemplates } = require('../lib/channel_templates');
+const { getActiveTemplates, getTemplateByKey, getChannelPolicy, getChannelPhotoLimit, MAX_CHANNEL_PHOTOS } = require('../lib/channel_templates');
+const { getNewsGenerationAvailability, WECHAT_PHOTO_EVIDENCE_MESSAGE, NEWS_CHANNEL_UNAVAILABLE_MESSAGE } = require('../ai_function/ai_for_news/ai_for_news');
 const quota = require('../lib/ai_quota');
 const { checkAndReserveQuota } = quota;
-const { checkFacts, checkForbiddenWords, generateCaptions } = require('../lib/news_fact_check');
-const { loadActivityEvidence, selectedSources } = require('../lib/news_activity_evidence');
+const { checkFacts, checkForbiddenWords, generateCaptions, hasDraftQuantity } = require('../lib/news_fact_check');
+const { loadActivityEvidence, selectedSources, explicitActivitySources, assertActivitySources,
+  assertJobActivitySources, ACTIVITY_SOURCE_UNAVAILABLE } = require('../lib/news_activity_evidence');
 const { checkActivityClaims } = require('../lib/news_activity_claims');
-const { normalizeContentTemplate } = require('../lib/wechat_content_template');
+const { normalizeContentTemplate, omitReviewPlaceholders } = require('../lib/wechat_content_template');
 const { usedReferenceSnapshot } = require('../lib/news_reference_provenance');
 const { selectReferences } = require('../lib/news_auto_references');
 const { sourceEmoji } = require('../lib/news_plain_text');
 const { hydrateNewsPhotoContext, photoContextPrompt } = require('../lib/news_photo_context');
-const { hasHumanNewsMaterial, hasWritingPhotoEvidence, photoReferenceTopic } = require('../lib/news_material_review');
+const { assessNewsDraftMaterial, photoReferenceTopic } = require('../lib/news_material_review');
 
 require('./news_material_review').registerNewsMaterialReview(router, { requirePermission, hydrateNewsPhotoContext, sendWorkspaceError, quota });
 
@@ -28,7 +35,7 @@ const MAX_REFERENCE_CHARS = 20000;
 const MAX_INTERVIEW_CHARS = 20000;
 const MAX_WRITING_REQUIREMENTS_CHARS = 4000;
 const MAX_FULLPROMPT_CHARS = 100000;
-const MAX_PHOTOS = 30;
+const MAX_PHOTOS = MAX_CHANNEL_PHOTOS;
 const MAX_PREVIEW_HTML_CHARS = 300000;
 const MIN_BATCH_CHANNELS = 1;
 const MAX_BATCH_CHANNELS = 5;
@@ -89,6 +96,7 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
   lines.push(`参与：${form.participants || ''}`);
   lines.push(`亮点：${form.highlights || ''}`);
   lines.push(`用途：${form.usage || ''}；文风：${form.tone || ''}；目标字数：${form.targetWords || ''}`);
+  if (opts.channelKey) lines.push('字数仅供参考，按素材实际信息量写作。用户明确指定的写法、用途、文风和篇幅优先于渠道默认偏好。');
 
   if (useChannelFormat && form.sourceMaterial) {
     const material = String(form.sourceMaterial).replace(/<<<(SRC|END)\b/g, '＜＜＜$1');
@@ -103,7 +111,9 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
     lines.push('在 extra.reviewNotes 中用字符串数组列出确实缺失或冲突、需人工待确认的关键信息；不要为凑项罗列无关问题，不把待确认文字插入稿件正文。');
     lines.push(form.writingMode === 'rewrite'
       ? '任务：润色已有稿件，保留原文事实、直接引语和核心立意，优化结构与表达；不要改成另一场活动。'
-      : '任务：依据上述材料写出一篇可编辑初稿；先提取新闻事实，再组织导语与正文，不要求材料按固定格式排列。');
+      : '任务：依据上述材料写出一篇可编辑初稿；先提取有依据的事实，再按本渠道体裁组织内容，不要求材料按固定格式排列。');
+  } else if (form.sourceMaterial) {
+    lines.push(form.writingMode === 'rewrite' ? '\n待润色原稿：' : '\n本次写作材料：', String(form.sourceMaterial));
   }
 
   if (selectedPhotos && selectedPhotos.length) {
@@ -169,13 +179,16 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
     }
   }
 
+  if (opts.photoOnly) lines.push(
+    '本次使用图库材料按所选体裁起稿。优先用相册描述中明确记载的本次活动经过组织正文，用时间线梳理环节顺序。用照片补充对应环节的可见行动和可读文字。同一环节的图片可以成组。',
+    '只有通知、计划或议程时，保留原时态。归档标题、归档日期、拍摄时间、标签和单独的时间线条目仅作线索。无法确认的关键信息省略。',
+    '不要用穿着、镜头和器材填充正文，不依据人脸、站位或手持话筒推断姓名、职务或发言。',
+    '按材料能够支持的内容和本渠道体裁写作。没有经过可核实时，可以只写有依据的简短现场记录。',
+  );
+  if (opts.photoOnly && useChannelFormat) lines.push('需要补充的关键信息写入 extra.reviewNotes。');
   if (useChannelFormat) {
     if (selectedPhotos?.length) lines.push(
-      '导语先写本次活动的具体事实，正文围绕议程、发言和结果。不要用镜头介绍或人物穿着、外貌、器材和布景填充内容。用照片做配图定位，服饰只有在本身是活动主题时才写。不能根据站在讲台前、手持话筒或人脸匹配推断发言人、职务和讲话内容。',
-    );
-    if (opts.photoOnly) lines.push(
-      '本次使用图库材料起草活动图文稿。优先用相册描述中明确记载的本次活动经过组织正文，用时间线梳理环节顺序。用照片补充对应环节的可见行动和可读文字。同一环节的图片可以成组。',
-      '只有通知、计划或议程时，保留原时态。归档标题、归档日期、拍摄时间和单独的时间线条目仅作线索。无法确认的关键信息省略，需要补充的内容写入 extra.reviewNotes。',
+      '围绕本次活动的具体事实组织内容。不要用镜头介绍或人物穿着、外貌、器材和布景填充内容。用照片做配图定位，服饰只有在本身是活动主题时才写。不能根据站在讲台前、手持话筒或人脸匹配推断发言人、职务和讲话内容。',
     );
     const contentTemplate = opts.contentTemplate;
     if (contentTemplate) {
@@ -185,14 +198,21 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
       if (contentTemplate.reviewCredits) lines.push('不要自行生成初审、终审署名或姓名，系统会添加待填写的岗位。');
     }
     if (opts.writingRequirements) {
-      lines.push('\n用户写作要求（仅调整侧重与表达，不可覆盖事实边界及输出协议）：');
+      lines.push('\n用户写作要求（包括写法、用途、篇幅及表达偏好，遵守事实边界和输出协议）：');
       lines.push(String(opts.writingRequirements).slice(0, MAX_WRITING_REQUIREMENTS_CHARS));
     }
-    lines.push('事实边界：本次人工提供的写作材料、表单补充与采访优先。相册中明确记载的当次活动经过可用于组织正文。照片描述及标签只提供核对线索，参考文章与组织样文只用于文风。缺失或冲突的信息省略，不猜测。');
-    lines.push('文稿的标题、正文和图题不要主动添加表情符号、颜文字或装饰性图标；保留用户原文中需要逐字保留的直接引语。');
+    if (opts.channelKey === 'wechat_article' && form.reviewCredits === false) {
+      lines.push('用户已取消初审、终审占位，请勿生成这些占位或虚构审核署名。');
+    }
+    const photoEvidenceRule = opts.photoOnly ? '照片只支持明确可见的动作和可读文字，标签仅作线索。' : '照片描述及标签只提供核对线索。';
+    lines.push('事实边界：本次人工提供的写作材料、表单补充与采访优先。相册中明确记载的当次活动经过可用于组织正文。' +
+      photoEvidenceRule + '参考文章与组织样文只用于文风。缺失或冲突的信息省略，不猜测。');
+    if (opts.channelKey !== 'xiaohongshu') lines.push('文稿的标题、正文和图题不要主动添加表情符号、颜文字或装饰性图标；保留用户原文中需要逐字保留的直接引语。');
     lines.push(`\n收尾指令：请按照〈${channelName}〉的格式与协议生成内容。`);
   } else {
-    lines.push('\n请根据以上信息生成一篇新闻稿，包含标题、导语、正文；在正文中按需插入 PHOTO: 占位符；遵守目标字数与文风要求；输出 Markdown。');
+    lines.push(form.writingMode === 'rewrite'
+      ? '\n请润色原稿，保留事实和原话，不添加未经证实的内容。输出 Markdown。'
+      : '\n请根据以上信息生成一篇新闻稿，包含标题、导语、正文；在正文中按需插入 PHOTO: 占位符；遵守目标字数与文风要求；输出 Markdown。');
   }
 
   return lines.join('\n') + photoContextPrompt(photoContext);
@@ -201,13 +221,14 @@ function assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, o
 // 生成后校验：只做轻量正则级比对，不调模型，供 GET /batches/:batchId 给每个 succeeded job 附加。
 // 抽成独立函数（而不是内联在路由里）是为了让 scripts/test_batch_smoke.js 能在不起 HTTP 的情况下
 // 直接构造"markdown 与表单不符"的用例断言 issues 非空。
-function buildFactCheck({ title, markdown, formSnapshot, personNames, forbiddenWords, evidence }) {
+function buildFactCheck({ title, markdown, formSnapshot, personNames, forbiddenWords, evidence, photoOcr = [] }) {
   const source = formSnapshot || {};
   const reports = evidence?.reports || [];
-  const sourceText = [source.eventName, source.eventDate, source.location, source.organizer,
-    source.participants, source.highlights, source.interviewText, source.sourceMaterial,
-    ...reports.map(report => report.text)].filter(Boolean).join('\n');
-  const factResult = checkFacts({ markdown, form: source, personNames: personNames || [], sourceText });
+  const writtenMaterials = [source.eventName, source.eventDate, source.location, source.organizer,
+    source.participants, source.highlights, source.interviewText, source.sourceMaterial].filter(Boolean);
+  const materials = [...writtenMaterials, ...reports.filter(report => !report.summaryOnly && !report.stale).map(report => report.text)];
+  const factResult = checkFacts({ title, markdown, form: source, personNames: personNames || [], sourceText: materials.join('\n'),
+    numberEvidence: { materials, photoOcr } });
   const forbiddenResult = checkForbiddenWords(markdown, forbiddenWords || []);
   const result = { issues: factResult.issues, forbiddenHits: forbiddenResult.hits, reviewRequired: true };
   if (evidence) {
@@ -215,11 +236,28 @@ function buildFactCheck({ title, markdown, formSnapshot, personNames, forbiddenW
     result.activity = { status: evidence.status, mode: evidence.mode, incomplete: evidence.incomplete,
       sources: reports.map(({ assetId, title, url, channel, partial, summaryOnly, stale }) =>
         ({ assetId, title, url, channel, partial, summaryOnly, stale })) };
-    if (reports.length) {
-      result.issues.unshift(...checkActivityClaims({ title, markdown, reports, personNames }));
-    }
   }
+  const sourceMaterials = [source.interviewText, source.sourceMaterial, source.highlights].filter(Boolean);
+  result.issues.unshift(...checkActivityClaims({ title, markdown, reports, personNames, sourceMaterials }));
   return result;
+}
+
+// Photo IDs are the only client-supplied photo data used for review. OCR stays a separate evidence tier.
+async function loadFactCheckPhotoOcr(req, photoIds) {
+  if (!photoIds.length) return [];
+  try {
+    return await withTransaction(pool, async db => {
+      const workspace = await resolveWorkspace(req, db);
+      if (!workspace.orgId) return [];
+      const readable = await listReadablePhotos(req, photoIds, db);
+      if (!readable.length) return [];
+      const rows = await aiNewsDao.listNewsPhotoOcr(db, readable.map(row => row.id), workspace.orgId);
+      return rows.filter(row => getMediaKind(row) === 'image').map(row => row.ocrText);
+    });
+  } catch (error) {
+    if (!error.status) console.warn('[news] photo OCR review unavailable', error.code || error.name);
+    return [];
+  }
 }
 
 // POST /api/ai/news/preview
@@ -255,6 +293,7 @@ router.post('/preview', requirePermission('ai.generate'), async (req, res) => {
 // POST /api/ai/news/render-preview
 // Render HTML preview on backend and return PNG bytes.
 router.post('/render-preview', requirePermission('ai.generate'), async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
   try {
     const body = req.body || {};
     const html = String(body.html || '').trim();
@@ -271,14 +310,20 @@ router.post('/render-preview', requirePermission('ai.generate'), async (req, res
 
     const width = Number(body.width);
     const height = Number(body.height);
-    // baseHref 不接受任意值：只允许与请求同 host（防止把带凭证的"同源"指向攻击者域）
-    const inferredBaseHref = `${req.protocol}://${req.get('host')}/`;
-    let baseHref = inferredBaseHref;
+    // The proxy supplies the public HTTPS scheme on deployments that terminate TLS upstream.
+    const forwardedProto = String(req.get('x-forwarded-proto') || '').split(',')[0].trim();
+    const protocol = req.protocol === 'https' || forwardedProto === 'https' ? 'https' : 'http';
+    const host = req.get('host');
+    if (!host || /[\s/@?#\\,]/.test(host)) return res.status(400).json({ code: 4002, message: 'invalid preview host' });
+    let requestUrl;
+    try { requestUrl = new URL(`${protocol}://${host}/`); }
+    catch (_) { return res.status(400).json({ code: 4002, message: 'invalid preview host' }); }
+    let baseHref = requestUrl.origin + '/';
     if (body.baseHref) {
       try {
         const candidate = new URL(String(body.baseHref));
-        if (candidate.host === req.get('host')) baseHref = candidate.toString();
-      } catch (e) { /* 非法 URL 一律用推断值 */ }
+        if (candidate.origin === requestUrl.origin && !candidate.username && !candidate.password) baseHref = candidate.href;
+      } catch (_) { /* Keep the same-origin request URL. */ }
     }
 
     const png = await renderNewsPreviewPng({
@@ -287,10 +332,11 @@ router.post('/render-preview', requirePermission('ai.generate'), async (req, res
       height,
       baseHref,
       authHeader: req.get('authorization') || '',
+      workspaceHeader: req.get('x-mamage-unit-id')
+        || (req.workspace?.enabled ? String(req.workspace.unitId ?? 'legacy') : ''),
     });
 
     res.setHeader('Content-Type', 'image/png');
-    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(png);
   } catch (e) {
     const code = e && e.code ? String(e.code) : '';
@@ -312,10 +358,38 @@ router.post('/render-preview', requirePermission('ai.generate'), async (req, res
         message: String(e && e.message ? e.message : 'system chromium launch failed'),
       });
     }
-    console.error('POST /api/ai/news/render-preview error', e);
+    const fallbackStatus = {
+      PREVIEW_RENDERER_ASSET_FAILED: 422,
+      PREVIEW_RENDERER_TOO_LARGE: 413,
+      PREVIEW_RENDERER_BUSY: 503,
+      PREVIEW_RENDERER_TIMEOUT: 504,
+    }[code];
+    if (typeof fallbackStatus === 'number') return res.status(fallbackStatus).json({ code, message: e.message });
+    console.error('POST /api/ai/news/render-preview error', e?.name, code);
     return res.status(500).json({ code: 5001, message: 'preview render failed' });
   }
 });
+
+function newsScope(req, workspace) {
+  return { userId: req.user.id, organizationId: positiveId(workspace.orgId), unitId: draftWorkspaceId(workspace) };
+}
+
+function ownsNewsRecord(row, scope) {
+  return Boolean(row && scope.organizationId && Number(row.user_id) === Number(scope.userId) &&
+    Number(row.organization_id) === scope.organizationId && (Number(row.unit_id) || null) === scope.unitId);
+}
+
+async function wakeCommittedNewsJob(jobId) {
+  // A committed job is already durable. The worker's recovery loop polls it even if this wake fails.
+  try { await enqueueJob(jobId); }
+  catch (error) { console.error('[ai_news] committed job wake failed', error.code || error.name); }
+}
+
+function sendActivitySourceError(res, error) {
+  if (error.code !== ACTIVITY_SOURCE_UNAVAILABLE) return false;
+  res.status(409).json({ code: error.code, message: error.message });
+  return true;
+}
 
 // POST /api/ai/news/generate
 router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
@@ -323,20 +397,23 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
     const body = req.body || {};
     const projectId = body.projectId || null;
     const clientRequestId = body.clientRequestId || null;
-    const options = body.options || {};
+    const options = { ...body.options, activitySources: explicitActivitySources(body.form?.activitySources) };
     const sync = (req.query && req.query.sync === 'true') || options.sync || false;
     const { workspace, selectedPhotos, photoContext } = await hydrateNewsPhotoContext(req, body);
+    const form = body.form || {};
+    const interviewText = body.interviewText || '';
+    const material = assessNewsDraftMaterial(form, interviewText, photoContext, body.fullPrompt);
+    if (material.message) return res.status(422).json({ message: material.message });
 
     let prompt = '';
-    if (body.fullPrompt) {
-      if (String(body.fullPrompt).length > MAX_FULLPROMPT_CHARS) {
+    if (typeof body.fullPrompt === 'string' && body.fullPrompt.trim()) {
+      if (body.fullPrompt.length > MAX_FULLPROMPT_CHARS) {
         return res.status(413).json({ code: 4132, message: 'fullPrompt too large' });
       }
-      prompt = String(body.fullPrompt) + photoContextPrompt(photoContext);
+      const original = form.writingMode === 'rewrite' ? '\n\n待润色原稿：\n' + form.sourceMaterial : '';
+      prompt = body.fullPrompt + original + photoContextPrompt(photoContext);
     } else {
-      const form = body.form || {};
       const referenceArticle = body.referenceArticle || '';
-      const interviewText = body.interviewText || '';
 
       if (selectedPhotos.length > MAX_PHOTOS) {
         return res.status(413).json({ code: 4134, message: `最多支持 ${MAX_PHOTOS} 张照片，请减少已选照片`, details: { field: 'selectedPhotos', max: MAX_PHOTOS } });
@@ -345,7 +422,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
         return res.status(413).json({ code: 4131, message: 'referenceArticle too large', details: { field: 'referenceArticle', max: MAX_REFERENCE_CHARS } });
       }
 
-      prompt = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, options, photoContext);
+      prompt = assemblePrompt(form, selectedPhotos, referenceArticle, interviewText, { ...options, photoOnly: material.photoOnly }, photoContext);
 
       // 按目标字数与照片数建议生成长度上限（客户端显式传入时尊重其值，后端统一 clamp）
       if (!options.maxTokens) {
@@ -357,9 +434,14 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
 
     if (prompt.length > MAX_FULLPROMPT_CHARS) return res.status(413).json({ code: 4135, message: '素材总量过长，请精简后提交' });
     options.selectedPhotos = selectedPhotos.map(photo => ({ id: photo.id, photographerId: photo.photographerId || null }));
-    const insertResult = await aiNewsDao.insertJob(pool, {
-      userId: req.user && req.user.id ? req.user.id : null, projectId,
-      unitId: workspace.enabled ? workspace.unitId : null, model: options.model, prompt, options, clientRequestId });
+    const scope = newsScope(req, workspace);
+    const availability = getNewsGenerationAvailability();
+    if (!availability.generationAvailable) return res.status(503).json({ message: availability.reason });
+    const insertResult = await withTransaction(pool, async conn => {
+      await assertActivitySources(conn, workspace, options.activitySources);
+      await checkAndReserveQuota(scope.organizationId, 1, conn);
+      return aiNewsDao.insertJob(conn, { ...scope, projectId, model: options.model, prompt, options, clientRequestId });
+    });
 
     const jobId = insertResult.insertId;
 
@@ -374,16 +456,21 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
         const onePot = { markdown: result.markdown, photos, title: result.title || null, subtitle: result.subtitle || null, html: result.html || null };
         return res.json({ jobId, status: 'succeeded', result: onePot });
       } catch (e) {
+        if (e.code === ACTIVITY_SOURCE_UNAVAILABLE) {
+          return res.status(409).json({ jobId, status: 'failed', code: e.code, message: e.message });
+        }
         console.error('sync generate error', e);
         const reason = String((e && e.message) || e).slice(0, 200);
         return res.status(500).json({ jobId, status: 'failed', error: reason });
       }
     }
 
-    await enqueueJob(jobId);
+    await wakeCommittedNewsJob(jobId);
     res.status(202).json({ jobId, status: 'pending', estimatedSeconds: 5 });
   } catch (e) {
+    if (sendActivitySourceError(res, e)) return;
     if (sendWorkspaceError(res, e)) return;
+    if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/generate error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });
   }
@@ -397,10 +484,8 @@ router.get('/jobs/:jobId', requirePermission('ai.generate'), async (req, res) =>
     const job = await aiNewsDao.findJob(pool, id);
     if (!job) return res.status(404).json({ code: 4041, message: 'job not found' });
 
-    // 归属校验：job 只能被创建者本人（或超管）读取；对外统一 404 不暴露存在性
-    const requesterId = req.user && req.user.id ? Number(req.user.id) : null;
-    const isOwner = requesterId !== null && job.user_id !== null && Number(job.user_id) === requesterId;
-    if (!isOwner) return res.status(404).json({ code: 4041, message: 'job not found' });
+    const scope = newsScope(req, await resolveWorkspace(req));
+    if (!ownsNewsRecord(job, scope)) return res.status(404).json({ code: 4041, message: 'job not found' });
 
     const result = await aiNewsDao.findLatestResult(pool, id);
 
@@ -435,7 +520,7 @@ router.get('/jobs/:jobId/references', requirePermission('ai.generate'), async (r
     if (!id) return res.status(400).json({ message: '任务编号无效' });
     const workspace = await resolveWorkspace(req);
     const row = await aiNewsDao.findJobForReferences(pool, { jobId: id, userId: req.user.id });
-    if (!row || String(row.unit_id ?? '') !== String(workspace.enabled ? (workspace.unitId ?? '') : '')) {
+    if (!ownsNewsRecord(row, newsScope(req, workspace))) {
       return res.status(404).json({ message: '任务不存在' });
     }
     let snapshot;
@@ -451,6 +536,69 @@ router.get('/jobs/:jobId/references', requirePermission('ai.generate'), async (r
   }
 });
 
+router.get('/capabilities', requirePermission('ai.generate'), async (_req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const templates = await getActiveTemplates();
+    const channels = templates.map(({ channel_key, name }) => ({ key: channel_key, name }));
+    const availability = channels.length ? getNewsGenerationAvailability()
+      : { generationAvailable: false, reason: '当前没有启用的写作渠道，请联系管理员。' };
+    return res.json({ channels, ...availability });
+  } catch (error) {
+    console.error('GET /api/ai/news/capabilities error', error.code || error.name);
+    return res.status(503).json({ channels: [], generationAvailable: false, reason: '暂时无法读取写作渠道，请稍后重试。' });
+  }
+});
+
+function normalizeChannelSettings(settings, channels) {
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) return {};
+  const entries = [];
+  for (const key of channels) {
+    if (!key || ['__proto__', 'constructor', 'prototype'].includes(key) || !Object.hasOwn(settings, key)) continue;
+    const input = settings[key];
+    if (!input || typeof input !== 'object' || Array.isArray(input)) continue;
+    const fields = ['usage', 'tone', 'targetWords'].filter(field => Object.hasOwn(input, field) &&
+      (typeof input[field] === 'string' || Number.isFinite(input[field])));
+    if (fields.length) entries.push([key, Object.fromEntries(fields.map(field => [field, input[field]]))]);
+  }
+  return Object.fromEntries(entries);
+}
+
+function channelWritingForm(form, template, singleChannel, settings) {
+  const policy = getChannelPolicy(template.channel_key);
+  // Form options are shared material in a matrix; explicit channel settings stay scoped to that channel.
+  const override = settings && Object.hasOwn(settings, template.channel_key) ? settings[template.channel_key] : null;
+  const manual = field => {
+    const value = override?.[field] ?? (singleChannel ? form[field] : null);
+    return typeof value === 'string' || typeof value === 'number' ? String(value).trim() : '';
+  };
+  return { ...form,
+    usage: manual('usage') || policy?.usage || template.name,
+    tone: manual('tone') || policy?.tone || '',
+    targetWords: manual('targetWords') || policy?.targetWords || '',
+  };
+}
+
+function batchRequestHash(input) {
+  const serialized = JSON.stringify(input, (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
+  return createHash('sha256').update(serialized).digest('hex');
+}
+
+async function returnBatchReceipt(res, scope, requestId, hash) {
+  const receipt = await aiNewsDao.findBatchReceipt(pool, { userId: scope.userId, clientRequestId: requestId });
+  if (!receipt) return false;
+  if (!ownsNewsRecord(receipt, scope) || receipt.request_hash !== hash) {
+    res.status(409).json({ message: '请求编号已用于另一份写稿请求，请重新提交。' });
+    return true;
+  }
+  const jobs = await aiNewsDao.listBatchJobs(pool, receipt.id);
+  if (!jobs.length || jobs.some(job => !ownsNewsRecord(job, scope))) throw new Error('Invalid news batch receipt');
+  res.status(202).json({ batchId: receipt.id, jobs: jobs.map(job => ({ jobId: job.id, channelKey: job.channel_key })) });
+  return true;
+}
+
 // POST /api/ai/news/generate/batch
 // 一次矩阵生成 = 1 个 ai_job_batches 行 + N 个渠道各一个 ai_jobs 行；每个渠道独立 prompt、独立异步任务，
 // 互不阻塞（某渠道失败不影响其它渠道，前端按 job 粒度展示状态/重试）。
@@ -462,7 +610,12 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     const interviewText = body.interviewText || '';
     const projectId = body.projectId || null;
     const writingRequirements = String(body.writingRequirements || '').trim();
-    const { workspace, selectedPhotos, photoContext } = await hydrateNewsPhotoContext(req, body);
+    const headerKey = req.get?.('Idempotency-Key');
+    const clientRequestId = body.clientRequestId ?? headerKey;
+    if (!validCreationKey(clientRequestId) || (headerKey !== undefined && headerKey !== clientRequestId)) {
+      return res.status(400).json({ message: '写稿请求编号无效。' });
+    }
+
 
     // 去重后再校验数量，防止客户端传重复 key 绕过 5 个渠道上限
     const rawChannels = Array.isArray(body.channels) ? body.channels : [];
@@ -475,6 +628,15 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
         details: { field: 'channels', min: MIN_BATCH_CHANNELS, max: MAX_BATCH_CHANNELS },
       });
     }
+    const requestHash = clientRequestId ? batchRequestHash({
+      channels, form, referenceArticle, interviewText, projectId, writingRequirements,
+      selectedPhotos: body.selectedPhotos ?? [], channelSettings: body.channelSettings ?? null,
+    }) : null;
+    if (clientRequestId && await returnBatchReceipt(res, newsScope(req, await resolveWorkspace(req)), clientRequestId, requestHash)) return;
+
+    const sources = explicitActivitySources(form.activitySources);
+    const { workspace, selectedPhotos, photoContext } = await hydrateNewsPhotoContext(req, body);
+    const scope = newsScope(req, workspace);
     if (selectedPhotos.length > MAX_PHOTOS) {
       return res.status(413).json({ code: 4134, message: `最多支持 ${MAX_PHOTOS} 张照片，请减少已选照片`, details: { field: 'selectedPhotos', max: MAX_PHOTOS } });
     }
@@ -487,14 +649,10 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     if (String(form.sourceMaterial || '').length > MAX_INTERVIEW_CHARS) {
       return res.status(413).json({ code: 4135, message: '写作材料最多 20000 字，请精简后提交，资料不会被静默截断' });
     }
-    if (form.contentTemplate === 'custom' && String(form.contentOutline || '').length > 1000) {
+    const hasWechat = channels.includes('wechat_article');
+    if (hasWechat && form.contentTemplate === 'custom' && String(form.contentOutline || '').length > 1000) {
       return res.status(413).json({ code: 4135, message: '内容结构最多 1000 字，请精简后提交' });
     }
-    const photoOnly = channels.includes('wechat_article') && form.writingMode !== 'rewrite' && !hasHumanNewsMaterial(form, interviewText);
-    if (photoOnly && !hasWritingPhotoEvidence(photoContext)) {
-      return res.status(422).json({ message: '现有照片线索还不足以写稿。现场具体做了什么？补充一句即可。' });
-    }
-
     const activeTemplates = await getActiveTemplates();
     const templateByKey = new Map(activeTemplates.map((t) => [t.channel_key, t]));
     const unknownChannels = channels.filter((key) => !templateByKey.has(key));
@@ -506,77 +664,94 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
       });
     }
 
+    const singleChannel = channels.length === 1;
+    const material = assessNewsDraftMaterial(form, interviewText, photoContext);
+    if (material.message) return res.status(422).json({ message: material.message });
+
+    const { generationAvailable, reason } = getNewsGenerationAvailability();
+    if (!generationAvailable) return res.status(503).json({ message: reason });
+
     let orgPreset = null;
-    const orgId = req.user && req.user.organization_id;
+    const orgId = scope.organizationId;
     if (orgId !== null && orgId !== undefined) {
       orgPreset = await aiNewsDao.findDefaultPreset(pool, orgId);
     }
-    const selectedReferences = await selectReferences(pool, workspace, form, referenceArticle, interviewText, MAX_REFERENCE_CHARS,
-      channels.includes('wechat_article') ? photoReferenceTopic(photoContext) : '');
-    // Validate complete prompts before reserving quota or creating any jobs.
-    const contentTemplate = normalizeContentTemplate(form);
-    const prompts = new Map(channels.map(key => [key, assemblePrompt(form, selectedPhotos, selectedReferences.text,
-      interviewText, { channelName: templateByKey.get(key).name, orgPreset, writingRequirements, photoOnly,
-        contentTemplate: key === 'wechat_article' ? contentTemplate : null }, photoContext)]));
-    if ([...prompts.values()].some(prompt => prompt.length > MAX_FULLPROMPT_CHARS)) {
+    const wechatOnly = singleChannel && hasWechat;
+    const referenceForm = wechatOnly ? form : { ...form, contentTemplate: undefined };
+    const selectedReferences = await selectReferences(pool, workspace, referenceForm, referenceArticle, interviewText,
+      MAX_REFERENCE_CHARS, wechatOnly ? photoReferenceTopic(photoContext) : '');
+    const contentTemplate = hasWechat ? normalizeContentTemplate(form) : null;
+    const channelSettings = normalizeChannelSettings(body.channelSettings, channels);
+    const prompts = new Map(channels.map(key => {
+      const template = templateByKey.get(key);
+      const channelForm = channelWritingForm(form, template, singleChannel, channelSettings);
+      const isWechat = key === 'wechat_article';
+      const prompt = assemblePrompt(channelForm, selectedPhotos, selectedReferences.text,
+        interviewText, { channelKey: key, channelName: template.name, orgPreset, writingRequirements,
+          photoOnly: material.photoOnly, contentTemplate: isWechat ? contentTemplate : null }, photoContext);
+      return [key, { prompt, targetWords: channelForm.targetWords }];
+    }));
+    if ([...prompts.values()].some(({ prompt }) => prompt.length > MAX_FULLPROMPT_CHARS)) {
       return res.status(413).json({ code: 4135, message: '素材总量过长，请精简照片描述或采访资料后提交' });
     }
 
-    // 配额按渠道数（= 本次要建的 job 数）预占；超限直接 429，不建 batch/job
-    try {
-      await checkAndReserveQuota(req.user && req.user.organization_id, channels.length);
-    } catch (e) {
-      const statusCode = e && e.statusCode ? e.statusCode : 500;
-      return res.status(statusCode).json({ code: statusCode === 429 ? 4290 : 5000, message: String((e && e.message) || e) });
-    }
-
-    const formSnapshotToStore = { ...selectedReferences.form,
-      interviewText: String(interviewText), writingRequirements,
+    const formSnapshotToStore = { ...selectedReferences.form, contentTemplate: form.contentTemplate,
+      interviewText: String(interviewText), writingRequirements, channelSettings,
       referenceSelectionStatus: selectedReferences.status,
       usedReferenceArticles: usedReferenceSnapshot(selectedReferences.form, selectedReferences.text) };
     delete formSnapshotToStore.selectedPhotos; // Photo IDs are stored on the batch; names for fact checks come from the editor.
-    const sources = selectedSources(form);
     if (sources.length) formSnapshotToStore.activitySources = sources;
     else delete formSnapshotToStore.activitySources;
 
-    const connection = await pool.getConnection();
-    const jobs = [];
-    let batchId;
+    const permittedEmoji = sourceEmoji([{ ...form, monitorReferences: undefined }, interviewText, selectedPhotos]);
+    let receipt;
     try {
-      await connection.beginTransaction();
-      const batchInsert = await aiNewsDao.insertJobBatch(connection, { userId: req.user && req.user.id,
-        projectId, unitId: workspace.enabled ? workspace.unitId : null, formSnapshot: formSnapshotToStore,
-        selectedPhotoIds: selectedPhotos.map((p) => p.id), status: 'pending' });
-      batchId = batchInsert.insertId;
+      receipt = await withTransaction(pool, async connection => {
+        // The unique receipt key serializes concurrent submissions before reserving quota.
+        const batchInsert = await aiNewsDao.insertJobBatch(connection, {
+          ...scope, projectId, formSnapshot: formSnapshotToStore,
+          selectedPhotoIds: selectedPhotos.map(photo => photo.id), status: 'pending', clientRequestId: clientRequestId ?? null, requestHash,
+        });
+        const batchId = batchInsert.insertId;
+        await assertActivitySources(connection, workspace, sources);
+        await checkAndReserveQuota(scope.organizationId, channels.length, connection);
+        const jobs = [];
 
-      for (const channelKey of channels) {
-        const prompt = prompts.get(channelKey);
-        const targets = String(form.targetWords || '').match(/\d+/g);
-        const target = targets ? Math.min(3000, Math.max(...targets.map(Number))) : 800;
-        const jobOptions = { maxTokens: Math.min(8000, Math.max(1200, target * 2 + selectedPhotos.length * 80 + 700)),
-          selectedPhotos: selectedPhotos.map(p => ({ id: p.id, photographerId: p.photographerId || null })),
-          newsPlainTextEmoji: sourceEmoji([{ ...form, monitorReferences: undefined }, interviewText, selectedPhotos]) };
-        if (channelKey === 'wechat_article' && contentTemplate) jobOptions.contentTemplate = contentTemplate;
+        for (const channelKey of channels) {
+          const { prompt, targetWords } = prompts.get(channelKey);
+          const template = templateByKey.get(channelKey);
+          const policy = getChannelPolicy(channelKey);
+          const targets = String(targetWords).match(/\d+/g);
+          const words = targets ? targets.reduce((longest, value) => Math.max(longest, Math.min(3000, Number(value))), 0) : 800;
+          const photoBudget = Math.min(selectedPhotos.length, getChannelPhotoLimit(template));
+          const defaultTokens = Number(template.default_max_tokens) || policy?.defaultTokens || 1600;
+          const maxTokens = Math.min(8000, Math.max(defaultTokens, words * 2 + photoBudget * 80 + 400));
+          const jobOptions = { batchChannelKey: channelKey, maxTokens, activitySources: sources,
+            selectedPhotos: selectedPhotos.map(p => ({ id: p.id, photographerId: p.photographerId || null })) };
+          if (channelKey !== 'xiaohongshu') jobOptions.newsPlainTextEmoji = permittedEmoji;
+          if (channelKey === 'wechat_article') {
+            if (contentTemplate) jobOptions.contentTemplate = contentTemplate;
+            if (form.reviewCredits === false) jobOptions.reviewCredits = false;
+          }
 
-        const jobInsert = await aiNewsDao.insertBatchJob(connection, { userId: req.user && req.user.id,
-          projectId, unitId: workspace.enabled ? workspace.unitId : null, prompt, options: jobOptions,
-          batchId, channelKey });
-        const jobId = jobInsert.insertId;
-        jobs.push({ jobId, channelKey });
-      }
-      await connection.commit();
+          const jobInsert = await aiNewsDao.insertBatchJob(connection, { ...scope, projectId, prompt, options: jobOptions,
+            batchId, channelKey });
+          const jobId = jobInsert.insertId;
+          jobs.push({ jobId, channelKey });
+        }
+        return { batchId, jobs };
+      });
     } catch (error) {
-      await connection.rollback();
+      if (clientRequestId && error.code === 'ER_DUP_ENTRY' &&
+          await returnBatchReceipt(res, scope, clientRequestId, requestHash)) return;
       throw error;
-    } finally {
-      connection.release();
     }
-    // Workers only see a complete, committed batch; never half a matrix.
-    for (const job of jobs) await enqueueJob(job.jobId);
-
-    res.status(202).json({ batchId, jobs });
+    await wakeCommittedNewsJob(receipt.jobs[0].jobId);
+    res.status(202).json(receipt);
   } catch (e) {
+    if (sendActivitySourceError(res, e)) return;
     if (sendWorkspaceError(res, e)) return;
+    if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/generate/batch error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });
   }
@@ -589,8 +764,8 @@ function draftWorkspaceId(workspace) {
 router.get('/recoverable-drafts', requirePermission('ai.generate'), async (req, res) => {
   res.set('Cache-Control', 'private, no-store');
   try {
-    const unitId = draftWorkspaceId(await resolveWorkspace(req));
-    res.json({ items: await aiNewsDao.listRecoverableWechatDrafts(pool, { userId: req.user.id, unitId }) });
+    const scope = newsScope(req, await resolveWorkspace(req));
+    res.json({ items: await aiNewsDao.listRecoverableWechatDrafts(pool, scope) });
   } catch (error) {
     if (sendWorkspaceError(res, error)) return;
     console.error('GET /api/ai/news/recoverable-drafts', error.code || error.name);
@@ -602,8 +777,8 @@ router.delete('/recoverable-drafts/:batchId', requirePermission('ai.generate'), 
   const batchId = positiveId(req.params.batchId);
   if (!batchId) return res.status(400).json({ code: 4001, message: 'invalid batch id' });
   try {
-    const unitId = draftWorkspaceId(await resolveWorkspace(req));
-    const discarded = await aiNewsDao.discardRecoverableWechatDraft(pool, { batchId, userId: req.user.id, unitId });
+    const scope = newsScope(req, await resolveWorkspace(req));
+    const discarded = await aiNewsDao.discardRecoverableWechatDraft(pool, { batchId, ...scope });
     if (!discarded) return res.status(404).json({ code: 4041, message: 'draft not found' });
     return res.status(204).end();
   } catch (error) {
@@ -621,21 +796,29 @@ function isRecoverableWechatJob(job) {
   } catch (_) { return true; }
 }
 
-function batchRecovery(formSnapshot, storedIds) {
+function batchRecovery(formSnapshot, storedIds, jobRows, reviewCredits) {
   const form = {};
   for (const key of ['sourceMaterial', 'eventName', 'eventDate', 'location', 'organizer', 'participants', 'highlights',
     'usage', 'tone', 'targetWords', 'writingMode', 'contentTemplate', 'contentOutline']) {
     if (typeof formSnapshot[key] === 'string') form[key] = formSnapshot[key];
   }
+  if (['', 'recap', 'notice', 'invitation'].includes(formSnapshot.noteMode)) form.noteMode = formSnapshot.noteMode;
+  if (Number.isFinite(formSnapshot.targetWords)) form.targetWords = formSnapshot.targetWords;
+  if (typeof reviewCredits === 'boolean') form.reviewCredits = reviewCredits;
   const sources = selectedSources(formSnapshot);
   if (sources.length) form.activitySources = sources;
-  let ids;
-  try { ids = typeof storedIds === 'string' ? JSON.parse(storedIds) : storedIds; } catch { ids = []; }
-  return { form,
-    selectedPhotoIds: [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0, MAX_PHOTOS),
+  const channelSettings = normalizeChannelSettings(formSnapshot.channelSettings, jobRows.map(job => job.channel_key));
+  return { form, selectedPhotoIds: recoveryPhotoIds(storedIds),
+    ...(Object.keys(channelSettings).length && { channelSettings }),
     interviewText: typeof formSnapshot.interviewText === 'string' ? formSnapshot.interviewText : '',
     writingRequirements: typeof formSnapshot.writingRequirements === 'string' ? formSnapshot.writingRequirements : '',
     participantChips: toNameList(formSnapshot.confirmedParticipantNames) };
+}
+
+function recoveryPhotoIds(storedIds) {
+  let ids;
+  try { ids = typeof storedIds === 'string' ? JSON.parse(storedIds) : storedIds; } catch { ids = []; }
+  return [...new Set((Array.isArray(ids) ? ids : []).map(Number).filter(id => Number.isSafeInteger(id) && id > 0))].slice(0, MAX_PHOTOS);
 }
 
 // GET /api/ai/news/batches/:batchId
@@ -645,54 +828,52 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     const id = parseInt(req.params.batchId, 10);
     if (!id) return res.status(400).json({ code: 4001, message: 'invalid batch id' });
 
-    const batch = await aiNewsDao.findBatch(pool, id);
+    const recovering = req.query?.recover === '1';
+    const progressOnly = !recovering && req.query?.progress === '1';
+    const batch = progressOnly ? await aiNewsDao.findBatchProgress(pool, id) : await aiNewsDao.findBatch(pool, id);
     if (!batch) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
-    // 仅创建者本人可读，其余一律 404 不暴露存在性。
-    const requesterId = req.user && req.user.id ? Number(req.user.id) : null;
-    const isOwner = requesterId !== null && batch.user_id !== null && Number(batch.user_id) === requesterId;
-    if (!isOwner) return res.status(404).json({ code: 4041, message: 'batch not found' });
+    const scope = newsScope(req, await resolveWorkspace(req));
+    if (!ownsNewsRecord(batch, scope)) return res.status(404).json({ code: 4041, message: 'batch not found' });
 
-    const recovering = req.query?.recover === '1';
-    if (recovering) {
-      const unitId = draftWorkspaceId(await resolveWorkspace(req));
-      if ((Number(batch.unit_id) || null) !== unitId) return res.status(404).json({ code: 4041, message: 'batch not found' });
-    }
-    const jobRows = await aiNewsDao.listBatchJobs(pool, id);
-    if (recovering && !jobRows.some(isRecoverableWechatJob)) {
+    const jobRows = progressOnly ? await aiNewsDao.listBatchJobProgress(pool, id) : await aiNewsDao.listBatchJobs(pool, id);
+    if (jobRows.some(job => !ownsNewsRecord(job, scope)) || (recovering && !jobRows.some(isRecoverableWechatJob))) {
       return res.status(404).json({ code: 4041, message: 'batch not found' });
     }
 
-    // 各渠道共用编辑确认的材料与姓名。
-    let formSnapshot = {};
-    try {
-      formSnapshot = (typeof batch.form_snapshot === 'string' ? JSON.parse(batch.form_snapshot) : batch.form_snapshot) || {};
-    } catch (e) {
-      formSnapshot = {};
+    let resultJobs = jobRows;
+    if (progressOnly) {
+      const received = typeof req.query.received === 'string' ? req.query.received.split(',').map(value => value.trim()) : [];
+      const receivedIds = new Set(received);
+      resultJobs = jobRows.filter(job => job.status === 'succeeded' && !receivedIds.has(String(job.id)));
+    }
+    const resultRows = await aiNewsDao.listLatestJobResults(pool, resultJobs.map(job => job.id));
+    const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
+
+    // 已确认的稿件只返回状态。首次给该客户端交付稿件时才读取核验材料。
+    const material = progressOnly && resultRows.length ? await aiNewsDao.findBatchDraftMaterial(pool, id) : batch;
+    if (!material) return res.status(404).json({ code: 4041, message: 'batch not found' });
+    const formSnapshot = readJsonColumn(material.form_snapshot, {}) || {};
+    const wechatJob = jobRows.find(job => job.channel_key === 'wechat_article');
+    const wechatOptions = readJsonColumn(wechatJob?.options, {});
+    let reviewCredits = typeof formSnapshot.reviewCredits === 'boolean' ? formSnapshot.reviewCredits
+      : wechatOptions?.reviewCredits ?? wechatOptions?.contentTemplate?.reviewCredits;
+    // Progress reads omit job options. Look up legacy flags only while delivering a WeChat result.
+    if (progressOnly && typeof reviewCredits !== 'boolean' && resultsByJobId.has(String(wechatJob?.id))) {
+      const flags = readJsonColumn(await aiNewsDao.findJobReviewCredits(pool, wechatJob.id, scope), []);
+      if (Array.isArray(flags)) reviewCredits = flags.find(flag => typeof flag === 'boolean');
     }
     const personNames = toNameList(formSnapshot.confirmedParticipantNames || []);
+    const preset = !progressOnly || resultRows.some(result => result.markdown)
+      ? await aiNewsDao.findDefaultPresetForbiddenWords(pool, batch.organization_id) : null;
+    const forbiddenWords = readJsonColumn(preset?.forbidden_words, []);
 
-    // 企业预设按 batch 创建者的组织取（与生成时口径一致，而不是当前查看者——超管查看他人 batch 时二者可能不同），
-    // 用于禁用词校验；查不到组织或预设就跳过禁用词校验，不阻塞查看结果
-    let forbiddenWords = [];
-    const batchOrgId = await getOrgIdForUser(batch.user_id);
-    if (batchOrgId !== null) {
-      const preset = await aiNewsDao.findDefaultPresetForbiddenWords(pool, batchOrgId);
-      if (preset && preset.forbidden_words) {
-        try {
-          forbiddenWords = typeof preset.forbidden_words === 'string' ? JSON.parse(preset.forbidden_words) : preset.forbidden_words;
-        } catch (e) {
-          forbiddenWords = [];
-        }
-      }
-    }
-
-    const resultRows = await aiNewsDao.listLatestJobResults(pool, jobRows.map(job => job.id));
-    const resultsByJobId = new Map(resultRows.map(result => [String(result.job_id), result]));
     const jobs = [];
-    let evidence;
+    let evidence, photoOcr, selectedPhotoIds;
     for (const job of jobRows) {
       const result = resultsByJobId.get(String(job.id));
+      const markdown = result?.markdown && job.channel_key === 'wechat_article' && reviewCredits === false
+        ? omitReviewPlaceholders(result.markdown) : result?.markdown;
 
       let photos = [];
       if (result && result.placeholders) {
@@ -713,13 +894,16 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
 
       // 校验实时算不落库：只在 succeeded 且真有 markdown 时算，避免对 pending/failed/陈旧结果做无意义校验
       let factCheck = null;
-      if (job.status === 'succeeded' && result && result.markdown) {
+      if (job.status === 'succeeded' && markdown) {
         if (evidence === undefined) {
-          const { selectedPhotoIds } = batchRecovery(formSnapshot, batch.selected_photo_ids);
+          selectedPhotoIds = recoveryPhotoIds(material.selected_photo_ids);
           evidence = await loadActivityEvidence(pool, req, formSnapshot, selectedPhotoIds, batch);
         }
-        factCheck = buildFactCheck({ title: result.title, markdown: result.markdown,
-          formSnapshot, personNames, forbiddenWords, evidence });
+        if (photoOcr === undefined && hasDraftQuantity(result.title, markdown)) {
+          photoOcr = await loadFactCheckPhotoOcr(req, selectedPhotoIds);
+        }
+        factCheck = buildFactCheck({ title: result.title, markdown,
+          formSnapshot, personNames, forbiddenWords, evidence, photoOcr });
       }
 
       jobs.push({
@@ -733,7 +917,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
         result: result ? {
           title: result.title || null,
           subtitle: result.subtitle || null,
-          markdown: result.markdown,
+          markdown,
           photos,
           extra,
           factCheck,
@@ -771,7 +955,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
     }
 
     res.json({ batchId: batch.id, status: aggregated, createdAt: batch.created_at, jobs,
-      ...(recovering ? { recovery: batchRecovery(formSnapshot, batch.selected_photo_ids) } : {}) });
+      ...(recovering ? { recovery: batchRecovery(formSnapshot, material.selected_photo_ids, jobRows, reviewCredits) } : {}) });
   } catch (e) {
     if (sendWorkspaceError(res, e)) return;
     console.error('GET /api/ai/news/batches/:batchId error', e);
@@ -788,22 +972,37 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
     const job = await aiNewsDao.findJob(pool, id);
     if (!job) return res.status(404).json({ code: 4041, message: 'job not found' });
 
-    const requesterId = req.user && req.user.id ? Number(req.user.id) : null;
-    const isOwner = requesterId !== null && job.user_id !== null && Number(job.user_id) === requesterId;
-    if (!isOwner) return res.status(404).json({ code: 4041, message: 'job not found' });
+    const workspace = await resolveWorkspace(req);
+    const scope = newsScope(req, workspace);
+    if (!ownsNewsRecord(job, scope)) return res.status(404).json({ code: 4041, message: 'job not found' });
 
     if (job.status !== 'failed') {
       return res.status(409).json({ code: 4091, message: `job status is ${job.status}, only failed jobs can be retried` });
     }
 
-    const updated = await aiNewsDao.requeueJob(pool, id);
+    const options = readJsonColumn(job.options, {});
+    if (options?.requiresWechatPhotoEvidence) return res.status(422).json({ message: WECHAT_PHOTO_EVIDENCE_MESSAGE });
+    if (job.channel_key && !await getTemplateByKey(job.channel_key)) {
+      return res.status(409).json({ message: NEWS_CHANNEL_UNAVAILABLE_MESSAGE });
+    }
+
+    const availability = getNewsGenerationAvailability();
+    if (!availability.generationAvailable) return res.status(503).json({ message: availability.reason });
+    const updated = await withTransaction(pool, async conn => {
+      await assertJobActivitySources(conn, job, options, workspace);
+      const requeued = await aiNewsDao.requeueJob(conn, id, job.retry_count);
+      if (requeued) await checkAndReserveQuota(scope.organizationId, 1, conn);
+      return requeued;
+    });
     if (!updated) {
       return res.status(409).json({ code: 4091, message: 'job status changed, only failed jobs can be retried' });
     }
-    await enqueueJob(id);
+    await wakeCommittedNewsJob(id);
 
     res.json({ jobId: id, status: 'pending' });
   } catch (e) {
+    if (sendActivitySourceError(res, e) || sendWorkspaceError(res, e)) return;
+    if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/jobs/:jobId/retry error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });
   }
@@ -847,8 +1046,10 @@ router.post('/check', requirePermission('ai.generate'), async (req, res) => {
       const raw = preset?.forbidden_words;
       if (raw) forbiddenWords = typeof raw === 'string' ? JSON.parse(raw) : raw;
     }
-    const evidence = await loadActivityEvidence(pool, req, form, [...new Set(ids)]);
-    return res.json(buildFactCheck({ title, markdown, formSnapshot: form, evidence,
+    const photoIds = [...new Set(ids)];
+    const evidence = await loadActivityEvidence(pool, req, form, photoIds);
+    const photoOcr = hasDraftQuantity(title, markdown) ? await loadFactCheckPhotoOcr(req, photoIds) : [];
+    return res.json(buildFactCheck({ title, markdown, formSnapshot: form, evidence, photoOcr,
       personNames: toNameList(body.personNames), forbiddenWords }));
   } catch (error) {
     console.error('POST /api/ai/news/check error', error);
@@ -859,7 +1060,7 @@ router.post('/check', requirePermission('ai.generate'), async (req, res) => {
 // router 是函数，可安全挂载额外属性；导出 assemblePrompt/buildFactCheck 供 golden test 与
 // scripts/test_batch_smoke.js 在不起 HTTP 的情况下直接复用，不影响 Express 把 module.exports 当中间件挂载的用法。
 require('./news_paragraphs').registerNewsParagraphRoutes(router, { pool, requirePermission,
-  hydrateNewsPhotoContext, checkAndReserveQuota, enqueueJob });
+  hydrateNewsPhotoContext, resolveWorkspace, checkAndReserveQuota, enqueueJob });
 module.exports = router;
 module.exports.assemblePrompt = assemblePrompt;
 module.exports.buildFactCheck = buildFactCheck;

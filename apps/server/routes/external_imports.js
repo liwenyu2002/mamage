@@ -3,7 +3,6 @@ const { pool } = require('../db');
 const { requirePermission, hasPermissionForUserId } = require('../lib/permissions');
 const { requireProjectAccess, resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
 const { buildMediaUrl } = require('../lib/media_access');
-const { photoOwnerFilter } = require('../lib/access_policy');
 const { createJob } = require('../lib/external_import_jobs');
 const importDao = require('../lib/queries/external_imports');
 const worker = require('../lib/external_import_worker');
@@ -42,7 +41,8 @@ async function permissions(req, projectId) {
   catch (_) { /* shared readers cannot manage the source album */ }
   const canAdmin = workspace.collegeAdmin || (workspace.enabled && canManageProject)
     || (!workspace.enabled && ['admin', 'superadmin'].includes(String(req.user.role)));
-  return { canSeeUrl, canAdmin };
+  return { canSeeUrl, canAdmin, userId: req.user.id,
+    ownPhotosOnly: workspace.ownPhotosOnly, workspaceUserId: workspace.userId };
 }
 
 function serializeJob(row, access) {
@@ -64,10 +64,9 @@ async function findJob(req, id) {
   const job = await importDao.findJob(pool, id);
   if (!job) throw Object.assign(new Error('转存任务不存在'), { status: 404 });
   const access = await permissions(req, job.project_id);
-  if ((await resolveWorkspace(req)).ownPhotosOnly && Number(job.requested_by) !== Number(req.user.id)) {
+  if (access.ownPhotosOnly && Number(job.requested_by) !== Number(access.userId)) {
     throw Object.assign(new Error('转存任务不存在'), { status: 404 });
   }
-  access.userId = req.user.id;
   return { job, access };
 }
 
@@ -86,13 +85,9 @@ router.get('/jobs', requirePermission('photos.view'), async (req, res) => {
   if (!projectId) return res.status(400).json({ error: 'INVALID_PROJECT' });
   try {
     const access = await permissions(req, projectId);
-    access.userId = req.user.id;
-    const workspace = await resolveWorkspace(req);
-    const jobOwner = workspace.ownPhotosOnly ? ' AND requested_by = ?' : '';
-    const args = [projectId, ...(workspace.ownPhotosOnly ? [workspace.userId] : [])];
-    const rows = await importDao.listProjectJobs(pool, { projectId, ownerSql: jobOwner, args });
-    const sourceRows = await importDao.listAttributedSources(pool, {
-      projectId, ownerSql: workspace.ownPhotosOnly ? ' AND j.requested_by = ?' : '', args });
+    const scope = { projectId, ownPhotosOnly: access.ownPhotosOnly, userId: access.workspaceUserId };
+    const rows = await importDao.listProjectJobs(pool, scope);
+    const sourceRows = await importDao.listAttributedSources(pool, scope);
     const sources = sourceRows.map((row) => {
       let domain = '';
       try { domain = new URL(row.source_url).hostname; } catch (_) { /* old record */ }
@@ -129,10 +124,9 @@ router.get('/jobs/:id/updates', requirePermission('photos.view'), async (req, re
   const afterPhotoId = Number(req.query.afterPhotoId || 0);
   if (!id || !Number.isSafeInteger(afterPhotoId) || afterPhotoId < 0) return res.status(400).json({ error: 'INVALID_CURSOR' });
   try {
-    const { job } = await findJob(req, id);
-    const owner = photoOwnerFilter(await resolveWorkspace(req), 'ph');
+    const { job, access } = await findJob(req, id);
     const rows = await importDao.listPhotosPage(pool, { projectId: job.project_id, jobId: id,
-      afterPhotoId, owner, limit: 101 });
+      afterPhotoId, ownPhotosOnly: access.ownPhotosOnly, userId: access.workspaceUserId, limit: 101 });
     const page = rows.slice(0, 100).map((row) => ({
       ...row,
       url: buildMediaUrl(row.url, { userId: req.user.id, photoId: row.id }),

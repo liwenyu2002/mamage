@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
+process.env.AI_TEXT_ALLOW_MOCK = '1';
 const mock = (name, exports) => {
   const id = require.resolve(name);
   require.cache[id] = { id, filename: id, loaded: true, exports };
@@ -19,37 +20,37 @@ const connection = {
     return [{ insertId: inserts.length + 100 }];
   },
 };
-mock('../db', { pool: { getConnection: async () => connection, query: async (sql, [id, unitId, workspaceId] = []) => {
+mock('../db', { pool: { getConnection: async () => connection, query: async (sql, [id, unitId, workspaceId, orgId] = []) => {
   if (sql.includes('UPDATE ai_jobs') && sql.includes('wechatDraftDiscarded')) {
     assert.match(sql, /j\.user_id=b\.user_id AND j\.unit_id <=> b\.unit_id/);
     assert.match(sql, /b\.id=\? AND b\.user_id=\? AND b\.unit_id <=> \?/);
     assert.match(sql, /j\.channel_key='wechat_article'/);
-    if (id !== 203 || unitId !== 7 || workspaceId !== 2) return [{ affectedRows: 0 }];
+    if (id !== 203 || unitId !== 7 || workspaceId !== 2 || orgId !== 10) return [{ affectedRows: 0 }];
     discarded = true;
     return [{ affectedRows: 1 }];
   }
   if (sql.includes('FROM ai_job_batches b') && sql.includes('wechat_compositions d')) {
     assert.match(sql, /d\.user_id=b\.user_id AND d\.unit_id <=> b\.unit_id/);
     assert.match(sql, /b\.user_id=\? AND b\.unit_id <=> \?/);
-    const visible = id === 7 && unitId === 2 && !(discarded && sql.includes('wechatDraftDiscarded'));
+    const visible = id === 7 && unitId === 2 && workspaceId === 10 && !(discarded && sql.includes('wechatDraftDiscarded'));
     return [visible ? [{ batchId: 203, jobId: 303, status: 'succeeded', title: '待恢复的稿件' }] : []];
   }
   if (id === 201 && sql.includes('FROM ai_job_batches')) {
-    return [[{ id, user_id: 7, status: 'succeeded' }]];
+    return [[{ id, user_id: 7, organization_id: 10, status: 'succeeded' }]];
   }
   if (id === 203 && sql.includes('FROM ai_job_batches')) {
-    return [[{ id, user_id: 7, unit_id: 2, status: 'succeeded', selected_photo_ids: '[101,102,101]',
+    return [[{ id, user_id: 7, unit_id: 2, organization_id: 10, status: 'succeeded', selected_photo_ids: '[101,102,101]',
       form_snapshot: { sourceMaterial: '原始材料', interviewText: '原有采访', writingRequirements: '保持原语气',
         selectedPhotos: [{ id: 101, faceNames: ['不可从任务记录恢复的识别字段'] }] } }]];
   }
   if (id === 201 && sql.includes('FROM ai_jobs')) {
-    return [[{ id: 301, channel_key: 'press_release', status: 'succeeded' }]];
+    return [[{ id: 301, user_id: 7, organization_id: 10, channel_key: 'press_release', status: 'succeeded' }]];
   }
   if (id?.[0] === 301 && sql.includes('FROM ai_results')) {
     return [[{ job_id: 301, title: '实践交流', markdown: '# 实践交流\n\n学生介绍实践成果。' }]];
   }
   if (id === 203 && sql.includes('FROM ai_jobs')) {
-    return [[{ id: 303, user_id: 7, unit_id: 2, channel_key: 'wechat_article', status: 'succeeded',
+    return [[{ id: 303, user_id: 7, unit_id: 2, organization_id: 10, channel_key: 'wechat_article', status: 'succeeded',
       options: discarded ? '{"wechatDraftDiscarded":1}' : {} }]];
   }
   if (id?.[0] === 303 && sql.includes('FROM ai_results')) {
@@ -63,8 +64,8 @@ mock('../lib/ai_job_worker', {
 });
 mock('../lib/news_preview_renderer', {});
 mock('../lib/workspace_access', { ...require('../lib/workspace_access'),
-  resolveWorkspace: async (req) => ({ enabled: Boolean(req.unitId), unitId: req.unitId }), sendWorkspaceError: () => false });
-mock('../lib/channel_templates', { getActiveTemplates: async () => [
+  resolveWorkspace: async (req) => ({ enabled: Boolean(req.unitId), unitId: req.unitId, orgId: 10 }), sendWorkspaceError: () => false });
+mock('../lib/channel_templates', { ...require('../lib/channel_templates'), getActiveTemplates: async () => [
   { channel_key: 'press_release', name: '官网新闻' }, { channel_key: 'weibo', name: '微博' },
 ] });
 mock('../lib/ai_quota', { checkAndReserveQuota: async () => events.push('quota') });
@@ -115,7 +116,7 @@ test('all channel templates are subordinate to factual boundaries', () => {
 
 test('channel articles focus on the event and use visual details only when relevant', () => {
   const system = buildSystemPrompt({ channelTemplate: { prompt_fragments: { systemRules: ['配图穿插在正文'] } } });
-  assert.match(system, /标题、导语和正文围绕活动本身/);
+  assert.match(system, /内容围绕活动本身/);
   assert.match(system, /穿着、外貌、姿势、器材和布景只有与活动主题直接相关时才写入正文/);
   assert.match(system, /避免逐张解说配图/);
   assert.match(system, /这是一组照片.*现场切片/);
@@ -182,8 +183,8 @@ test('batch route stores writing requirements and a complete job matrix before e
   assert.equal(snapshot.writingRequirements, '突出学生实践');
   for (const job of inserts.slice(1)) {
     assert(job.values[5].includes('突出学生实践'));
-    assert.equal(JSON.parse(job.values[6]).maxTokens, 2300);
   }
+  assert.deepEqual(inserts.slice(1).map(job => JSON.parse(job.values[6]).maxTokens), [2000, 680]);
   assert(events.indexOf('commit') < events.findIndex(value => value.startsWith('enqueue:')));
   assert(events.includes('release'));
 });
@@ -210,7 +211,7 @@ test('oversized pasted material is rejected without silently dropping the end', 
 test('failed job insertion rolls the entire batch back and starts no workers', async () => {
   failJob = true;
   try {
-    const response = await generate({ channels: ['press_release'] });
+    const response = await generate({ channels: ['press_release'], form: { sourceMaterial: '学生开展交流。' } });
     assert.equal(response.statusCode, 500);
     assert(events.includes('rollback'));
     assert(events.includes('release'));

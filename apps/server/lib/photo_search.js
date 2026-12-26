@@ -2,7 +2,8 @@ const { photoMediaFields } = require('./photo_response_fields');
 const { photoSelectionKey } = require('./photo_copy_origin');
 const { VIDEO_MEDIA_SQL, mediaTypeWhere } = require('./queries/photos');
 const { getMediaKind } = require('./editor_shared/mediaKind.mjs');
-const { LIVE_RECIPIENT_GRANT } = require('./queries/internal_shares');
+const { searchVisibility, listVisibleSearchPhotos } = require('./queries/photo_search_scope');
+const { WorkspaceAccessError } = require('./workspace_access');
 const { readPhotoTags, exactPhotoTag } = require('./photo_tags');
 const { pool } = require('../db');
 const { buildMediaUrl } = require('./media_access');
@@ -345,58 +346,7 @@ async function searchPhotos(options = {}) {
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
   let visual = null;
 
-  const where = [];
-  const whereParams = [];
-  if (options.ownPhotosOnly) {
-    where.push('p.photographer_id = ?');
-    whereParams.push(options.userId);
-  }
-  if (orgId === null || !Number.isFinite(orgId)) {
-    where.push('p.organization_id IS NULL');
-  } else {
-    where.push('p.organization_id = ?');
-    whereParams.push(orgId);
-  }
-  if (options.workspaceEnabled) {
-    if (unitId) {
-      whereParams.push(unitId);
-      if (options.includeSharedAlbums === true && options.scope?.type === 'workspace' && !projectId
-        && !Array.isArray(options.projectIds) && Number.isSafeInteger(options.userId) && options.userId > 0
-        && Number.isSafeInteger(orgId) && orgId > 0) {
-        // Evaluate the original grant inside each search query, not when a shortcut was saved.
-        where.push(`(COALESCE(pr.unit_id, p.unit_id) = ? OR EXISTS (
-          SELECT 1 FROM internal_shares s
-          WHERE s.project_id = pr.id AND s.organization_id = pr.organization_id AND s.organization_id = p.organization_id
-            AND s.source_unit_id = pr.unit_id AND s.target_unit_id = ?
-            AND (s.target_user_id IS NULL OR s.target_user_id = ?)
-            AND s.share_type = 'album' AND s.mode IN ('read', 'collaborate')
-            AND ${LIVE_RECIPIENT_GRANT}
-        ))`);
-        whereParams.push(unitId, options.userId);
-      } else {
-        const sharedIds = options.scope?.type === 'folder' && Array.isArray(options.projectIds) && Array.isArray(options.sharedProjectIds)
-          ? [...new Set(options.sharedProjectIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0
-            && options.projectIds.includes(id)))] : [];
-        where.push(sharedIds.length ? '(COALESCE(pr.unit_id, p.unit_id) = ? OR p.project_id IN (?))' : 'COALESCE(pr.unit_id, p.unit_id) = ?');
-        if (sharedIds.length) whereParams.push(sharedIds);
-      }
-    } else {
-      where.push('COALESCE(pr.unit_id, p.unit_id) IS NULL');
-    }
-    if (!options.collegeAdmin) {
-      where.push('(pr.restricted_to_user_id IS NULL OR pr.restricted_to_user_id = ?)');
-      whereParams.push(options.userId);
-    }
-  }
-  if (projectId) {
-    where.push('p.project_id = ?');
-    whereParams.push(projectId);
-  }
-  if (Array.isArray(options.projectIds)) {
-    const ids = [...new Set(options.projectIds.map(Number).filter(id => Number.isSafeInteger(id) && id > 0))];
-    where.push(ids.length ? 'p.project_id IN (?)' : '1 = 0');
-    if (ids.length) whereParams.push(ids);
-  }
+  const { where, whereParams } = searchVisibility(options, { orgId, unitId, projectId });
   if (options.collegeWindow) {
     const { scope, workspace, excluded, contentFilter } = options.collegeWindow;
     const eligibility = require('./queries/college_window').candidateWhere(scope, workspace, excluded, contentFilter);
@@ -602,7 +552,7 @@ async function searchPhotos(options = {}) {
     p.photographer_id AS photographerId,
     COALESCE(NULLIF(u.name, ''), NULLIF(u.nickname, '')) AS photographerName,
     p.capture_time AS captureTime, p.created_at AS createdAt, p.updated_at AS updatedAt`;
-  const readBatch = async (limit, batchOffset) => {
+  const readPageRows = async () => {
     checkActive();
     const [rows] = await pool.query(
       `SELECT
@@ -612,16 +562,21 @@ async function searchPhotos(options = {}) {
        ${whereSql}
        ${orderBy}
        LIMIT ? OFFSET ?`,
-      [...score.params, ...whereParams, limit, batchOffset]
+      [...score.params, ...whereParams, pageSize, offset]
     );
     checkActive();
-
+    return rows;
+  };
+  const enrichRows = async rows => {
+    checkActive();
     if (options.collegeWindow) return rows.map(row => ({ id: row.id }));
     const faceMap = faceSearchAllowed
       ? await loadFaceNamesForPhotos((rows || []).map((row) => row.id), orgId)
       : new Map();
     checkActive();
     const list = (rows || []).map((row) => {
+      const mediaContext = { userId: options.userId, photoId: row.id };
+      if (options.mediaWorkspaceId !== undefined) mediaContext.workspaceId = options.mediaWorkspaceId;
       const people = faceMap.get(Number(row.id)) || [];
       const tags = readPhotoTags(row.tags);
       const faceNames = people.map(person => person.name);
@@ -639,7 +594,7 @@ async function searchPhotos(options = {}) {
         timelineSectionId: row.timelineSectionId || null,
         timelineSectionName: row.timelineSectionName || null,
         timelineSectionTime: row.timelineSectionTime || null,
-        ...photoMediaFields(row, raw => raw ? buildMediaUrl(raw, { userId: options.userId, photoId: row.id }) : null),
+        ...photoMediaFields(row, raw => raw ? buildMediaUrl(raw, mediaContext) : null),
         title: row.title || null,
         originalFilename: row.originalFilename || null,
         description: row.description || null,
@@ -745,28 +700,42 @@ async function searchPhotos(options = {}) {
       }
     }
     const total = await countTotal();
-    return makeResult(total > 0 && offset < total ? await readBatch(pageSize, offset) : [], total);
+    return makeResult(total > offset ? await enrichRows(await readPageRows()) : [], total);
   }
+  const recheckResults = async batch => {
+    if (!options.revalidateScope) return;
+    checkActive();
+    await options.revalidateScope();
+    checkActive();
+    if (!batch.length) return;
+    const visible = await listVisibleSearchPhotos(pool, batch.map(row => row.id), options, { orgId, unitId, projectId });
+    const byId = new Map(visible.map(row => [Number(row.id), Number(row.projectId)]));
+    if (batch.some(row => byId.get(Number(row.id)) !== Number(row.projectId))) {
+      throw new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
+    }
+    checkActive();
+  };
+  await recheckResults([]);
   await notify({ type: 'status', phase: 'searching', search: makeResult([], null).search });
+  // Rank the authorized page once so inserts, deletions or reanalysis cannot shift later frames.
+  const rows = await readPageRows();
+  const knownTotal = rows.length < pageSize && (offset === 0 || rows.length) ? offset + rows.length : undefined;
   const list = [];
-  const seen = new Set();
-  let knownTotal;
-  // The first eight results bypass COUNT; later batches append without reranking visible cards.
-  for (let taken = 0; taken < pageSize;) {
-    const limit = Math.min(taken ? 64 : 8, pageSize - taken);
-    const batchOffset = offset + taken;
-    const batch = await readBatch(limit, batchOffset);
-    // A short batch gives the exact end when it has rows or starts at offset zero.
-    if (batch.length < limit && (batchOffset === 0 || batch.length > 0)) knownTotal = batchOffset + batch.length;
-    const fresh = batch.filter(photo => !seen.has(String(photo.id)));
-    fresh.forEach(photo => seen.add(String(photo.id)));
-    list.push(...fresh);
-    if (fresh.length) await notify({ type: 'results', data: makeResult(fresh, null) });
-    taken += batch.length;
-    if (batch.length < limit) break;
+  // Verification refreshes publish only a complete page on the client. Enrich once,
+  // while keeping the same bounded frame size and disconnect handling.
+  const snapshot = options.snapshot && rows.length ? await enrichRows(rows) : null;
+  for (let start = 0; start < rows.length;) {
+    const end = start + (start ? 64 : 8);
+    const batch = snapshot ? snapshot.slice(start, end) : await enrichRows(rows.slice(start, end));
+    await recheckResults(batch);
+    list.push(...batch);
+    await notify({ type: 'results', data: makeResult(batch, null) });
+    start = end;
   }
   if (knownTotal === undefined) await notify({ type: 'status', phase: 'counting' });
-  return makeResult(list, await countTotal(knownTotal));
+  const total = await countTotal(knownTotal);
+  await recheckResults(list);
+  return makeResult(list, total);
 }
 
 module.exports = {

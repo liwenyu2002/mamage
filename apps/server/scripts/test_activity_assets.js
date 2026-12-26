@@ -39,6 +39,7 @@ function runQueries(steps) {
 const lockProject = [/FROM projects p WHERE p.id=\? FOR UPDATE$/, [project], [1]];
 const lockEvent = [/FROM activity_events e JOIN .*\s[\s\S]*FOR UPDATE$/, [binding], ['10:20', 10, 20, 7, 2]];
 const byUrl = [/WHERE event_id=\? AND url_hash=\? FOR UPDATE$/, [], [2, hash(url)]];
+const exclusions = [/a.state='excluded'/, [], ['10:20', '10:20', [2]]];
 const reviewSources = [
   [/SELECT a.id, a.title, a.source_url AS url/, [], ['10:20', '10:20', 2]],
   [/AS albumDate FROM projects p WHERE p.id=\?$/, [project], [1]],
@@ -76,7 +77,7 @@ test('活动绑定版本过期或报道键缺失时无写入', async () => {
   }), { code: 'ACTIVITY_CHANGED' });
   staleBinding.done();
 
-  const staleReport = runQueries([lockEvent, ...reviewSources]);
+  const staleReport = runQueries([lockEvent, exclusions, ...reviewSources]);
   await assert.rejects(activities.add(staleReport, ctx, 2, {
     reportKey: 'b'.repeat(64), state: 'linked', url,
   }), { code: 'ACTIVITY_CHANGED' });
@@ -85,7 +86,7 @@ test('活动绑定版本过期或报道键缺失时无写入', async () => {
 
 test('直接排除全网报道时按报道键重新核对并记录来源', async () => {
   const db = runQueries([
-    lockEvent, ...reviewSources,
+    lockEvent, exclusions, ...reviewSources,
     [/^INSERT INTO activity_assets/, { insertId: 13 }, [2, null, null, '其他', title, url, hash(url), date, plainText, 'excluded']],
     [/^INSERT INTO activity_web_reviews/, {}, [13, reportKey]],
     [/^INSERT INTO activity_history/, {}, [2, 7, 'excluded', null, null, 13]],

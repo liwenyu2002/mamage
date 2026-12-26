@@ -11,7 +11,7 @@ const { forPerson } = require('../lib/activity_person');
 const { insertAccessAudit } = require('../lib/queries/faces');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
-const { enrich, imageSource } = require('../lib/activity_article_archive');
+const { enrich } = require('../lib/activity_article_archive');
 const { readImage } = require('../lib/activity_article_images');
 const { createRelatedAlbums } = require('../lib/activity_related_albums');
 const { configuredFeeds } = require('../lib/activity_intel_config');
@@ -69,19 +69,24 @@ function createRouter(dependencies = {}) {
   });
   router.get('/albums/:projectId/articles/:assetId/images/:key', async (req, res, next) => {
     try {
-      const article = await readingCopy(req);
-      const url = imageSource(article, req.params.key);
+      const url = await withTransaction(db, conn => activities.articleImage(conn, req.activity,
+        id(req.params.projectId), id(req.params.assetId), req.params.key));
+      if (res.destroyed) return;
       const bytes = await images(req.activity.scope, url);
       res.set('X-Content-Type-Options', 'nosniff').type('image/webp').send(bytes);
     } catch (error) { next(error); }
   });
   router.get('/albums/:projectId/article-photos', async (req, res, next) => {
     try {
-      const input = await withTransaction(db, conn => activities.articles(conn, req.activity, id(req.params.projectId), true));
+      const projectId = id(req.params.projectId);
+      const cachedOnly = req.query.cached === '1';
+      const input = await withTransaction(db, conn => cachedOnly
+        ? activities.articleMatchInput(conn, req.activity, projectId, id(req.query.assetId))
+        : activities.articles(conn, req.activity, projectId, true));
       // Release the connection before fetching thumbnails or comparing images.
       if (res.destroyed) return;
       res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)(
-        { ...input, enrich: loadContent, readImage: images }, { background: true }));
+        { ...input, enrich: loadContent, readImage: images }, { background: true, ...(cachedOnly && { cachedOnly }) }));
     } catch (error) { next(error); }
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));

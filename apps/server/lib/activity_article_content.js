@@ -6,7 +6,7 @@ const { wechatLayout } = require('./activity_wechat_layout');
 const { parsed, hash } = require('./wechat_monitor_content');
 const { wechatImageUrl, normalizeReportImages } = require('./activity_article_photos');
 const { openPublicHttps, readLimitedText } = require('./public_remote_fetch');
-const { assetUrl, lazySrc, fetchPage } = require('./activity_web_source');
+const { assetUrl, lazySrc, imageDimensions, fetchPage } = require('./activity_web_source');
 
 const clean = value => String(value || '').replace(/[\u200b\ufeff]/g, '').replace(/\s+/g, ' ').trim();
 const same = value => clean(value).replace(/\s/g, '');
@@ -26,7 +26,7 @@ function validateBlocks(blocks, reportUrls, pageUrl) {
         throw Error('INVALID_ARTICLE_IMAGE');
       }
       const alt = clean(block.alt).slice(0, 256);
-      return { type: 'image', url: block.url, ...(alt && { alt }) };
+      return { type: 'image', url: block.url, ...(alt && { alt }), ...imageDimensions(block) };
     }
     if (!textTypes.has(block?.type) || typeof block.text !== 'string' || !clean(block.text)) throw Error('INVALID_ARTICLE_TEXT');
     return { type: block.type, text: clean(block.text) };
@@ -51,24 +51,31 @@ function readBody($, root, title, reportUrls, pageUrl) {
     }
     buffer = '';
   }
-  function addImage(src, alt) {
-    if (!reportUrls && (!src || src.startsWith('data:'))) return;
-    let url;
+  function imageUrl(src) {
     if (reportUrls) {
       // The publisher uses opaque lazy-load placeholders. Use only the editor's
       // previously verified image manifest, in order, never page-supplied URLs.
-      url = reportUrls[imageIndex++];
+      const url = reportUrls[imageIndex++];
       if (!url || (/^(https?:)?\/\//i.test(src) && new URL(src, 'https://www.sohu.com').href !== url)) {
         throw Error('REPORT_IMAGES_CHANGED');
       }
-    } else {
-      try { url = pageUrl ? assetUrl(src, pageUrl) : wechatImageUrl(src); } catch { partial = true; return; }
-      if (!url) return;
-      if (seenImages.size >= 60 && !seenImages.has(url)) { partial = true; return; }
-      seenImages.add(url);
+      return url;
     }
+    if (src && !/^data:/i.test(src.trim())) return pageUrl ? assetUrl(src, pageUrl) : wechatImageUrl(src);
+  }
+  function addImage(resolve, attr = {}) {
+    let url;
+    try { url = resolve(); }
+    catch (error) {
+      if (reportUrls) throw error;
+      partial = true;
+      return;
+    }
+    if (!url) return;
+    if (seenImages.size >= 60 && !seenImages.has(url)) { partial = true; return; }
+    seenImages.add(url);
     flush();
-    blocks.push({ type: 'image', url, alt });
+    blocks.push({ type: 'image', url, alt: attr.alt, ...imageDimensions(attr) });
   }
   function visit(node, depth) {
     if (node.type === 'text') { buffer += node.data; return; }
@@ -90,11 +97,15 @@ function readBody($, root, title, reportUrls, pageUrl) {
     }
     if (name === 'img') {
       if (pageUrl && [attr.width, attr.height].some(d => d && Number(d) <= 2)) return;
-      addImage(pageUrl ? lazySrc(node) : attr['data-src'] || attr.src || '', attr.alt);
+      addImage(() => reportUrls ? imageUrl(attr['data-src'] || attr.src || '') : lazySrc(node, imageUrl), attr);
     }
-    else if (!reportUrls && name === 'image') addImage(attr.href || $(node).attr('xlink:href'), attr.alt);
+    else if (!reportUrls && name === 'image') addImage(() => lazySrc(node, src => {
+      const url = imageUrl(src);
+      if (url && /\.svgz?$/i.test(new URL(url).pathname)) throw Error('UNSUPPORTED_IMAGE');
+      return url;
+    }), attr);
     if (!reportUrls && attr.style) {
-      for (const m of attr.style.matchAll(/background(?:-image)?\s*:[^;]*?url\(\s*['"]?([^)'"]+)/gi)) addImage(m[1]);
+      for (const m of attr.style.matchAll(/background(?:-image)?\s*:[^;]*?url\(\s*['"]?([^)'"]+)/gi)) addImage(() => imageUrl(m[1]));
     }
     for (const child of node.children || []) visit(child, depth + 1);
     if (boundary) { flush(); type = previous; }
@@ -142,22 +153,18 @@ async function fetchWebContent(article, open) {
 
 function wechatContent({ blocks, title }, html) {
   let source = parsed(blocks);
+  let partial;
   if (html) {
     const article = extractFullArticleFromHtml(html);
     if (!same(title) || same(article.title) !== same(title)) return null;
     source = article.blocks;
+    partial = article.partial;
   }
   if (!Array.isArray(source) || !source.every(item => typeof item === 'string')) return null;
   const $ = cheerio.load(source.join(''));
   const root = $('body');
   const content = readBody($, root, title);
-  // The editor only returns element blocks. Some plain posts put text
-  // directly on #js_content, or in one wrapper alongside a bare image.
-  if (html && !content.blocks.some(b => b.text)) {
-    const raw = cheerio.load(html);
-    const fallback = readBody(raw, raw('#js_content').first(), title);
-    if (fallback.blocks.some(b => b.text)) return fallback;
-  }
+  if (partial) content.partial = true;
   const layout = !content.partial && wechatLayout($, root, content.blocks);
   if (layout) content.layout = layout;
   return content;
@@ -180,8 +187,9 @@ async function fetchReportBlocks(report, open = openPublicHttps) {
 }
 
 function forReader({ blocks, partial, summary, layout }) {
-  return { summary, ...(layout && { layout }), blocks: blocks.map(({ type, text, url, alt }) => type === 'image'
-    ? { type, key: hash(url), ...(alt && { alt }) } : { type, text }), ...(partial && { partial: true }) };
+  return { summary, ...(layout && { layout }), blocks: blocks.map(block => block.type === 'image'
+    ? { type: 'image', key: hash(block.url), ...(block.alt && { alt: block.alt }), ...imageDimensions(block) }
+    : { type: block.type, text: block.text }), ...(partial && { partial: true }) };
 }
 
 module.exports = { validateBlocks, wechatContent, fetchWebContent, fetchReportBlocks, forReader };

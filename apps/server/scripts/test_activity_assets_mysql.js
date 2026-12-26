@@ -412,6 +412,17 @@ if (require.main === module) test('a WeChat reading copy restores only a verifie
       INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,?,'')`,
     [title, url, JSON.stringify(['<img src="' + image + '">']), JSON.stringify(manifest)]);
     assert.equal((await fetch(reader, { headers: { 'x-test-unit': '30' } })).status, 404);
+    const query = root + '/search?q=' + encodeURIComponent('独立检索词');
+    const [[before]] = await db.query('SELECT blocks,plain_text,wechat_layout FROM activity_article_archives WHERE asset_id=1');
+    for (const suffix of ['', '&preview=1']) {
+      const response = await (await fetch(query + suffix)).json();
+      assert.deepEqual(response.events.map(event => event.albums[0].projectId), [1]);
+      if (suffix) assert.match(response.events[0].reports[0].excerpt, /独立检索词/);
+      const denied = await (await fetch(query + suffix, { headers: { 'x-test-unit': '30' } })).json();
+      assert.deepEqual(denied.events, []);
+    }
+    const [[after]] = await db.query('SELECT blocks,plain_text,wechat_layout FROM activity_article_archives WHERE asset_id=1');
+    assert.deepEqual(after, before, 'Search must not repair archives as a side effect');
     const original = await read();
     assert.match(original.layout, /color:\s*#125/);
     assert.doesNotMatch(JSON.stringify(original), /mmbiz|wx-img/);
@@ -442,3 +453,62 @@ if (require.main === module) test('a WeChat reading copy restores only a verifie
 });
 
 module.exports = { sandbox, addPhotoFields, activityDbTest };
+
+if (require.main === module) test('removed report blocks automatic copies in its event, but still allows a deliberate link', activityDbTest, async () => {
+  const { reportCatalog } = require('../lib/activity_reports');
+  const { targets } = require('../lib/queries/activity_web');
+  const scope = '10:20', eventDate = '2026-06-01', name = '潮汐大讲堂 · 第十六期';
+  const title = '海岚大学第16期潮汐大讲堂开讲';
+  const lead = '2026年6月1日，海岚大学举办第十六期潮汐大讲堂。';
+  const body = lead + '科研团队带来深海浮标，现场演示如何用传感器测量海水盐度。学生分组完成了标定实验，随后把观测数据绘成图表，并讨论了海洋环境的季节变化。';
+  const original = 'https://www.sohu.com/a/1111111111_222222222';
+  const copy = 'https://www.sohu.com/a/1111111112_222222222';
+  const different = 'https://www.sohu.com/a/1111111113_222222222';
+  const webCopy = 'https://news.example.org/reprint';
+  const image = 'https://q2.itc.cn/q_70/images03/20250715/0123456789abcdef0123456789abcdef.jpeg';
+  const report = (url, text) => ({ title, url, publishedAt: eventDate, illustrationUrls: [image],
+    blocks: [{ type: 'paragraph', text }, { type: 'image', url: image }] });
+  const reports = reportCatalog({ [scope]: [
+    report(original, body), report(copy, body.replace('学生分组', '\n学生分组')),
+    report(different, body.replace('海洋环境的季节变化', '仪器校准误差')),
+  ] });
+  const webConfig = { organization: '海岚大学', projects: [1, 2], dailyLimit: 2 };
+  await sandbox(async (db, base) => {
+    await db.query('INSERT INTO photos(id,project_id) VALUES (11,1),(12,2)');
+    async function api(path, method = 'GET', body, status = 200) {
+      const res = await fetch(base + '/api/activity-assets' + path, {
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      assert.equal(res.status, status, path);
+      return res.json();
+    }
+    const first = await api('/albums/1/events', 'POST', { name, date: eventDate }, 201);
+    const second = await api('/albums/2/events', 'POST', { name, date: eventDate }, 201);
+    const rail = '/albums/1/articles', event = '/events/' + first.id;
+    const saved = await api(event + '/assets', 'POST',
+      { reportKey: reports.get(scope).get(original).reportKey, state: 'linked' }, 201);
+
+    const [job] = await targets(db, scope, webConfig, { projectId: 1, eventId: first.id });
+    const candidateKey = 'c'.repeat(64);
+    await db.query(`INSERT INTO activity_web_candidates
+      (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    [scope, 1, first.id, job.fingerprint, candidateKey, title, webCopy, eventDate, lead, body,
+      JSON.stringify([{ type: 'paragraph', text: body }]), 0, 1]);
+    assert.equal((await api(rail)).pendingWeb, 1);
+    const [target] = (await api(rail)).editableEvents;
+    const binding = { eventId: target.id, version: target.version };
+    await api(rail + '/' + saved.id, 'DELETE', binding);
+    assert.equal((await api(rail)).pendingWeb, undefined);
+    assert.deepEqual((await api(event + '/candidates')).candidates.map(row => row.url), [different]);
+    assert.equal((await api('/events/' + second.id + '/candidates')).candidates.some(row => row.url === copy), true);
+    await api(event + '/assets', 'POST', { reportKey: candidateKey, state: 'linked' }, 409);
+    await api(event + '/assets', 'POST',
+      { reportKey: reports.get(scope).get(copy).reportKey, state: 'linked' }, 409);
+
+    const selected = await api(rail, 'POST', { ...binding, url: webCopy }, 201);
+    assert.equal((await api(rail + '/' + selected.id)).blocks[0].text, body);
+    const restored = await api(rail, 'POST', { ...binding, url: original, previousState: 'excluded' }, 201);
+    assert.equal(restored.id, saved.id);
+  }, new Map(), null, reports, null, new Map([[scope, webConfig]]));
+});

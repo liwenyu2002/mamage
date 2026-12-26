@@ -155,10 +155,15 @@ const server = app.listen(0, '127.0.0.1', async () => {
     assert.equal(events.at(-1).resultCount, 1);
     const controller = new AbortController();
     streamGate = new Promise(() => {});
-    const cancelled = await fetch(root + '?q=测试&stream=1', { headers: { 'x-test-auth': '1' }, signal: controller.signal });
+    const cancelled = await fetch(root + '?q=测试&projectId=83&stream=1&snapshot=1', {
+      headers: { 'x-test-auth': '1' }, signal: controller.signal,
+    });
     const cancelledReader = cancelled.body.getReader();
     await cancelledReader.read();
     const running = searchCalls.at(-1);
+    assert.equal(running.snapshot, true);
+    assert.equal(running.projectId, 83);
+    assert.equal(running.unitId, 9);
     controller.abort();
     await new Promise(resolve => running.signal.aborted ? resolve() : running.signal.addEventListener('abort', resolve, { once: true }));
     assert.equal(running.signal.aborted, true, 'closing the response propagates cancellation to search');
