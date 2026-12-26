@@ -2,7 +2,7 @@ import React from 'react';
 import { getToken, tabWorkspaceHeaders } from './services/sessionToken';
 import { request } from './services/request';
 import { IconChevronLeft, IconChevronRight } from './ui/icons';
-import useMediaViewerModule from './useMediaViewerModule';
+import useDeferredComponent from './ui/useDeferredComponent';
 import { drawPhotoGeometry, canvasFromPixels } from './utils/photoGeometry';
 import {
   isDefaultPhotoAdjustments,
@@ -197,7 +197,7 @@ function ExactViewerTone({ photoId, adjustments, revision, maxSize, pixelVariant
 }
 
 function CropSurface({ enabled, children, ...props }) {
-  const { Component: CropFrame, failed, retry } = useMediaViewerModule(loadCropFrame, enabled);
+  const { Component: CropFrame, failed, retry } = useDeferredComponent(loadCropFrame, enabled);
   if (enabled && CropFrame) return <CropFrame {...props}>{children}</CropFrame>;
   return <div className="tone-crop">
     {children}

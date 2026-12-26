@@ -75,7 +75,7 @@ import './ProjectDetail.css';
 import './mediaViewer.css';
 import { GlassReveal, ViewerDisplaySettings, useViewerAppearance } from './ui/Glass';
 import useMediaViewerDialog from './useMediaViewerDialog';
-import useMediaViewerModule from './useMediaViewerModule';
+import useDeferredComponent from './ui/useDeferredComponent';
 import { cycleDialogTab } from './ui/dialogFocus';
 import { isComposingKey } from './utils/keyboard';
 import useNavigation, { useNavigationState } from './useNavigation';
@@ -620,7 +620,7 @@ function ProjectDetailInner({
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
   const [activityAssetsFrom, setActivityAssetsFrom] = React.useState(null);
   const { Component: ActivityAssetsPanel, failed: activityLoadFailed, retry: retryActivity } =
-    useMediaViewerModule(loadActivityAssets, Boolean(activityAssetsFrom));
+    useDeferredComponent(loadActivityAssets, Boolean(activityAssetsFrom));
   const closeActivityAssets = () => {
     setActivityAssetsFrom(null);
     focusAlbumControlAfterRender(() => activityAssetsFrom === 'articles' ? articlesToggleRef.current : albumFunctionsRef.current,
@@ -825,7 +825,7 @@ function ProjectDetailInner({
   const toneSourceCache = React.useRef(null);
   const [toneSource, setToneSource] = React.useState(null);
   const { Component: PhotoToneControls, failed: toneControlsFailed, retry: retryToneControls } =
-    useMediaViewerModule(loadToneControls, viewerToneVisible || viewerToneLoading);
+    useDeferredComponent(loadToneControls, viewerToneVisible || viewerToneLoading);
   const [viewerToneBaseRevision, setViewerToneBaseRevision] = React.useState(null);
   const [viewerToneMode, setViewerToneMode] = React.useState('tone');
   const [viewerToneAspect, setViewerToneAspect] = React.useState(undefined);

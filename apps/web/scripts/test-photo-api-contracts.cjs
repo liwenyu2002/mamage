@@ -49,7 +49,7 @@ function toneFixture() {
     './services/sessionToken': session,
     './services/request': transport,
     './ui/icons': {},
-    './useMediaViewerModule': {},
+    './ui/useDeferredComponent': {},
     './utils/photoGeometry': {},
     './utils/photoAdjustments': {
       getToneAdjustmentKey: JSON.stringify,
