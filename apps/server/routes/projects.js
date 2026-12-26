@@ -1,7 +1,7 @@
 const { photoMediaFields, photoEditFields } = require('../lib/photo_response_fields');
 const { parseRecordId } = require('../lib/record_id');
 const { readPhotoTags: parseTags } = require('../lib/photo_tags');
-const { getScopedOrgIdFromReq } = require('../lib/gallery_scope');
+const { getScopedOrgIdFromReq, isDemoRequest } = require('../lib/gallery_scope');
 // routes/projects.js
 const projectsDao = require('../lib/queries/projects');
 const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
@@ -18,7 +18,7 @@ const { createProjectPreviewReader } = require('../lib/project_previews');
 const readProjectPreviews = createProjectPreviewReader(pool);
 
 // 基于数据库的权限检查（使用 role_permissions 表）
-const { requirePermission } = require('../lib/permissions');
+const { hasPermissionForRole, requirePermission } = require('../lib/permissions');
 const { PENDING_IMPORT_TITLE_KEY, sourceFromUrl, insertJob } = require('../lib/external_import_jobs');
 const externalImportWorker = require('../lib/external_import_worker');
 const {
@@ -322,6 +322,7 @@ router.get('/scenery', async (req, res) => {
 // ==============================
 router.get('/list', async (req, res) => {
   try {
+    const compact = req.query.view === 'compact';
     let page = parseInt(req.query.page, 10);
     let pageSize = parseInt(req.query.pageSize, 10);
     const keyword = (req.query.keyword || '').trim();
@@ -341,14 +342,23 @@ router.get('/list', async (req, res) => {
     const dateFrom = DATE_RE.test(dateFromRaw) ? dateFromRaw : null;
     const dateTo = DATE_RE.test(dateToRaw) ? dateToRaw : null;
     await populateReqUserFromAuthIfPresent(req);
+    if (compact) {
+      res.set('Cache-Control', 'private, no-store');
+      if (!req.user && (req.get('authorization') || !isDemoRequest(req))) {
+        return res.status(401).json({ error: 'Invalid token' });
+      }
+      if (req.user && !await hasPermissionForRole(req.user.role, 'photos.view')) return res.status(403).json({ error: 'forbidden' });
+    }
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
     const { rows, total } = await projectsDao.listProjectsPage(pool, {
-      orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset: (page - 1) * pageSize,
+      orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset: (page - 1) * pageSize, compact,
     });
+    const view = compact ? { view: 'compact' } : {};
 
     if (total === 0) {
       return res.json({
+        ...view,
         list: [],
         page,
         pageSize,
@@ -374,7 +384,7 @@ router.get('/list', async (req, res) => {
       console.error('[GET /api/projects/list] cover selection error:', e && e.message ? e.message : e);
     }
 
-    res.json({ list, page, pageSize, total, hasMore });
+    res.json({ ...view, list, page, pageSize, total, hasMore });
   } catch (err) {
     if (sendWorkspaceError(res, err)) return;
     console.error('[GET /api/projects/list] error:', err);

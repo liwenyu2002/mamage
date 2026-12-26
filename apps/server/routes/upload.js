@@ -3,6 +3,7 @@ const express = require('express');
 const { photoMediaFields } = require('../lib/photo_response_fields');
 const uploadDao = require('../lib/queries/upload');
 const { cleanupExpiredVideoUploads, discardVideoObject } = require('../lib/direct_video_cleanup');
+const { registerDirectVideoMultipart } = require('../lib/direct_video_multipart');
 const { parseProjectPhotoIds, updateProjectPhotoIds } = require('../lib/queries/photos');
 const { normalizeOriginalFilename } = require('../lib/original_filename');
 const router = express.Router();
@@ -1781,22 +1782,15 @@ router.post('/video/direct/init', requirePermission('upload.photo'), async (req,
     // 且整个视频始终不落 Mac Mini 临时盘。代理通道下预签名 POST 同样会被
     // 混合内容拦截，小文件也没有绕开 multipart 的意义。
     if (transport === 'proxy' || fileSize >= DIRECT_VIDEO_MULTIPART_THRESHOLD_BYTES) {
-      const multipart = await cosStorage.createMultipartUpload(originalKey, {
-        contentType: mimeType,
-        cacheControl: UPLOAD_CACHE_CONTROL,
-      });
       const partCount = Math.ceil(fileSize / partSize);
       if (partCount > DIRECT_VIDEO_MAX_PARTS) {
-        await cosStorage.abortMultipartUpload(originalKey, multipart.uploadId).catch(() => null);
         return res.status(413).json({ error: 'VIDEO_TOO_MANY_PARTS', maxParts: DIRECT_VIDEO_MAX_PARTS });
       }
-      await directVideoUploads.set(sessionId, {
-        ...commonSession,
-        storageUploadId: multipart.uploadId,
-        partCount,
-        partSize,
-        transport,
-        proxyInflight: 0,
+      await registerDirectVideoMultipart({
+        storage: cosStorage,
+        sessions: directVideoUploads,
+        session: { ...commonSession, partCount, partSize, transport, proxyInflight: 0 },
+        cacheControl: UPLOAD_CACHE_CONTROL,
       });
       scheduleDirectVideoCleanup();
       return res.json({
@@ -1923,14 +1917,17 @@ router.post('/video/direct/complete', requirePermission('upload.photo'), async (
 
 async function completeDirectVideo(req, res, connection) {
   let session = null;
+  let completing = false;
+  async function saveReceipt(response) {
+    await directVideoUploads.set(session.id, { ...session, status: 'done', response });
+    return res.json(response);
+  }
   try {
     session = await getDirectVideoSession(req, req.body && req.body.sessionId);
     if (session) await ensureProjectInScope(pool, session.metadata.projectId, session.orgId, req);
     if (!session || !['uploading', 'done'].includes(session.status)) return res.status(404).json({ error: 'DIRECT_VIDEO_SESSION_NOT_FOUND' });
-    const row0 = await uploadDao.findCommittedVideoByUrl(connection || pool, { url: session.relPath, orgId: session.orgId });
-    if (row0) {
-      const row = row0;
-      session.status = 'done';
+    const row = await uploadDao.findCommittedVideoByUrl(connection || pool, { url: session.relPath, orgId: session.orgId });
+    if (row) {
       const photoId = Number(row.id);
       const playbackQueued = !row.playback_url && (directVideoPostprocessing.has(photoId) ||
         playbackJobsWaiting.some(job => job.directPhotoId === photoId));
@@ -1939,16 +1936,15 @@ async function completeDirectVideo(req, res, connection) {
         playbackRel: row.playback_url, playbackQueued,
         title: session.metadata.title, originalFilename: session.metadata.originalFilename === undefined ? session.fileName : session.metadata.originalFilename, type: 'video', mediaType: 'video', aiStatus: row.ai_status,
         photographerId: session.userId, photographerName: await getPhotographerName(session.userId) });
-      [session.response] = await attachVideoProcessingState([receipt], { db: connection || pool, enabled: distributed() });
-      await directVideoUploads.set(session.id, session);
-      return res.json(session.response);
+      const [response] = await attachVideoProcessingState([receipt], { db: connection || pool, enabled: distributed() });
+      return await saveReceipt(response);
     }
     if (session.status === 'done') return res.status(410).json({ error: 'DIRECT_VIDEO_COMMITTED_PHOTO_REMOVED' });
-    session.status = 'completing';
     if (Object.values(session.partLeases || {}).some(expiry => expiry > Date.now())) {
-      session.status = 'uploading';
       return res.status(409).json({ error: 'DIRECT_VIDEO_PARTS_STILL_UPLOADING' });
     }
+    completing = true;
+    session.status = 'completing';
     await ensureTimelineSectionInProject(pool, session.metadata.projectId, session.orgId, session.metadata.timelineSectionId);
     if (session.storageUploadId) {
       const parts = Array.from(req.body && req.body.parts || [])
@@ -1962,7 +1958,6 @@ async function completeDirectVideo(req, res, connection) {
           && part.etag)
         .sort((a, b) => a.partNumber - b.partNumber);
       if (parts.length !== session.partCount || parts.some((part, index) => part.partNumber !== index + 1)) {
-        session.status = 'uploading';
         return res.status(400).json({ error: 'DIRECT_VIDEO_PARTS_INCOMPLETE' });
       }
       // A prior completion may have reached S3 before the API process restarted.
@@ -1975,17 +1970,12 @@ async function completeDirectVideo(req, res, connection) {
     if (!head || Number(head.ContentLength) !== Number(session.fileSize)) throw new Error('DIRECT_VIDEO_SIZE_MISMATCH');
 
     const photographerId = req.user && req.user.id ? req.user.id : null;
-    let insertedId;
-    try {
-      const existing = await uploadDao.findCommittedPhotoScoped(connection || pool, { url: session.relPath, orgId: session.orgId });
-      insertedId = existing?.id || await createPhotoRecordWithRetry({
-        // The source is already in object storage. Keep the semantic state visible
-        // while the low-priority post-process waits for its playback slot.
-        ...session.metadata, originalFilename: session.metadata.originalFilename === undefined ? session.fileName : session.metadata.originalFilename, relPath: session.relPath, thumbRel: null, playbackRel: null, aiStatus: 'pending', photographerId, orgId: session.orgId, req, connection,
-      });
-    } catch (dbErr) {
-      throw dbErr;
-    }
+    const existing = await uploadDao.findCommittedPhotoScoped(connection || pool, { url: session.relPath, orgId: session.orgId });
+    const insertedId = existing?.id || await createPhotoRecordWithRetry({
+      // The source is already in object storage. Keep the semantic state visible
+      // while the low-priority post-process waits for its playback slot.
+      ...session.metadata, originalFilename: session.metadata.originalFilename === undefined ? session.fileName : session.metadata.originalFilename, relPath: session.relPath, thumbRel: null, playbackRel: null, aiStatus: 'pending', photographerId, orgId: session.orgId, req, connection,
+    });
     setImmediate(() => appendPhotoIdToProjectBestEffort(session.metadata.projectId, insertedId).catch((err) => console.warn('[upload.video] project photo_ids async sync failed:', err && err.message ? err.message : err)));
     const photographerName = await getPhotographerName(photographerId);
     const playbackQueued = distributed() ? (VIDEO_PREVIEW_ENABLED || VIDEO_PLAYBACK_ENABLED) : enqueueDirectVideoPostProcess({
@@ -1998,20 +1988,16 @@ async function completeDirectVideo(req, res, connection) {
       relPath: session.relPath, thumbRel: null, playbackRel: null, playbackQueued,
       title: session.metadata.title, originalFilename: session.metadata.originalFilename === undefined ? session.fileName : session.metadata.originalFilename, type: 'video', mediaType: 'video', aiStatus: 'pending', photographerId, photographerName,
     });
-    session.status = 'done';
-    session.response = response;
-    await directVideoUploads.set(session.id, session);
-    return res.json(response);
+    return await saveReceipt(response);
   } catch (err) {
-    if (session) {
-      // Preserve the source and session for a retry after a transient DB/S3 error.
-      session.status = 'uploading';
-      await directVideoUploads.set(session.id, session).catch(() => null);
-    }
     console.error('POST /api/upload/video/direct/complete error:', err && err.stack ? err.stack : err);
     return res.status(err.status || 500).json({
       error: err.status ? (err.message || 'DIRECT_VIDEO_COMPLETE_FAILED') : (err.code || 'DIRECT_VIDEO_COMPLETE_FAILED'),
     });
+  } finally {
+    // Only this attempt's in-memory marker needs restoring. A saved receipt is a
+    // separate object and must survive even if its acknowledgement was lost.
+    if (completing) session.status = 'uploading';
   }
 }
 

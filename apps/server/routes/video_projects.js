@@ -168,6 +168,20 @@ const renderDto = (row) => ({
 router.get('/assets', requirePermission('ai.generate'), async (req, res) => {
   try {
     const scope = workspaceUnitScope(await resolveWorkspace(req));
+    if (req.query.probeAudioFor !== undefined) {
+      const id = req.query.probeAudioFor;
+      if (typeof id !== 'string' || !/^\d{1,20}$/.test(id)) return res.status(400).json({ error: 'INVALID_VIDEO_ASSET_ID' });
+      const asset = await videoDao.findAsset(pool, { id, userId: req.user.id, scope });
+      if (!asset) return res.status(404).json({ error: 'VIDEO_ASSET_NOT_FOUND' });
+      try {
+        const input = await videoStorage.analysisInput(asset, { expires: 60 });
+        const metadata = await probeVideo(input, { timeout: 8000 });
+        if (metadata.width && metadata.height) return res.json({ hasAudio: metadata.hasAudio });
+      } catch {
+        // A failed or timed-out probe is not evidence that the file is silent.
+      }
+      return res.status(422).json({ error: 'VIDEO_AUDIO_UNVERIFIED', message: '暂时无法确认此素材的音轨，请稍后重试' });
+    }
     const rows = await videoDao.listAssets(pool, { userId: req.user.id, scope, limit: 300 });
     res.json({ assets: rows.map(assetDto) });
   } catch (err) { if (!sendWorkspaceError(res, err)) throw err; }
@@ -301,7 +315,7 @@ async function completeDirectAsset(req, res, connection) {
       return res.status(403).json({ error: 'VIDEO_ASSET_UNIT_CHANGED' });
     }
     const existing = await videoDao.findAssetByPath(pool, { storagePath: session.key, userId: req.user.id });
-    if (existing) return res.status(201).json({ asset: assetDto(existing) });
+    if (existing) return res.status(201).json({ asset: { ...assetDto(existing), hasAudio: null } });
     const head = await cosStorage.headObject(session.key);
     if (!head || Number(head.ContentLength) !== Number(session.metadata.size)) {
       const error = new Error('DIRECT_VIDEO_SIZE_MISMATCH');
@@ -311,7 +325,7 @@ async function completeDirectAsset(req, res, connection) {
     const asset = await createAssetRecord({ user: req.user, unitId: session.unitId, metadata: session.metadata, key: session.key, db: connection || pool });
     session.committed = true;
     await directAssetUploads.set(session.id, session);
-    return res.status(201).json({ asset: assetDto(asset) });
+    return res.status(201).json({ asset: { ...assetDto(asset), hasAudio: null } });
   } catch (error) {
     if (sendWorkspaceError(res, error)) return;
     return res.status(error.status || 500).json({ error: error.code || error.message || 'DIRECT_VIDEO_COMPLETE_FAILED' });
@@ -478,7 +492,9 @@ async function loadProductionRenderAssets(project, projectRow, userId) {
     assets.push({
       id: String(source.id),
       name: String(photo.title || source.name || `视频 ${photo.id}`).slice(0, 255),
-      storage_path: photo.playback_url || photo.url,
+      storage_path: photo.url || photo.playback_url,
+      usesPlaybackProxy: !photo.url,
+      playbackPath: photo.playback_url && photo.playback_url !== photo.url ? photo.playback_url : null,
       mime_type: normalizeVideoMime(source.type, photo.title) || 'video/mp4',
       file_size: Number(source.size) || 0,
       duration_seconds: Number(source.duration) || 0,
@@ -494,7 +510,16 @@ async function loadProductionRenderAssets(project, projectRow, userId) {
 async function materializeRenderAssets(assets, workDir, userId, signalRef) {
   return mapConcurrent(assets, 3, async asset => {
     if (signalRef.canceled) throw new Error('导出已取消');
-    const localPath = await videoStorage.materializeAsset(asset, workDir);
+    let usesPlaybackProxy = asset.usesPlaybackProxy;
+    let localPath;
+    try {
+      localPath = await videoStorage.materializeAsset(asset, workDir);
+    } catch (error) {
+      const missing = error?.name === 'NoSuchKey' || error?.name === 'NotFound' || error?.$metadata?.httpStatusCode === 404;
+      if (signalRef.canceled || !missing || !asset.playbackPath || usesPlaybackProxy) throw error;
+      localPath = await videoStorage.materializeAsset({ ...asset, id: `proxy-${asset.id}`, storage_path: asset.playbackPath }, workDir);
+      usesPlaybackProxy = true;
+    }
     const metadata = await probeVideo(localPath);
     if (!metadata.duration || !metadata.width || !metadata.height) {
       throw new Error(`素材「${asset.name || asset.id}」无法识别视频轨道`);
@@ -504,6 +529,7 @@ async function materializeRenderAssets(assets, workDir, userId, signalRef) {
     }
     return {
       ...asset,
+      usesPlaybackProxy,
       storage_path: localPath,
       duration_seconds: metadata.duration,
       width: metadata.width,
@@ -559,7 +585,7 @@ async function runRender({ jobId, userId, projectRow, projectId, options }) {
     workDir = await videoStorage.createJobWorkDir(jobId);
     const localAssets = await materializeRenderAssets([...assets, ...productionAssets], workDir, userId, signalRef);
     const outputPath = path.join(workDir, 'output.mp4');
-    await renderProject({
+    const render = await renderProject({
       project, assetRows: localAssets, outputPath, options, signalRef,
       onProgress: (progress, stage) => videoDao.updateRenderProgress(pool, { jobId, progress, stage }).catch(() => {}),
     });
@@ -575,7 +601,11 @@ async function runRender({ jobId, userId, projectRow, projectId, options }) {
       await videoStorage.deleteObject(stored.key).catch(() => null);
       return;
     }
-    const completed = await videoDao.completeRenderJob(pool, { jobId, status: 'completed', stage: '导出完成', outputPath: stored.key });
+    const stage = ['导出完成',
+      localAssets.some(asset => asset.usesPlaybackProxy) && '部分原片不可用，使用播放代理',
+      render.captionWarning || (render.captionsBurned && '字幕已烧录，可选字幕轨已保留'),
+    ].filter(Boolean).join(' · ');
+    const completed = await videoDao.completeRenderJob(pool, { jobId, status: 'completed', stage, outputPath: stored.key });
     if (!completed) await videoStorage.deleteObject(stored.key).catch(() => null);
   } catch (error) {
     if (!claimed) throw error;

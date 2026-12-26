@@ -177,7 +177,8 @@ test('records only applied patches and authorizes each source on a fresh result 
     assert.equal(link.searchParams.get('original'), '1');
   }
   const publicMedia = publicPhotoMedia({ id: photo.id, url: photo.url }, 88);
-  assert.deepEqual(Object.keys(publicMedia).sort(), ['playbackUrl', 'playback_url', 'publicDownloadUrl', 'thumbUrl', 'url']);
+  assert.equal(publicMedia.downloadAvailable, true);
+  assert.deepEqual(Object.keys(publicMedia).sort(), ['downloadAvailable', 'playbackUrl', 'playback_url', 'publicDownloadUrl', 'thumbUrl', 'url']);
   assert.ok(!JSON.stringify(publicMedia).includes('Private base title'));
   assert.equal((await call(resultEndpoint, null)).status, 401);
   assert.equal((await call(resultEndpoint, 9)).status, 404);

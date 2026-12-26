@@ -214,7 +214,7 @@ async function setAssetProbe(db, { id, userId, metadata }) {
 
 module.exports.setAssetProbe = setAssetProbe;
 
-/** 生产素材（相册视频）按组织范围取播放源 */
+/** 生产素材（相册视频）按组织范围取原片和播放代理 */
 async function findProductionVideoSources(db, { photoIds, orgClause, params }) {
   const [rows] = await db.query(
     `SELECT p.id, p.url, p.playback_url, p.title, p.type

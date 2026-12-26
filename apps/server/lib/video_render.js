@@ -5,13 +5,14 @@ const { spawn, execFile } = require('child_process');
 const { promisify } = require('util');
 
 const execFileAsync = promisify(execFile);
-const FFMPEG_PATH = process.env.FFMPEG_PATH || (fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg');
+const ffmpegCommand = process.env.FFMPEG_PATH || (fs.existsSync('/opt/homebrew/bin/ffmpeg') ? '/opt/homebrew/bin/ffmpeg' : 'ffmpeg');
+const FFMPEG_PATH = ffmpegCommand.includes('/') ? path.resolve(ffmpegCommand) : ffmpegCommand;
 const FFPROBE_PATH = process.env.FFPROBE_PATH || (fs.existsSync('/opt/homebrew/bin/ffprobe') ? '/opt/homebrew/bin/ffprobe' : 'ffprobe');
 
-async function probeVideo(filePath) {
+async function probeVideo(filePath, { timeout = 60000 } = {}) {
   const { stdout } = await execFileAsync(FFPROBE_PATH, [
     '-v', 'error', '-show_streams', '-show_format', '-of', 'json', filePath,
-  ], { maxBuffer: 4 * 1024 * 1024, timeout: 60000 });
+  ], { maxBuffer: 4 * 1024 * 1024, timeout });
   const data = JSON.parse(stdout || '{}');
   const video = (data.streams || []).find((stream) => stream.codec_type === 'video') || {};
   const audio = (data.streams || []).find((stream) => stream.codec_type === 'audio') || null;
@@ -33,6 +34,12 @@ function atempoChain(speed) {
   while (value < 0.5) { filters.push('atempo=0.5'); value /= 0.5; }
   filters.push(`atempo=${value.toFixed(4)}`);
   return filters.join(',');
+}
+
+function trimAudio({ inPoint, outPoint }) {
+  const start = inPoint.toFixed(3);
+  // Keep the source clock relative to the cut, including silence before its first audio sample.
+  return `atrim=start=${start}:end=${outPoint.toFixed(3)},asetpts=PTS-${start}/TB,aresample=48000:async=1:first_pts=0`;
 }
 
 const normalizeProjectClips = project => trackClips(project, 'video');
@@ -120,7 +127,7 @@ function srtTime(totalMs) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
 }
 
-function writeCaptionFile(project, outputPath, offsets) {
+function captionFileContent(project, offsets) {
   const segments = videoCaptionSegments(trackClips(project, 'caption'), transcriptCaptions(offsets), offsets.at(-1).end);
   const captions = [];
   for (const segment of segments) {
@@ -130,10 +137,26 @@ function writeCaptionFile(project, outputPath, offsets) {
     const text = String(segment.text).replace(/\r\n?/g, '\n').replace(/\n[ \t]*\n+/g, '\n').trim();
     captions.push(`${captions.length + 1}\n${srtTime(start)} --> ${srtTime(end)}\n${text}\n`);
   }
-  if (!captions.length) return null;
-  const subtitlePath = `${outputPath}.srt`;
-  fs.writeFileSync(subtitlePath, captions.join('\n'), 'utf8');
-  return subtitlePath;
+  return captions.join('\n');
+}
+
+async function hardCaptionFilter(content) {
+  const check = { timeout: 5000, maxBuffer: 4 * 1024 * 1024 };
+  const { stdout: filters } = await execFileAsync(FFMPEG_PATH, ['-hide_banner', '-filters'], check).catch(() => ({}));
+  if (!/^\s*\S+\s+subtitles\s+V->V/m.test(filters || '')) {
+    return { warning: '缺少 FFmpeg libass，已保留可选字幕轨' };
+  }
+  const required = [...new Set(content.match(/[\p{Script=Han}\u3000-\u303f\uff01-\uff60]/gu) || [])]
+    .map(character => character.codePointAt(0).toString(16));
+  // Filter by glyph coverage in fontconfig without returning every installed font's charset.
+  const fontArgs = ['-f', '%{family[0]}\n'];
+  if (required.length) fontArgs.push(`:charset=${required.join(' ')}`);
+  const { stdout: fonts } = await execFileAsync('fc-list', fontArgs, check).catch(() => ({}));
+  const family = (fonts || '').split('\n').find(name => /^[\w -]+$/.test(name) && /\w/.test(name));
+  if (family) {
+    return { filter: `subtitles=filename=captions.srt:force_style='FontName=${family},FontSize=17,MarginV=28'` };
+  }
+  return { warning: '缺少可用字幕字体或中文字形，已保留可选字幕轨' };
 }
 
 async function renderProject({ project, assetRows, outputPath, options = {}, onProgress, signalRef }) {
@@ -145,10 +168,10 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
       const blankDuration = clip.outPoint - clip.inPoint;
       args.push('-f', 'lavfi', '-t', blankDuration.toFixed(3), '-i', `color=c=black:s=${canvas.width}x${canvas.height}:r=${canvas.fps}`);
     } else {
-      args.push('-i', clip.asset.storage_path);
+      args.push('-i', path.resolve(clip.asset.storage_path));
     }
   });
-  audioClips.forEach((clip) => { args.push('-i', clip.asset.storage_path); });
+  audioClips.forEach((clip) => { args.push('-i', path.resolve(clip.asset.storage_path)); });
 
   const filters = [];
   const offsets = buildOffsets(clips);
@@ -166,8 +189,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
     if (clip.kind !== 'blank' && Number(clip.asset.has_audio)) {
       // Match the video cut length even if the source runs out of audio earlier.
       filters.push(
-        `[${index}:a]atrim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},` +
-        `asetpts=PTS-STARTPTS,${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},aresample=48000,` +
+        `[${index}:a]${trimAudio(clip)},${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},` +
         `apad=whole_dur=${renderedDuration},atrim=duration=${renderedDuration}[a${index}]`
       );
     } else {
@@ -202,56 +224,72 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
   audioClips.forEach((clip, index) => {
     const inputIndex = clips.length + index;
     const delay = Math.round(clip.timelineStart * 1000);
-    filters.push(`[${inputIndex}:a]atrim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},asetpts=PTS-STARTPTS,adelay=${delay}|${delay},volume=${clip.volume.toFixed(3)},aresample=48000[bg${index}]`);
+    filters.push(`[${inputIndex}:a]${trimAudio(clip)},adelay=${delay}:all=1,volume=${clip.volume.toFixed(3)}[bg${index}]`);
     mixedInputs.push(`[bg${index}]`);
   });
   if (mixedInputs.length > 1) filters.push(`${mixedInputs.join('')}amix=inputs=${mixedInputs.length}:duration=first:dropout_transition=2:normalize=0[aout]`);
   else filters.push('[amain]anull[aout]');
 
-  const subtitlePath = writeCaptionFile(project, outputPath, offsets);
-  const subtitleInputIndex = clips.length + audioClips.length;
-  if (subtitlePath) args.push('-f', 'srt', '-i', subtitlePath);
-  filters.push('[vbase]null[vout]');
-  args.push(
-    '-filter_complex', filters.join(';'),
-    '-map', '[vout]', '-map', '[aout]',
-    '-c:v', 'libx264', '-preset', options.preset || 'veryfast', '-crf', String(clamp(options.crf || 23, 16, 32)),
-    '-c:a', 'aac', '-b:a', '192k'
-  );
-  if (subtitlePath) args.push('-map', `${subtitleInputIndex}:s:0`, '-c:s', 'mov_text', '-metadata:s:s:0', 'language=chi');
-  args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', outputPath);
+  const content = captionFileContent(project, offsets);
+  const captionDir = content ? fs.mkdtempSync(path.join(path.resolve(path.dirname(outputPath)), 'captions-')) : null;
+  const subtitlePath = captionDir && path.join(captionDir, 'captions.srt');
+  let captionWarning;
+  let captionsBurned = false;
+  try {
+    if (subtitlePath) fs.writeFileSync(subtitlePath, content, 'utf8');
+    let captionFilter = 'null';
+    if (subtitlePath && options.burnCaptions === true) {
+      const result = await hardCaptionFilter(content);
+      captionFilter = result.filter || 'null';
+      captionWarning = result.warning;
+      captionsBurned = Boolean(result.filter);
+    }
+    if (signalRef?.canceled) throw new Error('渲染已中止');
+    const subtitleInputIndex = clips.length + audioClips.length;
+    if (subtitlePath) args.push('-f', 'srt', '-i', subtitlePath);
+    filters.push(`[vbase]${captionFilter}[vout]`);
+    args.push(
+      '-filter_complex', filters.join(';'),
+      '-map', '[vout]', '-map', '[aout]',
+      '-c:v', 'libx264', '-preset', options.preset || 'veryfast', '-crf', String(clamp(options.crf || 23, 16, 32)),
+      '-c:a', 'aac', '-b:a', '192k'
+    );
+    if (subtitlePath) args.push('-map', `${subtitleInputIndex}:s:0`, '-c:s', 'mov_text', '-metadata:s:s:0', 'language=chi');
+    if (captionsBurned) args.push('-disposition:s:0', '0');
+    args.push('-movflags', '+faststart', '-progress', 'pipe:1', '-nostats', path.resolve(outputPath));
 
-  try { await new Promise((resolve, reject) => {
-    const child = spawn(FFMPEG_PATH, args, { stdio: ['ignore', 'pipe', 'pipe'] });
-    if (signalRef) signalRef.child = child;
-    let stderr = '';
-    let buffer = '';
-    let lastProgress = 0;
-    child.stdout.on('data', (chunk) => {
-      buffer += chunk.toString();
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || '';
-      lines.forEach((line) => {
-        const match = line.match(/^out_time_(?:ms|us)=(\d+)/);
-        if (!match || !onProgress) return;
-        const seconds = Number(match[1]) / 1000000;
-        const progress = Math.max(1, Math.min(99, Math.round((seconds / expectedDuration) * 100)));
-        if (progress <= lastProgress) return;
-        lastProgress = progress;
-        onProgress(progress, '正在合成视频');
+    await new Promise((resolve, reject) => {
+      const child = spawn(FFMPEG_PATH, args, { cwd: captionDir || undefined, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (signalRef) signalRef.child = child;
+      let stderr = '';
+      let buffer = '';
+      let lastProgress = 0;
+      child.stdout.on('data', (chunk) => {
+        buffer += chunk.toString();
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || '';
+        lines.forEach((line) => {
+          const match = line.match(/^out_time_(?:ms|us)=(\d+)/);
+          if (!match || !onProgress) return;
+          const seconds = Number(match[1]) / 1000000;
+          const progress = Math.max(1, Math.min(99, Math.round((seconds / expectedDuration) * 100)));
+          if (progress <= lastProgress) return;
+          lastProgress = progress;
+          onProgress(progress, '正在合成视频');
+        });
+      });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-12000); });
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        if (signalRef) signalRef.child = null;
+        if (code === 0) resolve();
+        else reject(new Error(signal ? `渲染已中止（${signal}）` : `FFmpeg 渲染失败（${code}）：${stderr.slice(-3000)}`));
       });
     });
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk.toString()).slice(-12000); });
-    child.on('error', reject);
-    child.on('close', (code, signal) => {
-      if (signalRef) signalRef.child = null;
-      if (code === 0) resolve();
-      else reject(new Error(signal ? `渲染已中止（${signal}）` : `FFmpeg 渲染失败（${code}）：${stderr.slice(-3000)}`));
-    });
-  }); } finally {
-    if (subtitlePath) fs.unlink(subtitlePath, () => {});
+  } finally {
+    if (captionDir) await fs.promises.rm(captionDir, { recursive: true, force: true }).catch(() => {});
   }
-  return { outputPath, duration: expectedDuration, canvas };
+  return { outputPath, duration: expectedDuration, canvas, captionsBurned, captionWarning };
 }
 
 module.exports = { probeVideo, renderProject, buildRenderSpec, normalizeProjectClips };

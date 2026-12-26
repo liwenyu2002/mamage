@@ -55,7 +55,7 @@ async function findBatchProgress(db, batchId) {
 
 async function listBatchJobProgress(db, batchId) {
   const [rows] = await db.query(
-    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error, failure_code
+    `SELECT id, user_id, organization_id, unit_id, channel_key, status, created_at, started_at, finished_at, error, failure_code, retry_count
        FROM ai_jobs WHERE batch_id = ? ORDER BY id ASC`, [batchId]);
   return rows || [];
 }
@@ -129,18 +129,35 @@ async function failNewsJob(db, jobId, failureCode, message) {
 }
 
 async function listRecoverableWechatDrafts(db, { userId, unitId, organizationId }) {
+  // Materialize the scoped archive keys once. A signed BIGINT fits in 20 characters, so MySQL can index the temporary key.
   const [rows] = await db.query(
-    `SELECT b.id AS batchId, j.id AS jobId, j.status, b.created_at AS createdAt,
+    `WITH scoped_batches AS (
+       SELECT b.id, b.user_id, b.unit_id, b.organization_id, b.created_at, b.form_snapshot
+         FROM ai_job_batches b
+        WHERE b.user_id=? AND b.unit_id <=> ? AND b.organization_id=?
+     ), archive_refs AS (
+       SELECT d.user_id, d.unit_id,
+         CASE WHEN JSON_VALID(d.source_document)
+              THEN RTRIM(JSON_UNQUOTE(JSON_EXTRACT(d.source_document,'$.sourceJobId'))) END AS source_job_id
+         FROM (SELECT user_id, unit_id FROM scoped_batches LIMIT 1) scope
+         JOIN wechat_compositions d ON d.user_id=scope.user_id AND d.unit_id <=> scope.unit_id
+        WHERE d.source_document IS NOT NULL
+     ), archived_jobs AS (
+       SELECT DISTINCT user_id, unit_id,
+         CAST(source_job_id AS CHAR(20) CHARACTER SET utf8mb4) COLLATE utf8mb4_bin AS source_job_id
+         FROM archive_refs
+        WHERE CHAR_LENGTH(source_job_id) BETWEEN 1 AND 20
+     )
+     SELECT b.id AS batchId, j.id AS jobId, j.status, b.created_at AS createdAt,
         NULLIF(JSON_UNQUOTE(JSON_EXTRACT(b.form_snapshot,'$.eventName')), '') AS title
-       FROM ai_job_batches b
+       FROM scoped_batches b
        JOIN ai_jobs j ON j.batch_id=b.id AND j.user_id=b.user_id AND j.unit_id <=> b.unit_id AND j.organization_id = b.organization_id
          AND j.channel_key='wechat_article'
-       WHERE b.user_id=? AND b.unit_id <=> ? AND b.organization_id=? AND j.status IN ('pending','running','succeeded','failed')
+       LEFT JOIN archived_jobs d ON d.user_id=b.user_id AND d.unit_id <=> b.unit_id
+         AND d.source_job_id=CAST(j.id AS CHAR CHARACTER SET utf8mb4) COLLATE utf8mb4_bin
+       WHERE j.status IN ('pending','running','succeeded','failed')
          AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(j.options,'$.wechatDraftDiscarded')), '0') <> '1'
-         AND NOT EXISTS (
-           SELECT 1 FROM wechat_compositions d WHERE d.user_id=b.user_id AND d.unit_id <=> b.unit_id
-             AND JSON_UNQUOTE(JSON_EXTRACT(d.source_document,'$.sourceJobId'))=CAST(j.id AS CHAR)
-         )
+         AND d.source_job_id IS NULL
        ORDER BY b.id DESC, j.id DESC LIMIT 20`, [userId, unitId, organizationId]);
   return rows || [];
 }

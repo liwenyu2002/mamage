@@ -1,10 +1,11 @@
 const assert = require('node:assert/strict');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
-const { renderProject } = require('../lib/video_render');
+const { probeVideo, renderProject } = require('../lib/video_render');
 const { buildOffsets, transcriptCaptions, videoCaptionSegments } = require('../lib/editor_shared/videoTimeline.mjs');
 
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
@@ -24,6 +25,155 @@ function peakBetween(samples, start, end) {
   }
   return peak;
 }
+
+test('main and A1 audio keep a late source start after trimming, speed and timeline placement', async t => {
+  const dir = workDir(t);
+  const input = path.join(dir, 'delayed-audio.mkv');
+  const outputPath = path.join(dir, 'delayed.mp4');
+  execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=360x640:r=25:d=2',
+    '-itsoffset', '0.6', '-f', 'lavfi', '-i', 'sine=frequency=600:sample_rate=48000:duration=1',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'pcm_s16le', input], { timeout: 10000 });
+
+  await renderProject({
+    project: {
+      clips: [{ assetId: 1, inPoint: 0.2, outPoint: 1.8, speed: 2 }, { kind: 'blank', outPoint: 1.8 }],
+      audioClips: [{ assetId: 1, inPoint: 0.2, outPoint: 1.8, timelineStart: 1, volume: 1 }],
+    },
+    assetRows: [{ id: 1, storage_path: input, duration_seconds: 2, has_audio: 1 }], outputPath, options,
+  });
+  const samples = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:a:0',
+    '-f', 's16le', '-ar', '48000', '-ac', '1', 'pipe:1'], { timeout: 10000 });
+  assert.ok(peakBetween(samples, 0.04, 0.16) < 500, 'sped-up original stays silent before 0.2s');
+  assert.ok(peakBetween(samples, 0.25, 0.4) > 1000, 'original starts after the speed-adjusted delay');
+  assert.ok(peakBetween(samples, 1.05, 1.35) < 500, 'A1 keeps the gap after placement at 1s');
+  assert.ok(peakBetween(samples, 1.45, 1.65) > 1000, 'A1 starts after the remaining source delay');
+});
+
+test('bounded probes distinguish direct-upload Opus and truly silent video', async t => {
+  const dir = workDir(t);
+  for (const hasAudio of [true, false]) {
+    const file = path.join(dir, `direct-${hasAudio}.webm`);
+    const audio = hasAudio ? ['-f', 'lavfi', '-i', 'sine=d=0.5', '-c:a', 'libopus'] : [];
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'color=red:s=64x64:d=0.5',
+      ...audio, '-c:v', 'libvpx-vp9', file], { timeout: 10000 });
+    const metadata = await probeVideo(file, { timeout: 8000 });
+    assert.equal(metadata.hasAudio, hasAudio);
+    assert.equal(metadata.width, 64);
+  }
+});
+
+test('optional Chinese hard captions preserve the selectable stream and report a soft-only fallback', async t => {
+  const dir = workDir(t);
+  const width = 320;
+  const frameSize = width * width;
+  const request = {
+    project: { clips: [{ kind: 'blank', outPoint: 1.4 }], captions: [
+      { start: 0.24, end: 0.56, text: '井' },
+      { start: 0.8, end: 1.16, text: '田' },
+    ] },
+    assetRows: [], options,
+  };
+  const soft = path.join(dir, 'soft.mp4');
+  const hard = path.join(dir, 'hard.mp4');
+  await renderProject({ ...request, outputPath: soft });
+  const result = await renderProject({ ...request, outputPath: hard, options: { ...options, burnCaptions: true } });
+  const view = (file, args) => execFileSync(ffmpeg, ['-v', 'error', '-i', file, ...args],
+    { timeout: 10000, maxBuffer: 8 * 1024 * 1024 });
+  const frames = file => view(file, ['-map', '0:v:0', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1']);
+  const srt = file => view(file, ['-map', '0:s:0', '-f', 'srt', 'pipe:1']).toString();
+  assert.match(srt(hard), /00:00:00,240 --> 00:00:00,560\r?\n井/);
+  assert.match(srt(hard), /00:00:00,800 --> 00:00:01,160\r?\n田/);
+  assert.equal(srt(hard), srt(soft));
+  if (result.captionsBurned) {
+    assert.equal(result.captionWarning, undefined);
+    const pixels = frames(hard);
+    assert.equal(pixels.length, 35 * frameSize);
+    const frame = index => pixels.subarray(index * frameSize, (index + 1) * frameSize);
+    const intervals = [];
+    let activeSince;
+    for (let index = 0; index < 35; index++) {
+      const visible = frame(index).filter(value => value > 128).length > 25;
+      if (visible && activeSince === undefined) activeSince = index;
+      if (!visible && activeSince !== undefined) {
+        intervals.push([activeSince, index]);
+        activeSince = undefined;
+      }
+    }
+    assert.equal(activeSince, undefined, 'the last frame must be free of subtitles');
+    assert.equal(intervals.length, 2);
+    const expected = [[6, 14], [20, 29]];
+    intervals.forEach(([start, end], index) => {
+      const [startFrame, endFrame] = expected[index];
+      assert.ok(startFrame <= start && start <= startFrame + 1, `caption starts at frame ${start}`);
+      assert.ok(endFrame <= end && end <= endFrame + 1, `caption ends at frame ${end}`);
+    });
+    t.diagnostic(`Visible subtitle intervals: ${intervals.map(([start, end]) => `[${start / 25}, ${end / 25})s`).join(', ')}`);
+    const firstGlyph = frame(8);
+    const secondGlyph = frame(22);
+    const differentPixels = firstGlyph.filter((value, index) => (value > 128) !== (secondGlyph[index] > 128)).length;
+    assert.ok(differentPixels > 25, 'the two Han characters render distinct glyph silhouettes');
+  } else {
+    assert.notEqual(process.env.MAMAGE_REQUIRE_LIBASS_TEST, '1', result.captionWarning);
+    assert.match(result.captionWarning, /缺少.*已保留可选字幕轨/);
+    assert.ok(frames(hard).equals(frames(soft)));
+    t.diagnostic(result.captionWarning);
+  }
+});
+
+test('a libass-capable export with only Latin glyphs degrades to a Chinese selectable stream', async t => {
+  const dir = workDir(t);
+  const nativeFilters = execFileSync(ffmpeg, ['-hide_banner', '-filters'], { encoding: 'utf8', timeout: 10000 });
+  const actualLibass = /^\s*\S+\s+subtitles\s+V->V/m.test(nativeFilters);
+  let latinFont;
+  try {
+    latinFont = execFileSync('fc-match', ['-f', '%{file}', 'Liberation Mono,Menlo,DejaVu Sans Mono:lang=en'],
+      { encoding: 'utf8', timeout: 5000 }).trim();
+  } catch { /* The default test environment can run without fontconfig. */ }
+  if (!latinFont) {
+    assert.notEqual(process.env.MAMAGE_REQUIRE_LIBASS_TEST, '1', 'fontconfig and a Latin test font are required');
+    return t.skip('fontconfig or Latin fixture font unavailable');
+  }
+  const fonts = path.join(dir, 'fonts');
+  fs.mkdirSync(fonts);
+  fs.symlinkSync(latinFont, path.join(fonts, path.basename(latinFont)));
+  const config = path.join(dir, 'fonts.conf');
+  fs.writeFileSync(config, `<?xml version="1.0"?><fontconfig><dir>${fonts}</dir><cachedir>${dir}/font-cache</cachedir></fontconfig>`);
+  const env = { ...process.env, FONTCONFIG_FILE: config };
+  const list = charset => execFileSync('fc-list', ['-f', '%{family[0]}\n', `:charset=${charset}`],
+    { encoding: 'utf8', timeout: 5000, env }).trim();
+  assert.ok(list('41'), 'the isolated configuration has a Latin font');
+  assert.equal(list('73b0'), '', 'the configured font is missing 现');
+  if (actualLibass) {
+    env.FFMPEG_PATH = ffmpeg;
+  } else {
+    assert.notEqual(process.env.MAMAGE_REQUIRE_LIBASS_TEST, '1', 'the FFmpeg build must provide libass');
+    const wrapper = path.join(dir, 'ffmpeg-fixture');
+    // Keep the font fallback test active with ordinary FFmpeg builds that lack libass.
+    fs.writeFileSync(wrapper, '#!/bin/sh\nif [ "$2" = "-filters" ]; then\n  printf " .. subtitles V->V Add subtitles\\n"\nelse\n  exec "$TEST_REAL_FFMPEG" "$@"\nfi\n', { mode: 0o700 });
+    env.FFMPEG_PATH = wrapper;
+    env.TEST_REAL_FFMPEG = ffmpeg;
+  }
+  const outputPath = path.join(dir, 'captions.mp4');
+  const params = {
+    project: { clips: [{ kind: 'blank', outPoint: 1 }], captions: [{ start: 0.1, end: 0.8, text: '现场采访' }] },
+    assetRows: [], outputPath, options: { ...options, burnCaptions: true },
+  };
+  const { stdout } = await promisify(execFile)(process.execPath, ['-e',
+    'require(process.argv[1]).renderProject(JSON.parse(process.argv[2])).then(result => console.log(JSON.stringify(result)))',
+    require.resolve('../lib/video_render'), JSON.stringify(params)], {
+    timeout: 10000, env,
+  });
+  const result = JSON.parse(stdout);
+  assert.equal(result.captionsBurned, false);
+  assert.match(result.captionWarning, /缺少可用字幕字体或中文字形/);
+  const text = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+    { timeout: 10000 }).toString();
+  assert.match(text, /现场采访/);
+  const frame = execFileSync(ffmpeg, ['-v', 'error', '-ss', '0.35', '-i', outputPath, '-map', '0:v:0',
+    '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', 'pipe:1'], { timeout: 10000 });
+  assert.equal(frame.length, 320 * 320);
+  assert.ok(!frame.some(value => value > 128), 'the video must not contain missing-glyph boxes');
+});
 
 test('export keeps later clips and background audio aligned when the source audio ends early', async t => {
   const dir = workDir(t);

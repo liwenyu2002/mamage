@@ -249,6 +249,7 @@ async function createWorkflow(t) {
   return {
     db, locks, worker, modelCalls, request, poll, socialReply, wechatReply, sourceQueries, holdReceiptReads, receiptsContested,
     recoverWeibo() { weiboRecovery = 1; },
+    failWeiboFormat() { weiboRecovery = 0; },
     startWorker() { leader = true; worker.start(); },
     pauseWorker() { leader = false; },
     setWechatMarkdown(markdown) { wechatMarkdown = markdown; },
@@ -587,6 +588,51 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     assert.equal(db.prepare('SELECT retry_count FROM ai_jobs WHERE id=?').get(id).retry_count, 1);
   });
 
+  await t.test('distinct request keys cannot retry the same failure version twice', async () => {
+    fixture.failWeiboFormat();
+    const batch = await submit({ channels: ['weibo'], form: { sourceMaterial: '同学展示作品。' } });
+    assert.equal(batch.status, 202);
+    const id = batch.body.jobs[0].jobId;
+    const jobPath = `/jobs/${id}`;
+    const progressPath = `/batches/${batch.body.batchId}?progress=1`;
+    await assert.rejects(fixture.worker.runJobNow(id), /格式异常/);
+    assert.equal((await request(jobPath)).body.retryCount, 0);
+    assert.equal((await request(progressPath)).body.jobs[0].retryCount, 0);
+    const before = quota().jobs_used;
+    for (const value of [null, '0', -1, 0.5]) {
+      assert.equal((await request(`${jobPath}/retry`, { expectedRetryCount: value })).status, 400);
+    }
+
+    const attempt = (clientRequestId, expectedRetryCount = 0) =>
+      request(`${jobPath}/retry`, { clientRequestId, expectedRetryCount });
+    const keys = ['version-zero-first', 'version-zero-second'];
+    const replies = await Promise.all(keys.map(key => attempt(key)));
+    assert.deepEqual(replies.map(reply => reply.status).sort(), [200, 409]);
+    assert.equal(replies.find(reply => reply.status === 409).body.code, 4091);
+    const acceptedIndex = replies.findIndex(reply => reply.status === 200);
+    const accepted = replies[acceptedIndex];
+    const acceptedKey = keys[acceptedIndex];
+    const losingKey = keys[1 - acceptedIndex];
+    assert.equal(quota().jobs_used, before + 1);
+
+    // The worker fails quickly. The stale tab still sees the original failed version.
+    await assert.rejects(fixture.worker.runJobNow(id), /格式异常/);
+    assert.equal((await request(jobPath)).body.retryCount, 1);
+    assert.equal((await request(progressPath)).body.jobs[0].retryCount, 1);
+    assert.equal((await request(`/batches/${batch.body.batchId}`)).body.jobs[0].retryCount, 1);
+    const stale = await attempt(losingKey);
+    assert.equal(stale.status, 409);
+    assert.equal(stale.body.code, 4091);
+    assert.deepEqual(await attempt(acceptedKey), accepted, 'matching keyed intent replays before checking the newer failed version');
+    assert.equal((await attempt(acceptedKey, 1)).status, 409);
+    assert.equal(quota().jobs_used, before + 1);
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ai_news_job_receipts WHERE job_id=? AND operation='retry'").get(id).n, 1);
+
+    assert.equal((await attempt('version-one-explicit', 1)).status, 200);
+    assert.equal((await request(jobPath)).body.retryCount, 2);
+    assert.equal(quota().jobs_used, before + 2);
+  });
+
   await t.test('gallery removal and off-link report withdrawal block retry, recovery and provider use', async () => {
     db.exec(`INSERT INTO photos(id,organization_id,description,type,original_filename,photographer_id)
       VALUES (90,20,'学生展示自制模型。','image','IMG90.jpg',7)`);
@@ -676,7 +722,14 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     assert.equal(failed.body.status, 'failed');
     assert.equal(failed.body.errorCode, 'MODEL_OUTCOME_UNKNOWN');
     assert.equal(failed.body.retryable, false);
-    assert.equal((await request(`/jobs/${id}/retry`, { clientRequestId: 'uncertain-retry' })).status, 409);
+    assert.equal(failed.body.retryCount, 0);
+    for (const clientRequestId of ['uncertain-retry', 'uncertain-retry-again']) {
+      const rejected = await request(`/jobs/${id}/retry`, { clientRequestId, expectedRetryCount: 0 });
+      assert.equal(rejected.status, 409);
+      assert.equal(rejected.body.code, 'MODEL_OUTCOME_UNKNOWN');
+    }
+    assert.deepEqual({ ...db.prepare('SELECT status, retry_count FROM ai_jobs WHERE id=?').get(id) }, { status: 'failed', retry_count: 0 });
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM ai_news_job_receipts WHERE job_id=? AND operation='retry'").get(id).n, 0);
     assert.equal(modelCalls.length, before.calls + 1);
     assert.deepEqual({ ...quota() }, before.quota);
   });

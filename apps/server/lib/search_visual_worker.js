@@ -73,22 +73,76 @@ function drain() {
   processJob(item.job).catch(() => {}).finally(() => { pending.delete(item.key); setImmediate(drain); });
 }
 
+function visualTask(faces, assertions, profile, window = Math.floor(Date.now()/900000)) {
+  const keys = faces.map(face => profile ? require('./photo_person_observations').sourceKey(face) : evidenceKey(face)).sort();
+  const key = (profile ? 'profile:' : '')+crypto.createHash('sha256').update(keys.join(':')+assertions.map(item=>item.key).sort().join(':')).digest('hex')+':'+window;
+  const job = { photoId: Number(faces[0].photoId), personId: Number(faces[0].personId), keys, assertions, profile };
+  return { key, job };
+}
+
+const isActive = status => status === 'queued' || status === 'running';
+
+async function enqueueMissingSearchTask(db, { key, job }, signal) {
+  const { countActiveVisualTasks } = require('./queries/search_visual_tasks');
+  if (await countActiveVisualTasks(db) >= 128) return false;
+  signal?.throwIfAborted();
+  return !stopping && coordinator.enqueue('person-visual', key, job, { priority: 50 });
+}
+
 async function enqueue(faces, assertions = [], { profile = false } = {}) {
   if (stopping || !faces.length || (profile ? !require('./photo_person_observations').enabled() : process.env.SEARCH_VISUAL_ENABLED !== '1')) return false;
-  const keys = faces.map(face => profile ? require('./photo_person_observations').sourceKey(face) : evidenceKey(face)).sort();
-  const key = (profile ? 'profile:' : '')+crypto.createHash('sha256').update(keys.join(':')+assertions.map(item=>item.key).sort().join(':')).digest('hex')+':'+Math.floor(Date.now()/900000);
-  const job = { photoId: Number(faces[0].photoId), personId: Number(faces[0].personId), keys, assertions, profile };
+  const { key, job } = visualTask(faces, assertions, profile);
   if (distributed()) {
     if (profile) return coordinator.enqueue('person-visual',key,job,{ priority: 75 });
-    const [existing] = await require('../db').pool.query("SELECT status FROM runtime_tasks WHERE kind='person-visual' AND dedupe_key=?",[key]);
-    if (existing.length) return ['queued','running'].includes(existing[0].status);
-    const [[count]] = await require('../db').pool.query("SELECT COUNT(*) AS total FROM runtime_tasks WHERE kind='person-visual' AND status IN ('queued','running')");
-    if (Number(count.total) >= 128) return false;
-    return coordinator.enqueue('person-visual',key,job,{ priority: 50 });
+    const db = require('../db').pool;
+    const { readVisualTaskStatuses } = require('./queries/search_visual_tasks');
+    const statuses = await readVisualTaskStatuses(db, [key]);
+    return statuses.has(key) ? isActive(statuses.get(key)) : enqueueMissingSearchTask(db, { key, job });
   }
   if (pending.has(key)) return !profile;
   if (queue.length+running >= 128) return false;
   pending.add(key); queue.push({ key,job }); setImmediate(drain); return true;
+}
+
+// One status read for the photo groups from one authorized search request.
+async function enqueueSearchBatch(faceGroups, assertions = [], { signal } = {}) {
+  signal?.throwIfAborted();
+  let queued = 0, unavailable = false;
+  if (stopping || process.env.SEARCH_VISUAL_ENABLED !== '1') return { queued, unavailable };
+  const groups = faceGroups.filter(faces => faces.length);
+  if (!groups.length) return { queued, unavailable };
+  if (!distributed()) {
+    for (const faces of groups) {
+      signal?.throwIfAborted();
+      try { if (await enqueue(faces.slice(0, 4), assertions)) queued++; }
+      catch { unavailable = true; }
+    }
+    return { queued, unavailable };
+  }
+
+  const db = require('../db').pool;
+  const { readVisualTaskStatuses } = require('./queries/search_visual_tasks');
+  const window = Math.floor(Date.now()/900000);
+  const tasks = groups.map(faces => visualTask(faces.slice(0, 4), assertions, false, window));
+  let statuses;
+  try { statuses = await readVisualTaskStatuses(db, [...new Set(tasks.map(task => task.key))]); }
+  catch { signal?.throwIfAborted(); return { queued, unavailable: true }; }
+  for (const task of tasks) {
+    signal?.throwIfAborted();
+    if (stopping) break;
+    if (statuses.has(task.key)) {
+      if (isActive(statuses.get(task.key))) queued++;
+      continue;
+    }
+    try {
+      if (await enqueueMissingSearchTask(db, task, signal)) {
+        statuses.set(task.key, 'queued');
+        queued++;
+      }
+    } catch { unavailable = true; }
+  }
+  signal?.throwIfAborted();
+  return { queued, unavailable };
 }
 
 async function enqueuePhoto(photoId) {
@@ -110,4 +164,4 @@ async function stop() {
 }
 
 coordinator.register('person-visual','vision',processJob);
-module.exports = { enqueue, enqueuePhoto, processJob, readThumbnail, stop };
+module.exports = { enqueue, enqueueSearchBatch, enqueuePhoto, processJob, readThumbnail, stop };

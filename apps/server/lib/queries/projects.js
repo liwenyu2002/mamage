@@ -184,7 +184,7 @@ async function listLatestProjects(db, { orgId, workspace, limit }) {
   return rows || [];
 }
 
-async function listProjectsPage(db, { orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset }) {
+async function listProjectsPage(db, { orgId, workspace, keyword, dateFrom, dateTo, sortKey, ascending, pageSize, offset, compact = false }) {
   const conditions = [], params = [];
   if (keyword) {
     const matches = ['p.name LIKE ?', 'p.description LIKE ?', 'p.meta LIKE ?', 'p.tags LIKE ?', 'p.event_date LIKE ?'];
@@ -221,9 +221,15 @@ async function listProjectsPage(db, { orgId, workspace, keyword, dateFrom, dateT
     ? `p.event_date ${order}, p.created_at DESC, p.id DESC`
     : `p.created_at ${order}, p.id ${order}`;
   const [rows] = await db.query(
-    `SELECT ${projectReadColumns(!workspace.ownPhotosOnly)} FROM projects p WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+    `SELECT ${projectReadColumns(!compact && !workspace.ownPhotosOnly)} FROM projects p WHERE ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
     [...params, pageSize, offset]);
-  return { rows: rows || [], total };
+  if (!compact || !rows?.length) return { rows: rows || [], total };
+
+  const photoScope = projectListPhotoScope(rows.map(row => row.id), orgId, workspace);
+  const [counts] = await db.query(`SELECT p.project_id AS projectId, COUNT(*) AS photoCount
+    FROM photos p WHERE ${photoScope.sql} GROUP BY p.project_id`, photoScope.params);
+  const byProject = new Map(counts.map(row => [Number(row.projectId), Number(row.photoCount)]));
+  return { rows: rows.map(row => ({ ...row, photoCount: byProject.get(Number(row.id)) ?? 0 })), total };
 }
 
 module.exports.listLatestProjects = listLatestProjects;

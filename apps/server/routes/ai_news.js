@@ -556,6 +556,7 @@ router.get('/jobs/:jobId', requirePermission('ai.generate'), async (req, res) =>
     res.json({
       jobId: job.id,
       status: job.status,
+      retryCount: job.retry_count ?? 0,
       progress: job.status === 'running' ? 0.5 : (job.status === 'succeeded' ? 1 : 0),
       startedAt: job.started_at,
       finishedAt: job.finished_at,
@@ -999,6 +1000,7 @@ router.get('/batches/:batchId', requirePermission('ai.generate'), async (req, re
         jobId: job.id,
         channelKey: job.channel_key,
         status: job.status,
+        retryCount: job.retry_count ?? 0,
         createdAt: job.created_at,
         startedAt: job.started_at,
         finishedAt: job.finished_at,
@@ -1067,9 +1069,19 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
     const scope = newsScope(req, workspace);
     if (!ownsNewsRecord(job, scope)) return res.status(404).json({ code: 4041, message: 'job not found' });
 
-    const receipt = { scope, operation: 'retry', requestKey: newsRequestKey(req), requestHash: batchRequestHash({ jobId: id }) };
+    const expectedRetryCount = req.body?.expectedRetryCount;
+    if (expectedRetryCount !== undefined && (!Number.isSafeInteger(expectedRetryCount) || expectedRetryCount < 0)) {
+      return res.status(400).json({ message: '重试版本必须是非负整数。' });
+    }
+    const retryCount = job.retry_count ?? 0;
+    // JSON omits undefined so receipts created before versioned retries still replay.
+    const receipt = { scope, operation: 'retry', requestKey: newsRequestKey(req),
+      requestHash: batchRequestHash({ jobId: id, expectedRetryCount }) };
     if (await replayNewsJobReceipt(res, receipt)) return;
 
+    if (expectedRetryCount !== undefined && expectedRetryCount !== retryCount) {
+      return res.status(409).json({ code: 4091, message: 'job retry version changed, refresh job status' });
+    }
     if (job.status !== 'failed') {
       return res.status(409).json({ code: 4091, message: `job status is ${job.status}, only failed jobs can be retried` });
     }
@@ -1088,11 +1100,11 @@ router.post('/jobs/:jobId/retry', requirePermission('ai.generate'), async (req, 
       updated = await withTransaction(pool, async conn => {
         sourceError = await unavailableNewsSources(() => assertJobActivitySources(conn, job, options, workspace));
         if (sourceError) {
-          await aiNewsDao.blockNewsRetry(conn, { jobId: id, retryCount: job.retry_count, code: sourceError.code, message: sourceError.message });
+          await aiNewsDao.blockNewsRetry(conn, { jobId: id, retryCount, code: sourceError.code, message: sourceError.message });
           return false;
         }
         if (receipt.requestKey) await aiNewsDao.insertNewsJobReceipt(conn, { ...receipt, ...scope, jobId: id });
-        if (!await aiNewsDao.requeueJob(conn, id, job.retry_count)) {
+        if (!await aiNewsDao.requeueJob(conn, id, retryCount)) {
           throw Object.assign(new Error('Job retry state changed'), { code: 'NEWS_RETRY_CHANGED' });
         }
         await checkAndReserveQuota(scope.organizationId, 1, conn);

@@ -91,8 +91,18 @@ function publicPhotoMedia(photo, shareId) {
   const thumbUrl = signed(photo.thumbUrl);
   const playbackUrl = video && isImageUrl(photo.playbackUrl) ? null : signed(photo.playbackUrl);
   const publicDownloadUrl = video ? null : signed(photo.publicDownloadUrl);
-  const url = video ? playbackUrl : buildShareOriginalUrl(photo.url, context) || publicDownloadUrl || thumbUrl;
-  return { ...(video ? { type: 'video' } : {}), url, thumbUrl, publicDownloadUrl, playbackUrl, playback_url: playbackUrl };
+  const originalUrl = video ? null : buildShareOriginalUrl(photo.url, context);
+  const url = video ? playbackUrl : originalUrl || publicDownloadUrl || thumbUrl;
+  const keyFor = value => cosStorage.keyFromUrlOrPath(mediaPath(value));
+  const thumbnailKey = keyFor(photo.thumbUrl);
+  const originalKey = video ? null : keyFor(photo.url);
+  const renditionKey = video ? null : keyFor(photo.publicDownloadUrl);
+  const original = originalUrl && originalKey !== thumbnailKey ? originalUrl : null;
+  const highQuality = renditionKey && renditionKey !== thumbnailKey && renditionKey !== originalKey
+    && renditionKey.startsWith('uploads/') && cosStorage.isSafeKey(renditionKey) ? publicDownloadUrl : null;
+  const playback = playbackUrl && playbackUrl !== thumbUrl ? playbackUrl : null;
+  return { ...(video ? { type: 'video' } : {}), url, thumbUrl, publicDownloadUrl, playbackUrl, playback_url: playbackUrl,
+    downloadAvailable: Boolean(video ? playback : original || (!photo.url && highQuality)) };
 }
 
 async function authorizeMediaKey(key, token, db = pool, context = null) {
