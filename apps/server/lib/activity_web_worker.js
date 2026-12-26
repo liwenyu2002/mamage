@@ -7,6 +7,7 @@ const { nextPoll, createScheduler } = require('./activity_web_schedule');
 const { configuredWebScopes, deepseekKey } = require('./activity_web_config');
 const { createDeepseek } = require('./activity_web_deepseek');
 const dao = require('./queries/activity_web');
+const { isRejectedEdition } = require('./activity_web_feedback');
 const { albumSample } = require('./queries/activity_web_album');
 const { albumContext, datedEvent, supportFor } = require('./activity_web_context');
 const { visualMatches } = require('./activity_web_visual');
@@ -67,7 +68,16 @@ async function discover({ db, job, event, context, photos, query, history, now, 
   if (!active()) return [];
   // Compare reprints before choosing a source. A copy can have a different
   // gallery, so its images and local references must stay with its own URL.
-  const sources = pages.map(row => ({ row, ...supportFor(context, row.plainText, matches.get(row.url) || [], event.date) }));
+  const rejected = job.eventId && [...matches.values()].some(ids => ids.length >= 2)
+    ? await dao.rejectedEditions(db, job) : [];
+  if (!active()) return [];
+  const sources = pages.map(row => ({
+    row,
+    ...supportFor(context, row.plainText, matches.get(row.url) || [], event.date),
+  })).filter(({ row, refs, signals }) => !rejected.length || !isRejectedEdition(event, {
+    ...row, imageCount: row.blocks.filter(block => block.type === 'image').length, discoveredAt: now,
+  }, { refs, signals }, rejected));
+  if (!sources.length) return [];
   sources.sort((a, b) => Number(anchoredPhotos(b.signals)) - Number(anchoredPhotos(a.signals)) ||
     b.signals.photos - a.signals.photos || Number(b.signals.inOrder) - Number(a.signals.inOrder) ||
     Number(Boolean(a.row.partial)) - Number(Boolean(b.row.partial)));
@@ -95,7 +105,7 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
     const jobs = await dao.targets(db, scope, config, { now: clock(), limit: MAX_JOBS });
     for (const job of jobs) {
       if (!active()) return stats;
-      const now = clock();
+      let now = clock();
       if (!await dao.remaining(db, scope, chinaDay(now), config.dailyLimit)) break;
       const history = await dao.history(db, job);
       const photos = await albumSample(db, job);
@@ -104,7 +114,13 @@ async function runBatch({ db, scopes, provider, active = () => true, clock = Dat
       const query = buildQuery(event, history.confirmed, job.round, context);
       let accepted = [];
       if (query && active()) {
+        const startedAt = clock();
+        if (chinaDay(startedAt) !== chinaDay(now) &&
+            !await dao.remaining(db, scope, chinaDay(startedAt), config.dailyLimit)) break;
+        now = startedAt;
+        if (!active()) return stats;
         await dao.reserve(db, job, now);
+        if (!active()) return stats;
         stats.searched++;
         try {
           accepted = await discover({ db, job, event, context, photos, query, history, now, provider, fetchArticle, comparePhotos, active });

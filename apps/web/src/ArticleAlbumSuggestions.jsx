@@ -3,12 +3,19 @@ import { ArrowUpRight } from 'lucide-react';
 import { Button } from './ui';
 import { activityRequest } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
+import { getToken, subscribeSessionChange, tabWorkspaceHeaders } from './services/sessionToken';
+import { getStationScopeKey, subscribe as subscribeStation } from './services/transferStore';
 import { buildPhotoFocusUrl } from './utils/photoFocus';
 import './ArticleAlbumSuggestions.css';
+
+const POLL_WINDOW_MS = 120_000;
 
 // One read for the whole list. Matching photos and reading articles have their own lifecycles.
 export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
   const ids = canSuggestAlbums === true && projectId ? articles?.map(item => item.id).join(',') : '';
+  const token = React.useSyncExternalStore(subscribeSessionChange, getToken, () => null);
+  const workspace = React.useSyncExternalStore(subscribeStation, getStationScopeKey, () => null);
+  const owner = React.useMemo(() => ({ token, workspace }), [token, workspace]);
   const [result, setResult] = React.useState(null);
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
 
@@ -17,37 +24,52 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
       setResult(null);
       return;
     }
-    let until = Date.now() + 120_000;
+    const headers = tabWorkspaceHeaders(owner.token);
+    const isCurrent = () => owner.token === getToken() && owner.workspace === getStationScopeKey() &&
+      headers === tabWorkspaceHeaders(owner.token);
+    let until = Date.now() + POLL_WINDOW_MS;
     let delay = 3000;
     let deferredUntil = 0;
+    const stop = () => {
+      setResult(previous => previous?.owner === owner && previous.projectId === projectId &&
+        previous.ids === ids && previous.revision === revision ? { ...previous, refreshable: true } : previous);
+      return null;
+    };
     return pollWhileVisible(async signal => {
-      if (Date.now() >= until) return null;
-      if (Date.now() < deferredUntil) return deferredUntil - Date.now();
-      const { pending, suggestions, retryAfterMs } = await activityRequest(`/albums/${projectId}/article-albums`, { signal });
-      if (signal.aborted) return null;
+      if (!isCurrent()) return null;
+      const now = Date.now();
+      if (now >= until) return stop();
+      if (now < deferredUntil) return deferredUntil - now;
+      const { pending, suggestions, retryAfterMs, scope } = await activityRequest(
+        `/albums/${projectId}/article-albums`, { signal, headers });
+      if (signal.aborted || !isCurrent()) return null;
       const byAsset = new Map();
       for (const item of suggestions) {
         const id = String(item.assetId);
         if (!byAsset.has(id)) byAsset.set(id, []);
         byAsset.get(id).push(item);
       }
-      setResult(byAsset.size ? { projectId, ids, revision, byAsset } : null);
-      const next = delay;
-      delay = Math.min(6000, delay + 1000);
-      if (pending === true) return Date.now() + next < until ? next : null;
-      if (!deferredUntil && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
-        const wait = Math.max(1000, retryAfterMs);
-        deferredUntil = Date.now() + wait;
-        until = deferredUntil + 120_000;
-        return wait;
+      let next = null;
+      const receivedAt = Date.now();
+      if (pending === true) {
+        if (receivedAt + delay < until) next = delay;
+        delay = Math.min(6000, delay + 1000);
+      } else if (!deferredUntil && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+        next = Math.max(1000, retryAfterMs);
+        deferredUntil = receivedAt + next;
+        until = deferredUntil + POLL_WINDOW_MS;
       }
-      return null;
+      setResult({ owner, scope, projectId, ids, revision, byAsset, headers, isCurrent, refreshable: next === null });
+      return next;
     }, null, error => {
+      if (!isCurrent()) return;
       if ([401, 403, 404].includes(error.status)) setResult(null);
+      else stop();
     });
-  }, [projectId, ids, revision]);
+  }, [projectId, ids, revision, owner]);
 
-  return ids && result?.projectId === projectId && result.ids === ids ? { ...result, refresh } : null;
+  return ids && result?.owner === owner && result.projectId === projectId && result.ids === ids && result.isCurrent()
+    ? { ...result, refresh, refreshable: result.refreshable && result.revision === revision } : null;
 }
 
 function AlbumMatch({ item, albums, disabled, onHandled }) {
@@ -68,25 +90,28 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
   }
 
   async function save(action) {
-    if (pending.current || disabled) return;
+    if (pending.current || disabled || !albums.isCurrent()) return;
     const controller = new AbortController();
     pending.current = controller;
     setSaving(true);
     setFailure(null);
     try {
       const result = await activityRequest(`/albums/${albums.projectId}/articles/${assetId}/related-albums`, {
-        method: 'POST', body: { projectId, version, action }, signal: controller.signal,
+        method: 'POST', body: { projectId, version, action }, signal: controller.signal, headers: albums.headers,
       });
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !albums.isCurrent()) return;
       if (result?.ok !== true) throw new Error();
-      onHandled(projectId, action === 'link' ? '已关联这篇报道' : '已忽略建议');
+      onHandled(item, action === 'link' ? '已关联这篇报道' : '已忽略建议');
       // Another suggestion for the same destination may share the dismissal
       // or need a new version because the first link created an event.
       if ([...albums.byAsset].some(([id, items]) =>
         id !== String(assetId) && items.some(item => item.projectId === projectId))) albums.refresh();
     } catch (err) {
-      if (controller.signal.aborted) return;
-      if ([401, 403, 404].includes(err.status)) return onHandled(projectId, '');
+      if (controller.signal.aborted || !albums.isCurrent()) return;
+      if ([401, 403, 404].includes(err.status)) {
+        onHandled(item, '');
+        return albums.refresh();
+      }
       const stale = [409, 410, 412].includes(err.status);
       if (stale) setConfirming(false);
       setFailure({ revision: albums.revision, reason: stale ? 'stale' : 'failed' });
@@ -139,33 +164,48 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
 
 export default function ArticleAlbumSuggestions({ albums, assetId, disabled }) {
   const [expanded, setExpanded] = React.useState(false);
-  const [handled, setHandled] = React.useState([]);
-  const [notice, setNotice] = React.useState('');
-  const items = (albums.byAsset.get(String(assetId)) || []).filter(item => !handled.includes(item.projectId));
+  const [history, setHistory] = React.useState(null);
+  const owner = React.useMemo(() => ({ workspace: albums.owner, scope: albums.scope, projectId: albums.projectId, assetId }),
+    [albums.owner, albums.scope, albums.projectId, assetId]);
+  const handled = history?.owner === owner ? history.handled : null;
+  const notice = history?.owner === owner ? history.notice : '';
+  const suggestionKey = item => JSON.stringify([item.projectId, item.version]);
+  const items = (albums.byAsset.get(String(assetId)) || []).filter(item => !handled?.has(suggestionKey(item)));
   React.useEffect(() => {
     if (!notice) return;
-    const timer = setTimeout(() => setNotice(''), 2500);
+    const timer = setTimeout(() => setHistory(previous => previous?.owner === owner
+      ? { ...previous, notice: '' } : previous), 2500);
     return () => clearTimeout(timer);
-  }, [notice]);
+  }, [notice, owner]);
 
-  function finish(projectId, message) {
-    // A poll already in flight can still contain the just-processed suggestion.
-    setHandled(previous => [...previous, projectId]);
-    setNotice(message);
+  function finish(item, message) {
+    // A poll in flight can replay the acknowledged version. A fresh version
+    // of the same album still needs a decision.
+    setHistory(previous => ({
+      owner,
+      handled: new Set([...(previous?.owner === owner ? previous.handled : []), suggestionKey(item)]),
+      notice: message,
+    }));
   }
 
-  if (!items.length && !notice) return null;
+  const firstAsset = albums.ids.split(',', 1)[0] === String(assetId);
+  const refresh = firstAsset && albums.refreshable && <Button size="small" theme="borderless" disabled={disabled}
+    onClick={albums.refresh}>刷新相关相册建议</Button>;
+
+  if (!items.length && !notice) return refresh || null;
   return <div className="article-albums">
     {notice && <span role="status">{notice}</span>}
     {items.length > 0 && <>
       <div className="article-albums__heading">
         发现相关相册
+        {refresh}
         {items.length > 1 && <Button theme="borderless" size="small" aria-expanded={expanded}
           onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : `另有 ${items.length - 1} 本`}</Button>}
       </div>
-      {items.map((item, index) => <div key={`${item.projectId}:${item.version}`} hidden={index > 0 && !expanded}>
+      {items.map((item, index) => <div key={JSON.stringify([albums.owner?.workspace, albums.scope, suggestionKey(item)])} hidden={index > 0 && !expanded}>
         <AlbumMatch item={item} albums={albums} disabled={disabled} onHandled={finish} />
       </div>)}
     </>}
+    {!items.length && refresh}
   </div>;
 }

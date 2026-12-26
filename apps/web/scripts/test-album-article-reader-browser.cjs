@@ -37,6 +37,7 @@ async function bundle() {
             article={{ id, title: options.title ?? '离线论坛纪要', link: options.link ?? ${JSON.stringify(source)} }}
             locateMatchedPhotos={!options.local}
             matchImage={options.local ? key => key === ${JSON.stringify(kept)} ? {
+              photoId: options.photoId || 57,
               thumbSrc: 'https://outside.test/expired-thumbnail',
               preview: () => { window.localPreviews++; },
             } : null : undefined}
@@ -69,7 +70,12 @@ function setup(page, { html, files }) {
     6: { images: { saved: 0, missing: 1 }, partial: true, archiveRetry: { eventId: 10 },
       blocks: [text, { ...savedBlock, imageStatus: 'missing' }] },
   };
+  detail[7] = detail[2];
+  detail[8] = detail[2];
+  detail[9] = detail[2];
+  detail[10] = detail[2];
   const requests = [];
+  const lookups = [];
   const external = [];
   let allowed = true;
   let photoId = 27;
@@ -111,6 +117,17 @@ function setup(page, { html, files }) {
       return route.fulfill({ contentType: 'image/png', body: image });
     }
     if (url.pathname.endsWith('/article-photos')) {
+      const asset = Number(url.searchParams.get('assetId'));
+      if (asset >= 7) {
+        const cached = url.searchParams.get('cached') === '1';
+        lookups.push([asset, cached]);
+        const count = lookups.filter(([id]) => id === asset).length;
+        if (count === 1) return route.fulfill({ json: { state: 'miss', matches: [] } });
+        if (asset === 8) return route.fulfill({ status: 403, json: { error: 'NO_LONGER_AVAILABLE' } });
+        if (asset === 10) return route.fulfill({ json: { state: 'unavailable', matches: [] } });
+        if (asset === 9) return route.fulfill({ json: { state: 'failed', error: 'MATCH_TIMEOUT', matches: [], retryAfterMs: 100 } });
+        if (count === 2) return route.fulfill({ json: { pending: true, matches: [] } });
+      }
       assert.equal(url.searchParams.get('cached'), '1');
       if (!allowed) return route.fulfill({ status: 403, json: { error: 'revoked' } });
       return route.fulfill({ json: { matches: [{ id: url.searchParams.get('assetId'),
@@ -118,7 +135,7 @@ function setup(page, { html, files }) {
     }
     throw Error('Unexpected fixture request: ' + url.pathname);
   });
-  return { ready, requests, external, revoke() { allowed = false; }, move() { photoId = 57; },
+  return { ready, requests, external, lookups, revoke() { allowed = false; }, move() { photoId = 57; },
     resetArchive() { detail[6] = { images: { saved: 0, missing: 1 }, partial: true, archiveRetry: { eventId: 10 },
       blocks: [text, { ...savedBlock, imageStatus: 'missing' }] }; },
     denyImage(value) { deniedImage = value; }, retryCalls: () => retryCalls };
@@ -146,6 +163,7 @@ async function verify(page, fixture, width) {
 
   const locate = reader.getByRole('button', { name: '在本册定位照片：开幕照片' });
   await locate.waitFor();
+  await reader.getByText('本册匹配 1 张', { exact: true }).waitFor();
   api.move();
   await locate.click();
   await reader.getByText('本册照片已不可用，请刷新相册后再试。').waitFor();
@@ -153,6 +171,35 @@ async function verify(page, fixture, width) {
   assert.equal(new URL(page.url()).search, '');
   assert.equal(await reader.getByRole('link').count(), 1);
 
+  // Search opens the article without initiating album-wide comparison. The
+  // user's first click starts just one job, all other reads remain cache-only.
+  const find = reader.getByRole('button', { name: '查找本册照片', exact: true });
+  await page.evaluate(() => window.openReader(7));
+  await find.waitFor();
+  assert.deepEqual(api.lookups, [[7, true]]);
+  await find.evaluate(el => { el.click(); el.click(); });
+  await reader.getByText('正在查找本册照片…').waitFor();
+  await locate.waitFor();
+  assert.deepEqual(api.lookups, [[7, true], [7, false], [7, true]]);
+  assert.equal(await find.count(), 0);
+  await page.evaluate(() => window.openReader(8));
+  await find.click();
+  await reader.locator('.album-reader__matches').waitFor({ state: 'detached' });
+  assert.equal(await locate.count(), 0);
+  await reader.getByRole('img', { name: '开幕照片' }).waitFor();
+  await page.evaluate(() => window.openReader(9));
+  await find.click();
+  await reader.getByText('查找超时').waitFor();
+  await find.waitFor();
+  assert.deepEqual(api.lookups.slice(3), [[8, true], [8, false], [9, true], [9, false]]);
+  await page.evaluate(() => window.openReader(10));
+  await find.click();
+  await reader.getByText('暂时无法读取配图').waitFor();
+  assert.equal(await find.count(), 0);
+  await page.evaluate(() => window.openReader(1, { local: true, photoId: 56 }));
+  await reader.getByRole('button', { name: '预览本册照片：开幕照片' }).click();
+  await reader.getByText('本册照片已不可用，请刷新相册后再试。').waitFor();
+  assert.equal(await page.evaluate(() => window.localPreviews), 0, 'changed local matches must not preview another photo');
   await page.evaluate(() => window.openReader(2));
   await reader.getByRole('button', { name: '在本册定位照片：开幕照片' }).click();
   await page.waitForURL('**/?projectId=8&focusPhotoId=57');

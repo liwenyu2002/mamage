@@ -426,7 +426,8 @@ async function articleSnapshots(db, scope, articles) {
 }
 
 async function albumThumbnails(db, w, projectId, sections) {
-  const [rows] = await db.query(`SELECT p.id, p.thumb_url AS thumbUrl, p.timeline_section_id AS sectionId
+  const [rows] = await db.query(`SELECT p.id, p.thumb_url AS thumbUrl, p.timeline_section_id AS sectionId,
+      CAST(p.updated_at AS CHAR) AS mediaRevision
     FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id <=> ?
       ${w.ownPhotosOnly ? 'AND p.photographer_id=?' : ''}
       ${sections.includes(null) ? '' : 'AND p.timeline_section_id IN (?)'}

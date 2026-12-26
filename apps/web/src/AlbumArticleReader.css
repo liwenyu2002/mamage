@@ -73,6 +73,15 @@
   padding-bottom: 18px;
   border-bottom: 1px solid var(--glass-line);
 }
+.album-reader article > .album-reader__matches {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-top: 10px;
+  color: var(--glass-control-muted);
+  font-size: 13px;
+}
 .album-reader .album-reader__note { margin-top: 1.5em; }
 .album-reader__note button { margin-left: 8px; }
 .album-reader figcaption { margin-top: 8px; text-align: center; }

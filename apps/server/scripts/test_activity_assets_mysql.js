@@ -52,7 +52,8 @@ async function seed(db) {
   }
   await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
     ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
-    CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
+    CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP, KEY(project_id));`);
   for (const [n, scope] of [[1, '10:20'], [2, '10:30']]) {
     await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
       published_at,identity_status,current_revision_id,first_seen_at,last_seen_at)
@@ -69,7 +70,7 @@ async function addPhotoFields(db) {
     ADD COLUMN ocr_text TEXT`);
 }
 
-async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes, matchRelatedPhotos) {
+async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map(), readImage, webScopes, matchRelatedPhotos, captureOverride) {
   const conn = { ...sandboxConnection(), charset: 'utf8mb4' };
   const name = 'mamage_activity_test_' + (runId ? runId + '_' : '') + crypto.randomBytes(8).toString('hex');
   const provisioner = await mysql.createConnection(conn);
@@ -92,8 +93,9 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports 
       }
       return { saved: urls.length, missing: 0 };
     };
-    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, captureArchiveImages, webScopes,
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports, captureArchiveImages: captureOverride || captureArchiveImages, webScopes,
       matchRelatedPhotos,
+      currentMediaUser: async id => ({ id, organization_id: 10, role: 'editor' }),
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));

@@ -51,6 +51,10 @@ test('a failed album verification keeps valid suggestions and retries sooner tha
     ids ? targets.filter(target => ids.includes(target.projectId)) : targets);
   t.mock.method(dao, 'photos', async (_db, _ctx, ids, options) =>
     photos.filter(p => ids.includes(p.projectId) && (!options.ids || options.ids.includes(p.id))));
+  t.mock.method(dao, 'photoRevisions', async (_db, _ctx, ids) => new Map(ids.map(id => {
+    const rows = photos.filter(photo => photo.projectId === id);
+    return [id, { count: rows.length, checksum: JSON.stringify(rows) }];
+  })));
 
   let now = Date.now(), scan, fail = true, claims = 0;
   let finished = Promise.withResolvers();
@@ -93,17 +97,10 @@ test('a failed album verification keeps valid suggestions and retries sooner tha
   assert.equal(scan.next_run - now, 12 * 3600_000);
 
   photos[0].thumbUrl += '?changed=1';
-  const stale = await related.suggest(ctx, 1);
-  assert.deepEqual(stale.suggestions.map(m => m.projectId), [3]);
-  assert.equal(stale.pending, false);
-  assert.equal(stale.retryAfterMs, 5 * 60_000);
-  now += stale.retryAfterMs - 1;
-  assert.equal((await related.suggest(ctx, 1)).retryAfterMs, 1);
-  assert.equal(claims, 2);
-  now++;
   finished = Promise.withResolvers();
   const responses = await Promise.all([related.suggest(ctx, 1), related.suggest(ctx, 1)]);
   assert.ok(responses.every(response => response.pending));
+  assert.deepEqual(responses[0].suggestions.map(m => m.projectId), [3]);
   await finished.promise;
   assert.equal(claims, 3);
   assert.deepEqual((await related.suggest(ctx, 1)).suggestions.map(m => m.projectId), [2, 3]);
@@ -255,17 +252,14 @@ test('undated publication cannot cross years or reuse a conflicting target event
     assert.deepEqual(other, []);
     assert.equal(item.projectId, 2);
     assert.equal(item.day, day);
+    const [[before]] = await db.query('SELECT scan_key FROM activity_album_scans WHERE asset_id=1');
     await db.query("UPDATE activity_events SET event_date='2025-09-24' WHERE id=?", [current.id]);
     await api(endpoint, confirm(item), 409);
     const result = await api(basePath);
     assert.deepEqual(result.suggestions, []);
-    assert.ok(result.retryAfterMs > 0 && result.retryAfterMs <= 5 * 60_000);
-    const [[before]] = await db.query('SELECT scan_key,next_run FROM activity_album_scans WHERE asset_id=1');
-    assert.ok(before.next_run > Date.now() + 3600_000);
-    await db.query("UPDATE activity_album_scans SET matches=JSON_SET(matches,'$.checkedAt',0) WHERE asset_id=1");
-    assert.deepEqual(await ready(), []);
-    const [[rescanned]] = await db.query('SELECT scan_key FROM activity_album_scans WHERE asset_id=1');
-    assert.notEqual(rescanned.scan_key, before.scan_key, 'stale evidence triggers a bounded rescan before normal expiry');
+    assert.equal(result.pending, false);
+    const [[after]] = await db.query('SELECT scan_key FROM activity_album_scans WHERE asset_id=1');
+    assert.equal(after.scan_key, before.scan_key, 'an incompatible album is removed without rescanning the other albums');
     assert.deepEqual((await api('/albums/2/articles')).articles, []);
   }, () => assert.fail('dated text does not need thumbnails'), [sentence]));
 
@@ -362,3 +356,44 @@ test('one story at a time, keeping web and feed review provenance independent', 
     assert.equal((await api('/albums/2/articles')).articles.length, 2);
     assert.deepEqual(await ready(), []);
   }));
+
+
+test('new, renamed, redated and changed-photo candidates update only their own album before cache expiry', activityDbTest, async () => {
+  const compared = [];
+  await fixture(async ({ db, api, ready }) => {
+    const version = items => items.find(item => item.projectId === 2)?.version;
+    const first = await ready();
+    assert.deepEqual(first.map(item => item.projectId), [2]);
+    const [[initial]] = await db.query('SELECT next_run FROM activity_album_scans WHERE asset_id=1');
+    assert.ok(initial.next_run > Date.now() + 3600_000);
+    await db.query(`
+      INSERT INTO projects(id,name,organization_id,unit_id,admin_id,event_date) VALUES (6,'新相册',10,20,7,?);
+      INSERT INTO photos(id,project_id,thumb_url,capture_time) VALUES
+        (61,6,'/uploads/units/20/new1.webp',?),(62,6,'/uploads/units/20/new2.webp',?)`, [day, day, day]);
+    assert.deepEqual((await ready()).map(item => item.projectId), [2, 6]);
+    assert.deepEqual(compared, [[2], [6]]);
+    assert.equal(version(await ready()), version(first));
+
+    await db.query("UPDATE projects SET name='修改名称' WHERE id=2");
+    const renamed = await ready();
+    assert.equal(renamed[0].title, '修改名称');
+    assert.notEqual(version(renamed), version(first));
+    await db.query("UPDATE projects SET event_date='2025-09-24' WHERE id=2");
+    const redated = await ready();
+    assert.equal(redated[0].day, '2025-09-24');
+    assert.notEqual(version(redated), version(renamed));
+
+    await db.query("UPDATE photos SET thumb_url='/uploads/units/20/replaced.webp' WHERE id=22");
+    await api(endpoint, confirm(redated[0]), 409);
+    const replaced = await ready();
+    assert.notEqual(version(replaced), version(redated));
+    await db.query('DELETE FROM photos WHERE id=22');
+    assert.deepEqual((await ready()).map(item => item.projectId), [6]);
+    await db.query("INSERT INTO photos(id,project_id,thumb_url,capture_time) VALUES (25,2,'/uploads/units/20/added.webp',?)", [day]);
+    assert.deepEqual((await ready()).map(item => item.projectId), [2, 6]);
+    assert.deepEqual(compared, [[2], [6], [2], [2], [2], [2]]);
+  }, async ({ albums }) => {
+    compared.push(albums.filter(album => album.photos.length >= 2).map(album => album.projectId));
+    return albums.map(album => ({ projectId: album.projectId, photoIds: album.photos.slice(0, 2).map(photo => photo.id) }));
+  });
+});

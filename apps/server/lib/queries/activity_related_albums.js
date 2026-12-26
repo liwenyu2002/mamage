@@ -59,24 +59,43 @@ async function captureDay(db, { workspace: w }, projectId) {
   return row?.day || null;
 }
 
-// The same projection and scope checks are used to verify cached evidence.
+const PHOTO_SCAN_LIMIT = 6200;
+
+function photoScope(w, projectIds, window) {
+  return {
+    sql: `FROM photos p JOIN projects t ON t.id=p.project_id
+      LEFT JOIN project_timeline_sections s ON s.id=p.timeline_section_id AND s.project_id=p.project_id
+      WHERE p.project_id IN (?) AND p.organization_id=? AND p.unit_id=?
+        AND t.organization_id=p.organization_id AND t.unit_id=p.unit_id AND t.restricted_to_user_id IS NULL
+        AND (p.timeline_section_id IS NULL OR s.id IS NOT NULL)
+        AND p.thumb_url IS NOT NULL AND p.thumb_url<>'' AND ${mediaTypeWhere('image')}
+        ${window ? `AND (DATEDIFF(p.capture_time,?) BETWEEN ? AND ?
+          OR (p.capture_time IS NULL AND p.project_id IN (?)))` : ''}`,
+    params: [projectIds, w.orgId, w.unitId,
+      ...(window ? [window.anchor, -window.before, window.after, window.dated.length ? window.dated : [null]] : [])],
+  };
+}
+
+// A single grouped metadata read detects inserts, moves, removals and changed
+// evidence without reading thumbnails or materializing the candidate photos.
+async function photoRevisions(db, { workspace: w }, projectIds, window) {
+  if (!projectIds.length) return new Map();
+  const { sql, params } = photoScope(w, projectIds, window);
+  const rowChecksum = 'CRC32(JSON_ARRAY(p.id,p.thumb_url,p.timeline_section_id,p.capture_time))';
+  const [rows] = await db.query(`SELECT p.project_id AS projectId,COUNT(*) AS count,
+      BIT_XOR(${rowChecksum}) AS checksum,SUM(${rowChecksum}) AS total
+    ${sql} GROUP BY p.project_id`, params);
+  return new Map(rows.map(row => [Number(row.projectId), row]));
+}
+
 async function photos(db, { workspace: w }, projectIds, { ids, lock, window } = {}) {
   if (!projectIds.length || (ids && !ids.length)) return [];
+  const { sql, params } = photoScope(w, projectIds, window);
   const [rows] = await db.query(`SELECT p.id,p.project_id AS projectId,p.thumb_url AS thumbUrl,
       p.timeline_section_id AS sectionId,DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day
-    FROM photos p JOIN projects t ON t.id=p.project_id
-    LEFT JOIN project_timeline_sections s ON s.id=p.timeline_section_id AND s.project_id=p.project_id
-    WHERE p.project_id IN (?) AND p.organization_id=? AND p.unit_id=?
-      AND t.organization_id=p.organization_id AND t.unit_id=p.unit_id AND t.restricted_to_user_id IS NULL
-      AND (p.timeline_section_id IS NULL OR s.id IS NOT NULL)
-      AND p.thumb_url IS NOT NULL AND p.thumb_url<>'' AND ${mediaTypeWhere('image')}
-      ${window ? `AND (DATEDIFF(p.capture_time,?) BETWEEN ? AND ?
-        OR (p.capture_time IS NULL AND p.project_id IN (?)))` : ''}
-      ${ids ? 'AND p.id IN (?)' : ''}
-    ORDER BY FIELD(p.project_id,?),p.id LIMIT 6200 ${lock ? 'FOR UPDATE' : ''}`,
-  [projectIds, w.orgId, w.unitId,
-    ...(window ? [window.anchor, -window.before, window.after, window.dated.length ? window.dated : [null]] : []),
-    ...(ids ? [ids] : []), projectIds]);
+    ${sql} ${ids ? 'AND p.id IN (?)' : ''}
+    ORDER BY FIELD(p.project_id,?),p.id LIMIT ${PHOTO_SCAN_LIMIT} ${lock ? 'FOR UPDATE' : ''}`,
+  [...params, ...(ids ? [ids] : []), projectIds]);
   return rows;
 }
 
@@ -93,10 +112,12 @@ async function claim(db, { id, projectId, fingerprint }, key, now, invalidatedSc
   await db.query(`INSERT INTO activity_album_scans
     (asset_id,source_project_id,fingerprint,scan_key,next_run) VALUES (?,?,?,?,0)
     ON DUPLICATE KEY UPDATE asset_id=asset_id`, [id, projectId, fingerprint, key]);
-  const [changed] = await db.query(`UPDATE activity_album_scans SET fingerprint=?,scan_key=?,next_run=?,matches=NULL
+  const [changed] = await db.query(`UPDATE activity_album_scans SET
+      matches=CASE WHEN fingerprint=? AND JSON_TYPE(matches)='OBJECT' THEN JSON_SET(matches,'$.running',TRUE) ELSE NULL END,
+      fingerprint=?,scan_key=?,next_run=?
     WHERE asset_id=? AND source_project_id=? AND (fingerprint<>? OR next_run<=?
       ${invalidatedScanKey ? 'OR (scan_key=? AND matches IS NOT NULL)' : ''})`,
-  [fingerprint, key, now + 120000, id, projectId, fingerprint, now, ...(invalidatedScanKey ? [invalidatedScanKey] : [])]);
+  [fingerprint, fingerprint, key, now + 120000, id, projectId, fingerprint, now, ...(invalidatedScanKey ? [invalidatedScanKey] : [])]);
   return changed.affectedRows === 1;
 }
 
@@ -124,4 +145,4 @@ async function copyArticle(db, ctx, article, eventId) {
   await record(db, ctx, eventId, 'linked', { assetId: result.insertId });
 }
 
-module.exports = { targets, captureDay, photos, scans, claim, finish, copyArticle };
+module.exports = { PHOTO_SCAN_LIMIT, targets, captureDay, photoRevisions, photos, scans, claim, finish, copyArticle };

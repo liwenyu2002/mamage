@@ -245,7 +245,7 @@ integration('连续拍摄日支持大会后续报道，保留独立稿件并合�
   const name = '星海计算大会';
   await pool.query("UPDATE project_timeline_sections SET name='主会场' WHERE id=11");
   await pool.query(`UPDATE projects SET name=?,event_date=NULL WHERE id=1;
-    INSERT INTO photos VALUES (1,1,11,'2025-09-23'),(2,1,11,'2025-09-23'),(3,1,11,'2025-09-23'),
+    INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES (1,1,11,'2025-09-23'),(2,1,11,'2025-09-23'),(3,1,11,'2025-09-23'),
       (4,1,11,'2025-09-24'),(5,1,11,'2025-09-24'),(6,1,11,'2025-09-24')`, [name]);
   const { id } = await api('/albums/1/events', { name, date: '2025-09-23' }, 201);
   const story = (key, day, body) => ({ ...article, title: name + '现场', url: article.url + '-' + key,
@@ -262,7 +262,7 @@ integration('连续拍摄日支持大会后续报道，保留独立稿件并合�
   assert.ok(first.every(item => !('plainText' in item) && !('captureDay' in item)));
   await pool.query('DELETE FROM photos WHERE id=4');
   assert.deepEqual((await candidates(id)).map(item => item.url), [article.url + '-1']);
-  await pool.query("INSERT INTO photos VALUES (7,1,11,'2025-09-24')");
+  await pool.query("INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES (7,1,11,'2025-09-24')");
   const later = (await candidates(id)).find(item => item.url !== article.url + '-1');
   await api('/events/' + id + '/assets', { intelId: later.intelId, version: later.version, state: 'excluded' }, 201);
   // A reprint must remain suppressed even when its preferred URL changes.
@@ -283,7 +283,7 @@ integration('late photo triggers history, reuses local reports on a new binding,
   await worker.pump();
   assert.equal(sent.length, 1);
   await pool.query(`UPDATE projects SET name='0923零一大讲堂第16期' WHERE id=1;
-    INSERT INTO photos VALUES(1,1,11,'2025-09-23'),(2,3,NULL,'2025-08-03'),(3,4,NULL,'2024-04-04')`);
+    INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES(1,1,11,'2025-09-23'),(2,3,NULL,'2025-08-03'),(3,4,NULL,'2024-04-04')`);
   for (let i = 0; i < 2; i++) {
     now += tick;
     await worker.pump();
@@ -300,10 +300,10 @@ integration('late photo triggers history, reuses local reports on a new binding,
   assert.equal((await recommendations()).length, 1);
   now += tick;
   assert.equal((await worker.pump())[scope].refreshed, 1);
-  await pool.query("INSERT INTO photos VALUES (4,1,12,'2025-09-24')");
+  await pool.query("INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES (4,1,12,'2025-09-24')");
   now += tick;
   assert.equal((await worker.pump())[scope].refreshed, 0);
-  await pool.query("INSERT INTO photos VALUES (5,1,11,'2025-09-24')");
+  await pool.query("INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES (5,1,11,'2025-09-24')");
   now += tick;
   assert.equal((await worker.pump())[scope].refreshed, 1);
   assert.equal(sent.length, 3);
@@ -311,7 +311,7 @@ integration('late photo triggers history, reuses local reports on a new binding,
   // A new upload the following week requests another pass over an already
   // cached month. Repeat uploads on the same day only rerank locally.
   now += 7 * 86400000;
-  await pool.query("INSERT INTO photos VALUES (6,1,11,'2025-09-23')");
+  await pool.query("INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES (6,1,11,'2025-09-23')");
   await worker.pump();
   now += tick;
   await worker.pump();
@@ -324,7 +324,7 @@ integration('late photo triggers history, reuses local reports on a new binding,
 integration('无相册日期和拍摄日时回查历史报道，改描述后旧建议立即失效且不自动建场次', async (pool, api) => {
   let now = Date.parse('2026-12-11T08:00:00+08:00');
   await pool.query('UPDATE projects SET name=?,description=? WHERE id=1', [album.albumTitle, album.albumDescription]);
-  await pool.query('INSERT INTO photos VALUES(1,1,NULL,NULL)');
+  await pool.query('INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES(1,1,NULL,NULL)');
   const sent = [];
   const worker = createWorker({ ...options, pool, clock: () => now, pull: async req => {
     sent.push(req);
@@ -365,7 +365,7 @@ integration('same URL in monitor and intel has a single review path, deleted or 
 
 integration('a missing service credential is reported safely and does not block local reranking', async (pool, api) => {
   const lines = [];
-  await pool.query("INSERT INTO photos VALUES(1,1,11,'2025-09-23')");
+  await pool.query("INSERT INTO photos (id,project_id,timeline_section_id,capture_time) VALUES(1,1,11,'2025-09-23')");
   const worker = createWorker({ ...options, pool, clock, getToken: async () => { throw Error('do-not-log'); },
     logger: { info() {}, warn(...args) { lines.push(args.join(' ')); } } });
   const result = await worker.pump();

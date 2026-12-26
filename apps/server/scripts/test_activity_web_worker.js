@@ -46,13 +46,14 @@ function apiFor(base) {
   };
 }
 
-function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = now - 140 * 24 * hour }) {
+function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = now - 140 * 24 * hour, rejected = [] }) {
   const state = { scope: '10:20', projectId: 1, eventId: 1, sectionId: null, fingerprint: 'fixture',
     round: lastSuccess ? 1 : 0, lastSuccess, failures: 0, lastNovelAt: 0, createdAt, event };
   const previous = [];
   t.mock.method(webDao, 'targets', async () => [{ ...state }]);
   t.mock.method(webDao, 'remaining', async () => 1);
   t.mock.method(webDao, 'history', async () => ({ previous, confirmed: [] }));
+  t.mock.method(webDao, 'rejectedEditions', async (_db, job) => job.eventId === 1 ? rejected : []);
   t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
   t.mock.method(webDao, 'reserve', async () => {});
   t.mock.method(webDao, 'finish', async (_db, job, _now, nextRun, accepted) => {
@@ -143,6 +144,173 @@ test('a newly verified undated article wakes a 140-day album at 12h without reda
   assert.equal((await run(() => repeat)).added, 0);
   assert.equal(poll.state.lastNovelAt, later);
   assert.ok(poll.state.nextRun - repeat >= 21 * hour, 'the boost decays even if the same story resurfaces');
+});
+
+test('a rejected web edition needs a complete matching gallery and exact occurrence to suppress a rewrite', async t => {
+  const { albumContext, supportFor } = require('../lib/activity_web_context');
+  const now = Date.parse('2026-10-19T02:00:00Z');
+  const day = '2026-10-18';
+  const event = { name, date: day, organization: config.organization };
+  const photos = [1, 2, 3].map(id => ({ id, day, sectionId: id, thumbUrl: 'fixture-' + id }));
+  const evidence = '2026年10月18日，海岚大学举办第十六期潮汐大讲堂。';
+  const original = evidence + '报告团队展示了深海浮标和声学探测流程，现场演示如何校准仪器。';
+  const rewrite = evidence + '全校师生在会议厅聆听讲座，并互相交流，来访学生随后参观海洋装备展厅。';
+  const photoRefs = supportFor(albumContext(photos), original, [1, 2], day).refs;
+  const rejected = [{ title, evidence, plainText: original, publishedAt: day, imageCount: 2,
+    discoveredAt: now - 120 * hour, excludedAt: now - 12 * hour, photoRefs: JSON.stringify(photoRefs) }];
+  const poll = offlinePoll(t, { now, event, photos, lastSuccess: now - 24 * hour, rejected });
+  let results = [{ url: 'https://mirror.example.org/rewrite', title }];
+  let matched = [1, 2], verifies = 0;
+  const run = () => poll.run({
+    provider: { search: async () => results, verify: async () => {
+      verifies++;
+      return [{ index: 0, sameEvent: true, evidence }];
+    } },
+    fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text: rewrite },
+      ...[1, 2].map(id => ({ type: 'image', url: 'https://mirror.example.org/image-' + id }))] }),
+    comparePhotos: async () => new Map([[results[0].url, matched]]),
+  });
+  assert.deepEqual(await run(), { searched: 1, added: 0, failed: 0 });
+  assert.equal(verifies, 0);
+  assert.equal(poll.state.lastNovelAt, 0);
+
+  results = [{ url: 'https://mirror.example.org/new-edition', title, publishedAt: '2026-10-19' }];
+  assert.equal((await run()).added, 1, 'a newer dated edition may reuse the gallery');
+  poll.previous.length = 0;
+
+  results = [{ url: 'https://mirror.example.org/different-selection', title }];
+  matched = [1, 3];
+  assert.equal((await run()).added, 1, 'a different gallery survives');
+  poll.previous.length = 0;
+  matched = [1, 2];
+  poll.state.eventId = 2;
+  assert.equal((await run()).added, 1, 'an exclusion in another event cannot veto');
+});
+
+test('a previously cached same-gallery rewrite disappears from review and remains available to manual linking', async () => {
+  const { albumContext, supportFor } = require('../lib/activity_web_context');
+  const eventId = 5, projectId = 3, scope = '10:20';
+  const evidence = '2026年6月1日，海岚大学举办第十六期潮汐大讲堂。';
+  const original = evidence + '主讲报告围绕实验室仪器的校准与维护。';
+  const plainText = evidence + '活动还包括集体参观、小组演示以及主题讨论。';
+  const photo = id => ({ id, sectionId: id, day: date, thumbUrl: 'fixture-' + id });
+  const photos = [photo(1), photo(2)];
+  const photoRefs = JSON.stringify(supportFor(albumContext(photos), original, [1, 2], date).refs);
+  const discoveredAt = Date.parse('2026-06-02T02:00:00Z');
+  const rejected = { title, evidence, plainText: original, photoRefs, imageCount: 2, discoveredAt };
+  const manualUrl = 'https://rewrite.example.org/story';
+  const candidate = { eventId, projectId, url: manualUrl, title, evidence, plainText, completeText: 1,
+    partial: 0, imageCount: 2, photoRefs, discoveredAt: discoveredAt + 12 * hour, reportKey: 'fixture' };
+  let rejectionReads = 0;
+  const ctx = { scope, web: { organization: config.organization } };
+  const db = { async query(sql, params) {
+    if (sql.includes('LEFT JOIN activity_web_polls')) return [[{ eventId, projectId, eventDate: date, name }]];
+    if (sql.includes('JOIN activity_web_candidates w ON w.project_id')) return [[candidate]];
+    if (sql.includes('ROW_NUMBER() OVER (PARTITION BY a.event_id')) return [[]];
+    if (sql.includes('WITH numbered AS')) return [photos];
+    if (sql.includes('FROM activity_assets a JOIN activity_events e') && sql.includes('JSON_SEARCH')) {
+      rejectionReads++;
+      assert.match(sql, /a.event_id=\? AND a.state='excluded' AND e.scope_key=\?/);
+      assert.match(sql, /w.scope_key=e.scope_key AND w.project_id=\?/);
+      assert.deepEqual(params.slice(0, 3), [eventId, scope, projectId]);
+      return [[rejected]];
+    }
+    throw Error(sql);
+  } };
+  const exclusions = new Map([[eventId, new Set(['url:https://publisher.example.org/original'])]]);
+  assert.deepEqual(await webDao.recommendations(db, ctx, { eventId }, { exclusions }), []);
+  assert.equal(rejectionReads, 1);
+  const [manual] = await webDao.recommendations(db, ctx, { eventId }, { manualUrl });
+  assert.equal(manual.url, manualUrl);
+  assert.equal(rejectionReads, 1);
+
+  candidate.plainText += '更新说明：增加了观众的现场反馈。';
+  assert.equal((await webDao.recommendations(db, ctx, { eventId }, { exclusions })).length, 1);
+  candidate.plainText = plainText;
+  photos[1] = { ...photos[1], thumbUrl: 'replacement' };
+  assert.equal((await webDao.recommendations(db, ctx, { eventId }, { exclusions })).length, 1);
+});
+
+test('a charged interruption survives a restart and new photos until the 12h floor', async () => {
+  const { DatabaseSync } = require('node:sqlite');
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.function('UNIX_TIMESTAMP', value => Date.parse(value) / 1000);
+  sqlite.function('DATE_FORMAT', (value, _format) => value);
+  sqlite.exec(`
+    CREATE TABLE projects (id, name, created_at, description, event_date, organization_id, unit_id, restricted_to_user_id);
+    CREATE TABLE photos (id, project_id, timeline_section_id);
+    CREATE TABLE activity_albums (project_id, event_id, detached, section_id);
+    CREATE TABLE activity_events (id, scope_key, name, event_date);
+    CREATE TABLE project_timeline_sections (id, project_id, name);
+    CREATE TABLE activity_web_polls (
+      scope_key, project_id, event_id, fingerprint, next_run, quota_day, last_photo, quota_used,
+      last_success DEFAULT 0, last_novel DEFAULT 0, round_no DEFAULT 0, failures DEFAULT 0,
+      PRIMARY KEY (scope_key,project_id,event_id));
+    INSERT INTO projects VALUES (1,'潮汐大讲堂第十六期','2026-06-03','','2026-06-01',10,20,NULL);
+    INSERT INTO photos VALUES (1,1,NULL);
+  `);
+  const db = {
+    async beginTransaction() { sqlite.exec('BEGIN'); },
+    async commit() { sqlite.exec('COMMIT'); },
+    async rollback() { sqlite.exec('ROLLBACK'); },
+    async query(sql, args) {
+      if (/SELECT title,source_url|WITH numbered AS/.test(sql)) return [[]];
+      const dialect = sql.replace('LEFT(p.description,2000)', 'SUBSTR(p.description,1,2000)')
+        .replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(scope_key,project_id,event_id) DO UPDATE SET')
+        .replace(/VALUES\((\w+)\)/g, 'excluded.$1');
+      const statement = sqlite.prepare(dialect);
+      if (sql.startsWith('INSERT')) return [statement.run(...args)];
+      return [statement.all(...args)];
+    },
+  };
+  const settings = { organization: config.organization, dailyLimit: 5 };
+  const scopes = new Map([['10:20', settings]]);
+  const now = Date.parse('2026-06-04T01:00:00Z');
+  let active = true, paid = 0;
+  const search = async () => { paid++; active = false; return []; };
+  const run = (at, search) => runBatch({ db, scopes, clock: () => at, active: () => active,
+    provider: { search }, logger: { error() {} } });
+  const poll = () => sqlite.prepare('SELECT * FROM activity_web_polls').get();
+  try {
+    await run(now, async () => []);
+    assert.equal(poll().last_success, now);
+    await run(now + 12 * hour, search);
+    assert.equal(paid, 1);
+    assert.equal(poll().quota_used, 2);
+    assert.equal(poll().last_success, now, 'reserve does not masquerade as success');
+    assert.equal(poll().next_run, now + 24 * hour);
+
+    active = true;
+    sqlite.exec('INSERT INTO photos VALUES (2,1,NULL)');
+    await run(now + 12 * hour + 5 * 60000, search);
+    await run(now + 24 * hour - 1, search);
+    sqlite.exec("INSERT INTO activity_events VALUES (3,'10:20','潮汐大讲堂第十六期','2026-06-01'); INSERT INTO activity_albums VALUES (1,3,0,NULL)");
+    await run(now + 24 * hour - 1, search);
+    assert.equal(paid, 1, 'a new whole-album binding also observes the unfinished reservation');
+    sqlite.exec('DELETE FROM activity_albums');
+
+    await run(now + 24 * hour, async () => { paid++; throw Error('fixture provider failure'); });
+    assert.equal(paid, 2);
+    assert.equal(poll().failures, 1);
+    assert.equal(poll().last_success, now);
+    assert.ok(poll().next_run > now + 36 * hour);
+    sqlite.exec('INSERT INTO photos VALUES (3,1,NULL)');
+    await run(poll().next_run - 1, search);
+    assert.equal(paid, 2, 'a completed failure retains its normal backoff');
+    const retryAt = poll().next_run;
+    await run(retryAt, search);
+    assert.equal(paid, 3);
+    assert.equal((await targets(db, '10:20', settings, { projectId: 1 }))[0].failures, 1);
+    active = true;
+    await run(retryAt + 12 * hour - 1, search);
+    assert.equal(paid, 3);
+    await run(retryAt + 12 * hour, async () => { paid++; return []; });
+    assert.equal(paid, 4);
+    assert.equal(poll().last_success, retryAt + 12 * hour);
+    assert.equal(poll().failures, 0);
+  } finally {
+    sqlite.close();
+  }
 });
 
 test('new albums run immediately, then wait at least 12h even with legacy deadlines', activityDbTest, async () => {

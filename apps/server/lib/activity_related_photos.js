@@ -231,7 +231,7 @@ function createRelatedMatcher(deps = {}) {
           if (photoIds.length >= 2) results.push({ projectId, photoIds });
         } catch {
           // A missing comparison batch could conceal a runner-up. Retry this scan sooner.
-          onIncomplete?.();
+          onIncomplete?.(projectId);
         }
       }
       return signal?.aborted ? [] : results;

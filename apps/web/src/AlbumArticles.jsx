@@ -213,7 +213,7 @@ export default function AlbumArticles({ projectId, compact, photos, onPreview, p
     const photoId = result?.imageMatches?.[key];
     const index = indexes.get(String(photoId));
     if (index == null || !sequence.includes(index)) return null;
-    return { thumbSrc: photos[index].thumbSrc, preview: () => onPreview(index, sequence) };
+    return { photoId, preview: () => onPreview(index, sequence) };
   }
 
   // On phones the panel floats over the grid. Dismiss without stealing Escape from the photo viewer.

@@ -9,7 +9,8 @@ const activities = require('../lib/activity_assets');
 const writing = require('../lib/activity_writing');
 const { forPerson } = require('../lib/activity_person');
 const { insertAccessAudit } = require('../lib/queries/faces');
-const { matchArticlePhotos } = require('../lib/activity_article_photos');
+const { createArticlePhotoLookup, matchArticlePhotos } = require('../lib/activity_article_photos');
+const { currentMediaUser } = require('../lib/media_access');
 const { forReader } = require('../lib/activity_article_content');
 const { workspacePermission } = require('../lib/access_policy');
 const { archiveImageResult, captureArchiveImages } = require('../lib/activity_article_images');
@@ -28,7 +29,10 @@ function createRouter(dependencies = {}) {
   const webScopes = dependencies.webScopes || configuredWebScopes();
   const capture = dependencies.captureArchiveImages || captureArchiveImages;
   const resolveActivityWorkspace = dependencies.resolveWorkspace || resolveWorkspace;
+  const readMatchingUser = dependencies.currentMediaUser || currentMediaUser;
   const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  const matcher = dependencies.matchArticlePhotos || matchArticlePhotos;
+  const lookupArticlePhotos = createArticlePhotoLookup({ db, matcher });
   const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: dependencies.matchRelatedPhotos });
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
@@ -107,13 +111,40 @@ function createRouter(dependencies = {}) {
     try {
       const projectId = id(req.params.projectId);
       const cachedOnly = req.query.cached === '1';
-      const input = await withTransaction(db, conn => cachedOnly
-        ? activities.articleMatchInput(conn, req.activity, projectId, id(req.query.assetId))
-        : activities.articles(conn, req.activity, projectId, true));
+      const { activity } = req;
+      if (cachedOnly || req.query.assetId !== undefined) {
+        const assetId = id(req.query.assetId);
+        const authorizedAt = Date.now();
+        const headers = { ...req.headers, 'x-mamage-unit-id': String(activity.workspace.unitId || 'legacy') };
+        delete headers.authorization;
+        delete headers.cookie;
+        const load = withPhotos => withTransaction(db, async conn => {
+          let ctx = activity;
+          if (withPhotos) {
+            // Jobs have no bearer token. Re-read the requesting account and
+            // its grant to this exact workspace before loading a manifest.
+            const user = await readMatchingUser(activity.workspace.userId, authorizedAt, conn);
+            if (!user) throw invalid('MATCH_FORBIDDEN', '配图匹配权限已变化', 403);
+            const workspace = await resolveActivityWorkspace({ user, get: name => headers[name.toLowerCase()] }, conn);
+            if (scopeFor(workspace) !== activity.scope || workspace.userId !== activity.workspace.userId ||
+                Boolean(workspace.ownPhotosOnly) !== Boolean(activity.workspace.ownPhotosOnly) ||
+                !workspacePermission(workspace, 'ai.generate', false)) {
+              throw invalid('MATCH_FORBIDDEN', '配图匹配权限已变化', 403);
+            }
+            ctx = { ...activity, workspace };
+          }
+          const input = await activities.articleMatchInput(conn, ctx, projectId, assetId, { withPhotos });
+          return { ...input, readArchived };
+        });
+        const result = await lookupArticlePhotos(load, { cachedOnly, canStart: () => !res.destroyed });
+        if (!res.destroyed) res.json(result);
+        return;
+      }
+      const input = await withTransaction(db, conn => activities.articles(conn, activity, projectId, true));
       // Release the connection before fetching thumbnails or comparing images.
       if (res.destroyed) return;
-      res.json(await (dependencies.matchArticlePhotos || matchArticlePhotos)(
-        { ...input, readArchived }, { background: true, ...(cachedOnly && { cachedOnly }) }));
+      res.json(await matcher({ ...input, readArchived,
+        ownPhotoUserId: activity.workspace.ownPhotosOnly ? activity.workspace.userId : null }, { background: true }));
     } catch (error) { next(error); }
   });
   router.post('/albums/:projectId/events', run((conn, ctx, p, body) => activities.attach(conn, ctx, id(p.projectId), body), 201));

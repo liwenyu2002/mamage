@@ -15,7 +15,7 @@ const suites = {
   'wechat-recovery': { files: ['wechat-handoff-safety-browser', 'wechat-recovery-photos-browser', 'wechat-layout-transfer-browser', 'wechat-layout-cover-handoff-browser'] },
   'media-fixtures': { files: ['media-transfer-browser', 'transfer-zip-recovery-browser', 'video-editor-framing-browser', 'video-delivery-version-browser'], ffmpeg: true },
   'news-desk': { files: ['news-usability-browser', 'news-task-recovery-hooks-browser'] },
-  'article-access': { files: ['album-article-reader-browser', 'public-share-management-browser'] },
+  'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
   'navigation': { dist: { 'navigation-browser': 'NAV_DIST', 'search-suggestion-browser': 'MAMAGE_SEARCH_QA_DIST' } },
   'station': { dist: { 'station-find-browser': 'STATION_FIND_DIST', 'mobile-station-safe-area-browser': 'NAV_DIST' } },

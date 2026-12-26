@@ -2,6 +2,7 @@ import React from 'react';
 import { createPortal } from 'react-dom';
 import { ArrowUpRight, BookOpen, ZoomIn, X } from 'lucide-react';
 import { activityRequest } from './activityAssetsApi';
+import useArticlePhotoLookup, { articlePhotoPath, imageMatches } from './useArticlePhotoLookup';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { request } from './services/request';
 import { Button } from './ui';
@@ -123,13 +124,15 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
   const body = React.useRef(null);
   const previewButton = React.useRef(null);
   const previewRequest = React.useRef(null);
+  const currentMatch = React.useRef(matchImage);
+  React.useLayoutEffect(() => { currentMatch.current = matchImage; }, [matchImage]);
   const [unavailableMatches, setUnavailableMatches] = React.useState(new Set());
   const [previewError, setPreviewError] = React.useState(false);
   const [detail, setDetail] = React.useState(null);
   const [archiveResult, setArchiveResult] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   const path = `/albums/${projectId}/articles/${article.id}`;
-  const matchPath = `/albums/${projectId}/article-photos?cached=1&assetId=${encodeURIComponent(article.id)}`;
+  const matchPath = articlePhotoPath(projectId, article.id);
   const title = article.title?.trim() || '文章阅读';
   const original = publicArticleUrl(typeof article.link === 'string' ? article.link.trim() : '');
   const canOpenOriginal = original && !detail?.accessDenied;
@@ -154,22 +157,18 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
     return () => controller.abort();
   }, [path, attempt]);
 
-  const [locatedMatches, setLocatedMatches] = React.useState(null);
-  React.useEffect(() => {
-    if (!locateMatchedPhotos || !detail?.blocks?.some(archivedImage)) return undefined;
-    const controller = new AbortController();
-    const { signal } = controller;
-    activityRequest(matchPath, { signal }).then(data => {
-      if (!signal.aborted) setLocatedMatches({ detail, images: imageMatches(data, article.id) });
-    }).catch(() => { /* The article remains readable if a photo match is unavailable. */ });
-    return () => controller.abort();
-  }, [locateMatchedPhotos, detail, matchPath, article.id]);
+  const located = useArticlePhotoLookup({
+    active: Boolean(locateMatchedPhotos && detail?.blocks?.some(archivedImage)),
+    projectId, articleId: article.id, detail,
+  });
 
   function matchArticleImage(key) {
     if (unavailableMatches.has(key)) return null;
-    if (matchImage) return matchImage(key) ? { key, label: '预览本册照片' } : null;
-    if (locatedMatches?.detail !== detail) return null;
-    const photoId = locatedMatches.images?.[key];
+    if (matchImage) {
+      const local = matchImage(key);
+      return local?.photoId ? { key, photoId: local.photoId, local: true, label: '预览本册照片' } : null;
+    }
+    const photoId = located.images?.[key];
     const target = buildPhotoFocusUrl(projectId, photoId);
     return readPhotoFocusIntent(target) ? { key, photoId, label: '在本册定位照片' } : null;
   }
@@ -192,12 +191,13 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
       if (signal.aborted) return;
       const photoId = imageMatches(data, article.id)?.[match.key];
       const href = buildPhotoFocusUrl(projectId, photoId);
-      if (!readPhotoFocusIntent(href) || (match.photoId && String(photoId) !== String(match.photoId))) throw Error();
-      if (match.photoId) {
+      if (!readPhotoFocusIntent(href) || String(photoId) !== String(match.photoId)) throw Error();
+      if (!match.local) {
         if (navigate(href)) onClose();
       } else {
-        const current = matchImage?.(match.key);
-        if (!current) throw Error();
+        // The list can be refreshed or reordered while authorization is in flight.
+        const current = currentMatch.current?.(match.key);
+        if (String(current?.photoId) !== String(photoId)) throw Error();
         previewButton.current = button;
         current.preview();
       }
@@ -266,6 +266,10 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
         <article>
           <h2 id={titleId}>{title}</h2>
           {article.meta && <p className="album-reader__meta">{article.meta}</p>}
+          {!previewError && (located.lookup || located.label) && <div className="album-reader__matches" role="status">
+            {located.label && <span>{located.label}</span>}
+            {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
+          </div>}
           {imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">
             {partialImages
               ? `仅部分配图已存档（${imageCounts.saved}/${imageCounts.saved + imageCounts.missing} 张）`
@@ -285,10 +289,6 @@ function ArticleReader({ projectId, article, matchImage, locateMatchedPhotos = f
       </div>
     </GlassPopoverPanel>
   </div>, document.body);
-}
-
-function imageMatches(data, assetId) {
-  return data?.matches?.find?.(item => String(item.id) === String(assetId))?.imageMatches;
 }
 
 export default function AlbumArticleReader(props) {

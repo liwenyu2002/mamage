@@ -209,7 +209,8 @@ function facts(clues, page, quote = '', visual = false) {
   if (late && !exact) return null;
   // A bare month/day can disprove a match but cannot identify its year.
   const dated = published == null ? dates.find(d => d.full) : dates[0];
-  return { found, when: (exact || dated)?.value, published, named, hasOrg, late };
+  return { found, when: (exact || dated)?.value, published, named, hasOrg, late,
+    exactOccurrence: !!exact && dates.every(({ value }) => value === date) };
 }
 
 // A confirmed report may supply a short subtitle or a named theme. Never copy a
@@ -284,7 +285,7 @@ function buildQuery(event, confirmed, round = 0, context) {
   return round % 3 === 2 ? query : withYear(query);
 }
 
-function assess(event, confirmed, row, verdict, signals) {
+function assess(event, confirmed, row, verdict, signals, { requireExactOccurrence = false } = {}) {
   if (verdict?.sameEvent !== true || !Number.isSafeInteger(verdict.index) || verdict.index < 0 ||
     typeof verdict.evidence !== 'string') return null;
   const quote = verdict.evidence.trim();
@@ -302,7 +303,7 @@ function assess(event, confirmed, row, verdict, signals) {
   if (!clues) return null;
   const { terms, organization, date, required } = clues;
   const info = facts(clues, page, quote, visual);
-  if (!info || (organization && !info.hasOrg)) return null;
+  if (!info || (organization && !info.hasOrg) || (requireExactOccurrence && !info.exactOccurrence)) return null;
   const { phrases, inferred } = references(clues, confirmed);
   let corroborated = false;
   for (const [unit, number] of inferred) {

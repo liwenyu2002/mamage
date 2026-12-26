@@ -71,86 +71,107 @@ async function sources(db, ctx, project, assetId) {
   });
 }
 
-// Date narrows the thumbnail search, but is never evidence by itself.
-async function discover(db, ctx, source, match, readImage, signal) {
-  const targets = (await dao.targets(db, ctx, source)).filter(target => compatibleTarget(source, target));
-  const blocks = source.archive.blocks;
-  const text = articleBody(blocks.map(b => b.text || '').join('\n'));
+async function candidatePlan(db, ctx, source, targetId) {
+  if (!source.archive) return { targets: [], window: null };
+  const targets = (await dao.targets(db, ctx, source, targetId ? [targetId] : undefined))
+    .filter(target => compatibleTarget(source, target));
+  const anchor = source.day || source.publishedAt;
+  let window = null;
+  const nearby = anchor && source.archive.blocks.filter(b => b.type === 'image' && b.url).length >= 2
+    ? targets.filter(t => !t.day || (days(t.day, anchor) >= -(source.day ? 3 : AFTER) &&
+        days(t.day, anchor) <= (source.day ? 3 : BEFORE))) : [];
+  let photos = new Map();
+  if (nearby.length) {
+    window = { anchor, before: source.day ? 3 : AFTER, after: source.day ? 3 : BEFORE,
+      dated: nearby.filter(t => t.day).map(t => t.projectId) };
+    photos = await dao.photoRevisions(db, ctx, nearby.map(t => t.projectId), window);
+  }
+  return { window, targets: targets.map(target => {
+    const { count = 0, checksum, total } = photos.get(target.projectId) || {};
+    return { ...target, photoCount: Number(count),
+      candidateVersion: hash([targetKey(target), target.eventId, target.eventDay, target.albumDay,
+        Number(count), checksum == null ? null : String(checksum), total == null ? null : String(total)]) };
+  }) };
+}
+
+// Compare changed albums only. Preserve the photo budget across each job;
+// unprocessed albums stay eligible for the next poll instead of being cached as misses.
+function scanBatch(source, changed) {
+  const ordered = [...changed].sort((a, b) => {
+    const distance = target => target.day ? Math.abs(days(target.day, source.day || source.publishedAt)) : Infinity;
+    return distance(a) - distance(b) || a.projectId - b.projectId;
+  });
+  let used = 0;
+  return ordered.filter(target => {
+    if (target.photoCount < 2) return true;
+    if (used && used + target.photoCount > dao.PHOTO_SCAN_LIMIT) return false;
+    used += target.photoCount;
+    return true;
+  });
+}
+
+async function discover(db, ctx, source, { targets, window }, match, readImage, signal) {
+  const text = articleBody(source.archive.blocks.map(b => b.text || '').join('\n'));
   const sentences = text.split(/[\n。！？；]+/).filter(Boolean);
   const results = new Map();
-  let incomplete = false;
+  const failed = new Set();
   for (const target of targets) {
     if (matchesText(source, target, sentences)) {
-      results.set(target.projectId, { projectId: target.projectId, key: targetKey(target), photos: [] });
+      results.set(target.projectId, { projectId: target.projectId, candidateVersion: target.candidateVersion, photos: [] });
     }
   }
 
-  const anchor = source.day || source.publishedAt;
-  if (anchor && blocks.filter(b => b.type === 'image' && b.url).length >= 2) {
-    const before = source.day ? 3 : AFTER, after = source.day ? 3 : BEFORE;
-    const distance = target => target.day ? Math.abs(days(anchor, target.day)) : Infinity;
-    const nearby = targets.filter(t => !t.day || (days(t.day, anchor) >= -before && days(t.day, anchor) <= after))
-      .sort((a, b) => distance(a) - distance(b));
-    const albums = new Map(nearby.map(t => [t.projectId, { ...t, photos: [] }]));
-    const dated = nearby.filter(t => t.day).map(t => t.projectId);
-    const rows = await dao.photos(db, ctx, [...albums.keys()], { window: { anchor, before, after, dated } });
-    const byId = new Map();
-    for (const photo of rows) {
-      albums.get(photo.projectId).photos.push(photo);
-      byId.set(photo.id, photo);
-    }
-    const matches = rows.length ? await match({
-      scope: ctx.scope, article: source, albums: [...albums.values()],
-      readImage: (scope, url, imageSignal) => readImage(scope, url, imageSignal, source.id), signal,
-      onIncomplete: () => { incomplete = true; },
-    }) : [];
-    for (const { projectId, photoIds } of matches) {
-      const photos = [...new Set(photoIds)].filter(id => byId.get(id)?.projectId === projectId)
-        .map(id => ({ id, key: photoKey(byId.get(id)) }));
-      if (photos.length >= 2) results.set(projectId, { projectId, key: targetKey(albums.get(projectId)), photos });
-    }
+  const albums = new Map(targets.filter(t => t.photoCount >= 2).map(t => [t.projectId, { ...t, photos: [] }]));
+  const rows = await dao.photos(db, ctx, [...albums.keys()], { window });
+  const byId = new Map();
+  for (const photo of rows) {
+    albums.get(photo.projectId).photos.push(photo);
+    byId.set(photo.id, photo);
+  }
+  const matches = rows.length ? await match({
+    scope: ctx.scope, article: source, albums: [...albums.values()],
+    readImage: (scope, url, imageSignal) => readImage(scope, url, imageSignal, source.id), signal,
+    onIncomplete: projectId => {
+      if (albums.has(projectId)) failed.add(projectId);
+      else for (const id of albums.keys()) failed.add(id);
+    },
+  }) : [];
+  for (const { projectId, photoIds } of matches) {
+    const photos = [...new Set(photoIds)].filter(id => byId.get(id)?.projectId === projectId)
+      .map(id => ({ id, key: photoKey(byId.get(id)) }));
+    if (photos.length >= 2) results.set(projectId, {
+      projectId, candidateVersion: albums.get(projectId).candidateVersion, photos,
+    });
   }
   signal.throwIfAborted();
-  return { matches: [...results.values()].sort((a, b) => b.photos.length - a.photos.length), incomplete };
+  return { results, failed };
 }
 
-// Treat the cache as hints only. Revalidate visibility, binding, dismissal,
-// edition and photo membership both for display and on final confirmation.
-function scanResult(scan) {
-  const result = parsed(scan.matches, []);
-  return Array.isArray(result?.items) ? result : { items: Array.isArray(result) ? result : [] };
+function scanResult(scan, source) {
+  if (scan?.fingerprint !== source.fingerprint) return {};
+  const result = parsed(scan.matches, {});
+  // Legacy scans had no per-album version; they are filled once on the next visit.
+  return result?.versions ? result : {};
 }
 
-async function visible(db, ctx, source, scan, targetId) {
-  const suggestions = [];
-  let invalidated = false;
-  if (!scan || scan.fingerprint !== source.fingerprint || scan.next_run <= Date.now()) return { suggestions, invalidated };
-  const matches = scanResult(scan).items.filter(m => !targetId || m.projectId === targetId);
-  if (!matches.length) return { suggestions, invalidated };
-  const targets = await dao.targets(db, ctx, source, matches.map(m => m.projectId));
+async function visible(db, ctx, source, cached, targets, forReview = false) {
   const live = new Map(targets.map(t => [t.projectId, t]));
+  const matches = (cached.items || []).filter(m => m.candidateVersion && live.get(m.projectId)?.candidateVersion === m.candidateVersion);
+  if (!matches.length) return [];
   const ids = matches.flatMap(m => m.photos.map(p => p.id));
-  const rows = await dao.photos(db, ctx, [...live.keys()], { ids, lock: !!targetId });
+  const rows = await dao.photos(db, ctx, matches.map(m => m.projectId), { ids, lock: forReview });
   const evidence = new Map(rows.map(p => [p.id, p]));
-  for (const item of matches) {
+  return matches.flatMap(item => {
     const target = live.get(item.projectId);
-    if (!target) continue; // A dismissal or access change does not warrant another scan.
-    if (!compatibleTarget(source, target) || targetKey(target) !== item.key ||
-        item.photos.some(p => !evidence.has(p.id) || photoKey(evidence.get(p.id)) !== p.key)) {
-      invalidated = true;
-      continue;
-    }
-    const version = hash([source.fingerprint, item, target.eventId, target.eventDay, target.albumDay]);
-    if (targetId) suggestions.push({ ...target, version });
-    else {
-      const previews = item.photos.slice(0, 3).map(({ id }) => ({
-        id, thumbUrl: buildMediaUrl(evidence.get(id).thumbUrl, { userId: ctx.workspace.userId, photoId: id }),
-      }));
-      suggestions.push({ assetId: source.id, projectId: target.projectId, title: target.title,
-        day: target.day, count: item.photos.length, version, previews });
-    }
-  }
-  return { suggestions, invalidated };
+    if (item.photos.some(p => !evidence.has(p.id) || photoKey(evidence.get(p.id)) !== p.key)) return [];
+    const version = hash([source.fingerprint, item]);
+    if (forReview) return [{ ...target, version }];
+    const previews = item.photos.slice(0, 3).map(({ id }) => ({
+      id, thumbUrl: buildMediaUrl(evidence.get(id).thumbUrl, { userId: ctx.workspace.userId, photoId: id }),
+    }));
+    return [{ assetId: source.id, projectId: target.projectId, title: target.title,
+      day: target.day, count: item.photos.length, version, previews }];
+  });
 }
 
 async function review(db, ctx, projectId, assetId, body) {
@@ -166,7 +187,8 @@ async function review(db, ctx, projectId, assetId, body) {
   const [source] = await sources(db, ctx, projects.get(projectId), assetId);
   if (!source) throw stale();
   const scan = (await dao.scans(db, projectId, [assetId], true)).get(assetId);
-  const { suggestions: [target] } = await visible(db, ctx, source, scan, targetId);
+  const { targets } = await candidatePlan(db, ctx, source, targetId);
+  const [target] = await visible(db, ctx, source, scanResult(scan, source), targets, true);
   if (!target || target.version !== body.version) throw stale();
   if (body.action === 'link') {
     let { eventId } = target;
@@ -189,20 +211,38 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
   // results immediately and poll for the remaining work while the page is open.
   let busy = false;
 
-  function store(source, key, items, incomplete) {
-    const checkedAt = Date.now();
-    return dao.finish(pool, source, key, { items, checkedAt, incomplete },
-      checkedAt + (incomplete ? RETRY_MS : SCAN_TTL_MS));
-  }
-
-  async function run(ctx, { source, key }) {
+  async function run(ctx, { source, key, plan, batch, cached }) {
     try {
-      const { matches, incomplete } = source.archive
-        ? await discover(pool, ctx, source, match, readImage, AbortSignal.timeout(90000)) : { matches: [] };
-      await store(source, key, matches, incomplete);
+      let result;
+      try {
+        result = await discover(pool, ctx, source, { ...plan, targets: batch }, match, readImage, AbortSignal.timeout(90000));
+      } catch (error) {
+        console.warn('[activity-album-scan]', error.code || error.name);
+        result = { results: new Map(), failed: new Set(batch.map(t => t.projectId)) };
+      }
+      const checkedAt = Date.now();
+      const versions = {}, failures = {};
+      const previous = new Map((cached.items || []).map(item => [item.projectId, item]));
+      const scanned = new Set(batch.map(t => t.projectId));
+      const items = [];
+      for (const target of plan.targets) {
+        const { projectId: id, candidateVersion: version } = target;
+        if (scanned.has(id)) {
+          versions[id] = version;
+          if (result.failed.has(id)) failures[id] = { version, retryAt: checkedAt + RETRY_MS };
+          const found = result.results.get(id);
+          if (found) items.push(found);
+        } else if (cached.versions?.[id] === version) {
+          versions[id] = version;
+          if (cached.failures?.[id]?.version === version) failures[id] = cached.failures[id];
+          if (previous.has(id)) items.push(previous.get(id));
+        }
+      }
+      items.sort((a, b) => b.photos.length - a.photos.length || a.projectId - b.projectId);
+      const nextRun = Math.min(checkedAt + SCAN_TTL_MS, ...Object.values(failures).map(failure => failure.retryAt));
+      await dao.finish(pool, source, key, { items, versions, failures }, nextRun);
     } catch (error) {
-      console.warn('[activity-album-scan]', error.code || error.name);
-      await store(source, key, [], true).catch(() => {});
+      console.warn('[activity-album-scan-cache]', error.code || error.name);
     } finally { busy = false; }
   }
 
@@ -218,35 +258,39 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
         let retryAt = Infinity;
         for (const source of articles) {
           const scan = scans.get(source.id);
+          const cached = scanResult(scan, source);
           const now = Date.now();
-          let invalidatedScanKey;
-          if (scan?.fingerprint === source.fingerprint && scan.next_run > now) {
-            if (scan.matches == null) {
-              pending = true;
-              continue;
-            }
-            const cached = scanResult(scan);
-            const live = await visible(db, ctx, source, scan);
-            suggestions.push(...live.suggestions);
-            if (cached.incomplete) retryAt = Math.min(retryAt, scan.next_run);
-            if (live.invalidated) {
-              const due = Math.min(scan.next_run, cached.checkedAt + RETRY_MS);
-              if (due <= now) invalidatedScanKey = scan.scan_key;
-              else if (due > now) retryAt = Math.min(retryAt, due);
-            }
-            if (!invalidatedScanKey) continue;
+          if (scan?.fingerprint === source.fingerprint && scan.next_run > now && scan.matches == null) {
+            pending = true;
+            continue;
           }
+          const plan = await candidatePlan(db, ctx, source);
+          suggestions.push(...await visible(db, ctx, source, cached, plan.targets));
+          if (scan?.fingerprint === source.fingerprint && scan.next_run > now &&
+              cached.running) {
+            pending = true;
+            continue;
+          }
+          const changed = plan.targets.filter(({ projectId: id, candidateVersion: version }) => {
+            if (cached.versions?.[id] !== version) return true;
+            const failure = cached.failures?.[id];
+            if (failure?.version !== version) return false;
+            if (failure.retryAt <= now) return true;
+            retryAt = Math.min(retryAt, failure.retryAt);
+            return false;
+          });
+          if (!changed.length) continue;
           pending = true;
           if (!busy) {
             busy = true;
-            job = { source, key: randomUUID() };
-            if (!await dao.claim(db, source, job.key, now, invalidatedScanKey)) {
+            job = { source, key: randomUUID(), plan, batch: scanBatch(source, changed), cached };
+            if (!await dao.claim(db, source, job.key, now, scan?.scan_key)) {
               job = null;
               busy = false;
             }
           }
         }
-        return { pending, suggestions, ...(Number.isFinite(retryAt) && { retryAfterMs: Math.max(1, retryAt - Date.now()) }) };
+        return { pending, suggestions, scope: ctx.scope, ...(Number.isFinite(retryAt) && { retryAfterMs: Math.max(1, retryAt - Date.now()) }) };
       });
       if (job) setImmediate(() => run(ctx, job));
       return response;

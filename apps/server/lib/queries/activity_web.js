@@ -2,9 +2,14 @@ const { hash, parsed } = require('../wechat_monitor_content');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
+const { isRejectedEdition } = require('../activity_web_feedback');
 const { MIN_POLL_MS } = require('../activity_web_schedule');
 const { albumSample } = require('./activity_web_album');
 const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
+
+// The scheduler caps consecutive failures at seven. The next bit marks a
+// charged attempt whose finish transaction has not committed.
+const ATTEMPT_PENDING = 8;
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
@@ -26,9 +31,10 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     // Do not pay for the same album again at the next scheduler tick.
     where.push(`(b.section_id IS NOT NULL OR b.event_id IS NULL OR NOT EXISTS (
       SELECT 1 FROM activity_web_polls base WHERE base.scope_key=? AND base.project_id=p.id
-        AND base.event_id=0 AND base.last_success>?))`);
+        AND base.event_id=0 AND (base.last_success>? OR
+          (base.failures>=${ATTEMPT_PENDING} AND base.next_run>?))))`);
     const deadline = Math.max(0, now - MIN_POLL_MS);
-    params.push(now, deadline, scope, deadline, limit);
+    params.push(now, deadline, scope, deadline, now, limit);
   }
   const [rows] = await db.query(`SELECT p.id AS projectId, UNIX_TIMESTAMP(p.created_at)*1000 AS createdAt,
       COALESCE(e.id,0) AS eventId, COALESCE(e.name,p.name) AS name, s.name AS sectionName, s.id AS sectionId,
@@ -55,7 +61,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     const same = fingerprint === row.fingerprint;
     return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), sectionId, photoId: row.photoId,
       createdAt: Number(row.createdAt), event, fingerprint,
-      round: same ? Number(row.roundNo) : 0, failures: same ? Number(row.failures) : 0,
+      round: same ? Number(row.roundNo) : 0, failures: same ? Number(row.failures) % ATTEMPT_PENDING : 0,
       lastSuccess: same ? Number(row.lastSuccess) : 0, lastNovelAt: same ? Number(row.lastNovelAt) : 0 };
   });
 }
@@ -111,14 +117,35 @@ async function unseen(db, job, links) {
   return links.filter(row => !seen.has(row.url));
 }
 
-// Reserve the daily allowance before making a paid request. The delayed wake
-// also avoids retry storms after a process is killed mid-request.
+async function rejectedEditions(db, job) {
+  if (!job.eventId) return [];
+  const [rows] = await db.query(`SELECT w.reason AS evidence,w.title,LEFT(w.plain_text,12000) AS plainText,
+    DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.discovered_at AS discoveredAt,
+    JSON_LENGTH(JSON_SEARCH(w.blocks,'all','image',NULL,'$[*].type')) AS imageCount,
+    v.photo_refs AS photoRefs,
+    (SELECT UNIX_TIMESTAMP(h.created_at)*1000 FROM activity_history h
+      WHERE h.event_id=a.event_id AND h.asset_id=a.id AND h.action='excluded'
+      ORDER BY h.id DESC LIMIT 1) AS excludedAt
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
+    JOIN activity_web_reviews r ON r.asset_id=a.id
+    JOIN activity_web_candidates w ON w.candidate_key=r.candidate_key
+    JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
+    WHERE a.event_id=? AND a.state='excluded' AND e.scope_key=?
+      AND w.scope_key=e.scope_key AND w.project_id=? AND w.event_id IN (0,a.event_id)
+      AND w.fingerprint=? AND w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000
+    ORDER BY a.id DESC LIMIT 60`, [job.eventId, job.scope, job.projectId, job.fingerprint]);
+  return rows;
+}
+
+// Charge before the external request. If finish never commits, the durable
+// reservation disables photo wakes and expires after the same 12h floor.
 async function reserve(db, job, now) {
   await db.query(`INSERT INTO activity_web_polls
-    (scope_key,project_id,event_id,fingerprint,next_run,quota_day,last_photo,quota_used)
-    VALUES (?,?,?,?,?,?,?,1) ON DUPLICATE KEY UPDATE
+    (scope_key,project_id,event_id,fingerprint,next_run,quota_day,last_photo,failures,quota_used)
+    VALUES (?,?,?,?,?,?,?,?,1) ON DUPLICATE KEY UPDATE
       quota_used=IF(quota_day=VALUES(quota_day),quota_used+1,1),quota_day=VALUES(quota_day),
-      last_photo=VALUES(last_photo),next_run=VALUES(next_run)`, [...values(job), now + 30 * 60000, chinaDay(now), job.photoId]);
+      last_photo=VALUES(last_photo),next_run=VALUES(next_run),failures=VALUES(failures)`,
+  [...values(job), now + MIN_POLL_MS, chinaDay(now), job.photoId, ATTEMPT_PENDING + job.failures]);
 }
 
 async function finish(db, job, now, nextRun, accepted, charged) {
@@ -155,7 +182,9 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
   const [rows] = await db.query(`SELECT t.eventId,t.projectId,w.candidate_key AS reportKey,w.title,w.source_url AS url,
     DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText,
     IF(w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000,1,0) AS completeText,
-    v.photo_refs AS photoRefs FROM (` +
+    v.photo_refs AS photoRefs,w.discovered_at AS discoveredAt,w.partial,
+    CASE WHEN v.photo_refs IS NOT NULL AND w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000
+      THEN JSON_LENGTH(JSON_SEARCH(w.blocks,'all','image',NULL,'$[*].type')) END AS imageCount FROM (` +
     jobs.map(() => 'SELECT ? AS scopeKey, ? AS projectId, ? AS eventId, ? AS fingerprint').join(' UNION ALL ') +
     `) t JOIN activity_web_candidates w ON w.project_id=t.projectId AND w.scope_key=t.scopeKey
       AND w.event_id IN (0,t.eventId) AND w.fingerprint=t.fingerprint
@@ -170,7 +199,7 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
   // A newly confirmed edition can invalidate earlier hits. Recheck the stored
   // literal quote against today's references before counting, listing or saving.
   const seen = new Set(), pending = [], contexts = new Map();
-  for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, ...item } of rows) {
+  for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, discoveredAt, partial, imageCount, ...item } of rows) {
     const eventId = Number(rawId);
     const key = eventId + ':' + item.url;
     if (seen.has(key) || (!manualUrl && wasExcluded(exclusions.get(eventId),
@@ -181,10 +210,16 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
     // Never download or compare images inside the review request. A moved or
     // removed photograph no longer contributes to its old recommendation.
     if (photoRefs != null) {
-      if (!contexts.has(job)) contexts.set(job, albumContext(await albumSample(db, job)));
-      const context = contexts.get(job);
+      if (!contexts.has(job)) {
+        const context = albumContext(await albumSample(db, job));
+        const rejected = !manualUrl && exclusions.get(eventId)?.size ? await rejectedEditions(db, job) : [];
+        contexts.set(job, { context, rejected });
+      }
+      const { context, rejected } = contexts.get(job);
       event = datedEvent(event, context);
-      signals = supportFor(context, plainText, readRefs(context, parsed(photoRefs, [])), event.date).signals;
+      const support = supportFor(context, plainText, readRefs(context, parsed(photoRefs, [])), event.date);
+      if (isRejectedEdition(event, { ...item, plainText, partial, imageCount, discoveredAt }, support, rejected)) continue;
+      signals = support.signals;
     }
     const decision = assess(event, confirmed.get(eventId) || [], { ...item, plainText },
       { index: 0, sameEvent: true, evidence }, signals);
@@ -215,4 +250,4 @@ async function recordReview(db, assetId, key) {
   await db.query('INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (?,?)', [assetId, key]);
 }
 
-module.exports = { targets, history, unseen, reserve, remaining, finish, recommendations, pendingCounts, recordReview };
+module.exports = { targets, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };

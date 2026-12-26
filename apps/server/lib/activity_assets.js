@@ -176,7 +176,7 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
   return { scope: ctx.scope, projectId, articles: rows, photos };
 }
 
-async function articleMatchInput(db, ctx, projectId, assetId) {
+async function articleMatchInput(db, ctx, projectId, assetId, { withPhotos = true } = {}) {
   await album(db, ctx, projectId);
   const eventId = await dao.linkedArticleEvent(db, ctx.scope, projectId, assetId);
   if (!eventId) throw missing();
@@ -184,11 +184,14 @@ async function articleMatchInput(db, ctx, projectId, assetId) {
   const [article] = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
   if (!article) throw missing();
   const binding = event.albums.find(album => album.projectId === projectId);
-  if (!binding || binding.needsReview) return { scope: ctx.scope, projectId, articles: [], photos: [] };
+  const input = { scope: ctx.scope, projectId, ownPhotoUserId: ctx.workspace.ownPhotosOnly ? ctx.workspace.userId : null,
+    articles: [], ...(withPhotos && { photos: [] }) };
+  if (!binding || binding.needsReview) return input;
   await loadArchives(db, ctx, [article], { persist: false });
   article.sectionId = binding.sectionId;
-  const photos = await dao.albumThumbnails(db, ctx.workspace, projectId, [binding.sectionId]);
-  return { scope: ctx.scope, projectId, articles: [article], photos };
+  input.articles.push(article);
+  if (withPhotos) input.photos = await dao.albumThumbnails(db, ctx.workspace, projectId, [binding.sectionId]);
+  return input;
 }
 
 async function articleImage(db, ctx, projectId, assetId, key) {
