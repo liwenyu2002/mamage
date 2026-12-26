@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
-const { createWorker, duePages } = require('../lib/activity_intel_worker');
+const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
+const { createWorker, duePages, saveArticles } = require('../lib/activity_intel_worker');
 const { subscriptions } = require('../lib/activity_intel_config');
 const { targets, suggestions } = require('../lib/activity_intel_matches');
 const { acquireJobLock } = require('../lib/job_lock');
@@ -90,7 +90,7 @@ test('场次登记的起始日可用于整册连续拍摄核对，冲突或分�
     const db = { async query(sql, params) {
       if (sql.includes('FROM projects p')) return [[{ ...binding, ...bindingChanges }]];
       if (sql.includes('AS shotDay')) {
-        assert.deepEqual(params, [binding.projectId]);
+        assert.deepEqual(params, [binding.projectId, 10, 20]);
         reads++;
         return [shotDays];
       }
@@ -186,6 +186,7 @@ function integration(name, run) {
         assert.equal(response.status, status, path + ' ' + JSON.stringify(data));
         return data;
       }
+      await addPhotoFields(pool);
       const [[ignored]] = await pool.query('SELECT COUNT(*) AS n FROM activity_intel_articles');
       assert.equal(ignored.n, 0);
       await run(pool, api);
@@ -423,4 +424,59 @@ integration('excluding an intel copy exposes a distinct article hidden by the ol
   assert.deepEqual(before.map(row => row.url), [removed.url]);
   await api(event + '/assets', { intelId: before[0].intelId, version: before[0].version, state: 'excluded' }, 201);
   assert.deepEqual((await candidates()).map(row => row.url), [different.url]);
+});
+
+integration('videos, foreign photos and invalid sections do not change the historical photo window', async pool => {
+  const key = [...sources.get(scope).keys()][0];
+  const date = '2025-09-23';
+  await pool.query(`UPDATE projects SET name='零一大讲堂第16期',event_date=NULL WHERE id=1;
+    INSERT INTO photos(id,project_id,type,url,capture_time,timeline_section_id) VALUES(1,1,'image','fixture.jpg',?,11)`,
+  [date]);
+  await saveArticles(pool, scope, key, [article]);
+  const read = async () => (await targets(pool, scope, [key], '2025-12-26', { projectId: 1 }))[0];
+  const before = await read();
+  assert.equal(before.event.date, date);
+  await pool.query(`INSERT INTO photos(id,project_id,organization_id,unit_id,type,url,capture_time,timeline_section_id)
+    VALUES(2,1,10,20,'video','movie.jpg','2025-12-01',11),
+      (3,1,10,20,'normal','old.MOV?fixture=1','2025-12-02',11),
+      (4,1,10,30,'image','other-unit.jpg','2025-12-03',11),
+      (5,1,11,20,'image','other-org.jpg','2025-12-04',11),
+      (6,1,10,20,'image','foreign-section.jpg','2025-12-05',21)`);
+  const after = await read();
+  assert.equal(after.event.date, date);
+  assert.equal(after.fingerprint, before.fingerprint);
+  assert.deepEqual([after.from, after.to], [before.from, before.to]);
+  assert.equal((await suggestions(pool, { scope, intelKeys: [key] }, { projectId: 1 })).get(0)?.[0]?.url, article.url);
+});
+
+integration('overlapping normalized subscription links cannot fill the pre-ranking limit', async pool => {
+  const { project } = require('../lib/activity_intel_client');
+  const { hash } = require('../lib/wechat_monitor_content');
+  const feedA = { kind: 'wechat', account: '北京中关村学院' };
+  const feedB = { kind: 'wechat', keyword: '北京中关村学院' };
+  const first = hash(feedA), second = hash(feedB);
+  const activityDate = '2026-07-14';
+  await pool.query('UPDATE projects SET name=?,description=?,event_date=? WHERE id=1',
+    [album.albumTitle, album.albumDescription, activityDate]);
+  await pool.query('INSERT INTO photos(id,project_id) VALUES(1,1)');
+  const raw = (i, variant) => ({
+    title: '北京中关村学院科研资料 ' + i, account_name: feedA.account,
+    post_url: (variant ? 'http' : 'https') + '://mp.weixin.qq.com/s/overlap-' + i + (variant ? '?utm_source=fixture' : ''),
+    published_at: activityDate, summary: '无关资料',
+  });
+  const copies = (config, variant) => Array.from({ length: 90 }, (_, i) =>
+    project(raw(i, variant), config, activityDate, activityDate));
+  const named = { ...article, url: 'https://mp.weixin.qq.com/s/independent-fixture',
+    title: congress + '胜利召开', plainText: album.albumDescription, publishedAt: '2026-07-16' };
+  await saveArticles(pool, scope, first, [...copies(feedA, false), named]);
+  await saveArticles(pool, scope, second, [...copies(feedB, true),
+    { ...named, title: '北京中关村学院动态', plainText: '栏目摘要', summary: '', publishedAt: '2026-07-13' }]);
+  const [[volume]] = await pool.query('SELECT COUNT(*) AS storedRows,COUNT(DISTINCT url_hash) AS uniqueUrls FROM activity_intel_articles');
+  assert.deepEqual(volume, { storedRows: 182, uniqueUrls: 91 });
+  const options = { projectId: 1 };
+  const read = keys => suggestions(pool, { scope, intelKeys: keys }, options);
+  const selected = (await read([first])).get(0);
+  assert.deepEqual(selected?.map(item => item.url), [named.url]);
+  assert.deepEqual((await read([first, second])).get(0), selected);
+  assert.equal((await read([second])).size, 0, 'a disabled feed cannot supply the surviving edition');
 });

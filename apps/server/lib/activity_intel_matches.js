@@ -2,9 +2,14 @@ const { BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT, chinaDay, albumClues
 const { hash, dateTimestamp, parsed } = require('./wechat_monitor_content');
 const { isDuplicate } = require('./activity_web_policy');
 const { loadExclusions, wasExcluded } = require('./activity_candidate_feedback');
+const { webPhoto } = require('./queries/activity_web_album');
 
 const DAY = 86400000;
 const shift = (day, delta) => chinaDay(dateTimestamp(day) + delta * DAY);
+
+const eligiblePhoto = alias => `${webPhoto.replaceAll('p.', alias + '.')}
+  AND (${alias}.timeline_section_id IS NULL OR EXISTS (
+    SELECT 1 FROM project_timeline_sections ps WHERE ps.id=${alias}.timeline_section_id AND ps.project_id=${alias}.project_id))`;
 
 // Do not scan image data or queue work inside the upload request. The last inserted
 // photo in the actual binding is a cheap change signal, not the event date.
@@ -23,8 +28,10 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
     LEFT JOIN activity_albums b ON b.project_id=p.id AND b.detached=0
     LEFT JOIN activity_events e ON e.id=b.event_id
     LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=p.id
-    LEFT JOIN photos f ON f.id=(SELECT x.id FROM photos x WHERE x.project_id=p.id
-      AND (b.section_id IS NULL OR x.timeline_section_id=b.section_id) ORDER BY x.id DESC LIMIT 1)
+    LEFT JOIN photos f ON f.id=(SELECT x.id FROM photos x IGNORE INDEX (PRIMARY) WHERE x.project_id=p.id
+      AND x.organization_id=p.organization_id AND x.unit_id=p.unit_id
+      AND (b.section_id IS NULL OR x.timeline_section_id=b.section_id) AND ${eligiblePhoto('x')}
+      ORDER BY x.id DESC LIMIT 1)
     LEFT JOIN activity_intel_matches m ON m.project_id=p.id AND m.event_id=COALESCE(e.id,0) AND m.scope_key=?
     WHERE p.organization_id=? AND p.unit_id=? AND p.restricted_to_user_id IS NULL
       AND (e.scope_key=? OR (b.event_id IS NULL AND f.id IS NOT NULL))
@@ -55,20 +62,23 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
     // Either record can supply the start day, but conflicting dates make the series uncertain.
     const wholeConference = !!registeredDate && (!albumDate || registeredDate === albumDate) && sectionId == null &&
       (!eventName || eventName === albumTitle) && /大会|论坛|对话|主会场|峰会|年会|研讨会/.test(name);
-    const fingerprint = hash(['reports-v2', keys, event, sectionId, photoId, from, to, wholeConference]);
+    const evidence = [keys, event, sectionId, photoId, from, to, wholeConference];
+    const fingerprint = hash(['reports-v3', ...evidence]);
     return { projectId, eventId: eventId || 0, event, from, to, fingerprint, wholeConference,
-      changed: row.previous && row.previous !== fingerprint,
+      changed: row.previous && row.previous !== fingerprint && row.previous !== hash(['reports-v2', ...evidence]),
       cached: row.previous === fingerprint ? parsed(row.suggestions, []) : null };
   });
 }
 
 // Do not widen the publication window. Require a short unbroken series of
 // well-supported dates starting on the stated day, never just two outliers.
-async function laterDays(db, target) {
+async function laterDays(db, scope, target) {
   if (!target.wholeConference) return [];
-  const [days] = await db.query(`SELECT DATE_FORMAT(capture_time,'%Y-%m-%d') AS shotDay, COUNT(*) AS n
-    FROM photos WHERE project_id=? AND capture_time IS NOT NULL GROUP BY shotDay ORDER BY shotDay LIMIT 8`,
-  [target.projectId]);
+  const [org, unit] = scope.split(':').map(Number);
+  const [days] = await db.query(`SELECT DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS shotDay, COUNT(*) AS n
+    FROM photos p WHERE p.project_id=? AND p.organization_id=? AND p.unit_id=?
+      AND p.capture_time IS NOT NULL AND ${eligiblePhoto('p')} GROUP BY shotDay ORDER BY shotDay LIMIT 8`,
+  [target.projectId, org, unit]);
   if (days.length < 2 || days.length > 7 ||
       days.some(({ shotDay, n }, i) => n < 3 || shotDay !== shift(target.event.date, i))) return [];
   return days.slice(1).map(row => row.shotDay);
@@ -90,17 +100,34 @@ async function recommend(db, scope, keys, target, { manualUrl, excluded } = {}) 
   const columns = `SELECT id AS intelId,version,channel,title,source_url AS url,
     DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text, 1, ${TEXT_LIMIT}) AS plainText
     ${excluded?.size ? ', ' + copyColumn : ''}
-    FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?
+    FROM activity_intel_articles`;
+  const filters = `scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?
     ${manualUrl ? 'AND source_url=?' : ''}`;
   const params = (start, end) => [scope, keys, start, end, ...(manualUrl ? [manualUrl] : [])];
-  const [rows] = event.date
-    ? await db.query(`(${columns} ORDER BY published_at DESC,id DESC LIMIT 90)
-        UNION ALL (${columns} ORDER BY published_at ASC,id ASC LIMIT 180)`,
-    [...params(from, shift(event.date, -1)), ...params(event.date, to)])
-    : await db.query(`${columns} ORDER BY published_at DESC,id DESC LIMIT 270`, params(from, to));
+  let rows;
+  if (keys.length > 1 && !manualUrl) {
+    // Ingestion hashes the normalized source URL. Pick one concrete feed row
+    // across the entire window before dividing the limits by publication date.
+    const editions = `WITH editions AS (
+      SELECT id,published_at,ROW_NUMBER() OVER (PARTITION BY url_hash ORDER BY
+        CHAR_LENGTH(plain_text) DESC,(original_text IS NOT NULL) DESC,id DESC) AS edition
+      FROM activity_intel_articles WHERE ${filters}
+    ), retained AS (${event.date ? `(SELECT id FROM editions WHERE edition=1 AND published_at<?
+      ORDER BY published_at DESC,id DESC LIMIT 90) UNION ALL
+      (SELECT id FROM editions WHERE edition=1 AND published_at>=? ORDER BY published_at ASC,id ASC LIMIT 180)`
+      : 'SELECT id FROM editions WHERE edition=1 ORDER BY published_at DESC,id DESC LIMIT 270'})`;
+    [rows] = await db.query(`${editions} ${columns} JOIN retained USING (id)`,
+      [...params(from, to), ...(event.date ? [event.date, event.date] : [])]);
+  } else {
+    const window = (order, max) => `${columns} WHERE ${filters} ORDER BY published_at ${order},id ${order} LIMIT ${max}`;
+    [rows] = event.date
+      ? await db.query(`(${window('DESC', 90)}) UNION ALL (${window('ASC', 180)})`,
+        [...params(from, shift(event.date, -1)), ...params(event.date, to)])
+      : await db.query(window('DESC', 270), params(from, to));
+  }
   if (!rows.length) return [];
   return rankCandidates(event, rows, undefined, {
-    captureDays: await laterDays(db, target), duplicate: repeated,
+    captureDays: await laterDays(db, scope, target), duplicate: repeated,
     accept: (item, row) => !wasExcluded(excluded, { ...item, copyText: row.copyText }),
   });
 }
@@ -141,7 +168,7 @@ async function suggestions(db, ctx, options, { exclusions, manualUrl } = {}) {
       target.cached = await recommend(db, scope, keys, target, { manualUrl, excluded });
     } else if (target.cached.some(item => item.captureDay)) {
       // Deletion or EXIF correction can leave the last photo ID unchanged.
-      const days = await laterDays(db, target);
+      const days = await laterDays(db, scope, target);
       target.cached = target.cached.filter(item => !item.captureDay || days.includes(item.captureDay));
     }
     for (const item of target.cached) ids.add(item.intelId);

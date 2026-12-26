@@ -18,7 +18,7 @@ const stale = () => invalid('ACTIVITY_CHANGED', '相册或文章已变化，请�
 // A first approval can create the target's event. Other stories keep their
 // evidence, but an open confirmation must still see the new destination.
 const targetKey = row => hash([row.projectId, row.title, row.day, row.eventName || row.title]);
-const photoKey = row => hash([row.projectId, row.id, row.thumbUrl, row.sectionId, row.day]);
+const photoKey = row => hash([row.projectId, row.id, row.thumbUrl, row.sectionId, row.day, String(row.mediaVersion ?? 0)]);
 const days = (a, b) => (Date.parse(a) - Date.parse(b)) / 86400000;
 const nameKey = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 

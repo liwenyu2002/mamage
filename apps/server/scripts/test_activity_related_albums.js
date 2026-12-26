@@ -397,3 +397,18 @@ test('new, renamed, redated and changed-photo candidates update only their own a
     return albums.map(album => ({ projectId: album.projectId, photoIds: album.photos.slice(0, 2).map(photo => photo.id) }));
   });
 });
+
+test('replacing an original at the same thumbnail address expires the cross-album suggestion', activityDbTest, async () => {
+  let compares = 0;
+  await fixture(async ({ db, api, ready }) => {
+    const [before] = await ready();
+    assert.equal(before.projectId, 2);
+    assert.equal(compares, 1);
+    await db.query("UPDATE photos SET url='/uploads/units/20/new-original.jpg' WHERE id=21");
+    await api(endpoint, confirm(before), 409);
+    assert.deepEqual(await ready(), []);
+    assert.equal(compares, 2);
+    await ready();
+    assert.equal(compares, 2, 'the same media version does not trigger another comparison');
+  }, async () => ++compares === 1 ? [{ projectId: 2, photoIds: [21, 22] }] : []);
+});

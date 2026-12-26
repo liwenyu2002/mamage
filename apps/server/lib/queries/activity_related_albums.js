@@ -81,7 +81,7 @@ function photoScope(w, projectIds, window) {
 async function photoRevisions(db, { workspace: w }, projectIds, window) {
   if (!projectIds.length) return new Map();
   const { sql, params } = photoScope(w, projectIds, window);
-  const rowChecksum = 'CRC32(JSON_ARRAY(p.id,p.thumb_url,p.timeline_section_id,p.capture_time))';
+  const rowChecksum = 'CRC32(JSON_ARRAY(p.id,p.thumb_url,p.timeline_section_id,p.capture_time,p.activity_media_version))';
   const [rows] = await db.query(`SELECT p.project_id AS projectId,COUNT(*) AS count,
       BIT_XOR(${rowChecksum}) AS checksum,SUM(${rowChecksum}) AS total
     ${sql} GROUP BY p.project_id`, params);
@@ -92,7 +92,8 @@ async function photos(db, { workspace: w }, projectIds, { ids, lock, window } = 
   if (!projectIds.length || (ids && !ids.length)) return [];
   const { sql, params } = photoScope(w, projectIds, window);
   const [rows] = await db.query(`SELECT p.id,p.project_id AS projectId,p.thumb_url AS thumbUrl,
-      p.timeline_section_id AS sectionId,DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day
+      p.timeline_section_id AS sectionId,DATE_FORMAT(p.capture_time,'%Y-%m-%d') AS day,
+      CAST(p.activity_media_version AS CHAR) AS mediaVersion
     ${sql} ${ids ? 'AND p.id IN (?)' : ''}
     ORDER BY FIELD(p.project_id,?),p.id LIMIT ${PHOTO_SCAN_LIMIT} ${lock ? 'FOR UPDATE' : ''}`,
   [...params, ...(ids ? [ids] : []), projectIds]);
