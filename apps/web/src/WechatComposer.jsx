@@ -633,9 +633,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     closeStyleDrawer, styleToggleRef, styleCloseRef);
 
   // 编辑器改动即标脏（供"保存/离开确认"判断）。整批程序化装载（载入文件/新建/复位）由 loadingRef 跳过；
-  // 首帧也跳过（loadingRef 初值 true），避免挂载即被标脏。一次载入会同步 setTitle/setDoc 等多个 state，
-  // React 批处理合并成一次副作用触发，消费一次 loadingRef 即可。
-  React.useEffect(() => {
+  // 首帧也跳过（loadingRef 初值 true），避免挂载即被标脏。
+  // 在布局提交阶段标记，让紧接着触发的离页保存能取到第一次编辑。
+  React.useLayoutEffect(() => {
     if (loadingRef.current) { loadingRef.current = false; return; }
     setDirty(true);
   }, [archiveContent]);

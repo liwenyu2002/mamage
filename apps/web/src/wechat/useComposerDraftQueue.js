@@ -1,4 +1,5 @@
 import React from 'react';
+import { flushSync } from 'react-dom';
 
 const QUIET_MS = 600;
 const MAX_WAIT_MS = 2400;
@@ -39,8 +40,13 @@ export default function useComposerDraftQueue(key) {
 
   React.useLayoutEffect(() => {
     if (!key) return undefined;
-    const onPageHide = () => flush(false);
-    const onVisibilityChange = () => { if (document.hidden) flush(); };
+    const flushAfterInput = notify => {
+      // A lifecycle event can arrive before React has queued the last input for autosave.
+      flushSync(() => {});
+      flush(notify);
+    };
+    const onPageHide = () => flushAfterInput(false);
+    const onVisibilityChange = () => { if (document.hidden) flushAfterInput(true); };
     window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {

@@ -42,7 +42,8 @@ async function bundle() {
               draftStorageKey={options.storageKey || window.draftKey} initialArticle={initialArticle} active={options.active ?? true} />
           </>);
           window.hideDraft = () => app.render(null);
-          window.showManual = () => app.render(<WechatComposer key="manual" currentUser={{ id: 7 }} workspaceId={2} />);
+          window.showManual = (workspaceId = 2) => app.render(<WechatComposer key={'manual:' + workspaceId}
+            currentUser={{ id: 7 }} workspaceId={workspaceId} />);
           window.showDraft(sessionStorage.getItem('restore-fixture') ? null : window.fixtureDraft, 'start');
         `;
       },
@@ -182,6 +183,28 @@ async function verifyManualTabs(browser, app) {
   const context = await browser.newContext();
   const archive = { file: { ...longDraft, id: 43, name: '校园排版存档', revision: 5 }, expectedRevisions: [] };
   const manualBase = 'wechat-composer-draft.v2:7:2';
+  const activeKey = (page, base = manualBase) =>
+    page.evaluate(base => base + ':article:' + sessionStorage.getItem(base + ':active-manual'), base);
+
+  async function editAtLifecycleBoundary(page, edit, base = manualBase, hidden = false) {
+    await paragraph(page).press('End');
+    // Read storage in the same browser task so a later debounce cannot hide a missed flush.
+    const saved = await paragraph(page).evaluate((element, { edit, base, hidden }) => {
+      element.append(document.createTextNode(edit));
+      element.dispatchEvent(new InputEvent('input', { bubbles: true, data: edit, inputType: 'insertText' }));
+      if (hidden) {
+        Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+        try { document.dispatchEvent(new Event('visibilitychange')); }
+        finally { delete document.hidden; }
+      } else {
+        window.dispatchEvent(new PageTransitionEvent('pagehide'));
+      }
+      const id = sessionStorage.getItem(base + ':active-manual');
+      return id && JSON.parse(localStorage.getItem(base + ':article:' + id));
+    }, { edit, base, hidden });
+    assert.ok(saved?.doc[0]?.html.includes(edit), `生命周期事件应立即保存首次编辑：${edit}`);
+  }
+
   async function openFile() {
     const page = await context.newPage();
     page.setDefaultTimeout(8000);
@@ -195,12 +218,8 @@ async function verifyManualTabs(browser, app) {
   try {
     const first = await openFile();
     const second = await openFile();
-    for (const [page, edit] of [[first, '甲页编辑'], [second, '乙页编辑']]) {
-      await paragraph(page).press('End');
-      await page.keyboard.insertText(edit);
-      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
-    }
-    const activeKey = page => page.evaluate(base => base + ':article:' + sessionStorage.getItem(base + ':active-manual'), manualBase);
+    await editAtLifecycleBoundary(first, '甲页编辑');
+    await editAtLifecycleBoundary(second, '乙页编辑');
     const firstKey = await activeKey(first), secondKey = await activeKey(second);
     assert.notEqual(firstKey, secondKey);
     assert.match((await stored(first, firstKey)).doc[0].html, /甲页编辑/);
@@ -216,10 +235,16 @@ async function verifyManualTabs(browser, app) {
     assert.doesNotMatch(archive.file.doc[0].html, /乙页编辑/);
     await conflict.getByRole('button', { name: '取消', exact: true }).click();
     assert.match(await paragraph(second).textContent(), /乙页编辑/);
-    await second.evaluate(() => window.hideDraft());
-    await paragraph(second).waitFor({ state: 'detached' });
+    const otherBase = 'wechat-composer-draft.v2:7:3';
+    await second.evaluate(() => window.showManual(3));
+    await second.getByTitle('打开「校园排版存档」', { exact: true }).click();
+    await editAtLifecycleBoundary(second, '第三组编辑', otherBase, true);
+    const otherKey = await activeKey(second, otherBase);
+    assert.match((await stored(second, otherKey)).doc[0].html, /第三组编辑/);
+    assert.doesNotMatch((await stored(second, secondKey)).doc[0].html, /第三组编辑/);
+
     await second.evaluate(() => window.showManual());
-    await paragraph(second).waitFor();
+    await paragraph(second).filter({ hasText: '乙页编辑' }).waitFor();
     assert.match(await paragraph(second).textContent(), /乙页编辑/);
     await second.getByRole('button', { name: '撤销', exact: true }).click();
     assert.doesNotMatch(await paragraph(second).textContent(), /乙页编辑/);
@@ -234,6 +259,9 @@ async function verifyManualTabs(browser, app) {
     for (const key of [secondKey, recoveredKey]) {
       await second.waitForFunction(key => !localStorage.getItem(key) && !localStorage.getItem(key + ':history'), key);
     }
+    await second.evaluate(() => window.showManual(3));
+    await paragraph(second).filter({ hasText: '第三组编辑' }).waitFor();
+    assert.doesNotMatch(await paragraph(second).textContent(), /乙页编辑/);
   } finally {
     await context.close();
   }
