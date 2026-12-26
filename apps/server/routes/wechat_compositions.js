@@ -47,6 +47,7 @@ const MAX_TITLE_LEN = 255;
 const MAX_DIGEST_LEN = 512;
 const MAX_THEME_KEY_LEN = 32;
 const MAX_DOC_BYTES = 8 * 1024 * 1024; // 8MB：raw 块可能含图片编辑器导出的 data URL
+const MAX_SOURCE_DOCUMENT_BYTES = 400000;
 const MAX_BLOCK_CONFIG_BYTES = 60 * 1000; // block_config 列是 TEXT（上限 65535 字节），留安全余量
 const MAX_ARCHIVES_PER_USER = 50;
 const DEFAULT_NAME = '未命名存档';
@@ -112,17 +113,17 @@ function rowToDetail(row) {
 // 校验/序列化 doc；成功返回 { docJson, blockCount, imageCount }，失败返回 { error }（400 文案）。
 function validateAndSerializeDoc(rawDoc) {
   if (!Array.isArray(rawDoc)) {
-    return { error: 'doc must be an array' };
+    return { error: 'doc must be an array', message: '稿件结构无效，请重新打开草稿后再保存。' };
   }
   const sanitized = sanitizeDoc(rawDoc);
   let docJson;
   try {
     docJson = JSON.stringify(sanitized);
   } catch (e) {
-    return { error: 'doc must be JSON-serializable' };
+    return { error: 'doc must be JSON-serializable', message: '稿件结构无法保存，请重新打开草稿后再试。' };
   }
   if (Buffer.byteLength(docJson, 'utf8') > MAX_DOC_BYTES) {
-    return { error: `doc exceeds ${MAX_DOC_BYTES} bytes` };
+    return { error: `doc exceeds ${MAX_DOC_BYTES} bytes`, message: '排版稿超过 8 MiB，请缩小内嵌图片后再保存。' };
   }
   const { blockCount, imageCount } = countBlocksAndImages(sanitized);
   return { docJson, blockCount, imageCount };
@@ -143,7 +144,7 @@ function validateAndSerializeBlockConfig(rawBlockConfig) {
     return { error: 'blockConfig must be JSON-serializable' };
   }
   if (Buffer.byteLength(blockConfigJson, 'utf8') > MAX_BLOCK_CONFIG_BYTES) {
-    return { error: `blockConfig exceeds ${MAX_BLOCK_CONFIG_BYTES} bytes` };
+    return { error: `blockConfig exceeds ${MAX_BLOCK_CONFIG_BYTES} bytes`, message: '排版设置过大，请减少自定义样式后再保存。' };
   }
   return { blockConfigJson };
 }
@@ -163,15 +164,38 @@ function serializePreviewMeta(meta) {
   return JSON.stringify(result);
 }
 
+const isRecord = value => value != null && typeof value === 'object' && !Array.isArray(value);
+const layoutMetadataFields = new Set(['title', 'styleBlocks', 'styleTracking', 'styleSelectionId',
+  'layoutSample', 'imageGroupReference', 'brandAssets', 'brandSetId', 'workspaceLayoutRevision']);
+
 function serializeSourceDocument(source, kind) {
   if (source == null && kind !== 'content') return null;
-  if (!source || typeof source !== 'object' || Array.isArray(source) || typeof source.markdown !== 'string'
-    || !source.markdown.trim() || source.markdown.length > 50000 || typeof source.title !== 'string' || source.title.length > 255) {
-    const error = new Error('请提供完整的内容草稿'); error.status = 400; throw error;
+  const fail = message => { throw Object.assign(new Error(message), { status: 400 }); };
+  const contentRequired = kind === 'content' || (isRecord(source) && Object.hasOwn(source, 'markdown'));
+  if (contentRequired && (!isRecord(source) || typeof source.markdown !== 'string' || !source.markdown.trim() ||
+    source.markdown.length > 50000 || typeof source.title !== 'string' || source.title.length > 255)) {
+    fail('内容底稿不完整或正文超过 50000 字，请检查内容稿后重试。');
+  }
+  if (!contentRequired && (!isRecord(source) || !Object.keys(source).length ||
+    Object.keys(source).some(key => !layoutMetadataFields.has(key)) ||
+    (source.title !== undefined && (typeof source.title !== 'string' || source.title.length > 255)))) {
+    fail('排版样式与来源信息格式不正确，请重新选择样式后再保存。');
+  }
+  if (!contentRequired && Object.hasOwn(source, 'styleBlocks')) {
+    if (!isRecord(source.styleBlocks) || Object.values(source.styleBlocks).some(style =>
+      !isRecord(style) || typeof style.htmlTemplate !== 'string')) {
+      fail('排版样式快照无效，请重新选择样式后再保存。');
+    }
   }
   const serialized = JSON.stringify(source);
-  if (Buffer.byteLength(serialized) > 400000) { const error = new Error('内容草稿备份超过大小限制'); error.status = 400; throw error; }
-  return serialized;
+  if (Buffer.byteLength(serialized) > MAX_SOURCE_DOCUMENT_BYTES) {
+    fail(kind === 'content' ? '内容稿备份过大，请减少附件后重试。' : '排版稿的样式或底稿信息过大，请减少样式或附件后重试。');
+  }
+  if (contentRequired || !source.styleBlocks) return serialized;
+  // Layout-only snapshots use the same template sanitization as saved styles.
+  const styleBlocks = Object.fromEntries(Object.entries(source.styleBlocks).map(([id, style]) =>
+    [id, { ...style, htmlTemplate: sanitizeHtmlTemplate(style.htmlTemplate) }]));
+  return JSON.stringify({ ...source, styleBlocks });
 }
 
 // GET /api/wechat-compositions  按 updated_at 倒序，不含 doc/block_config 大字段
@@ -250,10 +274,10 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
     }
 
     const docResult = validateAndSerializeDoc(body.doc);
-    if (docResult.error) return res.status(400).json({ error: docResult.error });
+    if (docResult.error) return res.status(400).json({ error: docResult.error, message: docResult.message });
 
     const blockConfigResult = validateAndSerializeBlockConfig(body.blockConfig);
-    if (blockConfigResult.error) return res.status(400).json({ error: blockConfigResult.error });
+    if (blockConfigResult.error) return res.status(400).json({ error: blockConfigResult.error, message: blockConfigResult.message });
 
     const title = body.title !== undefined && body.title !== null ? String(body.title).trim().slice(0, MAX_TITLE_LEN) : null;
     const digest = body.digest !== undefined && body.digest !== null ? String(body.digest).trim().slice(0, MAX_DIGEST_LEN) : null;
@@ -365,14 +389,14 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
 
     if (body.blockConfig !== undefined) {
       const blockConfigResult = validateAndSerializeBlockConfig(body.blockConfig);
-      if (blockConfigResult.error) return res.status(400).json({ error: blockConfigResult.error });
+      if (blockConfigResult.error) return res.status(400).json({ error: blockConfigResult.error, message: blockConfigResult.message });
       sets.push('block_config = ?');
       params.push(blockConfigResult.blockConfigJson);
     }
 
     if (body.doc !== undefined) {
       const docResult = validateAndSerializeDoc(body.doc);
-      if (docResult.error) return res.status(400).json({ error: docResult.error });
+      if (docResult.error) return res.status(400).json({ error: docResult.error, message: docResult.message });
       sets.push('doc = ?', 'block_count = ?', 'image_count = ?');
       params.push(docResult.docJson, docResult.blockCount, docResult.imageCount);
     }

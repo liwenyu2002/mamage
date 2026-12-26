@@ -5,6 +5,14 @@ import {
 } from './newsPhotoSelection';
 import { parseRecordId } from './recordId';
 
+export function plainTextToManuscriptMarkdown(text) {
+  return text.replace(/[\\`*_[\]<>~|!&]/g, '\\$&')
+    .replace(/^([ \t]*)([#+=-])/gm, '$1\\$2')
+    .replace(/^([ \t]*\d+)([.)])(?=[ \t]|$)/gm, '$1\\$2')
+    // Leading indent is text here, even when Markdown would open a code block.
+    .replace(/^[ \t]+(?=\S)/gm, indent => indent.replace(/ /g, '&#32;').replace(/\t/g, '&#9;'));
+}
+
 function editablePhotoUrl(photo) {
   const url = photo.url.replace(/\(/g, '%28').replace(/\)/g, '%29');
   const marker = 'mamage-photo=' + photo.id;
@@ -16,7 +24,7 @@ function editablePhotoUrl(photo) {
 // order, including [], takes precedence over attachment fallback for unplaced photos.
 export function normalizeManuscriptHandoff({
   markdown = '', photos = [], selectedPhotos = [], deliveryPhotoIds,
-  appendUnplaced = false, limit = NEWS_PHOTO_LIMIT,
+  appendUnplaced = false, reportUnlinkedImages = false, limit = NEWS_PHOTO_LIMIT,
 } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 0) throw new RangeError('Invalid photo limit');
   const captions = new Map(), descriptions = new Map();
@@ -43,6 +51,7 @@ export function normalizeManuscriptHandoff({
   const referenced = new Set();
   const missing = new Set();
   const placeholders = new Map();
+  let unlinkedImages = 0;
   for (const { href: source, caption } of images) {
     const placeholder = /^PHOTO:(\d+)$/.exec(source ?? '')?.[1];
     const id = placeholder === undefined ? idFor(source) : parseRecordId(placeholder);
@@ -58,6 +67,7 @@ export function normalizeManuscriptHandoff({
       if (placeholder !== undefined) placeholders.set(placeholder, id);
     }
     else if (placeholder !== undefined) missing.add(placeholder);
+    else if (reportUnlinkedImages) unlinkedImages++;
   }
 
   const delivered = Array.isArray(deliveryPhotoIds) ? deliveryPhotoIds.map(parseRecordId)
@@ -87,5 +97,8 @@ export function normalizeManuscriptHandoff({
   const blocks = appended.map(photo => changeArticleBlock({ type: 'image', href: editable.get(photo.id).src },
     String(photo.caption ?? '')).raw);
   const separator = !content || content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
-  return { ok: true, markdown: blocks.length ? content + separator + blocks.join('\n\n') : content, photos: resultPhotos };
+  return {
+    ok: true, markdown: blocks.length ? content + separator + blocks.join('\n\n') : content, photos: resultPhotos,
+    ...(unlinkedImages > 0 && { unlinkedImages }),
+  };
 }

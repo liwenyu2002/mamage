@@ -3,6 +3,8 @@ import { createAppRoot } from '../../src/createAppRoot';
 import CanvasEditor from '../../src/wechat/CanvasEditor';
 import { BUILTIN_BLOCKS_BY_ID } from '../../src/wechat/themes';
 import WechatLayoutPanel from '../../src/WechatLayoutPanel';
+import { freezeContent, writeLayoutToContent, materializeLayout, templateLayout } from '../../src/utils/wechatWorkflow';
+import { THEME_PRESETS } from '../../src/wechat/themes';
 import '../../src/global.css';
 
 const image = index => '/fixture-image/' + index + '.png';
@@ -40,6 +42,27 @@ document.addEventListener('input', event => {
   requestAnimationFrame(() => requestAnimationFrame(() => window.latencies.push(performance.now() - start)));
 }, true);
 
+function LongTrial({ count }) {
+  const [result, setResult] = React.useState(null);
+  const { snapshot, existing } = React.useMemo(() => {
+    const article = { title: '合成长稿', markdown: Array.from({ length: count }, (_, index) => `合成段落 ${index + 1}`).join('\n\n') };
+    const snapshot = freezeContent(article);
+    const layout = materializeLayout(snapshot, templateLayout(snapshot.source, THEME_PRESETS.minimal));
+    return { snapshot, existing: { ...layout, doc: layout.doc.map((block, index) => index === count - 1
+      ? { ...block, html: '画布末段编辑', manualStyle: true } : block) } };
+  }, [count]);
+  return <>
+    <WechatLayoutPanel headers={headers} confirmed={snapshot} current existing={existing} onApply={(_, layout) => {
+      const written = writeLayoutToContent(snapshot.article, { ...layout,
+        doc: [...layout.doc, { uid: 'extra', kind: 'para', html: '画布新增段落' }] });
+      setResult({ trialBlocks: layout.doc.length, writtenBlocks: written.snapshot.source.doc.length,
+        manualStyle: layout.doc.at(-1).manualStyle, ending: written.snapshot.source.doc.slice(-2).map(block => block.html) });
+      return true;
+    }} />
+    <output>{JSON.stringify(result)}</output>
+  </>;
+}
+
 function Fixture() {
   const [doc, setDoc] = React.useState(canvasDoc);
   const [selected, setSelected] = React.useState(null);
@@ -76,4 +99,5 @@ function Fixture() {
   </main>;
 }
 
-createAppRoot().render(<Fixture />);
+const count = Number(new URLSearchParams(location.search).get('longTrial'));
+createAppRoot().render(count ? <LongTrial count={count} /> : <Fixture />);

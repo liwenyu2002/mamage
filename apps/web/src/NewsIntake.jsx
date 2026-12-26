@@ -3,7 +3,7 @@ import { FileInput, PenLine, ArrowRightLeft } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
 import { articleBodyMarkdown } from './utils/newsArticle';
-import { normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
+import { normalizeManuscriptHandoff, plainTextToManuscriptMarkdown } from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
 import './NewsIntake.css';
 
@@ -127,6 +127,7 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
         {Review && <Review images={draft.review.images} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
           matches={matches} onChange={setMatches} />}
         {omitted > 0 && <span>{Review ? `未确认的 ${omitted} 张配图将略过。` : `已略过 ${omitted} 张文档配图，可从相册重新选图。`}</span>}
+        {draft.unlinkedImages > 0 && <span role="status">有 {draft.unlinkedImages} 张正文配图未关联可用图库照片，将略过。可从相册重新选图。</span>}
         {draft.photos?.length > 0 && <span>带入 {draft.photos.length} 张图库照片。</span>}
         {hasDraft && <span>{incoming ? '替换会同时更新正文和配图，可撤销。' : '替换后可撤销。'}追加材料会保留现有正文。</span>}
       </div>
@@ -146,20 +147,23 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
       if (onTransfer(destination, { title: social ? note.title : content.title, text: excerpt, name, takenAt: Date.now() })) setOpen(false);
       return;
     }
+    const socialDestination = isSocialChannel(destination.key);
+    const addGalleryBlocks = social && !socialDestination;
     // Only transfer published pictures. A source album can still hold images
     // which an editor deliberately removed from the document.
     const converted = normalizeManuscriptHandoff({
-      markdown: social ? '' : text,
+      markdown: addGalleryBlocks ? plainTextToManuscriptMarkdown(text) : social ? '' : text,
       photos: social ? note.photos : content.photos,
       selectedPhotos: photos,
       deliveryPhotoIds: social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
-      appendUnplaced: social && !isSocialChannel(destination.key),
+      appendUnplaced: addGalleryBlocks,
+      reportUnlinkedImages: !social && source !== 'wechat_article' && socialDestination,
     });
     if (!converted.ok) { Toast.warning(converted.message); return; }
     const article = {
       title: social ? note.title : content.title || '',
-      markdown: social ? [text, converted.markdown].filter(Boolean).join('\n\n') : converted.markdown,
-      photos: converted.photos, name,
+      markdown: social && socialDestination ? text : converted.markdown,
+      photos: converted.photos, name, unlinkedImages: converted.unlinkedImages,
       text, plain: social, hashtags: note?.hashtags,
     };
     if (onTransfer(destination, article)) setOpen(false);

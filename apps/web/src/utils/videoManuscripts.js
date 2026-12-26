@@ -6,6 +6,8 @@ import { newsPlainText } from './newsPlainText';
 import { articleBodyMarkdown } from './newsArticle';
 import { socialNote } from './socialNote';
 
+const wechatChannel = CHANNELS.find(({ key }) => key === 'wechat_article');
+
 function readLayoutSource(store, draft, edition) {
   if (!draft) return null;
   try {
@@ -17,7 +19,7 @@ function readLayoutSource(store, draft, edition) {
     if (!body) return null;
     return {
       id: JSON.stringify([store, 'layout']), title, body, edition,
-      name: CHANNELS.find(({ key }) => key === 'wechat_article').name,
+      name: wechatChannel.name,
       editAt: draft.workspaceSavedRevision ?? draft.composerHistoryRevision ?? draft.savedAt,
       savedAt: Number(draft.savedAt) || 0,
     };
@@ -49,7 +51,7 @@ export function currentVideoSources(userId, workspaceId) {
   ].filter(Boolean);
   const sources = [];
   for (const origin of CHANNELS) {
-    const isWechat = origin.key === 'wechat_article';
+    const isWechat = origin === wechatChannel;
     const store = isWechat
       ? articleKey(newsDraftKey(userId, workspaceId), activeArticleId)
       : newsDraftKey(userId, workspaceId, origin.key);
@@ -74,6 +76,7 @@ export function currentVideoSources(userId, workspaceId) {
     }
   }
   const wechatTexts = new Set();
+  // An unchanged layout and its source content are a single excerpt choice.
   return [...layouts, ...sources.sort((a, b) => b.savedAt - a.savedAt)].filter(source => {
     if (!source.edition) return true;
     const text = JSON.stringify([source.title, source.body]);

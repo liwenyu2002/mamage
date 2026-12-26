@@ -763,9 +763,16 @@ test('微博转工作简报保留正文标记的字面文字和图库配图顺�
   await editor.waitFor();
   const images = await editor.locator('img').evaluateAll(nodes => nodes.map(node => node.getAttribute('src').split('#')[0]));
   assert.deepEqual(images, ['/test-image/8', '/test-image/7']);
-  for (const line of [heading, literal, prose, '封面图题']) await editor.getByText(line, { exact: true }).waitFor();
+  await editor.getByText('封面图题', { exact: true }).waitFor();
+  await page.getByText('预览', { exact: true }).click();
+  const preview = page.getByRole('tabpanel', { name: '稿件预览' });
+  for (const line of [heading, literal, prose]) await preview.getByText(line, { exact: true }).waitFor();
 
-  const returned = await transfer(page, '微博', 'weibo', '取用工作简报稿件', '工作简报', literal);
+  await button(page, '转到其他平台').click();
+  await button(page.getByRole('dialog', { name: '选一个编辑台' }), '微博').click();
+  const returned = page.getByRole('dialog', { name: '取用工作简报稿件' });
+  await returned.getByText('带入 2 张图库照片。', { exact: true }).waitFor();
+  assert.equal(await returned.getByText(/未关联可用图库照片/).count(), 0);
   await button(returned, '替换本稿').click();
   const returnedText = await textbox(page, '微博正文').inputValue();
   for (const line of [heading, literal, prose]) assert.ok(returnedText.includes(line), returnedText);
@@ -786,7 +793,7 @@ test('新闻稿转微博确认前提示无法带入的正文配图并保留已�
   await notice.waitFor();
   await button(incoming, '取消').click();
   assert.equal(await page.evaluate(key => localStorage.getItem(key), draftBase + ':weibo'), null);
-  await switchPlatform(page, '新闻', 'news');
+  await switchPlatform(page, '新闻稿', 'news');
   const retry = await transfer(page, '微博', 'weibo', '取用新闻稿稿件', exampleTitle, exampleText);
   await button(retry, '直接编辑').click();
   assert.match(await textbox(page, '微博正文').inputValue(), new RegExp(exampleText));

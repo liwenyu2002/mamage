@@ -318,6 +318,19 @@ async function run() {
         .find(button => button.textContent === '使用此排版').click());
     });
     await page.waitForFunction(() => document.querySelector('output').textContent === '#123456');
+    if (!baseline) for (const count of [121, 300]) {
+      await page.goto(origin + '/?longTrial=' + count);
+      await page.getByRole('button', { name: 'AI 排版', exact: true }).click();
+      await page.getByLabel('排版风格描述').fill('校园纪实');
+      await page.getByText(`当前有 ${count} 个内容块。`, { exact: false }).waitFor();
+      assert.ok(await page.getByRole('button', { name: 'AI 自动排版', exact: true }).isDisabled());
+      await page.getByRole('button', { name: '已有模板', exact: true }).click();
+      await page.getByRole('button', { name: '整篇试排', exact: true }).click();
+      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
+      const result = await page.locator('output').textContent();
+      assert.deepEqual(JSON.parse(result), { trialBlocks: count, writtenBlocks: count + 1, manualStyle: true,
+        ending: ['画布末段编辑', '画布新增段落'] });
+    }
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ samples, trialRedraws: trialMetrics.redraws, trialRecolorRequests }));
   } finally { await browser.close(); }

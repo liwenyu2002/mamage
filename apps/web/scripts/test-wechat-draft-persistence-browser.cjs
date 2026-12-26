@@ -51,7 +51,7 @@ async function bundle() {
   });
   const html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<link rel="stylesheet" href="/' + output.find(asset => asset.fileName.endsWith('.css')).fileName + '">' +
-    '<div id="root"></div><script type="module" src="/' + output.find(chunk => chunk.isEntry).fileName + '"></script>';
+    '<div id="root"></div><div class="mamage-toast-root"><div role="status"></div><div role="alert"></div></div><script type="module" src="/' + output.find(chunk => chunk.isEntry).fileName + '"></script>';
   return { html, files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
@@ -99,6 +99,10 @@ async function setup(page, app, archive) {
       if (req.method() === 'GET') return route.fulfill({ json: archive.file });
       const payload = req.postDataJSON();
       archive.expectedRevisions.push(payload.expectedRevision);
+      if (archive.rejectNextSave) {
+        archive.rejectNextSave = false;
+        return route.fulfill({ status: 400, json: { message: '排版稿的样式或底稿信息过大，请减少样式或附件后重试。' } });
+      }
       if (payload.expectedRevision !== archive.file.revision) return route.fulfill({ status: 409, json: { error: 'ARCHIVE_CHANGED' } });
       archive.file = { ...archive.file, ...payload, revision: archive.file.revision + 1 };
       return route.fulfill({ json: archive.file });
@@ -235,6 +239,28 @@ async function verifyManualTabs(browser, app) {
   }
 }
 
+async function verifyArchiveValidationRecovery(browser, app) {
+  const page = await browser.newPage({ viewport: { width: 1300, height: 850 } });
+  const archive = { file: { ...longDraft, id: 43, name: '排版恢复测试', revision: 5 }, expectedRevisions: [], rejectNextSave: true };
+  try {
+    await setup(page, app, archive);
+    await page.evaluate(() => window.showManual());
+    await page.getByTitle('打开「排版恢复测试」', { exact: true }).click();
+    await paragraph(page).fill('本机更改应保留');
+    await page.getByRole('button', { name: '保存', exact: true }).click();
+    await page.getByText(/样式或底稿信息过大.*当前修改已保留/).waitFor();
+    assert.equal(await paragraph(page).textContent(), '本机更改应保留');
+    assert.equal(archive.file.revision, 5);
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/api/wechat-compositions/43') &&
+        response.request().method() === 'PUT' && response.ok()),
+      page.getByRole('button', { name: '保存', exact: true }).click(),
+    ]);
+    assert.equal(archive.file.revision, 6);
+    assert.equal(archive.file.doc[0].html, '本机更改应保留');
+  } finally { await page.close(); }
+}
+
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch();
@@ -264,6 +290,7 @@ async function main() {
     await verifyBoundaries(page);
     assert.deepEqual(errors, []);
     await verifyManualTabs(browser, app);
+    await verifyArchiveValidationRecovery(browser, app);
     console.log('离页、隐藏、切稿、卸载、撤销恢复和多标签页保存冲突通过');
   } finally {
     await browser.close();

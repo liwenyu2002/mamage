@@ -49,6 +49,105 @@ async function bundleEditor(dir) {
   })));
 }
 
+test('local video excerpts distinguish the active WeChat layout from its content draft', { timeout: 20000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-video-manuscripts-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await bundleEditor(dir);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(4500);
+  const writes = [];
+  await page.route('**/*', route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    if (request.method() !== 'GET') { writes.push(url.pathname); return route.abort(); }
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="app"></div><script src="/editor.js"></script>' });
+    if (url.pathname === '/editor.js' || /^\/chunk-[.\w-]+\.js$/.test(url.pathname)) {
+      return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+    }
+    return route.fulfill({ json: { projects: [], assets: [] } });
+  });
+  await page.goto(origin + '/?workspace=21');
+  const active = 'article-active';
+  const title = '同一篇公众号推文';
+  const oldText = '排版前的内容稿正文。';
+  const layoutText = '排版台修订后的正文。';
+  const secondParagraph = '这段暂不选入短视频。';
+  const layoutBase = 'wechat-composer-draft.v2:7:21';
+  const layoutKey = `${layoutBase}:ai:article:${active}`;
+  const manualKey = `${layoutBase}:article:manual-current`;
+  const contentKey = `mamage.aiNewsWriter.draft.v2:7:21:article:${active}`;
+  const currentLayout = {
+    title, dirty: true, v: 5, workspaceSavedRevision: 'r1',
+    sourceDocument: { markdown: oldText },
+    doc: [
+      { kind: 'para', html: `<p><strong>${layoutText}</strong></p>` },
+      { kind: 'styled', type: 'imageCard', src: '/fixture-only.jpg', caption: '排版图片说明' },
+      { kind: 'para', html: `<p>${secondParagraph}</p>` },
+    ],
+  };
+  const seeded = [
+    ['mamage.wechat.workflow.v1:7:21:active-article', active],
+    [contentKey, { savedAt: 1700000000000, channelContent: { wechat_article: { title, markdownText: oldText } } }],
+    [layoutKey, currentLayout], [manualKey, currentLayout],
+    [`${layoutKey}:previous`, { ...currentLayout, title: '不得列出排版备份' }],
+    [`${layoutBase}:ai:article:inactive`, { ...currentLayout, title: '不得列出非当前稿' }],
+  ];
+  await page.evaluate(({ seeded, bookmark }) => {
+    for (const [key, value] of seeded) localStorage.setItem(key, JSON.stringify(value));
+    sessionStorage.setItem(bookmark, 'manual-current');
+  }, { seeded, bookmark: layoutBase + ':active-manual' });
+
+  const button = (scope, name) => scope.getByRole('button', { name, exact: true });
+  await button(page, '发布文案').click();
+  const publication = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = publication.getByRole('textbox', { name: '正文', exact: true });
+  await body.fill('保留视频原有文字');
+  await button(publication, '从本机稿件选段').click();
+  const picker = page.getByRole('dialog', { name: '选段写视频文案' });
+  const select = picker.getByRole('combobox', { name: '选择本机稿件' });
+  await select.waitFor();
+  const layoutLabel = `公众号推文 · 排版稿 · ${title}`;
+  const contentLabel = `公众号推文 · 内容稿 · ${title}`;
+  assert.deepEqual(await select.locator('option').allTextContents(), [layoutLabel, contentLabel]);
+  const check = text => picker.getByRole('checkbox', { name: text, exact: true });
+  await select.selectOption({ label: contentLabel });
+  await check(oldText).check();
+  await select.selectOption({ label: layoutLabel });
+  assert.equal(await button(picker, '追加到文案').isEnabled(), false);
+  assert.equal(await check('排版图片说明').count(), 0);
+  await check(layoutText).check();
+  const revisedText = '另一标签页保存了更新的排版正文。';
+  await page.evaluate(({ layoutKey, currentLayout, revisedText }) => localStorage.setItem(layoutKey, JSON.stringify({
+    ...currentLayout, workspaceSavedRevision: 'r2', doc: [{ kind: 'para', html: `<p>${revisedText}</p>` }, currentLayout.doc[2]],
+  })), { layoutKey, currentLayout, revisedText });
+  await button(picker, '追加到文案').click();
+  await check(revisedText).waitFor();
+  assert.equal(await check(revisedText).isChecked(), false);
+  assert.equal(await body.inputValue(), '保留视频原有文字');
+  await check(revisedText).check();
+  await button(picker, '追加到文案').click();
+  assert.equal(await body.inputValue(), '保留视频原有文字\n\n' + revisedText);
+  await publication.getByText('文案出处（1）', { exact: true }).click();
+  await publication.getByText(/公众号推文 · 排版稿 · 本机保存/).waitFor();
+  await button(publication, '从本机稿件选段').click();
+  await select.waitFor();
+  assert.deepEqual(await select.locator('option').allTextContents(), [layoutLabel, `公众号推文 · 手动排版稿 · ${title}`, contentLabel]);
+  await select.selectOption({ label: `公众号推文 · 手动排版稿 · ${title}` });
+  await check(layoutText).waitFor();
+  assert.equal(await body.inputValue(), '保留视频原有文字\n\n' + revisedText);
+  for (const query of ['?workspace=22', '?user=8&workspace=21']) {
+    await page.goto(origin + '/' + query);
+    await button(page, '发布文案').click();
+    await button(publication, '从本机稿件选段').click();
+    await page.getByText('当前小组还没有可摘录的本机稿件', { exact: true }).waitFor();
+    assert.equal(await picker.count(), 0);
+  }
+  assert.deepEqual(writes, []);
+});
+
 test('editor exports mixed album footage and recovers playback and separate platform drafts', { timeout: 30000 }, async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-editor-fixture-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

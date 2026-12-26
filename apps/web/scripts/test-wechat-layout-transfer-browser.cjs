@@ -123,8 +123,28 @@ async function main() {
     for (const [name, key] of [['小红书笔记', 'xiaohongshu'], ['微博', 'weibo'], ['新闻稿', 'press_release'], ['工作简报', 'report_brief']]) {
       await withDraft(browser, app, draft, key === 'xiaohongshu', page => verifyTransfer(page, name, key));
     }
+    const raw = { uid: 'raw', kind: 'raw', html: '<h2>复刻小节</h2><p>复刻内容 <a href="/fixture/ref">材料</a></p>'
+      + '<p><a href="/fixture/linked"><img alt="已选图" src="/fixture/unused.jpg"></a><img src="/fixture/raw.jpg"></p>'
+      + '<table><tr><td>不可转表格</td></tr></table><svg><text>不可转 SVG</text></svg>' };
+    const mixed = { ...draft, doc: [{ ...draft.doc[0], blockId: 'db-observed-body' }, ...draft.doc.slice(1), raw] };
+    await withDraft(browser, app, mixed, false, async page => {
+      await choose(page, '新闻稿');
+      const review = page.getByRole('dialog', { name: '核对转稿内容' });
+      await review.getByText(/第 6 块.*无法核对图库记录的配图/).waitFor();
+      await review.getByText(/第 6 块.*表格/).waitFor();
+      await review.getByText(/第 6 块.*SVG/).waitFor();
+      assert.equal(await page.evaluate(() => window.handoff), undefined);
+      await review.getByRole('button', { name: '转出可用内容' }).click();
+      await page.waitForFunction(() => window.handoff);
+      const result = await page.evaluate(() => window.handoff.draft);
+      assert.deepEqual(result.photos.map(photo => photo.id), [22, 21, 23]);
+      assert.match(result.markdown, /复刻小节/);
+      assert.match(result.markdown, /实际开头/);
+      assert.match(result.markdown, /\/fixture\/ref/);
+      assert.match(result.markdown, /\/fixture\/linked/);
+      assert.doesNotMatch(result.markdown, /不可转|<svg|<table|raw\.jpg/);
+    });
     for (const [block, message] of [
-      [{ uid: 'raw', kind: 'raw', html: '<p>复刻内容<img src="/fixture/raw.jpg"></p>' }, /排版含复杂内容/],
       [photo(undefined, '外部照片', { src: 'https://other.invalid/photo.jpg' }), /图片无法随稿带走/],
       [photo(25, '裁切图', { imgStyle: { aspect: '16:9' } }), /裁切效果无法随稿带走/],
       [photo(22, '同图重复', { uid: 'repeat' }), /只能出现一次/],

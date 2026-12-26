@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const express = require('express');
 const rows = [];
+let nextId = 0;
 const mock = (name, exports) => {
   const id = require.resolve(name); require.cache[id] = { id, filename: id, loaded: true, exports };
 };
@@ -11,8 +12,8 @@ const fixtureDb = { beginTransaction: async () => {}, commit: async () => {}, ro
   if (sql.includes('SELECT COUNT(*)')) return [[{ cnt: rows.filter(row => row.user_id === params[0] && row.unit_id === params[1]).length }]];
   if (sql.includes('INSERT INTO wechat_compositions')) {
     const [user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document, preview_meta, is_backup] = params;
-    rows.push({ id: rows.length + 1, user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document, preview_meta, is_backup, edit_revision: 1,
-      created_at: new Date().toISOString(), updated_at: new Date().toISOString() }); return [{ insertId: rows.length }];
+    rows.push({ id: ++nextId, user_id, org_id, unit_id, name, title, digest, doc, block_config, theme_key, block_count, image_count, draft_kind, source_document, preview_meta, is_backup, edit_revision: 1,
+      created_at: new Date().toISOString(), updated_at: new Date().toISOString() }); return [{ insertId: nextId }];
   }
   if (sql.includes('SELECT id, name, title, draft_kind')) return [rows.filter(row => row.user_id === params[0] && row.unit_id === params[1])];
   if (sql.includes('SELECT *') || sql.includes('SELECT id, draft_kind') || sql.startsWith('SELECT id FROM')) return [owned()];
@@ -97,6 +98,49 @@ test('content and styled backups retain independent snapshots, preserve old layo
     }
     assert.equal((await call('DELETE', '/' + contentId)).status, 200);
     assert.equal((await (await call('GET', '/' + layoutId)).json()).title, '不同的排版标题', 'deleting one backup leaves the other draft type alone');
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});
+
+test('layout-only style snapshots can be saved and refreshed without weakening content backup guards', async () => {
+  const { server, call } = await startDraftServer();
+  const doc = Array.from({ length: 300 }, (_, index) => ({
+    uid: `block-${index}`, kind: 'para', html: `合成段落 ${index}`,
+  }));
+  const style = { id: 'db-42', type: 'h2', name: '样式快照', htmlTemplate: '<h2>{{content}}</h2>' };
+  doc[0] = { uid: 'block-0', kind: 'styled', type: 'h2', blockId: style.id, content: '合成标题' };
+  const sourceDocument = { styleBlocks: { [style.id]: style } };
+  try {
+    const create = await call('POST', '', { title: '合成稿', doc, sourceDocument });
+    assert.equal(create.status, 201);
+    const { id, revision } = await create.json();
+    const path = '/' + id;
+    const loaded = () => call('GET', path).then(response => response.json());
+    assert.deepEqual((await loaded()).sourceDocument, sourceDocument);
+    const tooLarge = await call('PUT', path, { expectedRevision: revision, sourceDocument: {
+      styleBlocks: { [style.id]: { ...style, htmlTemplate: 'x'.repeat(400001) } },
+    } });
+    assert.equal(tooLarge.status, 400);
+    assert.match((await tooLarge.json()).message, /排版稿.*过大/);
+    assert.equal((await loaded()).revision, revision);
+    const updatedSource = { ...sourceDocument, styleTracking: true };
+    const update = await call('PUT', path, { expectedRevision: revision, sourceDocument: updatedSource,
+      doc: [...doc, { uid: 'last', kind: 'para', html: '随后编辑的结语' }] });
+    assert.equal(update.status, 200);
+    const refreshed = await loaded();
+    assert.equal(refreshed.revision, revision + 1);
+    assert.equal(refreshed.doc.length, 301);
+    assert.equal(refreshed.doc[0].blockId, style.id);
+    assert.deepEqual(refreshed.sourceDocument, updatedSource);
+    const withTemplateMarkup = await call('PUT', path, { sourceDocument: { styleBlocks: {
+      [style.id]: { ...style, htmlTemplate: '<style>p { color: red; }</style>' + style.htmlTemplate },
+    } } });
+    assert.equal(withTemplateMarkup.status, 200);
+    assert.deepEqual((await loaded()).sourceDocument, sourceDocument);
+    const incomplete = await call('POST', '', { doc, draftKind: 'content', sourceDocument });
+    assert.equal(incomplete.status, 400);
+    assert.match((await incomplete.json()).message, /内容底稿不完整/);
+    assert.equal((await call('PUT', path, { sourceDocument: { styleBlocks: [] } })).status, 400);
+    assert.equal((await call('GET', path, undefined, { 'x-space': '2' })).status, 404);
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });
 

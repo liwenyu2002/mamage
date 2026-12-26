@@ -22,12 +22,13 @@ async function bundle() {
         if (id === input) return `
           import { renderClipboardArticle, copyWechatRichText } from './wechatExport';
           import { buildWechatMobilePreview } from './wechatMobilePreview';
+          import { semanticLayoutExport } from './layoutSemanticExport';
           import { docToPlainText } from './docModel';
           import { checkDelivery } from './deliveryCheck';
           import { freezeContent, templateLayout, materializeLayout } from '../utils/wechatWorkflow';
           import { THEME_PRESETS } from './themes';
           window.fixture = { renderClipboardArticle, copyWechatRichText, docToPlainText, checkDelivery,
-            freezeContent, templateLayout, materializeLayout, THEME_PRESETS, buildWechatMobilePreview };
+            freezeContent, templateLayout, materializeLayout, THEME_PRESETS, buildWechatMobilePreview, semanticLayoutExport };
         `;
       },
     }],
@@ -223,6 +224,25 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
     assert.equal(result.diagnostics[0]?.simplifiedStyle, true);
     assert.equal(result.diagnostics[0]?.missingImages, 0);
   });
+  await t.test('semantic Markdown keeps surrounding links and pictures while listing unsupported blocks', async () => {
+    await page.goto(source);
+    await page.waitForFunction(() => window.fixture);
+    const result = await page.evaluate(() => window.fixture.semanticLayoutExport([
+      { uid: 'h', kind: 'styled', type: 'h2', blockId: 'db-heading', html: '<strong>小节</strong>' },
+      { uid: 'pic', kind: 'styled', type: 'imageCard', src: '/api/image/first.png', linkHref: '/photo/ref', caption: '第一图' },
+      { uid: 'raw', kind: 'raw', html: '<p><a href="/ref">出处</a> <a href="javascript:void(0)">安全保留文字</a></p>'
+        + '<figure><img src="/api/image/second.png"><figcaption>第二图</figcaption></figure>'
+        + '<table><tr><td>表格内文</td></tr></table><svg><text>SVG 内文</text></svg>' },
+    ]));
+    assert.match(result.markdown, /## \*\*小节\*\*/);
+    assert.match(result.markdown, /\[!\[第一图\]\(\/api\/image\/first.png\)\]\(<\/photo\/ref>\)/);
+    assert.match(result.markdown, /\[出处\]\(<\/ref>\)/);
+    assert.match(result.markdown, /!\[第二图\]\(\/api\/image\/second.png\)/);
+    assert.match(result.markdown, /安全保留文字/);
+    assert.doesNotMatch(result.markdown, /javascript:|表格内文|SVG 内文|<table|<svg/);
+    assert.deepEqual(result.omissions, [{ block: 3, reasons: ['不安全或不可移植的链接', '表格', 'SVG 图形或交互'] }]);
+  });
+
   await t.test('phone preview keeps SVG slot links and refuses oversized content without dropping anything', async () => {
     await page.goto(source);
     await page.waitForFunction(() => window.fixture);

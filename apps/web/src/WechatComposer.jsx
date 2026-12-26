@@ -9,7 +9,8 @@ import { photoCardContent, photoCardSource } from './wechat/pickerPhoto';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { copyText } from './utils/clipboard';
-import { layoutToMarkdown } from './utils/wechatWorkflow';
+import { describeLayoutOmissions, semanticLayoutExport } from './wechat/layoutSemanticExport';
+import { readErrorBody } from './services/httpError.mjs';
 import DOMPurify from 'dompurify';
 import { Layout, Button, Input, Modal, Toast, Typography, Empty } from './ui';
 import { TransferManuscript } from './NewsIntake';
@@ -500,6 +501,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   [title, digest, doc, previewMeta, themeKey, effectiveConfig, sourceDocument]);
   const transferSource = React.useMemo(() => layoutManuscriptSource(archiveContent), [archiveContent]);
   const [coverTransfer, setCoverTransfer] = React.useState(null);
+  const [exportReview, setExportReview] = React.useState(null);
   const [checkingCover, setCheckingCover] = React.useState(false);
   const [coverTransferError, setCoverTransferError] = React.useState('');
   const coverRequest = React.useRef(null);
@@ -1201,9 +1203,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const handleCopyMarkdown = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }
     try {
-      const markdown = layoutToMarkdown(doc);
-      await copyText(markdown ?? docToPlainText(doc));
-      Toast.success(markdown === null ? '复杂排版已按纯文本复制' : '已复制 Markdown');
+      const { markdown, omissions } = semanticLayoutExport(doc);
+      const copy = async () => {
+        await copyText(markdown);
+        Toast.success('已复制 Markdown');
+      };
+      if (omissions.length) setExportReview({ title: '核对 Markdown 转出内容', omissions,
+        snapshot: currentContent.current, confirm: markdown ? copy : null, label: '复制可转出的内容' });
+      else if (markdown) await copy();
+      else Toast.warning('这份排版稿没有可转出的内容。');
     } catch (e) {
       Toast.error(e && e.message ? e.message : '复制失败');
     }
@@ -1427,7 +1435,11 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         setArchiveSaveOpen(false);
         setDirty(true);
         Toast.warning('尚未收到保存回执，可继续编辑并重试');
-      } else Toast.error(error?.status === 400 ? '内容不合法或过大，请检查后重试' : '保存失败，当前编辑内容已保留');
+      } else if (error?.status === 400) {
+        if (!target) setPendingCreation(null);
+        const message = readErrorBody(error)?.message;
+        Toast.error(`${message || '稿件内容格式不正确或超出大小限制。'}当前修改已保留，可调整后重试。`);
+      } else Toast.error('保存失败，当前编辑内容已保留');
     } finally {
       saveLock.current = false;
       if (mounted.current) setSaving(false);
@@ -1549,12 +1561,23 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }
 
   function transferLayout(destination, article) {
-    const { message, repeatedPhotos } = transferSource.read();
+    const { message, omissions, repeatedPhotos } = transferSource.read();
     const social = isSocialChannel(destination.key);
     if (message || (social && repeatedPhotos)) {
-      Toast.warning(message || '目标图集每张照片只能出现一次，请移除重复配图后再转稿。');
+      if (message && omissions?.length) setExportReview({ title: '这份稿件没有可转出的内容', omissions });
+      else Toast.warning(message || '目标图集每张照片只能出现一次，请移除重复配图后再转稿。');
       return false;
     }
+    if (omissions?.length) {
+      setExportReview({ title: '核对转稿内容', omissions, snapshot: archiveContent, label: '转出可用内容',
+        confirm: () => transferReviewedLayout(destination, article) });
+      return true;
+    }
+    return transferReviewedLayout(destination, article);
+  }
+
+  function transferReviewedLayout(destination, article) {
+    const social = isSocialChannel(destination.key);
     const choices = layoutCoverChoices(archiveContent);
     if (social && choices.length) {
       const token = getToken();
@@ -2106,6 +2129,20 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         onEditCover={handleRequestCoverEdit}
       />
 
+      {exportReview && <Modal visible title={exportReview.title} onCancel={() => setExportReview(null)}
+        okText={exportReview.label} footer={exportReview.confirm ? undefined : null} onOk={async () => {
+          if (exportReview.snapshot !== currentContent.current) {
+            Toast.warning('排版稿已变化，请关闭后重新转出。');
+            setExportReview(null);
+            return;
+          }
+          try {
+            if (await exportReview.confirm() !== false) setExportReview(null);
+          } catch (error) { Toast.error(error.message || '转出失败，请重试'); }
+        }}>
+        <p>{exportReview.confirm ? '继续后，下列内容不会随稿带出，原稿会保留。' : '下列内容无法从当前稿件转出。'}</p>
+        <ul>{describeLayoutOmissions(exportReview.omissions).map(reason => <li key={reason}>{reason}</li>)}</ul>
+      </Modal>}
       {coverTransfer && <Modal visible title="是否带入公众号独立封面？" onCancel={() => {
         if (!checkingCover) setCoverTransfer(null);
       }} footer={null}>

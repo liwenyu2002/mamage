@@ -39,6 +39,16 @@ const planFor = input => ({ blocks: input.doc.map(block => ({ uid: block.uid, st
   : builtin.templates[0].blockConfig[block.type] })), accent: '#277a70', body: { fontSize: 16, lineHeight: 1.8 }, page: { paddingX: 20 } });
 const fakeModel = value => ({ chat: { completions: { create: async () => ({ choices: [{ finish_reason: 'stop', message: { content: JSON.stringify(value) } }], usage: { total_tokens: 100 } }) } } });
 
+test('AI still rejects long local manuscripts', () => {
+  for (const count of [120, 121, 300]) {
+    const source = { title: '测试', doc: Array.from({ length: count }, (_, i) => ({
+      uid: `line-${i}`, kind: 'para', html: '合成段落',
+    })) };
+    if (count === 120) assert.equal(normalizeLayoutSource(source).doc.length, count);
+    else assert.throws(() => normalizeLayoutSource(source), { status: 400 });
+  }
+});
+
 test('layout sees immutable image groups without photo URLs and fingerprints grouping changes', () => {
   const doc = Array.from({ length: 4 }, (_, i) => ({ ...source.doc[2], uid: `photo-${i}`, galleryId: i < 2 ? 'group-a' : 'group-b', galleryColumns: 2 }));
   const input = buildLayoutRequest({ source: { title: '两组图', doc }, brief: '简洁' }, catalog);

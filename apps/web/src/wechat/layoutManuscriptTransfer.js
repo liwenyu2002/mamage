@@ -1,43 +1,36 @@
 import { articleImages, changeArticleBlock } from '../utils/newsArticle';
 import { indexArticlePhotoReferences } from '../utils/newsPhotoSelection';
 import { getMediaKind, getPhotoId, parsePhotoId } from '../utils/photoMedia';
-import { layoutToMarkdown } from '../utils/wechatWorkflow';
+import { semanticLayoutExport, semanticUrl } from './layoutSemanticExport';
 import { isPlaceholderImage } from './imagePlaceholders';
-import { BUILTIN_BLOCKS_BY_ID } from './themes';
 
 function prepareLayout({ doc, sourceDocument }) {
   const unavailable = message => ({ markdownText: '', photos: [], message });
-  if (doc.some(block => block?.kind === 'raw' || block?.galleryTemplate ||
-    (block?.blockId && !isBuiltinBlock(block.blockId)) || /<(?:img|svg|video|table)\b/i.test(block?.html || ''))) {
-    return unavailable('排版含复杂内容，无法完整转稿。可从排版稿复制所需内容。');
-  }
   const sourcePhotos = Array.isArray(sourceDocument?.photos) ? sourceDocument.photos : [];
   const idFor = indexArticlePhotoReferences(sourcePhotos);
   const metadata = new Map(sourcePhotos.map(photo => [getPhotoId(photo), photo]));
   const photos = [];
-  const byBlock = new Map();
-  for (const [index, block] of doc.entries()) {
-    if (block?.type !== 'imageCard') continue;
-    const url = String(block.src || '').trim();
+  let blocked = '';
+  // A headline on the actual canvas stays as a section of the transferred article.
+  const blocks = doc.map(block => block?.headingLevel === 1 && block.type !== 'imageCard' ? { ...block, headingLevel: 2 } : block);
+  const { markdown: markdownText, omissions } = semanticLayoutExport(blocks, (block, { index, imported, skip }) => {
+    const url = semanticUrl(block.src, true);
     const id = getPhotoId(block) || idFor(url);
-    if (block.imgStyle?.aspect) return unavailable(`第 ${index + 1} 块的裁切效果无法随稿带走，请先换成已裁切的图库照片。`);
-    if (isPlaceholderImage(url) || !id || !/^(?:https?:\/\/|\/[^/])[^\s]+$/i.test(url) || getMediaKind(url) === 'video') {
-      return unavailable(`第 ${index + 1} 块的图片无法随稿带走，请换成可用的图库照片。`);
+    if (block.imgStyle?.aspect || isPlaceholderImage(url) || !id || !url || getMediaKind(url) === 'video') {
+      if (imported) skip('无法核对图库记录的配图');
+      else if (!blocked) blocked = block.imgStyle?.aspect
+        ? `第 ${index + 1} 块的裁切效果无法随稿带走，请先换成已裁切的图库照片。`
+        : `第 ${index + 1} 块的图片无法随稿带走，请换成可用的图库照片。`;
+      return '';
     }
     const photo = { ...metadata.get(id), id, url, src: url,
       thumbUrl: url, caption: String(block.caption ?? ''),
       ...(typeof block.altText === 'string' ? { altText: block.altText } : {}) };
-    byBlock.set(block, photo);
     photos.push(photo);
-  }
-
-  // The headline is a separate field. Keep a matching heading on the actual canvas as a section.
-  const blocks = doc.map(block => block?.headingLevel === 1 && block.type !== 'imageCard' ? { ...block, headingLevel: 2 } : block);
-  const markdownText = layoutToMarkdown(blocks, block => {
-    const photo = byBlock.get(block);
-    return changeArticleBlock({ ...block, type: 'image', href: `PHOTO:${photo.id}` }, photo.caption).raw;
+    return changeArticleBlock({ ...block, type: 'image', href: `PHOTO:${id}` }, photo.caption).raw;
   });
-  if (!markdownText) return unavailable('排版稿还没有可转出的正文或配图。');
+  if (blocked) return unavailable(blocked);
+  if (!markdownText) return { ...unavailable('排版稿还没有可转出的正文或配图。'), omissions };
   const images = articleImages(markdownText);
   if (images.length !== photos.length || images.some((image, index) => image.href !== `PHOTO:${photos[index].id}`)) {
     return unavailable('排版含无法完整带走的图片，请检查图块后再转稿。');
@@ -48,11 +41,7 @@ function prepareLayout({ doc, sourceDocument }) {
     if (urls.has(id) && urls.get(id) !== url) return unavailable('同一图库照片用了不同版本，请统一后再转稿。');
     urls.set(id, url);
   }
-  return { markdownText, photos, repeatedPhotos: urls.size !== photos.length };
-}
-
-function isBuiltinBlock(id) {
-  return Object.hasOwn(BUILTIN_BLOCKS_BY_ID, id);
+  return { markdownText, photos, omissions, repeatedPhotos: urls.size !== photos.length };
 }
 
 // TransferManuscript reads these fields when a destination is chosen. Keep conversion out of typing.
