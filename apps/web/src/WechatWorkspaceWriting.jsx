@@ -5,7 +5,7 @@ import { getNavigation, navigate } from './utils/navigation';
 import { Button, Modal, Toast } from './ui';
 import { IconListView, IconDownload } from './ui/icons';
 import { wechatAiDraftKey, wechatDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, compositionName, readDraftSnapshot } from './utils/wechatDraftState';
-import { hasNewsDraft, newsDraftKey } from './utils/newsWriterState';
+import { hasNewsDraft, isNewsBatchDone, newsDraftKey } from './utils/newsWriterState';
 import { workflowKey, workflowDraftForStorage, hasLargeInlineImage, contentSignature, freezeContent, mergeContentIntoLayout, writeLayoutToContent } from './utils/wechatWorkflow';
 import { getComposition, saveComposition } from './services/wechatCompositionService';
 import './newsWriter.css';
@@ -210,6 +210,17 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
   const [contentRestoreBlocked, setContentRestoreBlocked] = React.useState(initial.contentRestoreBlocked);
   const contentRestore = React.useRef({ request: initial.contentRestoreBlocked ? null : initial.pendingContent, applied: false });
   const [initialContentDraft, setInitialContentDraft] = React.useState(session.draft || null);
+  // A saved layout can be previewed on its own. Hand-offs and unfinished jobs
+  // still need the writer to persist their results, even before the first edit.
+  const [writerOpened, setWriterOpened] = React.useState(false);
+  const needWriter = mode === 'ai' && Boolean(
+    (stage === 'content' && view === 'writing' && !concealed) ||
+    initialContentDraft || session.activityIntent || restoredArticle ||
+    (initial.content?.batchId && !isNewsBatchDone(initial.content.batchStatus))
+  );
+  React.useLayoutEffect(() => {
+    if (needWriter) setWriterOpened(true);
+  }, [needWriter]);
   const [backupsOpen, setBackupsOpen] = React.useState(false);
   const [splitView, setSplitView] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -238,7 +249,7 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
   const downloadRecovery = () => {
     commitFocusedText();
     const stagedContent = contentRestore.current.applied ? null : pendingContent?.article;
-    const data = { content: stagedContent || snapshotHandle.current?.read() || initialContentDraft,
+    const data = { content: stagedContent || snapshotHandle.current?.read() || initialContentDraft || initial.content,
       layout: currentLayout(), confirmed };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a'); link.href = url; link.download = (article?.title || '推文草稿').slice(0, 60) + '.json';
@@ -661,14 +672,14 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
     </div> : null}
     {stage !== 'content' && confirmed && !contentCurrent ? <p className="wechat-workflow-notice" role="status">内容稿已修改，现有排版稿仍保留。重新确认内容后可生成新版排版。</p> : null}
     {stage === 'content' && layoutDirty ? <p className="wechat-workflow-notice" role="status">排版稿有未回写的文字改动。 <Button size="small" onClick={syncLayoutToContent}>同步回内容稿</Button></p> : null}
-    <div hidden={stage !== 'content'}><React.Suspense fallback={<p role="status">正在加载内容稿…</p>}>
+    {(writerOpened || needWriter) && <div hidden={stage !== 'content'}><React.Suspense fallback={<p role="status">正在加载内容稿…</p>}>
       <Writer currentUser={currentUser} workspaceId={workspaceId} initialChannelKey="wechat_article" onOpenComposer={confirmContent}
         onTransfer={onTransfer ? transferContent : undefined}
         activityIntent={session.activityIntent}
         draftStorageKey={contentKey} snapshotHandle={snapshotHandle} onDraftSaved={onContentSaved} onArticleChange={onArticleChange} onBusyChange={onBusyChange}
         restoredArticle={restoredArticle} onRestoreConflict={blockContentRestore} initialDraft={initialContentDraft} />
       {session.activityIntent && <ConsumeActivityIntent version={session.version} onConsume={consumeActivityIntent} />}
-    </React.Suspense></div>
+    </React.Suspense></div>}
     {confirmed ? <div hidden={stage !== 'styles'}><WechatLayoutPanel headers={scopeHeaders} confirmed={confirmed} current={contentCurrent}
       active={stage === 'styles'} existing={styled} storageKey={stateKey} onBack={openContentStage} onApply={applyLayout} onSaveContent={() => saveBackup('content')} /></div> : null}
     {composer !== null ? <div className={`wechat-split-stage${splitView ? ' is-split' : ''}`} hidden={stage !== 'styled'}>

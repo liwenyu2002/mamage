@@ -10,23 +10,48 @@ import {
 } from './components/liquid-glass/glass-menu';
 import './MediaStudioNav.css';
 import { setMediaStudioStationSlot } from './mediaStudioStationSlot';
+import { getNavigation, navigate } from './utils/navigation';
+
+const PRELOAD_DELAY = 180;
 
 export default function MediaStudioNav({ platforms, active, onSelect, onPreload }) {
   const menuLabelId = React.useId();
   const ActiveIcon = active.editor === 'video' ? Clapperboard : FileText;
+  const intent = React.useRef(null);
+  const cancelPreload = React.useCallback(platform => {
+    if (!intent.current || (platform && intent.current.platform !== platform)) return;
+    clearTimeout(intent.current.timer);
+    intent.current = null;
+  }, []);
+  React.useEffect(() => cancelPreload, [active.key, onPreload, cancelPreload]);
+
+  const schedulePreload = platform => {
+    cancelPreload();
+    if (!onPreload || platform.editor === active.editor || navigator.connection?.saveData) return;
+    const route = getNavigation().getSnapshot();
+    const timer = setTimeout(() => {
+      intent.current = null;
+      if (route === getNavigation().getSnapshot()) onPreload(platform);
+    }, PRELOAD_DELAY);
+    intent.current = { platform, timer };
+  };
 
   const option = (platform) => {
     const Icon = platform.editor === 'video' ? Clapperboard : FileText;
     return (
       <GlassMenuRadioItem key={platform.key} label={platform.label} value={platform.key} closeOnSelect
-        onPointerEnter={() => onPreload?.(platform)} onFocus={() => onPreload?.(platform)}
+        onPointerEnter={event => { if (event.pointerType !== 'touch') schedulePreload(platform); }}
+        onPointerLeave={() => cancelPreload(platform)} onPointerCancel={() => cancelPreload(platform)}
+        onFocus={() => schedulePreload(platform)} onBlur={() => cancelPreload(platform)}
         render={({ onClick, ...props }) => (
           <a {...props} href={platform.path} aria-current={platform.key === active.key ? 'page' : undefined}
             onClick={event => {
+              cancelPreload();
               if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
               onClick?.(event);
               event.preventDefault();
-              onSelect(platform);
+              // The shell preloads on selection, so notify it only after draft guards accept the route.
+              if (platform.key !== active.key && navigate(platform.path)) onSelect(platform);
             }} />
         )}>
         <Icon aria-hidden="true" />
@@ -38,7 +63,7 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
   return (
     <nav className="media-studio-nav" aria-label="媒体平台" data-glass-theme="dark">
       <div className="media-studio-nav-title">全媒体编辑台</div>
-      <GlassDropdownMenu over="edge" from="anchor" tempo="quick">
+      <GlassDropdownMenu over="edge" from="anchor" tempo="quick" onOpenChange={open => { if (!open) cancelPreload(); }}>
         <GlassDropdownMenuTrigger className="media-studio-trigger" data-glass-fill=""
           aria-label={`切换编辑类型，当前${active.label}`}>
           <ActiveIcon aria-hidden="true" />
