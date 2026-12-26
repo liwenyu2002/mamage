@@ -23,20 +23,52 @@ const maxArchiveImages = 32;
 const maxArchivedImageBytes = 768 * 1024;
 const minArchivedImageBytes = 1024;
 
+const maxStillPixels = 24000000;
+const maxProbeFrames = 24;
+const probeSide = 48;
+
+async function visibleFrame(source, { width, height, pageHeight, pages }, signal) {
+  // Decode a bounded prefix in one pass so dependent GIF/WebP frames are
+  // composited in order. Only thumbnails enter the pixel inspection.
+  const count = Math.min(pages, maxProbeFrames, Math.floor(maxStillPixels / (width * (pageHeight || height))));
+  if (!count) throw Error('IMAGE_TOO_LARGE');
+  const { data, info } = await sharp(source, { pages: count, limitInputPixels: maxStillPixels })
+    .resize({ width: probeSide, height: probeSide, fit: 'inside', withoutEnlargement: true })
+    .toColourspace('srgb').ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+  signal?.throwIfAborted();
+
+  const pixels = info.width * (info.pageHeight || info.height);
+  const stride = pixels * 4;
+  const minVisible = Math.min(pixels, Math.max(2, Math.ceil(pixels / 100)));
+  for (let offset = 0; offset + stride <= data.length; offset += stride) {
+    let visible = 0;
+    for (let i = offset; i < offset + stride; i += 4) {
+      // Measure contrast against a white reader surface, accounting for alpha.
+      const contrast = (255 - Math.min(data[i], data[i + 1], data[i + 2])) * data[i + 3];
+      if (contrast >= 24 * 255 && ++visible >= minVisible) return offset / stride;
+    }
+  }
+  throw Error('IMAGE_NO_VISIBLE_FRAME');
+}
+
 async function encode(source, limit = maxImageBytes, signal) {
-  const still = sharp(source, { limitInputPixels: 24000000 });
+  let still = sharp(source, { limitInputPixels: maxStillPixels });
   const metadata = await still.metadata();
   if (!['jpeg', 'png', 'webp', 'gif', 'heif'].includes(metadata.format)) throw Error('INVALID_IMAGE');
   signal?.throwIfAborted();
-  // WeChat banners often open on a white frame. Bound decoded animation as well as output bytes.
-  if (metadata.format === 'gif') {
-    const { width, height, pages } = metadata;
-    if (pages > 1 && pages <= 240 && width * height * pages <= 48000000) {
-      const animated = await sharp(source, { animated: true, limitInputPixels: 48000000 })
-        .resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true })
-        .webp({ quality: 84, effort: 1 }).toBuffer();
-      if (animated.length <= limit) return animated;
-    }
+  // Preserve a small GIF animation when both decoded pixels and output fit.
+  const { width, height, pageHeight, pages, format } = metadata;
+  if (format === 'gif' && pages > 1 && pages <= 240 && width * (pageHeight || height) * pages <= 48000000) {
+    const animated = await sharp(source, { animated: true, limitInputPixels: 48000000 })
+      .resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true })
+      .webp({ quality: 84, effort: 1 }).toBuffer();
+    signal?.throwIfAborted();
+    if (animated.length <= limit) return animated;
+  }
+
+  if ((format === 'gif' || format === 'webp') && pages > 1) {
+    const page = await visibleFrame(source, metadata, signal);
+    if (page) still = sharp(source, { page, limitInputPixels: maxStillPixels });
   }
 
   const sizes = limit === maxImageBytes

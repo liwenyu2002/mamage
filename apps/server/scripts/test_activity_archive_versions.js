@@ -148,6 +148,61 @@ test('a 21-image article archives the closing photo and reports missing unique p
     /INVALID_IMAGE/);
 });
 
+function animation(frames, format) {
+  const width = 64, pageHeight = 48;
+  const pixels = Buffer.concat(frames.map(rgba =>
+    Buffer.alloc(width * pageHeight * 4, Buffer.from(rgba))));
+  const image = sharp(pixels, { raw: { width, height: pageHeight * frames.length, pageHeight, channels: 4 } });
+  return image[format]({ delay: frames.map(() => 60), loop: 0 }).toBuffer();
+}
+
+async function assertVisibleBlueStill(bytes, limit) {
+  assert.ok(bytes.length <= limit);
+  assert.equal((await sharp(bytes).metadata()).pages || 1, 1);
+  const [r, g, b, alpha] = await sharp(bytes).ensureAlpha().raw().toBuffer();
+  assert.ok(b > Math.max(r, g) + 40 && alpha > 240);
+}
+
+test('animation byte fallback keeps a visible frame and fitting GIF stays animated', async () => {
+  const white = [255, 255, 255, 255];
+  const frames = [white, ...Array.from({ length: 12 }, (_, i) => [25 + i * 7, 30, 160, 255])];
+  const source = await animation(frames, 'gif');
+  assert.ok((await sharp(await encodeArchiveImage(source)).metadata()).pages > 1);
+  const limit = 350;
+  await assertVisibleBlueStill(await encodeArchiveImage(source, limit), limit);
+});
+
+test('animation over the GIF frame limit keeps a visible static frame', async () => {
+  const frames = [[255, 255, 255, 255], ...Array.from({ length: 240 }, (_, i) => [20 + i % 2 * 42, 32, 180, 255])];
+  const source = await animation(frames, 'gif');
+  assert.equal((await sharp(source).metadata()).pages, 241);
+  const limit = 1000;
+  await assertVisibleBlueStill(await encodeArchiveImage(source, limit), limit);
+});
+
+test('animation WebP static fallback skips transparent and white frames', async () => {
+  const source = await animation([[240, 3, 5, 0], [255, 255, 255, 255], [20, 30, 160, 255]], 'webp');
+  assert.equal((await sharp(source).metadata()).pages, 3);
+  const limit = 350;
+  await assertVisibleBlueStill(await encodeArchiveImage(source, limit), limit);
+});
+
+test('a white static photo still follows the ordinary encoding path', async () => {
+  const source = await sharp({ create: { width: 64, height: 48, channels: 3, background: 'white' } }).png().toBuffer();
+  const result = await encodeArchiveImage(source, 350);
+  const metadata = await sharp(result).metadata();
+  assert.equal(metadata.format, 'webp');
+  assert.deepEqual([metadata.width, metadata.height], [64, 48]);
+  assert.ok(result.length <= 350);
+});
+
+test('animation with no visible frame in the bounded sample stays missing', async () => {
+  const frames = Array.from({ length: 24 }, (_, i) => [255, 255, 255, i % 2 ? 255 : 0]);
+  const source = await animation([...frames, [20, 30, 160, 255]], 'webp');
+  assert.equal((await sharp(source).metadata()).pages, 25);
+  await assert.rejects(encodeArchiveImage(source, 350), /IMAGE_NO_VISIBLE_FRAME/);
+});
+
 test('an over-limit article samples the whole gallery while storing at most 32 URLs', async () => {
   const state = fixture();
   const photos = Array.from({ length: 60 }, (_, id) => photo(id));
