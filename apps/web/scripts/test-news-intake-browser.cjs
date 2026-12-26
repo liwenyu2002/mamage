@@ -9,7 +9,9 @@ const JSZip = require('jszip');
 const webpack = require('webpack');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 const { createServer, root } = require('./serve-news-usability.cjs');
-const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
+const requireServer = createRequire(path.join(root, '../server/package.json'));
+const { chromium } = requireServer('playwright');
+const sharp = requireServer('sharp');
 
 const draftKey = 'mamage.aiNewsWriter.draft.v2:71:82:press_release';
 const title = '青禾校报活动记录';
@@ -21,9 +23,18 @@ const unavailable = 'AI 写稿暂不可用，请联系管理员检查模型配�
 const fileName = '活动记录.docx';
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64');
 
-let browser, server, dist, base, word;
+let browser, server, dist, base, word, wordPhoto;
 
 before(async () => {
+  const width = 120, height = 90, channels = 3;
+  const pixels = Buffer.alloc(width * height * channels);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const tile = (Math.floor((x + y) / 14) + Math.floor(y / 13)) % 2;
+      pixels.set(tile ? [240, 218, 180] : [38, 70, 95], (x + y * width) * channels);
+    }
+  }
+  wordPhoto = await sharp(pixels, { raw: { width, height, channels } }).png().toBuffer();
   const doc = new Document({ sections: [{ children: [
     new Paragraph({ heading: HeadingLevel.TITLE, text: title }),
     new Paragraph({ heading: HeadingLevel.HEADING_1, text: section }),
@@ -33,7 +44,7 @@ before(async () => {
       new ExternalHyperlink({ link: articleLink, children: [new TextRun('活动来源')] }),
       new TextRun('了解详细安排。'),
     ] }),
-    new Paragraph({ children: [new ImageRun({ type: 'png', data: pixel, transformation: { width: 1, height: 1 } })] }),
+    new Paragraph({ children: [new ImageRun({ type: 'png', data: wordPhoto, transformation: { width, height } })] }),
     new Paragraph('现场照片由活动组提供。'),
   ] }] });
   word = await Packer.toBuffer(doc);
@@ -211,6 +222,73 @@ test('Word 配图只在手动确认后带入原文，替换可以撤销，刷新
   await savedDraft(page, body);
   await page.reload();
   await page.locator('.news-markdown-editor img[src*="/api/image/52.png"]').waitFor();
+}));
+
+test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图确认及撤销', async () => offlineWriter(async page => {
+  const galleryPhoto = id => ({
+    id, projectId: 33, url: `/api/image/${id}.png?ma=test`, thumbUrl: `/api/image/${id}-thumb.png?ma=test`,
+  });
+  const selected = [galleryPhoto(52), galleryPhoto(53)];
+  const compared = [];
+  await page.route('**/api/image/**', route => {
+    const request = route.request();
+    const pathname = new URL(request.url()).pathname;
+    if (request.resourceType() === 'fetch') compared.push(pathname);
+    return route.fulfill({ contentType: 'image/png', body: pathname.startsWith('/api/image/52') ? wordPhoto : pixel });
+  });
+  await page.route('**/api/projects/list**', route => route.fulfill({ json: { list: [] } }));
+  await page.setViewportSize({ width: 320, height: 800 });
+  const previousText = '本稿已有一段原文。';
+  await material(page).fill(previousText);
+  await button(page, '直接编辑原文').click();
+  await savedDraft(page, previousText);
+  await page.evaluate(({ key, selected, incompatible }) => {
+    const stored = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify({ ...stored, selectedPhotos: [...selected, ...incompatible] }));
+  }, { key: draftKey, selected, incompatible: [
+    { ...galleryPhoto(60), mediaType: 'video' },
+    { ...galleryPhoto(61), uploadPlaceholder: true },
+    { id: 62, url: '/api/image/62.png' },
+  ] });
+  await page.reload();
+  assert.equal(await paragraph(page).innerText(), previousText);
+  await button(page, '补充材料 / 重新生成').click();
+
+  const dialog = await chooseWord(page);
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  const review = dialog.getByRole('region', { name: '匹配文档配图' });
+  const compare = button(review, '用本稿 2 张照片比对');
+  await compare.click();
+  assert.equal(await picker.count(), 0);
+  assert.deepEqual(await review.getByRole('button', { name: /^匹配图库照片 / }).evaluateAll(
+    buttons => buttons.map(control => control.getAttribute('aria-label'))), ['匹配图库照片 52', '匹配图库照片 53']);
+  await review.getByRole('status').filter({ hasText: '已标出相似照片，请核对后点选。' }).waitFor();
+  assert.deepEqual(compared.sort(), ['/api/image/52-thumb.png', '/api/image/53-thumb.png']);
+  await dialog.getByText('未确认的 1 张配图将略过。', { exact: true }).waitFor();
+  assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+
+  await button(review, '更换候选照片').click();
+  await button(picker, '移除照片 52').click();
+  await button(picker, '使用所选照片').click();
+  assert.equal(await button(review, '匹配图库照片 52').count(), 0);
+  const candidate = button(review, '匹配图库照片 53');
+  assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
+  await candidate.click();
+  assert.equal(await candidate.getAttribute('aria-pressed'), 'true');
+  await button(review, '取消匹配').click();
+  assert.equal(await candidate.getAttribute('aria-pressed'), 'false');
+  await candidate.click();
+
+  await button(dialog, '替换本稿').click();
+  const saved = await savedDraft(page, body);
+  const markdown = saved.channelContent.press_release.markdownText;
+  assert.match(markdown, /\/api\/image\/53\.png/);
+  assert.doesNotMatch(markdown, /\/api\/image\/52\.png|blob:|data:image/);
+  assert.deepEqual(saved.selectedPhotos.slice(0, 2).map(photo => photo.id), [52, 53]);
+  await button(result(page), '撤销编辑').click();
+  const previous = await savedDraft(page, previousText);
+  assert.equal(previous.channelContent.press_release.markdownText, previousText);
+  assert.deepEqual(previous.selectedPhotos.map(photo => photo.id), [52, 53, 60, 61, 62]);
 }));
 
 test('空白写作台可将 Word 用作材料，手写和导入仍可使用', async () => offlineWriter(async page => {

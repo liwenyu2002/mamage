@@ -3,7 +3,7 @@ import { Check, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Button } from './ui';
 import { resolveAssetUrl } from './services/request';
 import NewsPhotoPicker from './NewsPhotoPicker';
-import { suggestWordPhotoMatches } from './utils/wordPhotoMatches';
+import { draftWordPhotoCandidates, suggestWordPhotoMatches } from './utils/wordPhotoMatches';
 import './NewsWordPhotos.css';
 
 // Embed only a transient reference to the current local Word image. Never put its bytes in draft state.
@@ -23,6 +23,7 @@ export default function NewsWordPhotos({ images, workspaceId, selectedPhotos, ma
   const [index, setIndex] = React.useState(0);
   const [suggestions, setSuggestions] = React.useState(null);
   const [browsing, setBrowsing] = React.useState(null);
+  const draftCandidates = React.useMemo(() => draftWordPhotoCandidates(selectedPhotos), [selectedPhotos]);
   const image = images[index];
   const matched = matches.get(image.number);
   const suggested = suggestions?.get(image.number);
@@ -43,6 +44,14 @@ export default function NewsWordPhotos({ images, workspaceId, selectedPhotos, ma
     return () => controller.abort();
   }, [images, pool]);
 
+  const compare = photos => {
+    setChoosing(false);
+    if (!photos.length) return;
+    setSuggestions(null);
+    setBrowsing(null);
+    setPool([...photos]);
+  };
+
   const assign = photo => {
     const next = new Map(matches);
     if (!photo || matched?.id === photo.id) next.delete(image.number);
@@ -57,7 +66,12 @@ export default function NewsWordPhotos({ images, workspaceId, selectedPhotos, ma
   return <section className="news-word-photos" aria-label="匹配文档配图">
     <div className="news-word-heading">
       <strong>文档配图 · 已确认 {matches.size}/{images.length}</strong>
-      <Button size="small" onClick={() => setChoosing(true)}>{pool ? '更换候选照片' : '匹配图库照片'}</Button>
+      <div className="news-word-pool-actions">
+        {draftCandidates.length > 0 && <Button size="small" onClick={() => compare(draftCandidates)}>
+          用本稿 {draftCandidates.length} 张照片比对
+        </Button>}
+        <Button size="small" onClick={() => setChoosing(true)}>{pool ? '更换候选照片' : '匹配图库照片'}</Button>
+      </div>
     </div>
     {!pool && <p>从相册或中转站选照片比对。确认后放回原文位置，文档图片不上传。</p>}
     {pool && <>
@@ -87,12 +101,6 @@ export default function NewsWordPhotos({ images, workspaceId, selectedPhotos, ma
       </div>
     </>}
     {choosing && <NewsPhotoPicker workspaceId={workspaceId} photos={pool || []} materialPhotos={selectedPhotos}
-      onConfirm={photos => {
-        setChoosing(false);
-        if (!photos.length) return;
-        setSuggestions(null);
-        setBrowsing(null);
-        setPool(photos);
-      }} onClose={() => setChoosing(false)} />}
+      onConfirm={compare} onClose={() => setChoosing(false)} />}
   </section>;
 }

@@ -2,6 +2,7 @@ import { mapConcurrent } from '../../../server/lib/editor_shared/mapConcurrent.m
 import { assertCurrentSession, getToken, subscribeSessionChange } from '../services/sessionToken';
 import { readImageFile } from './imageFile';
 import { hasAsciiControl } from './asciiControl';
+import { mergeNewsPhotos, normalizeNewsPhoto } from './newsPhotoSelection';
 import { parseRecordId } from './recordId';
 import { SAMPLE_SIZE, clearMatch, documentSample, gallerySample, photoDistance } from './cropSimilarity';
 
@@ -24,6 +25,16 @@ function libraryUrl(value) {
   } catch {
     return null;
   }
+}
+
+export function draftWordPhotoCandidates(photos = []) {
+  const compatible = photos.flatMap(item => {
+    if (item?.uploadPlaceholder) return [];
+    const photo = normalizeNewsPhoto(item);
+    if (!photo || !libraryUrl(photo.url)) return [];
+    return [libraryUrl(photo.thumbUrl) ? photo : { ...photo, thumbUrl: photo.url }];
+  });
+  return mergeNewsPhotos(compatible);
 }
 
 // createImageBitmap itself cannot be cancelled. Release any bitmap that finishes
