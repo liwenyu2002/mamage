@@ -18,8 +18,35 @@ export function photoPlacementId(url) {
 }
 
 function managed(url) {
-  return url?.origin === window.location.origin && url.pathname.startsWith('/api/image/')
+  return !!url && url.origin === window.location.origin && url.pathname.startsWith('/api/image/')
     && url.pathname !== '/api/image/' && url.searchParams.getAll('ma').length === 1 && Boolean(url.searchParams.get('ma'));
+}
+
+export function isGalleryImageAddress(url) {
+  return !!url && url.origin === window.location.origin &&
+    (url.pathname.startsWith('/api/image/') || url.pathname.startsWith('/uploads/'));
+}
+
+function withoutPlacement(hash) {
+  return hash.split('&').filter(part => !part.startsWith('mamage-photo=')).join('&');
+}
+
+export function withGalleryPhotoId(value, id) {
+  const url = photoAddress(value);
+  if (!managed(url) || !parseRecordId(id) || photoPlacementId(url) === Number(id)) return value;
+  const [address, hash = ''] = value.split('#', 2);
+  const fragment = withoutPlacement(hash);
+  return address + '#' + (fragment ? fragment + '&' : '') + 'mamage-photo=' + id;
+}
+
+// A renewed signature identifies the same pixels only at the same rendition address.
+export function galleryRenditionKey(value) {
+  const url = photoAddress(value);
+  if (!managed(url)) return null;
+  url.searchParams.delete('ma');
+  const fragment = withoutPlacement(url.hash.slice(1));
+  const pathname = url.pathname.replace(/\(/g, '%28').replace(/\)/g, '%29');
+  return pathname + url.search + (fragment ? '#' + fragment : '');
 }
 
 // A cropped, embedded or external rendition must keep its own pixels even

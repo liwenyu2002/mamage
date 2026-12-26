@@ -1,7 +1,8 @@
+import { withGalleryPhotoId } from './galleryOriginals.js';
 import { marked } from 'marked';
 import { markdownLines, sanitizeArticleBody } from './newsMarkdown';
 import { groupDraftImages, renderDraftArticle, withoutImageGroupMarkers } from './newsArticle';
-import { newsPhotoUrls, withArticleDescriptions, indexArticleDescriptions } from './newsPhotoSelection';
+import { newsPhotoUrls, withArticleDescriptions, indexArticleDescriptions, indexArticleGallerySources } from './newsPhotoSelection';
 
 export function countVisibleChars(md) {
   try {
@@ -118,11 +119,14 @@ export function renderNewsPreviewBody(markdown, fallbackHtml, selectedPhotos, ar
   if (draft) groupDraftImages(doc, draft);
   const all = [...(selectedPhotos || []), ...(articlePhotos || [])];
   const byId = newsPhotoUrls(all);
+  const gallerySource = indexArticleGallerySources(all);
   const altFor = indexArticleDescriptions(withArticleDescriptions(all, articlePhotos));
   doc.querySelectorAll('img').forEach(image => {
     const href = image.getAttribute('src') || '';
     const id = /^PHOTO:([\w-]+)$/.exec(href)?.[1];
-    if (id && byId.has(id)) image.setAttribute('src', byId.get(id));
+    const selected = id && byId.has(id) ? { id, url: byId.get(id) } : null;
+    const current = gallerySource(selected ? withGalleryPhotoId(selected.url, id) : href) || selected;
+    if (current) image.setAttribute('src', withGalleryPhotoId(current.url, current.id));
     addFigure(image);
     const description = altFor(href);
     if (description !== undefined) image.alt = description;

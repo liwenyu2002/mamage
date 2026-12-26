@@ -16,7 +16,8 @@ import { NewsPhotoPicker } from './newsDialogs';
 import NewsBlockControls from './NewsBlockControls';
 import NewsSourcePhoto from './NewsSourcePhoto';
 import { findNewsFactLocation } from './utils/newsFactLocation';
-import { indexArticleDescriptions, indexArticlePhotoReferences } from './utils/newsPhotoSelection';
+import { withGalleryPhotoId } from './utils/galleryOriginals.js';
+import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 
 const MemoizedBlockControls = React.memo(NewsBlockControls);
 
@@ -74,6 +75,10 @@ const plugins = callbacks => [keymap({
 }), keymap(baseKeymap)];
 export default function NewsArticleEditor({ markdown, photos, workspaceId, onChange, title, onChangeTitle, onPhotosAdded, onSelectionChange, highlight, onUndo, onRedo, locateRequest }) {
   const altFor = React.useMemo(() => indexArticleDescriptions(photos), [photos]);
+  const displayFor = React.useMemo(() => {
+    const gallerySource = indexArticleGallerySources(photos);
+    return href => gallerySource(href)?.url ?? null;
+  }, [photos]);
   const host = React.useRef(null), view = React.useRef(null), emitted = React.useRef(markdown);
   const callbacks = React.useRef(null); callbacks.current = { onChange, onSelectionChange, onUndo, onRedo };
   const editSession = React.useRef(`manual-${Date.now()}-${Math.random().toString(36).slice(2)}`);
@@ -125,7 +130,7 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
   };
   React.useLayoutEffect(() => {
     const editor = new EditorView(host.current, {
-      state: EditorState.create({ schema, doc: editorDocument(markdown, altFor), plugins: plugins(callbacks) }),
+      state: EditorState.create({ schema, doc: editorDocument(markdown, altFor, displayFor), plugins: plugins(callbacks) }),
       attributes: { class: 'news-edit-document', 'aria-label': '内容稿正文', spellcheck: 'false' },
       decorations: state => {
         const decorations = []; let paragraph = 0, index = 0, titleFound = false;
@@ -353,12 +358,12 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     emitted.current = markdown;
     captionEditing.current = null;
     locatedSelection.current = null;
-    const doc = editorDocument(markdown, altFor), position = Math.min(view.current.state.selection.from, doc.content.size);
+    const doc = editorDocument(markdown, altFor, displayFor), position = Math.min(view.current.state.selection.from, doc.content.size);
     view.current.updateState(EditorState.create({ schema, doc, selection: TextSelection.near(doc.resolve(position)), plugins: plugins(callbacks) }));
     resetBlockLayout(doc);
     setEditorDoc(doc);
     updateMeta(view.current.state.doc);
-  }, [markdown, altFor, resetBlockLayout]);
+  }, [markdown, altFor, displayFor, resetBlockLayout]);
   React.useLayoutEffect(() => {
     const editor = view.current;
     if (!editor) return;
@@ -366,14 +371,17 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     editor.state.doc.forEach((node, pos) => {
       if (node.type.name !== 'photo') return;
       const altText = altFor(node.attrs.href) ?? null;
-      if (altText !== node.attrs.altText) transaction.setNodeMarkup(pos, null, { ...node.attrs, altText });
+      const displaySrc = displayFor(node.attrs.href);
+      if (altText !== node.attrs.altText || displaySrc !== node.attrs.displaySrc) {
+        transaction.setNodeMarkup(pos, null, { ...node.attrs, altText, displaySrc });
+      }
     });
     if (transaction.docChanged) {
       editor.updateState(editor.state.apply(transaction.setMeta('addToHistory', false)));
       resetBlockLayout(editor.state.doc);
       setEditorDoc(editor.state.doc);
     }
-  }, [altFor, resetBlockLayout]);
+  }, [altFor, displayFor, resetBlockLayout]);
   React.useLayoutEffect(() => { view.current?.setProps({}); }, [highlight]);
   const locateIssue = locateRequest?.issue, locateNonce = locateRequest?.nonce;
   React.useLayoutEffect(() => {
@@ -494,17 +502,27 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     {picking ? <NewsPhotoPicker workspaceId={workspaceId} photos={[]} onClose={() => setPicking(null)} onConfirm={photos => {
       const editor = view.current;
       if (picking.doc !== editor.state.doc) { setInsertError('正文已变化，请重新选择插入位置'); setPicking(null); return; }
-      const existing = new Set(); editor.state.doc.forEach(node => { if (node.type.name === 'photo') existing.add(node.attrs.href); });
+      const confirmedSource = indexArticleGallerySources(photos);
+      const existing = new Set(), refreshing = new Set();
+      editor.state.doc.forEach(node => {
+        if (node.type.name !== 'photo') return;
+        existing.add(node.attrs.href);
+        const current = confirmedSource(node.attrs.href);
+        if (current) refreshing.add(current.id);
+      });
       const added = photos.filter(photo => /^(https?:\/\/|\/[^/])/.test(photo.url || photo.thumbUrl || '')
-        && !existing.has(photo.url || photo.thumbUrl)).slice(0, Math.max(0, 30 - existing.size));
+        && !refreshing.has(photo.id) && !existing.has(photo.url || photo.thumbUrl)).slice(0, Math.max(0, 30 - existing.size));
       const nodes = [];
       for (let i = 0; i < added.length; i += MAX_WECHAT_GROUP_PHOTOS) {
         const group = added.slice(i, i + MAX_WECHAT_GROUP_PHOTOS);
         const galleryId = newEditorGalleryId();
-        nodes.push(...group.map(photo => schema.nodes.photo.create({ href: photo.url || photo.thumbUrl, altText: photo.altText ?? null,
+        nodes.push(...group.map(photo => schema.nodes.photo.create({ href: withGalleryPhotoId(photo.url || photo.thumbUrl, photo.id), altText: photo.altText ?? null,
           galleryId, galleryColumns: draftGalleryColumns(group.length) })));
       }
-      if (nodes.length) { insert(picking.pos, nodes); onPhotosAdded?.(added); } setPicking(null);
+      if (nodes.length) insert(picking.pos, nodes);
+      const confirmed = [...added, ...photos.filter(photo => refreshing.has(photo.id))];
+      if (confirmed.length) onPhotosAdded?.(confirmed);
+      setPicking(null);
     }} /> : null}
   </div>;
 }

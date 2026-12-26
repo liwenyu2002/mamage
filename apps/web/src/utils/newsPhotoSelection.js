@@ -1,4 +1,5 @@
 import { getMediaKind, getPhotoId, parsePhotoId } from './photoMedia';
+import { galleryOriginalId, galleryRenditionKey } from './galleryOriginals.js';
 
 export { parsePhotoId as newsPhotoId };
 export const NEWS_PHOTO_LIMIT = 30;
@@ -18,10 +19,33 @@ export function newsPhotoUrls(photos) {
   return byId;
 }
 
+// Use only versions present in the article's gallery records. A fragment alone cannot link a photo.
+export function indexArticleGallerySources(photos) {
+  const byRendition = new Map();
+  for (const photo of Array.isArray(photos) ? photos : []) {
+    const id = getPhotoId(photo);
+    if (!id) continue;
+    for (const url of photoUrlCandidates(photo)) {
+      const key = galleryRenditionKey(url);
+      if (!key) continue;
+      if (!byRendition.has(key)) byRendition.set(key, new Map());
+      const matches = byRendition.get(key);
+      if (!matches.has(id)) matches.set(id, { id, url });
+    }
+  }
+  return href => {
+    const matches = byRendition.get(galleryRenditionKey(href));
+    const declaredId = galleryOriginalId(href);
+    if (declaredId) return matches?.get(declaredId);
+    return matches?.size === 1 ? matches.values().next().value : undefined;
+  };
+}
+
 // Map a draft image only when the ID is selected or the URL belongs to exactly one selected photo.
 export function indexArticlePhotoReferences(photos) {
   const ids = new Set();
   const urls = new Map();
+  const gallerySource = indexArticleGallerySources(photos);
   for (const photo of Array.isArray(photos) ? photos : []) {
     const id = getPhotoId(photo);
     if (!id) continue;
@@ -34,6 +58,9 @@ export function indexArticlePhotoReferences(photos) {
     }
   }
   return href => {
+    const current = gallerySource(href);
+    if (current) return current.id;
+    if (galleryOriginalId(href)) return null;
     const id = /^PHOTO:\d+$/.test(href || '') ? parsePhotoId(href.slice(6)) : urls.get(href);
     return ids.has(id) ? id : null;
   };

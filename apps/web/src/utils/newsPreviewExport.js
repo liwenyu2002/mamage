@@ -1,23 +1,48 @@
 import { renderNewsPreview } from '../services/newsMatrixService';
-import { getToken, assertCurrentSession } from '../services/sessionToken';
+import { getToken, assertCurrentSession, tabWorkspaceHeaders } from '../services/sessionToken';
+import { readableStationPhotos } from '../services/newsStationPhotos';
+import { galleryOriginalId, isGalleryImageAddress } from './galleryOriginals';
+import { indexArticleGallerySources } from './newsPhotoSelection';
 import { readImageFile } from './imageFile';
 
-function check(signal, token) {
-  if (signal.aborted) throw new DOMException('已取消', 'AbortError');
-  assertCurrentSession(token);
+async function prepareGalleryImages(html, workspaceId, signal, check) {
+  // An inert copy lets the server path update signed URLs without starting
+  // another set of asset requests in this tab.
+  const template = document.createElement('template');
+  template.innerHTML = html;
+  const pictures = [...template.content.querySelectorAll('img')];
+  const refs = pictures.flatMap((image, index) => {
+    const href = image.getAttribute('src') || '';
+    const id = galleryOriginalId(href);
+    return id ? [{ image, index, href, id }] : [];
+  });
+  if (!refs.length) return template;
+  const photos = await readableStationPhotos(refs, { workspaceId, signal, requireScopedProjection: true });
+  check();
+  const allowed = new Set(photos.map(photo => photo.id));
+  const freshSource = indexArticleGallerySources(photos);
+  for (const { image, index, href, id } of refs) {
+    if (!allowed.has(id)) throw new Error(`第 ${index + 1} 张配图在当前小组已不可用，请重新选择`);
+    const fresh = freshSource(href);
+    if (fresh) image.setAttribute('src', fresh.url);
+    image.removeAttribute('srcset');
+  }
+  return template;
 }
 
-// Only the browser fallback needs an embedded bitmap. Reuse an image that is
-// already decoded when possible. A third party never receives session headers.
-async function inlinePhoto(image, signal) {
-  const url = new URL(image.currentSrc || image.src, location.href);
+async function inlinePhoto(image, href, signal) {
+  const url = new URL(href, location.href);
   let objectUrl;
   const canvas = document.createElement('canvas');
   try {
     let source = image;
-    if (url.origin !== location.origin && url.protocol !== 'data:' || !image.naturalWidth) {
+    // A decoded private image may predate revocation. Reload its bytes even
+    // when the current preview still has a usable bitmap.
+    if (isGalleryImageAddress(url) || (url.origin !== location.origin && url.protocol !== 'data:') ||
+        !image.naturalWidth || (image.currentSrc || image.src) !== url.href) {
       if (!['https:', 'http:', 'blob:', 'data:'].includes(url.protocol)) throw new Error();
-      const { blob } = await readImageFile(url, { signal, credentials: 'same-origin', maxBytes: 32 * 1024 * 1024 });
+      const { blob } = await readImageFile(url, { signal, credentials: 'same-origin', cache: 'no-store',
+        maxBytes: 32 * 1024 * 1024 });
       objectUrl = URL.createObjectURL(blob);
       source = new Image();
       source.src = objectUrl;
@@ -39,25 +64,30 @@ async function inlinePhoto(image, signal) {
   }
 }
 
-async function browserCapture(article, width, token, signal) {
+async function browserCapture(article, template, width, signal, check) {
   const { toBlob } = await import(/* webpackChunkName: "news-image-export" */ 'html-to-image');
-  check(signal, token);
-  const clone = article.cloneNode(true);
+  check();
   const originals = article.querySelectorAll('img');
-  const pictures = [...clone.querySelectorAll('img')];
+  const pictures = [...template.content.querySelectorAll('img')];
   for (const [index, image] of pictures.entries()) {
-    check(signal, token);
+    check();
     image.removeAttribute('srcset');
     image.loading = 'eager';
     try {
-      image.src = await inlinePhoto(originals[index], signal);
-      await image.decode();
+      image.src = await inlinePhoto(originals[index], image.getAttribute('src') || '', signal);
     } catch {
-      check(signal, token);
+      check();
       throw new Error(`第 ${index + 1} 张配图无法读取，请检查后重新导出`);
     }
   }
-  check(signal, token);
+  check();
+  const clone = article.cloneNode(false);
+  clone.append(template.content);
+  for (const [index, image] of pictures.entries()) {
+    try { await image.decode(); }
+    catch { throw new Error(`第 ${index + 1} 张配图无法读取，请检查后重新导出`); }
+    check();
+  }
   // Measure the actual export width after images load. A mobile preview can be
   // several times taller than its exported version.
   const mount = document.createElement('div');
@@ -73,23 +103,36 @@ async function browserCapture(article, width, token, signal) {
     if (!height || pixelRatio < 0.65) throw new Error('稿件过长，请分段导出或使用 Word');
     const blob = await toBlob(clone, { width, height, pixelRatio, skipFonts: true, backgroundColor: '#fff',
       fetchRequestInit: { credentials: 'same-origin', signal } });
-    check(signal, token);
+    check();
     if (!blob?.size) throw new Error('长图生成失败，请重试');
     return blob;
   } finally { mount.remove(); }
 }
 
 export async function exportArticlePreview(article, headers, signal) {
-  const token = getToken();
-  check(signal, token);
+  const token = getToken(), binding = tabWorkspaceHeaders(token);
+  const workspaceId = headers?.['x-mamage-unit-id'] ?? binding?.['x-mamage-unit-id'];
+  const check = () => {
+    if (signal.aborted) throw signal.reason ?? new DOMException('已取消', 'AbortError');
+    assertCurrentSession(token);
+    if (binding !== tabWorkspaceHeaders(token) ||
+        (binding && workspaceId !== binding['x-mamage-unit-id'])) throw new Error('工作空间已切换，请重新导出');
+  };
+  check();
   const width = Math.min(1800, Math.max(720, Math.ceil(article.scrollWidth)));
+  const html = article.innerHTML;
+  const prepared = await prepareGalleryImages(html, workspaceId, signal, check);
+  check();
   try {
     // Includes the separate manual/Word headline as well as the rendered body.
-    return await renderNewsPreview({ html: article.innerHTML, width, height: article.scrollHeight,
+    const blob = await renderNewsPreview({ html: prepared.innerHTML, width, height: article.scrollHeight,
       baseHref: location.origin + '/' }, headers, signal);
+    check();
+    return blob;
   } catch (error) {
-    check(signal, token);
+    check();
     if (error.status && error.status < 500 && ![404, 408, 413].includes(error.status)) throw error;
-    return browserCapture(article, width, token, signal);
+    const refreshed = await prepareGalleryImages(html, workspaceId, signal, check);
+    return browserCapture(article, refreshed, width, signal, check);
   }
 }

@@ -1,4 +1,5 @@
-import { indexArticleDescriptions, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
+import { galleryOriginalId, withGalleryPhotoId } from './galleryOriginals.js';
+import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
 import { articleBodyMarkdown, contentSignature, changeArticleBlock, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
 import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
@@ -22,6 +23,7 @@ export function freezeContent(article) {
   if (!article?.markdown?.trim()) throw Error('请先完成内容稿');
   const photos = article.photos || [];
   const idFor = indexArticlePhotoReferences(photos);
+  const gallerySource = indexArticleGallerySources(photos);
   const altFor = indexArticleDescriptions(photos, idFor);
   const markdown = articleBodyMarkdown(normalizeReviewCredits(article.markdown), article.title);
   const photoUrls = newsPhotoUrls(photos);
@@ -29,10 +31,12 @@ export function freezeContent(article) {
   const doc = withDraftImageGroups(blocks.map(block => {
     if (block.kind === 'para') return { uid: block.uid, kind: 'para', type: 'body',
       html: sanitizeParaHtml(block.html).replace(/<\/?(?:span|u)\b[^>]*>/gi, '') };
-    const photoId = block.type === 'imageCard' && (block.photoId || idFor(block.src));
+    const fresh = block.type === 'imageCard' ? gallerySource(withGalleryPhotoId(block.src, block.photoId)) : null;
+    const photoId = block.type === 'imageCard' && (block.photoId || fresh?.id || idFor(block.src));
     const altText = photoId ? altFor('PHOTO:' + photoId) : undefined;
     const url = photoUrls.get(String(photoId));
-    const src = url && block.src === photoWritebackUrl(url, photoId) ? url : block.src;
+    const href = fresh && (galleryOriginalId(block.src) ? withGalleryPhotoId(fresh.url, fresh.id) : fresh.url);
+    const src = href ?? (url && block.src === photoWritebackUrl(url, photoId) ? url : block.src);
     return { uid: block.uid, kind: 'styled', type: block.type, content: block.content || '',
       ...(photoId ? { photoId } : {}),
       ...(altText !== undefined ? { altText } : {}),
