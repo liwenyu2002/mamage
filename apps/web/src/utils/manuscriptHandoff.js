@@ -6,6 +6,36 @@ import {
 import { parseRecordId } from './recordId';
 import { newsPlainText } from './newsPlainText';
 import { topicNames } from './socialNote';
+import { getToken, tabWorkspaceHeaders } from '../services/sessionToken';
+
+// Use the writer's saved value, never a second read that could already belong
+// to another tab. It includes the local revision, even for a text-only edit.
+// Older drafts without a revision can be compared the same way. This check
+// lives only on the in-memory handoff, not in a draft or navigation history.
+export function manuscriptSourceCheck({ key, raw }, userId, workspaceId) {
+  const token = getToken();
+  const binding = tabWorkspaceHeaders(token);
+  const localOnly = !token;
+  return (targetUserId, targetWorkspaceId) => {
+    // Standalone editors can start without an app session. An authenticated
+    // handoff must never fall back to that mode after logout or a tab rebind.
+    const sameOwner = parseRecordId(userId) && userId === targetUserId &&
+      (workspaceId === null || parseRecordId(workspaceId)) && workspaceId === targetWorkspaceId;
+    const active = getToken();
+    const sameSession = localOnly ? !active : binding && binding === tabWorkspaceHeaders(active) &&
+      binding['x-mamage-unit-id'] === String(workspaceId ?? 'legacy');
+    if (!sameOwner || !sameSession) {
+      return '账号或工作空间已变化，请重新打开来源稿件。';
+    }
+    try {
+      const current = localStorage.getItem(key);
+      if (current === null) return '来源稿件已移除，请取消后重新选择。';
+      if (current !== raw) return '来源稿件已更新，未导入。请取消后从来源编辑台重新转稿。';
+    } catch {
+      return '暂时无法核对来源稿件，请重试。';
+    }
+  };
+}
 
 export function manuscriptTopics(draft) {
   // An explicit empty list overrides older metadata after the author removes all topics.
@@ -84,6 +114,26 @@ function photoVersion(id, url) {
   if (hash < 0) return encoded;
   const rest = encoded.slice(hash + 1).split('&').filter(part => part !== 'mamage-photo=' + id).join('&');
   return encoded.slice(0, hash) + (rest ? '#' + rest : '');
+}
+
+// Rechecking a social selection returns gallery data without the manuscript's
+// own captions. Reattach only authored text from the same local rendition.
+export function restoreManuscriptCaptions(photos, materials = []) {
+  const byId = new Map();
+  for (const item of materials) {
+    const id = getPhotoId(item);
+    byId.set(id, byId.has(id) ? null : item);
+  }
+  return photos.map(photo => {
+    const id = getPhotoId(photo);
+    const saved = byId.get(id);
+    if (!id || typeof photo.caption === 'string' || typeof saved?.manuscriptCaption !== 'string') return photo;
+    if (!photo.url || !saved.url || photoVersion(id, photo.url) !== photoVersion(id, saved.url) ||
+        photoVersion(id, photo.fullUrl || photo.url) !== photoVersion(id, saved.fullUrl || saved.url)) return photo;
+    const caption = photo.manuscriptCaption ?? saved.manuscriptCaption;
+    return { ...photo, caption, manuscriptCaption: caption,
+      ...(photo.altText == null && typeof saved.altText === 'string' && { altText: saved.altText }) };
+  });
 }
 
 const versionConflict = position => ({ code: 'PHOTO_VERSION_CONFLICT',

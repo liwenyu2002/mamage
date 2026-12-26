@@ -6,7 +6,10 @@ import NewsLocalManuscript from './NewsLocalManuscript';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
 import { articleBodyMarkdown, renderDraftArticle } from './utils/newsArticle';
 import { sanitizeArticleBody } from './utils/newsMarkdown';
-import { manuscriptAvailability, manuscriptMaterialText, manuscriptTopics, normalizeManuscriptHandoff, plainTextToManuscriptMarkdown } from './utils/manuscriptHandoff';
+import {
+  manuscriptAvailability, manuscriptMaterialText, manuscriptTopics, normalizeManuscriptHandoff,
+  plainTextToManuscriptMarkdown, restoreManuscriptCaptions,
+} from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
 import './NewsIntake.css';
 
@@ -28,7 +31,7 @@ function wordTablePreview(markdown) {
   return { tables: fragments, text: newsPlainText(body.innerHTML) };
 }
 
-export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError, localTarget }) {
+export function ImportManuscript({ selectedPhotos, userId, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError, localTarget }) {
   const field = React.useRef(null);
   const read = React.useRef(0);
   const [file, setFile] = React.useState(null);
@@ -98,7 +101,7 @@ export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, 
         target={localTarget} workspaceId={workspaceId} material={material} saveError={saveError} />}
     </div>
     {draft && <ManuscriptChoice key={incoming ? 'incoming' : 'file'} draft={draft} incoming={incoming} busy={busy} hasDraft={hasDraft}
-      workspaceId={workspaceId} selectedPhotos={selectedPhotos}
+      userId={userId} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
       material={material} onUse={onUse} close={close} saveError={saveError} />}
   </>;
 }
@@ -131,8 +134,9 @@ function ManuscriptPreview({ body }) {
   </>;
 }
 
-export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '', onUse, close, selectedPhotos, workspaceId, saveError }) {
+export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '', onUse, close, selectedPhotos, userId, workspaceId, saveError }) {
   const [matches, setMatches] = React.useState(() => new Map());
+  const [sourceError, setSourceError] = React.useState('');
   const Review = draft.review?.Review;
   const availability = React.useMemo(() => manuscriptAvailability(draft), [draft]);
   const canEdit = availability.edit || matches.size > 0;
@@ -140,6 +144,9 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
   const omitted = (draft.omittedImages || 0) - matches.size;
   const take = mode => {
     if (busy || !(mode === 'material' ? availability.material : canEdit)) return;
+    const error = incoming?.checkSource?.(userId, workspaceId);
+    setSourceError(error || '');
+    if (error) return;
     if (!Review) {
       if (onUse(draft, mode) !== false) close();
       return;
@@ -162,7 +169,8 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
       </div>}>
       <div className="news-import-preview">
         <strong>{draft.title || draft.name}</strong>
-        {saveError && <p role="alert">{saveError === 'conflict'
+        {sourceError && <span role="alert">{sourceError}</span>}
+        {!sourceError && saveError && <p role="alert">{saveError === 'conflict'
           ? '其他页面更新了目标稿，未导入。请先核对两份稿件。'
           : '本机未能保存稿件。请释放空间后重试，当前选图仍保留。'}</p>}
         {draft.tableLayoutWarnings > 0 && <span role="status">
@@ -180,6 +188,7 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
         {omitted > 0 && <span>{Review ? `未确认的 ${omitted} 张配图将略过。` : `已略过 ${omitted} 张文档配图，可从相册重新选图。`}</span>}
         {draft.unlinkedImages > 0 && <span role="status">有 {draft.unlinkedImages} 张正文配图未关联可用图库照片，将略过。可从相册重新选图。</span>}
         {draft.photos?.length > 0 && <span>带入 {draft.photos.length} 张图库照片。</span>}
+        {availability.photoReview && <span role="status">{availability.photoReview.message}</span>}
         {hasDraft && <span>{incoming ? '替换会同时更新正文和配图，可撤销。' : '替换后可撤销。'}追加材料会保留现有正文。</span>}
       </div>
     </Modal>;
@@ -201,7 +210,7 @@ function prepareTransfer({ source, content, note, photos, open }) {
 
   const name = CHANNELS.find(item => item.key === source)?.name || '当前';
   const options = {
-    photos: social ? note.photos : content.photos,
+    photos: social ? restoreManuscriptCaptions(note.photos, photos) : content.photos,
     selectedPhotos: photos,
     deliveryPhotoIds: social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
     reportUnlinkedImages: !social && source !== 'wechat_article',
@@ -212,12 +221,17 @@ function prepareTransfer({ source, content, note, photos, open }) {
   }) : gallery;
   function prepare(target, converted) {
     if (!converted.ok) return { error: converted.message };
+    const photoReview = target === 'social' && (content.read?.().photoReview || converted.photoReview);
     const draft = {
       target, title, markdown: social && target === 'social' ? text : converted.markdown,
       photos: converted.photos, name, unlinkedImages: target === 'social' ? converted.unlinkedImages : undefined,
-      text, plain: social, hashtags,
+      text, plain: social, hashtags, ...(photoReview && { photoReview }),
     };
-    return manuscriptAvailability(draft).edit ? { draft } : null;
+    const available = manuscriptAvailability(draft);
+    if (available.edit) return { draft };
+    // A conflict needs an explanation at the chosen destination. Only a
+    // genuinely empty handoff should remove an editor from the menu.
+    return available.photoReview ? { error: available.photoReview.message } : null;
   }
   return {
     article: prepare('article', article),

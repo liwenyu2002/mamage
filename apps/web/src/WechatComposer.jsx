@@ -15,6 +15,7 @@ import DOMPurify from './utils/articlePurifier';
 import PreviewBody from './ui/PreviewBody';
 import { Layout, Button, Input, Modal, Toast, Typography, Empty } from './ui';
 import { TransferManuscript } from './NewsIntake';
+import { manuscriptSourceCheck } from './utils/manuscriptHandoff';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { newsPlainText } from './utils/newsPlainText';
 import { includeLayoutCover, layoutCoverChoices, layoutCoverUrl, layoutManuscriptSource, matchesLayoutCover } from './wechat/layoutManuscriptTransfer';
@@ -653,8 +654,13 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     try {
       const draft = { ...archiveContent, blockConfig, composerHistoryRevision: historyRevision, v: 5, openId, openName, revision: file?.revision, dirty: edited,
         ...(attempt ? { pendingCreation: attempt } : {}) };
-      if (manualEditor) manualEditor.save(draft);
-      else {
+      if (manualEditor) {
+        manualEditor.save(draft);
+        // Manual editing forks the opened draft. Its recovery record and
+        // history share a key, independent of the workspace's active article.
+        const key = historyKey.slice(0, -':history'.length);
+        localDraftState.current = { key, raw: localStorage.getItem(key) };
+      } else {
         const state = (guidedDraftState || localDraftState).current;
         if (guided && (state.blocked || localStorage.getItem(DRAFT_KEY) !== state.raw)) {
           state.blocked = true;
@@ -1631,17 +1637,21 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       Toast.error('排版稿尚未保存，请先备份或释放本机空间。');
       return false;
     }
-    const payload = destination.editor === 'video'
-      ? article : { ...article, text: newsPlainText(article.markdown) };
+    if (destination.editor === 'video') return onTransfer(destination, article);
+    const state = (guidedDraftState || localDraftState).current;
+    const saved = manualEditor ? (manualEditor.initial || (dirty && state))
+      : state.blocked ? state.conflict : { key: DRAFT_KEY, raw: state.raw };
+    const payload = { ...article, text: newsPlainText(article.markdown),
+      ...(saved?.key && { checkSource: manuscriptSourceCheck(saved, currentUser?.id, workspaceId) }) };
     return onTransfer(destination, payload);
   }
 
   function transferLayout(destination, article) {
-    const { message, omissions, repeatedPhotos } = transferSource.read();
+    const { message, omissions, photoReview, repeatedPhotos } = transferSource.read();
     const social = isSocialChannel(destination.key);
     if (message || (social && repeatedPhotos)) {
       if (message && omissions?.length) setExportReview({ title: '这份稿件没有可转出的内容', omissions });
-      else Toast.warning(message || '目标图集每张照片只能出现一次，请移除重复配图后再转稿。');
+      else Toast.warning(message || photoReview?.message || '请核对重复配图后再转稿。');
       return false;
     }
     if (omissions?.length) {
@@ -1704,8 +1714,13 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         setCoverTransferError('当前小组无法读取或核对这张封面。可仅转正文，或重新选择图库封面。');
         return;
       }
+      const covered = includeLayoutCover(article, photo);
+      if (covered.ok === false) {
+        setCoverTransferError(covered.message);
+        return;
+      }
       const payload = {
-        ...includeLayoutCover(article, photo),
+        ...covered,
         layoutCover: { photoId: choice.id, label: choice.label },
       };
       if (sendLayout(destination, payload)) setCoverTransfer(null);

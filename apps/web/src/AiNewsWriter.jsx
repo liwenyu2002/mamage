@@ -33,7 +33,7 @@ import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
 import { socialNote, editSocialNote, restoreSocialDeliveryText, socialDeliveryText, weiboTextWithTitle } from './utils/socialNote';
 import { newsPlainText } from './utils/newsPlainText';
-import { manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
+import { manuscriptSourceCheck, manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
 import { ImportManuscript, materialText } from './NewsIntake';
 import NewsSocialEditor from './NewsSocialEditor';
 import NewsDocumentToolbar from './NewsDocumentToolbar';
@@ -158,7 +158,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
   const isWechat = preferredChannelKey === 'wechat_article';
   const skipNextAutoSaveRef = React.useRef(false);
-  const { snapshot: draftSnapshotRef, readDraft, publish, storeDraft, failure: saveError, flush, canRestoreDraft } =
+  const { snapshot: draftSnapshotRef, readDraft, publish, storeDraft, savedRecord, failure: saveError, flush, canRestoreDraft } =
     useNewsDraftStorage(DRAFT_STORAGE_KEY, onDraftSaved, snapshotHandle);
   const [hasLegacyDraft, setHasLegacyDraft] = React.useState(false);
   const [draftReady, setDraftReady] = React.useState(false);
@@ -903,7 +903,8 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       Toast.error('未能保存源稿，请先备份或释放本机空间');
       return false;
     }
-    return onTransfer(destination, article);
+    if (destination.editor === 'video' || !DRAFT_STORAGE_KEY) return onTransfer(destination, article);
+    return onTransfer(destination, { ...article, checkSource: manuscriptSourceCheck(savedRecord(), currentUser?.id, workspaceId) });
   });
 
   const openComposer = () => {
@@ -1075,7 +1076,8 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                     <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : isWechat || isSocialChannel(preferredChannelKey) ? '写作材料' : '本次活动'}</h3>
                     <div className="news-material-subtitle">{preferredChannel?.name || '新闻稿'} · 建议 {formValues.targetWords} 字</div>
                   </div>
-                  <ImportManuscript workspaceId={workspaceId} selectedPhotos={selectedPhotos} busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
+                  <ImportManuscript userId={currentUser?.id} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
+                    busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
                     localTarget={canUseActivities && onTransfer && activeChannelKey && !revalidating && {
                       userId: currentUser.id, channel: activeChannelKey, limit: MATERIAL_LIMIT,
                       body: note?.text ?? activeContent.markdownText ?? '',

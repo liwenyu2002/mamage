@@ -297,6 +297,21 @@ test('第三处才出现的不同说明要定位准确，不能借用已被替�
   assert.match(mismatch.message, /编号和图片地址不一致/);
 });
 
+test('社交稿重新选图只补同编号同原片的作者图题，保留主动留空与重新核对的图库记录', () => {
+  const { restoreManuscriptCaptions } = load('src/utils/manuscriptHandoff.js');
+  const original = photo(7, { manuscriptCaption: '图题', altText: '现场说明', description: '过期的图库说明' });
+  const current = photo(7, { url: original.url + '#mamage-photo=7', description: '最新图库说明' });
+  const [restored] = restoreManuscriptCaptions([current], [original]);
+  assert.deepEqual(restored, { ...current, caption: '图题', manuscriptCaption: '图题', altText: '现场说明' });
+  assert.equal(current.caption, undefined);
+  for (const candidate of [photo(7, { caption: '' }), photo(7, { caption: '改题' }),
+    photo(8, { url: original.url }), photo(7, { url: original.url + '?v=2' }), photo(7, { fullUrl: '/other' })]) {
+    assert.deepEqual(restoreManuscriptCaptions([candidate], [original]), [candidate]);
+  }
+  assert.deepEqual(restoreManuscriptCaptions([current], [original, photo(7)]), [current]);
+  assert.deepEqual(restoreManuscriptCaptions([current], [photo(7, { caption: '图库默认图题' })]), [current]);
+});
+
 test('正文和候选池同号时以已核对的正文图为准，不能把候选地址替换为另一版本', () => {
   const input = { target: 'social', photos: [photo(1)], selectedPhotos: [photo(1, { url: '/other' })] };
   const own = normalizeManuscriptHandoff({ ...input, markdown: '![图](PHOTO:1)\n\n![图](/api/image/1.jpg)' });

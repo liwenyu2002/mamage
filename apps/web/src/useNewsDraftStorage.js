@@ -131,5 +131,6 @@ export default function useNewsDraftStorage(key, onSaved, snapshotHandle) {
       document.removeEventListener('visibilitychange', onHidden);
     };
   }, [key, flush]);
-  return { snapshot, readDraft, publish, storeDraft, failure, flush, canRestoreDraft };
+  return { snapshot, readDraft, publish, storeDraft, failure, flush, canRestoreDraft,
+    savedRecord: () => ({ key, raw: stored.current }) };
 }
