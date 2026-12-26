@@ -22,8 +22,10 @@ const lastSection = sections.at(-1);
 async function assertUploadLayout(modal, mobile) {
   const overflow = await modal.evaluate(dialog => {
     const targets = [dialog, ...dialog.querySelectorAll('.mamage-modal-body, .detail-upload-body, .detail-upload-timeline, ' +
-      '.detail-upload-node-label, .detail-upload-main, .detail-upload-preview-grid, .upload-summary')];
-    return targets.filter(node => node.scrollWidth > node.clientWidth + 1).map(node => node.className);
+      '.detail-upload-node-label, .detail-upload-main, .detail-upload-destination, ' +
+      '.detail-upload-preview-grid, .detail-upload-preview-filename, .upload-summary')];
+    return targets.filter(node => node.scrollWidth > node.clientWidth + 1)
+      .map(node => ({ element: node.className, available: node.clientWidth, content: node.scrollWidth }));
   });
   assert.deepEqual(overflow, [], 'Long names and previews must fit without horizontal scrolling');
   const box = await modal.boundingBox();
@@ -437,10 +439,25 @@ async function main() {
             if (mobile) await page.setViewportSize({ width, height: 568 });
             await dock.getByRole('button', { name: '上传照片或视频', exact: true }).click();
             await radios.last().click();
-            await chooseFiles(picker, Array.from({ length: 24 }, (_, i) => ({ ...media[0], name: `queue-${i}.png` })));
+            const longFilename = '活动合影' + 'InternationalPhotographyWorkshop'.repeat(4) + '.png';
+            await chooseFiles(picker, Array.from({ length: 24 }, (_, i) =>
+              ({ ...media[0], name: i === 0 ? longFilename : `queue-${i}.png` })));
             const grid = modal.locator('.detail-upload-preview-grid');
             assert.equal(await grid.getByRole('group').count(), 24);
             await assertUploadLayout(modal, mobile);
+            const destination = modal.locator('.detail-upload-destination strong');
+            assert.equal(await destination.textContent(), lastSection.name);
+            assert.ok(await destination.isVisible());
+            assert.ok(await destination.evaluate(label => {
+              const bounds = label.parentElement.getBoundingClientRect();
+              const text = document.createRange();
+              text.selectNodeContents(label);
+              const lines = [...text.getClientRects()];
+              return lines.length > 0 && lines.every(line =>
+                line.left >= bounds.left - 1 && line.right <= bounds.right + 1 &&
+                line.top >= bounds.top - 1 && line.bottom <= bounds.bottom + 1);
+            }), 'The full destination name fits inside the upload controls');
+            if (mobile) assert.equal(await grid.locator('.detail-upload-preview-filename').first().textContent(), longFilename);
             assert.ok(await grid.evaluate(node => {
               const cards = [...node.children].map(card => card.getBoundingClientRect());
               return node.scrollHeight > node.clientHeight && cards.every((card, i) =>
