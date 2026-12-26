@@ -133,8 +133,9 @@ function GlassAlbumActionBar({ label, inactive, reader, workspace, onSelect, sel
       data-contextual-selection={selecting || undefined} aria-label={label} inert={inactive} aria-hidden={inactive || undefined}>
       {workspace ? main : <GlassButtonGroup className="album-action-bar__toolbar" aria-label="相册底部按钮" tempo="quick">
         {main}
-        {renderFunctions && <GlassPopover from="anchor" tempo="quick" modal="trap-focus" open={Boolean(functionsOpen && !inactive)}
-          onOpenChange={onFunctionsOpenChange} softwarePanelPixelRatio={0.65}>
+        {/* Grow keeps the press light at the dock as the glass opens over the photos. */}
+        {renderFunctions && <GlassPopover opening="grow" tempo="quick" modal="trap-focus" open={Boolean(functionsOpen && !inactive)}
+          onOpenChange={onFunctionsOpenChange} softwarePanelPixelRatio={0}>
           <GlassButtonGroup aria-label="其他操作" size="lg" className="album-action-bar__functions">
             <GlassPopoverTrigger asChild>
               <GlassButtonGroupItem ref={functionsRef} aria-label="打开功能" title="相册操作">

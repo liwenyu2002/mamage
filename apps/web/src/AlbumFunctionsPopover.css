@@ -11,12 +11,33 @@
   color: var(--glass-ink);
 }
 
+/* On software renderers, show the frosted panel and controls together. */
+.album-functions-popover[data-glass-popup][data-glass-off][data-open] > [data-glass-list] {
+  opacity: 1;
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .album-functions-popover[data-glass-off][data-open] {
+    transform-origin: bottom center;
+    animation: album-functions-open 180ms ease-out;
+  }
+  @keyframes album-functions-open {
+    from { scale: .96; }
+  }
+}
+
 .album-functions-popover.mamage-scrollable-glass-menu > [data-glass-list] {
   gap: 6px;
   box-sizing: border-box;
   max-height: min(640px, calc(var(--available-height, 100dvh) - 4px));
   padding: 10px;
   border-radius: inherit;
+}
+
+/* Keep the glass frost on the canvas. Only clip and fade the controls as it opens. */
+.album-functions-popover[data-glass-popup][data-open] > [data-glass-list] {
+  filter: none;
 }
 
 .album-functions-body { display: grid; gap: 6px; }

@@ -34,6 +34,7 @@
     "test:iam-browser": "node scripts/test-iam-login-browser.cjs",
     "test:user-name-browser": "node scripts/test-user-name-browser.cjs",
     "test:glass-browser": "node scripts/test-glass-library-browser.cjs",
+    "test:album-functions": "node scripts/test-album-functions-glass-browser.cjs",
     "test:glass-compatibility": "node --test scripts/test-glass-compatibility.cjs",
     "test:glass-fallback": "node scripts/test-glass-fallback-browser.cjs",
     "test:mobile-upload": "node scripts/test-mobile-upload-browser.cjs",
