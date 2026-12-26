@@ -28,7 +28,7 @@ function AlbumColumnImage({ src, alt = '' }) {
 export default function FolderColumns({ groups, albums, sharedAlbums = [], sharedFolders = [], sharesByParent, onPlaceSharedFolder,
   onOpenSharedFolder, savedSharedIds, onAddSharedAlbum, path, onSelect, onOpen, onCreate,
   onShareAlbum, onShareFolder,
-  onPin, pins, onAppearance, onMove, onMoveAlbum, onOrder, colors, getFolderDragProps, getAlbumDragProps,
+  onPin, pins, onAppearance, onMove, onMoveAlbum, canMoveAlbum = () => false, onOrder, colors, getFolderDragProps, getAlbumDragProps,
   getGroupDropProps, dropTargetId, maxDepth, query,
   searchAlbums, view, onView, onManagePins, workspaceName = '小组空间', canOrganize = false, onEditFolder, onCreateAlbum, onEditAlbum, footer,
   canEditFolder = () => false, canEditAlbum = () => false, canReorderFolders = false, canDeleteAlbum = () => false, onDeleteAlbum, searchResults,
@@ -168,7 +168,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
         localFolder && canEditFolder(item) && { label: '移动到…', Icon: IconListView, select: () => onMove(item) },
         localFolder && canEditFolder(item) && { label: '编辑文件夹', Icon: IconSliders, select: () => onEditFolder(item) },
         localFolder && { label: '我的文件夹外观', Icon: IconSliders, select: () => onAppearance(item) },
-        !folder && canOrganize && onMoveAlbum && albums.some(album => album.id === item.id) &&
+        !folder && onMoveAlbum && albums.some(album => album.id === item.id) && canMoveAlbum(item, sourceId) &&
           { label: '移动到…', Icon: IconListView, select: () => onMoveAlbum(item, sourceId) },
         !folder && onEditAlbum && canEditAlbum(item) && { label: '编辑相册', Icon: IconSliders, select: () => onEditAlbum(item) },
         !folder && onDeleteAlbum && canDeleteAlbum(item) && { label: '删除相册', Icon: IconTrash, destructive: true, select: () => onDeleteAlbum(item) },

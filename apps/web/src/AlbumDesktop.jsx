@@ -415,9 +415,10 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     if (url.searchParams.has('variant')) {url.searchParams.delete('variant');navigate(url, { replace: true });}
   }, []);
   React.useEffect(() => {
-    if (!notice) return undefined;
-    const timer = setTimeout(() => setNotice(''), 2400);return () => clearTimeout(timer);
-  }, [notice]);
+    if (!notice || (notice.undo && albumMoveBusy)) return undefined;
+    const timer = setTimeout(() => setNotice(''), notice.undo ? 8000 : 2400);
+    return () => clearTimeout(timer);
+  }, [notice, albumMoveBusy]);
 
   const searchPlan = albumSearch(query);
   const displayGroups = React.useMemo(() => groups.map((group) => ({ ...group,
@@ -530,12 +531,61 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     setAlbums((old) => old.map((album) => ids.has(album.id) ? { ...album, groups: [...new Set([...album.groups, currentGroup.id])] } : album));
     setAddingAlbums(false);setNotice(`已加入 ${ids.size} 个相册，原有归属保留`);
   };
-  const removeSelectedAlbums = () => {
+  const saveAlbumMemberships = async (updateAlbums, nextSharedRoots) => {
+    if (savingAlbumMoveRef.current || !saverRef.current.canRetry()) return false;
+    const current = snapshotRef.current;
+    const next = { ...current, groups: groupsWithAlbumIds(groups, updateAlbums(albums)),
+      preferences: nextSharedRoots === undefined ? current.preferences :
+        { ...current.preferences, sharedRootAlbums: nextSharedRoots } };
+    savingAlbumMoveRef.current = true;
+    setAlbumMoveBusy(true);
+    setAlbumMoveError('');
+    const saved = await saverRef.current.save(next);
+    savingAlbumMoveRef.current = false;
+    if (!mountedRef.current) return false;
+    setAlbumMoveBusy(false);
+    if (saved) {
+      setAlbums(updateAlbums);
+      if (nextSharedRoots !== undefined) setSharedRootAlbums(nextSharedRoots);
+    }
+    return saved;
+  };
+  const removeSelectedAlbums = async () => {
     if (!manualCollection || !canEditFolder(currentGroup) || !selectedAlbums.length) return;
-    const ids = new Set(selectedAlbums.map((album) => album.id));
-    setAlbums((old) => old.map((album) => ids.has(album.id) ? { ...album, groups: album.groups.filter((id) => id !== currentGroup.id) } : album).
-    filter((album) => !album.isShared || album.groups.length));
-    setRemovingAlbums(false);setSelectedAlbumIds([]);setNotice(`已移出 ${ids.size} 个相册，照片保留`);
+    const folderId = currentGroup.id;
+    const ids = new Set(selectedAlbums.map(album => album.id));
+    const removed = albums.filter(album => ids.has(album.id) && album.groups.includes(folderId));
+    if (!removed.length) return;
+    const removedIds = new Set(removed.map(album => album.id));
+    const saved = await saveAlbumMemberships(items => items.flatMap(album => {
+      if (!removedIds.has(album.id)) return [album];
+      const memberships = album.groups.filter(id => id !== folderId);
+      return !album.isShared || memberships.length || sharedRootAlbums.includes(album.id)
+        ? [{ ...album, groups: memberships }] : [];
+    }));
+    if (!mountedRef.current) return;
+    if (!saved) {setAlbumMoveError('移出未保存，请重试或重新加载。');return;}
+    setRemovingAlbums(false);
+    setSelectedAlbumIds([]);
+    setNotice({ text: `已移出 ${removed.length} 个相册，照片保留`, undo: { folderId, albums: removed } });
+  };
+  const undoAlbumRemoval = async ({ folderId, albums: removed }) => {
+    if (!editableManualFolder(folderId)) return;
+    const currentIds = new Set(albums.map(album => album.id));
+    const restored = removed.filter(album => currentIds.has(album.id) ||
+      (album.isShared && sharedAlbumIds.has(Number(album.id))));
+    if (!restored.length) return;
+    const ids = new Set(restored.map(album => album.id));
+    const saved = await saveAlbumMemberships(items => {
+      const existing = new Set(items.map(album => album.id));
+      return [
+        ...items.map(album => ids.has(album.id)
+          ? { ...album, groups: [...new Set([...album.groups, folderId])] } : album),
+        ...restored.filter(album => album.isShared && !existing.has(album.id))
+          .map(album => ({ ...album, groups: [folderId] })),
+      ];
+    });
+    if (saved) setNotice('已撤销移出');
   };
   const createInCollection = async (payload) => {
     const groupId = creatingInGroup.id;
@@ -708,15 +758,20 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const folder = folderById(id, groups);
     return folder?.kind !== 'smart' && canEditFolder(folder);
   };
+  const canLeaveAlbumFolder = (album, sourceId) => Boolean(album && canOrganize && (sourceId
+    ? album.groups.includes(sourceId) && editableManualFolder(sourceId) : album.groups.every(editableManualFolder)));
   const albumMembershipAfterMove = (album, sourceId, targetId) => {
-    if (!album || !canOrganize || sourceId && !album.groups.includes(sourceId) || targetId && !editableManualFolder(targetId)) return null;
+    if (!canLeaveAlbumFolder(album, sourceId) || targetId && !editableManualFolder(targetId)) return null;
     const leaving = sourceId && targetId ? [sourceId] : album.groups;
     if (leaving.some(id => id !== targetId && !editableManualFolder(id))) return null;
     const next = [...new Set([...album.groups.filter(id => !leaving.includes(id)), ...(targetId ? [targetId] : [])])];
     return next.length === album.groups.length && next.every(id => album.groups.includes(id)) ? null : next;
   };
+  const canMoveAlbum = (album, sourceId = null) => canLeaveAlbumFolder(album, sourceId) &&
+    (Boolean(albumMembershipAfterMove(album, sourceId, null)) ||
+      groups.some(group => albumMembershipAfterMove(album, sourceId, group.id)));
   const openAlbumMove = (album, sourceId = null) => {
-    if (!canOrganize) return;
+    if (!canMoveAlbum(album, sourceId)) return;
     setAlbumMoveError('');
     setAlbumMovePicker({ albumId: album.id, sourceId });
   };
@@ -810,20 +865,13 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     if (targetId === undefined || savingAlbumMoveRef.current || !saverRef.current.canRetry()) return;
     const nextMemberships = albumMembershipAfterMove(album, sourceId, targetId);
     if (!nextMemberships) return;
-    const nextAlbums = albums.map(item => item.id === album.id ? { ...item, groups: nextMemberships } : item);
-    const nextSharedRoots = !album.isShared ? sharedRootAlbums : targetId
+    const nextSharedRoots = !album.isShared ? undefined : targetId
       ? sharedRootAlbums.filter(id => Number(id) !== album.id)
       : [...new Set([...sharedRootAlbums, album.id])];
-    const next = { ...snapshotRef.current, groups: groupsWithAlbumIds(groups, nextAlbums),
-      preferences: { ...snapshotRef.current.preferences, sharedRootAlbums: nextSharedRoots } };
-    savingAlbumMoveRef.current = true;setAlbumMoveBusy(true);setAlbumMoveError('');
-    const saved = await saverRef.current.save(next);
-    savingAlbumMoveRef.current = false;
+    const saved = await saveAlbumMemberships(
+      items => items.map(item => item.id === album.id ? { ...item, groups: nextMemberships } : item), nextSharedRoots);
     if (!mountedRef.current) return;
-    setAlbumMoveBusy(false);
     if (!saved) {setAlbumMoveError('移动未保存，请重试或重新加载。');return;}
-    setAlbums(old => old.map(item => item.id === album.id ? { ...item, groups: nextMemberships } : item));
-    setSharedRootAlbums(nextSharedRoots);
     setAlbumMovePicker(null);setPendingDrop(null);
     const target = folderById(targetId, groups);
     setNotice(`已移到${target ? `「${target.name}」` : '小组空间顶层'}`);
@@ -999,7 +1047,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   } : undefined;
   const grid = () => gridAlbums.length ? <div className="acp-albums">{pageAlbums.map((album) => <AlbumCard key={album.id} album={album} groups={currentGroup ? [] : groups} onShare={shareAlbum}
     onOpen={setOpened}
-    onMove={canOrganize && (!manualCollection || canEditFolder(currentGroup)) ? item => openAlbumMove(item, manualCollection ? currentGroup.id : null) : undefined}
+    onMove={canMoveAlbum(album, manualCollection ? currentGroup.id : null) ? item => openAlbumMove(item, manualCollection ? currentGroup.id : null) : undefined}
     pinned={pins.includes(`album:${album.id}`)} onPin={togglePin}
     dragProps={selectingAlbums ? { 'data-album-id': album.id } : getAlbumDragProps(album, manualCollection ? currentGroup.id : null)}
     selecting={selectingAlbums} selected={selectedAlbumSet.has(album.id)} onToggle={toggleAlbumSelection}
@@ -1111,7 +1159,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       }
       if (canEditFolder(currentGroup) && manualCollection && selectedAlbums.length && !selectedFolders.length) {
         selectionActions.push({ key: 'remove', label: '移出', ariaLabel: '移出文件夹', icon: <IconClose aria-hidden="true" />,
-          onClick: () => setRemovingAlbums(true) });
+          onClick: () => {setAlbumMoveError('');setRemovingAlbums(true);} });
       }
       if (canDeleteSelection) {
         selectionActions.push({ key: 'delete', label: '删除', ariaLabel: '删除所选内容', icon: <IconTrash aria-hidden="true" />,
@@ -1160,7 +1208,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           onCreate={beginCreateGroup} onCreateAlbum={canCreateAlbum ? (parent) => beginCreation(parent?.id || null) : undefined}
           onPin={togglePin} pins={visiblePins} onAppearance={editAppearance} onMove={(group) => setMovePicker({ sourceId: group.id })}
           onEditFolder={(group) => {if (!canEditFolder(group)) return;setEditingGroup(group);setGroupName(group.name);setNewGroup(true);}} onEditAlbum={canEditAlbum ? (album) => {if (canEditAlbumInfo(album)) setEditingAlbum(album);} : undefined}
-          onMoveAlbum={openAlbumMove} onOrder={() => setOrderModal('collections')} colors={myColors} getFolderDragProps={getFolderDragProps}
+          onMoveAlbum={openAlbumMove} canMoveAlbum={canMoveAlbum} onOrder={() => setOrderModal('collections')} colors={myColors} getFolderDragProps={getFolderDragProps}
           getAlbumDragProps={getAlbumDragProps} getGroupDropProps={getGroupDropProps} dropTargetId={dropTargetId} maxDepth={MAX_FOLDER_DEPTH}
           query={query} searchResults={photoResults}
           searchAlbums={filtered} view={view} onView={selectView} onManagePins={() => setPinsModal(true)} workspaceName={workspaceName} canOrganize={canOrganize}
@@ -1203,7 +1251,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
                     return <AlbumCard key={album.id} album={placed || { ...album, groups: [], isShared: true }} groups={[]} onOpen={setOpened}
                     onPin={togglePin} pinned={pins.includes('album:' + album.id)}
                     onPlace={canOrganize && (!placed || placed.isShared) ? addSharedAlbum : undefined}
-                    placed={Boolean(placed)} onMove={placed && !placed.isShared && canOrganize ? openAlbumMove : undefined}
+                    placed={Boolean(placed)} onMove={placed && !placed.isShared && canMoveAlbum(placed) ? openAlbumMove : undefined}
                     previewScope={initial.scope} shareMeta={shareSource(album)} />;
                   })}
                 </div></div>
@@ -1324,9 +1372,12 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           {availableToAdd.length > addLimit && <Button onClick={() => setAddLimit((value) => value + 60)}>加载更多</Button>}</div>
       </div>
     </MotionModal>
-    <MotionModal title="移出文件夹" visible={Boolean(removingAlbums && manualCollection)} onCancel={() => setRemovingAlbums(false)} width={460}
-      onOk={removeSelectedAlbums} okText="确认移出" okButtonProps={{ disabled: !selectedAlbums.length }}>
+    <MotionModal title="移出文件夹" visible={Boolean(removingAlbums && manualCollection)}
+      onCancel={() => {if (!savingAlbumMoveRef.current) setRemovingAlbums(false);}} width={460} lockWhilePending lockBackground
+      onOk={removeSelectedAlbums} okText="确认移出" okButtonProps={{ loading: albumMoveBusy,
+        disabled: !selectedAlbums.length || !canEditFolder(currentGroup) || !saverRef.current.canRetry() }}>
       <div className="mamage-confirm-content">将所选 {selectedAlbums.length} 个相册移出「{currentGroup?.name}」？相册、照片和其他归属都会保留。</div>
+      {albumMoveError && <p role="alert">{saveError || albumMoveError}</p>}
     </MotionModal>
     {draggedFolder && <div className="acp-folder-drag-feedback">
       <div role="status"><GroupSymbol group={draggedFolder} /><span><strong>{draggedFolder.name}</strong><small>{dropTargetId !== null ? activeMoveIssue || `松手移到${activeFolderTarget ? `「${activeFolderTarget.name}」` : '顶层'}` : '选择目标文件夹'}</small></span></div>
@@ -1365,7 +1416,11 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
         <p>子文件夹和相册一起移动，不复制照片，不改变原有分享与置顶。</p>
       </div>}
     </MotionModal>
-    {notice && <div className="acp-toast" role="status">{notice}</div>}
+    {notice && <div className="acp-toast" role="status">{notice.text || notice}
+      {notice.undo && <Button type="tertiary" loading={albumMoveBusy}
+        disabled={!editableManualFolder(notice.undo.folderId) || !saverRef.current.canRetry()}
+        onClick={() => undoAlbumRemoval(notice.undo)}>撤销</Button>}
+    </div>}
     <MotionModal title="相册目录" visible={directoryOpen} onCancel={() => setDirectoryOpen(false)} width={320}
       className="acp-directory-modal" footer={null}>{directoryOpen && directory}</MotionModal>
     <MotionModal title="移动相册到…" visible={Boolean(pickedAlbum)} onCancel={() => {if (!albumMoveBusy) setAlbumMovePicker(null);}}

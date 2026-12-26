@@ -24,7 +24,7 @@ async function buildFixture() {
           const app = createAppRoot();
           app.render(<AlbumDesktop currentUser={{ id: 7 }}
             workspaceInfo={{ activeUnitId: 2, units: [{ id: 2, name: '测试小组' }] }}
-            folderStyle="classic" onOpen={() => {}} />);
+            folderStyle={new URLSearchParams(location.search).get('style') || 'classic'} onOpen={() => {}} />);
         `;
       },
     }],
@@ -123,9 +123,10 @@ async function main() {
     assert.deepEqual(writes[0].groups.map(({ id, projectIds }) => [id, projectIds]),
       [['smart', []], ['original', []], ['locked', [11]], ['target', [10]]]);
 
-    const lockedPicker = await openMove('Locked Match');
-    assert.equal(await lockedPicker.getByRole('button', { name: /Target Folder/ }).isDisabled(), true);
-    await lockedPicker.getByRole('button', { name: '取消', exact: true }).click();
+    await page.getByRole('button', { name: '文件操作 Locked Match', exact: true }).click();
+    await page.getByRole('menuitem', { name: '打开相册', exact: true }).waitFor();
+    assert.equal(await page.getByRole('menuitem', { name: '移动到…', exact: true }).count(), 0);
+    await page.keyboard.press('Escape');
     assert.equal(writes.length, 1);
 
     await page.goto(origin + '/?folder=all&view=shared');
@@ -222,10 +223,126 @@ async function main() {
     await page.getByRole('alert').getByText('共享已失效，或你没有访问权限').waitFor();
     assert.equal(desktopReads, desktopReadsBeforeDeepLink, 'Opening a shared link does not reload the desktop catalog');
     assert.equal(await sharedFolder.count(), 0);
-    console.log('PASS: classic folder moves, read-only membership and placed album revocation after refresh');
+    for (const style of ['classic', 'glass']) await checkFolderMemberships(browser, { html, files }, style);
+    console.log('PASS: folder permissions, delayed saves, cancellation and undo in both views');
     console.log('PASS: shared list stays eager, detail code and authorized data load in parallel, lazy modal preserves keyboard interaction');
   } finally {
     await browser.close();
+  }
+}
+
+async function checkFolderMemberships(browser, { html, files }, style) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  const errors = [], writes = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const album = { id: 6, name: 'Fixture Album', count: 10, canEdit: false };
+  const state = {
+    albums: [album], sharedAlbums: [], sharedFolders: [],
+    groups: [
+      { id: 'own', name: 'Own Folder', kind: 'manual', canEdit: true, createdBy: 7, projectIds: [6] },
+      { id: 'locked', name: 'Peer Folder', kind: 'manual', canEdit: false, createdBy: 8, projectIds: [6] },
+      { id: 'target', name: 'Own Target', kind: 'manual', canEdit: true, createdBy: 7, projectIds: [] },
+    ],
+    scope: { userId: 7, organizationId: 1, unitId: 2 }, preferences: { pins: [], recentItems: [], colors: {} },
+    canOrganize: true, canDeleteFolders: false, workspaceRevision: 1, userRevision: 1,
+  };
+  let pending;
+  await page.route('**/*', async route => {
+    const request = route.request();
+    const { origin: requestOrigin, pathname } = new URL(request.url());
+    if (requestOrigin !== origin) return route.abort();
+    if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: html });
+    const file = files.get(pathname);
+    if (file) return route.fulfill({ contentType: file.type === 'chunk' ? 'application/javascript' : 'text/css',
+      body: file.code || file.source });
+    if (pathname === '/api/album-desktop') return route.fulfill({ json: state });
+    if (pathname !== '/api/album-desktop/state' || request.method() !== 'PUT') return route.fulfill({ json: [] });
+    const body = request.postDataJSON();
+    if (!body.groups) return route.fulfill({ json: { userRevision: ++state.userRevision } });
+    writes.push(body.groups.map(group => group.projectIds));
+    assert.ok(pending, 'unexpected folder write');
+    const { reply } = pending;
+    const status = await reply.promise;
+    if (status !== 200) return route.fulfill({ status, json: { message: status === 409 ? '保存冲突' : '没有修改权限' } });
+    assert.equal(body.workspaceRevision, state.workspaceRevision);
+    state.groups = body.groups;
+    return route.fulfill({ json: { workspaceRevision: ++state.workspaceRevision, userRevision: state.userRevision } });
+  });
+  const folder = id => page.goto(origin + '/?folder=' + id + '&style=' + style);
+  const classic = style === 'classic';
+  const entry = () => page.locator(classic ? '.acp-column-row [data-entry-id="6"]' :
+    '.acp-folder-albums .desktop-album[data-album-id="6"]');
+  const menu = () => page.getByRole('button', { name: (classic ? '文件操作 ' : '更多操作 ') + album.name, exact: true }).click();
+  const moveItem = page.getByRole('menuitem', { name: '移动到…', exact: true });
+  const dialog = page.getByRole('dialog', { name: '移出文件夹' });
+  const confirm = dialog.getByRole('button', { name: '确认移出', exact: true });
+  const toast = page.locator('.acp-toast');
+  const expectWrite = () => (pending = { reply: Promise.withResolvers(),
+    requested: page.waitForRequest(request => request.method() === 'PUT' &&
+      new URL(request.url()).pathname === '/api/album-desktop/state' && request.postDataJSON().groups) });
+  const beginRemoval = async () => {
+    await page.getByRole('button', { name: '选择', exact: true }).click();
+    await page.getByLabel('选择相册 ' + album.name, { exact: true }).click();
+    await page.getByRole('button', { name: '移出文件夹', exact: true }).click();
+  };
+  try {
+    await folder('locked');
+    await entry().waitFor();
+    await menu();
+    await page.getByRole('menu').waitFor();
+    assert.equal(await moveItem.count(), 0, style + ': viewing a peer folder grants no move target');
+    await page.keyboard.press('Escape');
+
+    await folder('own');
+    await menu();
+    await moveItem.click();
+    const picker = page.getByRole('dialog', { name: '移动相册到…' });
+    assert.equal(await picker.getByRole('button', { name: /Own Target/ }).isEnabled(), true);
+    assert.equal(await picker.getByRole('button', { name: /Peer Folder/ }).isDisabled(), true);
+    assert.equal(await picker.getByRole('button', { name: '小组空间（顶层）', exact: true }).isDisabled(), true);
+    await picker.getByRole('button', { name: '取消', exact: true }).click();
+    await picker.waitFor({ state: 'hidden' });
+    await beginRemoval();
+    await dialog.getByRole('button', { name: '取消', exact: true }).click();
+    await dialog.waitFor({ state: 'hidden' });
+    await entry().waitFor();
+    assert.equal(writes.length, 0);
+
+    for (const status of [409, 403, 200]) {
+      await folder('own');
+      await beginRemoval();
+      const { requested, reply } = expectWrite();
+      await confirm.click();
+      await requested;
+      assert.deepEqual(writes.at(-1), [[], [6], []]);
+      assert.equal(await entry().count(), 1, style + ': pending removal retains the album');
+      assert.equal(await toast.count(), 0, style + ': pending removal has no success notice');
+      assert.ok(await dialog.getByRole('button', { name: '取消', exact: true }).isDisabled());
+      reply.resolve(status);
+      if (status === 200) break;
+      await dialog.getByRole('alert').getByText(status === 409 ? '保存冲突' : '没有修改权限').waitFor();
+      assert.equal(await entry().count(), 1);
+      assert.equal(await toast.count(), 0);
+      assert.deepEqual(state.groups.map(group => group.projectIds), [[6], [6], []]);
+    }
+    await dialog.waitFor({ state: 'hidden' });
+    await entry().waitFor({ state: 'detached' });
+    await toast.getByText('已移出 1 个相册，照片保留').waitFor();
+    const undo = expectWrite();
+    await toast.getByRole('button', { name: '撤销', exact: true }).click();
+    await undo.requested;
+    assert.deepEqual(writes.at(-1), [[6], [6], []]);
+    assert.equal(await entry().count(), 0, 'undo also waits for its save');
+    undo.reply.resolve(200);
+    await entry().waitFor();
+    await page.reload();
+    await entry().waitFor();
+    assert.equal(writes.length, 4);
+    assert.deepEqual(errors, []);
+  } finally {
+    pending?.reply.resolve(409);
+    await page.close();
   }
 }
 
