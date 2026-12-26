@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const { probeVideo, renderProject } = require('../lib/video_render');
-const { buildOffsets, transcriptCaptions, videoCaptionSegments } = require('../lib/editor_shared/videoTimeline.mjs');
+const { buildOffsets, previewTransitionOpacity, transcriptCaptions, videoCaptionSegments } = require('../lib/editor_shared/videoTimeline.mjs');
 
 const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
 const ffprobe = process.env.FFPROBE_PATH || 'ffprobe';
@@ -25,6 +25,27 @@ function peakBetween(samples, start, end) {
   }
   return peak;
 }
+
+test('preview fade weights follow FFmpeg black and white xfade curves across 350 ms', () => {
+  const input = color => `color=c=${color}:s=16x16:r=1000:d=0.8,format=gbrp`;
+  for (const [transition, effect, solidColor] of [['fade', 'fadeblack', 0], ['flash', 'fadewhite', 255]]) {
+    const pixels = execFileSync(ffmpeg, [
+      '-v', 'error', '-f', 'lavfi', '-i', input('red'), '-f', 'lavfi', '-i', input('blue'),
+      '-filter_complex', `[0:v][1:v]xfade=transition=${effect}:offset=0.100:duration=0.350,crop=2:2:6:6`,
+      '-frames:v', '451', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1',
+    ], { timeout: 10000 });
+    for (const ms of [0, 18, 35, 53, 70, 105, 140, 175, 245, 315, 350]) {
+      const { incoming, solid } = previewTransitionOpacity(transition, ms / 350);
+      const expected = [255, 0, 0].map((value, channel) =>
+        (value * (1 - solid) + solidColor * solid) * (1 - incoming) + (channel === 2 ? 255 * incoming : 0));
+      const frame = (100 + ms) * 12;
+      const actual = Array.from(pixels.subarray(frame, frame + 3));
+      assert.equal(actual.length, 3);
+      assert.ok(actual.every((value, channel) => Math.abs(value - expected[channel]) <= 2),
+        `${effect} +${ms} ms: FFmpeg ${actual}, preview ${expected.map(Math.round)}`);
+    }
+  }
+});
 
 test('overlapping manual captions render the same single-cue intervals as preview', async t => {
   const outputPath = path.join(workDir(t), 'overlap.mp4');

@@ -233,6 +233,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
         input.disconnect = () => { window.previewDisconnected++; return disconnect(); };
         return input;
       };
+      const transition = { stall: 'cut', same: 'cut', fade: 'fade', flash: 'flash' }[mode] || 'dissolve';
       localStorage.setItem('mamage_video_editor_project_v2:7:11', JSON.stringify({
         name: '试听验收', aspectRatio: '9:16',
         sources: [
@@ -242,7 +243,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
         ],
         clips: [
           { id: 'r', sourceId: 'red', inPoint: 0, outPoint: 2, volume: 2 },
-          { id: 'b', sourceId: 'blue', inPoint: 0, outPoint: 2, volume: 0, transition: mode === 'stall' || mode === 'same' ? 'cut' : 'dissolve' },
+          { id: 'b', sourceId: 'blue', inPoint: 0, outPoint: 2, volume: 0, transition },
         ],
         audioClips: [{ id: 'audio', sourceId: 'sound', inPoint: 0,
           outPoint: mode === 'same' ? 1.5 : 2, timelineStart: mode === 'stall' ? 1 : 0, volume: 4 }],
@@ -253,7 +254,8 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
     const seek = async seconds => {
       const track = await page.locator('.ve-video-track').boundingBox();
       const ruler = await page.locator('.ve-ruler').boundingBox();
-      await page.mouse.click(track.x + seconds * 14, ruler.y + ruler.height / 2);
+      const zoom = Number(await page.getByLabel('时间线缩放').inputValue());
+      await page.mouse.click(track.x + seconds * zoom, ruler.y + ruler.height / 2);
     };
     return { page, seek, errors, requests, awaitingBlue: () => pendingBlue,
       releaseBlue: () => releaseBlue?.(), recover: () => { fail = false; } };
@@ -370,6 +372,51 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   });
   assert.equal(await same.page.locator('audio[data-preview-audio]').count(), 0);
   assert.ok(!same.requests.some(request => request.kind === 'audio'));
+
+  for (const transition of ['fade', 'flash']) {
+    const fixture = await setup({ mode: transition });
+    const project = await fixture.page.evaluate(() => JSON.parse(localStorage.getItem('mamage_video_editor_project_v2:7:11')));
+    const outputPath = path.join(dir, transition + '.mp4');
+    await renderProject({ project, outputPath, options: { width: 320, height: 320, fps: 25, preset: 'ultrafast' },
+      assetRows: ['red', 'blue', 'red'].map((color, index) => ({
+        id: index + 1, storage_path: path.join(dir, color + '.webm'), duration_seconds: 2, has_audio: 1,
+      })) });
+    const frames = execFileSync(process.env.FFMPEG_PATH || 'ffmpeg', ['-v', 'error', '-i', outputPath,
+      '-map', '0:v:0', '-vf', 'crop=2:2:159:159', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { timeout: 10000 });
+    const zoom = fixture.page.getByLabel('时间线缩放');
+    await zoom.press('End');
+    for (let step = 48; step > 25; step--) await zoom.press('ArrowLeft');
+    assert.equal(await zoom.inputValue(), '25');
+    for (const time of [1.68, 1.72, 1.8, 1.88, 1.96]) {
+      await fixture.seek(time);
+      await fixture.page.waitForFunction(at => {
+        const clips = [...document.querySelectorAll('.ve-preview video')];
+        return clips.length === 2 && !!document.querySelector('.ve-preview-transition-solid') &&
+          clips.every((clip, index) => clip.readyState >= 2 && !clip.seeking && Math.abs(clip.currentTime - (index ? at - 1.65 : at)) < 0.03);
+      }, time);
+      const preview = await fixture.page.locator('.ve-preview').evaluate(stage => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 1;
+        const ctx = canvas.getContext('2d');
+        const [outgoing, incoming] = stage.querySelectorAll('video');
+        const solid = getComputedStyle(stage.querySelector('.ve-preview-transition-solid'));
+        ctx.drawImage(outgoing, 0, 0, 1, 1);
+        ctx.globalAlpha = Number(solid.opacity);
+        ctx.fillStyle = solid.backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        ctx.globalAlpha = Number(getComputedStyle(incoming).opacity);
+        ctx.drawImage(incoming, 0, 0, 1, 1);
+        return Array.from(ctx.getImageData(0, 0, 1, 1).data).slice(0, 3);
+      });
+      const start = Math.round(time * 25) * 12;
+      const exported = Array.from(frames.subarray(start, start + 3));
+      assert.equal(exported.length, 3);
+      assert.ok(preview.every((value, channel) => Math.abs(value - exported[channel]) <= 25),
+        `${transition} at ${time}s: preview ${preview}, MP4 ${exported}`);
+    }
+    assert.deepEqual(fixture.errors, []);
+    await fixture.page.close();
+  }
 });
 
 test('editor exports mixed album footage and recovers playback and separate platform drafts', { timeout: 30000 }, async t => {

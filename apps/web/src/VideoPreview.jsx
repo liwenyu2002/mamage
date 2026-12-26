@@ -1,5 +1,5 @@
 import React from 'react';
-import { clamp, clipFraming, clipSourceTime, normalizeTransition, timelineItemIndex, videoGain } from '../../server/lib/editor_shared/videoTimeline.mjs';
+import { clamp, clipFraming, clipSourceTime, normalizeTransition, previewTransitionOpacity, timelineItemIndex, videoGain } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import { sharesPreviewClock } from './utils/videoPreviewAudio.mjs';
 
 const blank = item => item?.clip.kind === 'blank';
@@ -152,8 +152,7 @@ export default React.forwardRef(function VideoPreview({
   const blend = Boolean(outgoing && frameAvailable(outgoing) && frameAvailable(current));
   const progress = blend ? clamp((playhead - current.part.start) / current.part.overlap, 0, 1) : 0;
   const transition = normalizeTransition(current?.part.clip.transition);
-  const solid = blend && transition !== 'dissolve';
-  const incomingOpacity = solid ? Math.max(0, 2 * progress - 1) : progress;
+  const { incoming: incomingOpacity, solid: solidOpacity } = previewTransitionOpacity(transition, progress);
   const mediaRef = React.useCallback((index, node) => {
     if (node) media.current.set(index, node);
     else media.current.delete(index);
@@ -283,8 +282,8 @@ export default React.forwardRef(function VideoPreview({
       const level = blend ? (layer === current ? progress : 1 - progress) : Number(layer === master);
       const key = `${part.clip.id}:${url}`;
       return <React.Fragment key={key + (reload?.key === key ? ':' + reload.count : '')}>
-        {solid && layer === current && <div className="ve-preview-transition-solid" style={{
-          background: transition === 'flash' ? '#fff' : '#000', opacity: Math.min(1, 2 * progress),
+        {solidOpacity > 0 && layer === current && <div className="ve-preview-transition-solid" style={{
+          background: transition === 'flash' ? '#fff' : '#000', opacity: solidOpacity,
         }} />}
         {blank(part) ? <div className="ve-preview-blank" aria-label={visible ? '留白黑场' : undefined}
           style={{ visibility: visible ? 'visible' : 'hidden', opacity }} />

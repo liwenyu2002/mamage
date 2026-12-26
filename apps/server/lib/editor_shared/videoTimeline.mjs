@@ -53,6 +53,22 @@ export function normalizeTransition(value) {
   return ['dissolve', 'fade', 'flash'].includes(transition) ? transition : 'cut';
 }
 
+function smoothStep(progress, span) {
+  const t = clamp(progress / span, 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+export function previewTransitionOpacity(transition, progress) {
+  const p = clamp(progress, 0, 1);
+  if (transition !== 'fade' && transition !== 'flash') return { incoming: p, solid: 0 };
+
+  // FFmpeg fadeblack/fadewhite ease the outgoing and incoming shots over
+  // different spans. The solid layer sits below the incoming shot in CSS.
+  const outgoing = (1 - p) * (1 - smoothStep(p, 0.2));
+  const incoming = p * smoothStep(p, 0.8);
+  return { incoming, solid: incoming === 1 ? 1 : 1 - outgoing / (1 - incoming) };
+}
+
 export function buildOffsets(clips) {
   let end = 0, previousDuration = 0;
   return clips.map(clip => {
