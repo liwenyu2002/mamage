@@ -52,6 +52,7 @@ function targetOptions(env = process.env) {
   return { host, namespace, release, base, webBase, compatibility: env.MAMAGE_COMPAT_BUILD !== '0' };
 }
 const repository = 'liwenyu2002/mamage';
+const releaseProofStep = 'Require Verify suites and release container compatibility';
 function verifiedRun(runs, sha) {
   const run = runs.find(r=>r.headSha===sha && r.headBranch==='main' && r.event==='push');
   if (!run || run.status !== 'completed') return null;
@@ -64,16 +65,38 @@ function checkTips(sha, tips) {
   if (tips.length !== 2 || tips.some(tip=>tip!==sha)) throw Error('Both mirror main branches must match the verified commit');
 }
 
-function waitForCI(sha) {
-  const deadline = Date.now()+45*60000;
+function waitForCI(sha, {
+  execute = execFileSync,
+  now = Date.now,
+  wait = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12000)
+} = {}) {
+  const started = now();
+  const discoveryDeadline = started + 2 * 60000;
+  const deadline = started + 60 * 60000;
+  let foundRun = false;
   console.log('Waiting for Verify on main '+sha);
-  while (Date.now()<deadline) {
-    const raw = execFileSync('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
+  while (now() < deadline) {
+    const raw = execute('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
       '--event','push','--commit',sha,'--json','databaseId,headSha,headBranch,event,status,conclusion'],
     {encoding:'utf8', timeout:60000});
-    const runId = verifiedRun(JSON.parse(raw),sha);
-    if (runId) return runId;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,12000);
+    const runs = JSON.parse(raw);
+    const runId = verifiedRun(runs, sha);
+    if (runId) {
+      const proof = execute('gh', ['run', 'view', String(runId), '-R', repository, '--json', 'jobs'],
+        {encoding:'utf8', timeout:60000});
+      const job = JSON.parse(proof).jobs?.find(job => job.name === 'verify');
+      if (job?.status !== 'completed' || job.conclusion !== 'success' ||
+          !job.steps?.some(step => step.name === releaseProofStep && step.status === 'completed' && step.conclusion === 'success')) {
+        throw Error('Verify run ' + runId + ' lacks successful release container compatibility evidence. ' +
+          'Use a main push with the release container gate and rerun all Verify jobs if needed.');
+      }
+      return runId;
+    }
+    foundRun ||= runs.some(run => run.headSha === sha && run.headBranch === 'main' && run.event === 'push');
+    if (!foundRun && now() >= discoveryDeadline) {
+      throw Error('No Verify main push run found for ' + sha + '. Check the workflow trigger before retrying.');
+    }
+    wait();
   }
   throw Error('CI timeout; no release started');
 }
@@ -150,5 +173,5 @@ function main() {
   ssh(`~/.local/bin/node ${quote(source+'/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify(options))}`);
 }
 if (require.main === module) main();
-module.exports = { quote, targetOptions, verifiedRun, checkTips, main, releasePreflight, assertNoTransitionGuards,
+module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
   releaseCapacity, trafficLabel, verifiedApiLabel, releaseName };

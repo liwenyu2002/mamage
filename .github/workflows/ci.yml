@@ -8,12 +8,17 @@ permissions:
 env:
   PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.local/playwright
 jobs:
+  release-containers:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/containers.yml
+    with:
+      compatibility: true
   verify:
-    needs: [verify-checks, web-build, web-plan, browser, web-fixtures, workspace-integration]
+    needs: [verify-checks, web-build, web-plan, browser, web-fixtures, workspace-integration, release-containers]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     steps:
-      - name: Require all checks, integration tests and browser suites
+      - name: Require Verify suites and release container compatibility
         env:
           CHECKS: ${{ toJSON(needs) }}
         run: |
@@ -22,6 +27,8 @@ jobs:
           results = json.loads(os.environ["CHECKS"])
           for name, check in results.items():
               print(name, check["result"])
+          if os.environ["GITHUB_EVENT_NAME"] == "pull_request" and results["release-containers"]["result"] == "skipped":
+              del results["release-containers"]
           sys.exit(any(check["result"] != "success" for check in results.values()))
           PY
   verify-checks:
@@ -42,6 +49,7 @@ jobs:
       - name: Provide Chinese text metrics for Chromium
         run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - run: bash scripts/ci.sh --skip-build
+      - run: node --test scripts/deploy-release-gate.test.cjs
       - run: npm --prefix apps/server run test:external-gallery
       - run: node scripts/install-helm.cjs
       - run: npm run test:k8s
@@ -227,3 +235,7 @@ jobs:
         env:
           MYSQL_VERSION: ${{ matrix.mysql }}
           IMAGE_SIMILARITY_PYTHON_PATH: /usr/bin/python3
+      - name: Restore the exact captured backup and verify triggers with binary logging
+        run: node scripts/verify-release-restore-matrix.cjs --mysql-version="$MYSQL_VERSION"
+        env:
+          MYSQL_VERSION: ${{ matrix.mysql }}

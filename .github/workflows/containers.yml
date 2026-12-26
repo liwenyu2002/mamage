@@ -1,5 +1,10 @@
 name: Verify Containers
 on:
+  workflow_call:
+    inputs:
+      compatibility:
+        type: boolean
+        default: false
   workflow_dispatch:
     inputs:
       compatibility:
@@ -62,6 +67,8 @@ jobs:
             --entrypoint node mamage-api:compat-refresh-test scripts/verify_container_runtime.js
           docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
             --entrypoint node mamage-api:compat-refresh-test scripts/test_compatible_image_runtime.js
+          docker run --rm --network none --read-only --tmpfs /tmp --cap-drop ALL \
+            --entrypoint node mamage-api:compat-refresh-test scripts/test_migration_files.js
       - name: Reject an uncached npm overlay dependency during offline refresh
         if: matrix.component == 'api'
         env:
@@ -84,7 +91,7 @@ jobs:
             exit 1
           fi
   compatible-database:
-    if: github.event_name == 'workflow_dispatch' && inputs.compatibility
+    if: inputs.compatibility
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
