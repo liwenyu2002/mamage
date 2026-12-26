@@ -21,9 +21,17 @@ async function findProjectById(db, id) {
   return rows && rows.length ? rows[0] : null;
 }
 
-async function findOwnedProject(db, { id, userId, scope }) {
+async function findOwnedProject(db, { id, userId, scope, orgId }) {
+  const checkOrganization = orgId !== undefined;
   const [rows] = await db.query(
-    `SELECT * FROM video_projects WHERE id = ? AND user_id = ?${scope.sql} LIMIT 1`, [id, userId, ...scope.params]);
+    `SELECT *${checkOrganization ? ', CAST(id AS CHAR) AS exact_id' : ''}
+       FROM video_projects WHERE id = ${checkOrganization ? 'CAST(? AS UNSIGNED)' : '?'}
+        AND user_id = ?${scope.sql}${checkOrganization ? ' AND org_id <=> ?' : ''} LIMIT 1`,
+    [id, userId, ...scope.params, ...(checkOrganization ? [orgId] : [])]);
+  if (checkOrganization && rows?.length) {
+    const { exact_id: exactId, ...row } = rows[0];
+    return { ...row, id: exactId };
+  }
   return rows && rows.length ? rows[0] : null;
 }
 
@@ -61,6 +69,21 @@ async function findOwnedRenderJob(db, { id, userId, scope }) {
     `SELECT j.* FROM video_render_jobs j ${RENDER_PROJECT_JOIN} WHERE j.id = ? AND j.user_id = ?${scope.sql} LIMIT 1`,
     [id, userId, ...scope.params]);
   return rows[0] || null;
+}
+
+async function listCompletedProjectRenders(db, { projectId, userId, orgId, unitId, beforeId, limit }) {
+  const [rows] = await db.query(
+    `SELECT CAST(j.id AS CHAR) AS id, CAST(j.project_id AS CHAR) AS project_id,
+            j.status, j.progress, j.stage, j.output_path, j.output_url, j.error_text,
+            j.render_options, j.created_at, j.started_at, j.finished_at
+       FROM video_render_jobs j ${RENDER_PROJECT_JOIN}
+      WHERE j.project_id = CAST(? AS UNSIGNED) AND j.user_id = ? AND p.org_id <=> ? AND p.unit_id <=> ?
+        AND j.status = 'completed'
+        AND (NULLIF(TRIM(j.output_path), '') IS NOT NULL OR NULLIF(TRIM(j.output_url), '') IS NOT NULL)
+        ${beforeId ? 'AND j.id < CAST(? AS UNSIGNED)' : ''}
+      ORDER BY j.id DESC LIMIT ?`,
+    [projectId, userId, orgId, unitId, ...(beforeId ? [beforeId] : []), limit]);
+  return rows;
 }
 
 async function cancelRenderJob(db, { id, userId, scope }) {
@@ -108,7 +131,7 @@ async function listQueuedRenderJobs(db, { afterId, lastId, cluster, limit }) {
 
 module.exports = {
   listProjects, insertProject, findProjectById, findOwnedProject, updateProject, deleteProject,
-  insertRenderJob, findRenderJob, findOwnedRenderJob, cancelRenderJob,
+  insertRenderJob, findRenderJob, findOwnedRenderJob, listCompletedProjectRenders, cancelRenderJob,
   requeueInterruptedRenders, lastRenderJobId, listQueuedRenderJobs,
 };
 

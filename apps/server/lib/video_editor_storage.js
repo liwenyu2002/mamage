@@ -41,6 +41,15 @@ function mediaProxyUrl(keyOrPath) {
   return `/api/image/${encoded}${signMediaQuery(`/${key}`)}`;
 }
 
+function verifiedRenderOutputKey(context, storedOutput) {
+  const expected = renderObjectKey(context);
+  let stored = String(storedOutput || '').trim();
+  if (stored.startsWith('/api/image/')) {
+    stored = stored.slice('/api/image/'.length).split(/[?#]/, 1)[0];
+  }
+  return cosStorage.keyFromUrlOrPath(stored) === expected ? expected : null;
+}
+
 function assertObjectStorage() {
   if (cosStorage.isConfigured()) return;
   const error = new Error('生产视频对象存储尚未配置');
@@ -147,6 +156,7 @@ module.exports = {
   sweepStaleWorkDirs,
   uploadAsset,
   uploadRender,
+  verifiedRenderOutputKey,
   workRoot,
 };
 

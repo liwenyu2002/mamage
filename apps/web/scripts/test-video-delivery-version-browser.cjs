@@ -22,7 +22,10 @@ async function bundle(dir) {
         text: '手动选中的稿件段落', sourceTitle: '现场报道', sourceVersion: '修订 3',
       })}>从稿件追加到{platform}（{userId}/{workspaceId}/{projectId}）</button>;
     }
-    createRoot(document.getElementById('app')).render(<Editor userId={7} workspaceId={11} IncomingPublication={IncomingPublication} />);
+    const source = new URLSearchParams(location.search).has('publication-title')
+      ? { incoming: { name: '新闻稿', title: '来稿标题', text: '可单独选用的来稿段落。' } }
+      : { IncomingPublication };
+    createRoot(document.getElementById('app')).render(<Editor userId={7} workspaceId={11} {...source} />);
   `);
   const compiler = webpack({
     mode: 'development', devtool: false, entry, output: { path: dir, filename: 'fixture.js', chunkFilename: 'chunk-[id].js' },
@@ -86,6 +89,9 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
         return route.fulfill({ path: path.join(dir, path.basename(pathname)), contentType: 'text/javascript' });
       }
       if (pathname === '/api/video-projects') return route.fulfill({ json: { projects: [] } });
+      if (pathname === '/api/video-projects/42' && req.method() === 'GET') {
+        return route.fulfill({ json: { project: { id: '42', version } } });
+      }
       if (pathname === '/api/video-projects/42' && req.method() === 'PUT') {
         const update = req.postDataJSON();
         assert.equal(update.expectedVersion, version);
@@ -96,7 +102,7 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
         const { expectedVersion } = req.postDataJSON();
         assert.equal(expectedVersion, version);
         renderedVersions.push(version);
-        const job = { id: String(jobs.length + 1), status: 'completed', progress: 100,
+        const job = { id: String(jobs.length + 1), projectId: '42', status: 'completed', progress: 100,
           outputUrl: `/cut-v${version}.mp4`, options: { projectVersion: version } };
         jobs.push(job);
         return route.fulfill({ json: { job: jobs.length === 1 ? { ...job, status: 'queued', outputUrl: null } : job } });
@@ -217,4 +223,253 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
   } finally {
     await browser.close();
   }
+});
+
+
+test('云端导出历史按当前工程恢复，支持分页、撤权和迟到响应隔离', { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-cloud-render-history-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await bundle(dir);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(4500);
+  const errors = [], requests = [], unexpected = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const project = (id, version = 9) => ({ id, name: '工程 ' + id, version, project: {
+    clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+  } });
+  const cachedKey = 'mamage_video_renders_v1:' + JSON.stringify(['7', '11', '42']);
+  await context.addInitScript(({ draftKey, cachedKey }) => {
+    if (!localStorage.getItem(draftKey)) localStorage.setItem(draftKey, JSON.stringify({
+      serverProjectId: '42', cloudVersion: 9, cloudSynced: true, name: '工程 42',
+      clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+    }));
+    localStorage.setItem(cachedKey, JSON.stringify([{ id: '700', version: 7, fingerprint: 'local-only' }]));
+  }, { draftKey, cachedKey });
+  let finishPage;
+  let pageStarted;
+  const pendingPage = new Promise(resolve => { pageStarted = resolve; });
+  let cursorBehavior = 'success';
+  const job = (id, projectId, projectVersion) => ({
+    id, projectId, projectVersion, options: { projectVersion: 9 },
+    status: 'completed', progress: 100, outputUrl: '/fixture-render-' + id + '.mp4',
+  });
+  await context.route('**/*', async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) { unexpected.push(url.href); return route.abort(); }
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html',
+      body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/fixture.js"></script>' });
+    if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(url.pathname)) {
+      return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+    }
+    if (request.method() !== 'GET') { unexpected.push(request.method() + ' ' + url.pathname); return route.abort(); }
+    if (url.pathname === '/api/video-projects') return route.fulfill({ json: { projects: [project('42'), project('43')] } });
+    const id = /^\/api\/video-projects\/(42|43)$/.exec(url.pathname)?.[1];
+    if (!id) { unexpected.push(url.pathname); return route.abort(); }
+    assert.equal(request.headers()['x-mamage-unit-id'], '11');
+    const current = project(id);
+    if (url.searchParams.get('includeRenderHistory') !== '1') return route.fulfill({ json: { project: current } });
+    const cursor = url.searchParams.get('renderBeforeId');
+    requests.push([id, cursor]);
+    const reply = (jobs, nextBeforeId) => route.fulfill({ json: { project: current, renderHistory: { jobs, nextBeforeId } } });
+    if (id === '43') return reply([job('43', '43', 4)], null);
+    if (cursorBehavior === 'empty') return reply([], null);
+    if (!cursor) return reply([job('124', '42', 9), job('123', '42', null), job('122', '43', 8)], '123');
+    if (cursorBehavior === 'paused') {
+      await new Promise(resolve => { finishPage = resolve; pageStarted(); });
+      return reply([job('120', '42', 2)], null).catch(() => {});
+    }
+    if (cursorBehavior === 'denied') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+    if (cursor === '123') return reply([], '121');
+    return reply([job('123', '42', null), job('120', '42', 2)], null);
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const history = page.getByText('历史导出', { exact: true });
+  const download = page.getByRole('link', { name: '下载 MP4' });
+  const projects = page.getByLabel('载入云端工程');
+  await page.goto(origin);
+  await history.click();
+  await button('查看 v9 导出').click();
+  await page.getByText('导出自剪辑 v9 · 画面与当前剪辑一致').waitFor();
+  assert.equal(await download.getAttribute('href'), '/fixture-render-124.mp4');
+  assert.equal(await button('查看 v7 导出').count(), 0);
+  assert.equal(await button('查看 v8 导出').count(), 0);
+  await button('查看版本未知的导出').click();
+  await page.getByText('导出版本未知', { exact: true }).waitFor();
+  assert.equal(await download.getAttribute('href'), '/fixture-render-123.mp4');
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).searchParams.get('renderBeforeId') === '123'),
+    button('加载更多导出').click(),
+  ]);
+  await button('加载更多导出').click();
+  await button('查看 v2 导出').click();
+  await page.getByText('导出自剪辑 v2 · 旧版成片').waitFor();
+  assert.equal(await button('查看版本未知的导出').count(), 1);
+  assert.deepEqual(requests, [['42', null], ['42', '123'], ['42', '121']]);
+
+  await page.reload();
+  await history.click();
+  cursorBehavior = 'paused';
+  await button('加载更多导出').click();
+  await pendingPage;
+  await projects.selectOption('43');
+  await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '工程 43');
+  finishPage();
+  if (!(await button('查看 v4 导出').isVisible())) await history.click();
+  await button('查看 v4 导出').click();
+  assert.equal(await download.getAttribute('href'), '/fixture-render-43.mp4');
+  assert.equal(await button('查看 v2 导出').count(), 0);
+  assert.equal(await button('查看 v7 导出').count(), 0);
+
+  await projects.selectOption('42');
+  await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '工程 42');
+  await history.waitFor();
+  if (!(await button('查看 v9 导出').isVisible())) await history.click();
+  await button('查看 v9 导出').click();
+  cursorBehavior = 'denied';
+  await button('加载更多导出').click();
+  await page.getByText('当前无法访问此工程的导出历史。').waitFor();
+  await download.waitFor({ state: 'hidden' });
+  assert.equal(await button('查看 v7 导出').count(), 0);
+  cursorBehavior = 'empty';
+  await button('重试读取历史').click();
+  await page.locator('.ve-render-card').waitFor({ state: 'hidden' });
+  assert.equal(await history.count(), 0);
+  assert.deepEqual(await page.evaluate(key => JSON.parse(localStorage.getItem(key)), cachedKey),
+    [{ id: '700', version: 7, fingerprint: 'local-only' }]);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(unexpected, []);
+});
+
+test('视频号和抖音分别采用或编辑标题，旧稿和正文复制兼容桌面与手机', { timeout: 30000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-publication-title-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  await bundle(dir);
+  const browser = await chromium.launch();
+  try {
+    for (const width of [1440, 390]) {
+      const mobile = width === 390;
+      const context = await browser.newContext({ viewport: { width, height: 825 }, isMobile: mobile, hasTouch: mobile,
+        serviceWorkers: 'block' });
+      try {
+        const page = await context.newPage();
+        page.setDefaultTimeout(5000);
+        const errors = [], writes = [], external = [];
+        page.on('pageerror', error => errors.push(error.message));
+        const newsKey = 'mamage.aiNewsWriter.draft.v2:7:11:press_release';
+        const publicationKey = 'mamage_video_publication_v1:' + JSON.stringify(['7', '11', 'project', '42']);
+        await context.addInitScript(({ draftKey, publicationKey, newsKey }) => {
+          Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.copied = value; } } });
+          if (!localStorage.getItem(draftKey)) localStorage.setItem(draftKey, JSON.stringify({
+            serverProjectId: '42', cloudVersion: 1, cloudSynced: true, name: '标题夹具',
+            clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+          }));
+          if (!localStorage.getItem(publicationKey)) localStorage.setItem(publicationKey, JSON.stringify({
+            wechat: { body: '旧视频号正文', topics: '#校友' },
+            douyin: { body: '旧抖音正文', topics: '#摄影' },
+          }));
+          if (!localStorage.getItem(newsKey)) localStorage.setItem(newsKey, JSON.stringify({
+            channelContent: { press_release: { title: '原本机标题', markdownText: '本机原稿正文。' } },
+          }));
+        }, { draftKey, publicationKey, newsKey });
+        await context.route('**/*', route => {
+          const request = route.request();
+          const url = new URL(request.url());
+          if (url.origin !== origin) { external.push(url.origin); return route.abort(); }
+          if (request.method() !== 'GET') { writes.push(url.pathname); return route.abort(); }
+          if (url.pathname === '/') return route.fulfill({ contentType: 'text/html',
+            body: '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><div id="app"></div><script src="/fixture.js"></script>' });
+          if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(url.pathname)) {
+            return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+          }
+          if (url.pathname === '/api/video-projects') return route.fulfill({ json: { projects: [] } });
+          return route.abort();
+        });
+        const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+        const excerpts = page.getByRole('dialog', { name: '选段写视频文案', exact: true });
+        const title = panel.getByRole('textbox', { name: '标题', exact: true });
+        const body = panel.getByRole('textbox', { name: '正文', exact: true });
+        const topics = panel.getByRole('textbox', { name: '话题', exact: true });
+        const platform = panel.getByLabel('发布平台');
+        const button = (scope, name) => scope.getByRole('button', { name, exact: true });
+        const open = () => button(page, '发布文案').click();
+        const copy = async (name, text) => {
+          await page.evaluate(() => { window.copied = null; });
+          await button(panel, name).click();
+          await page.waitForFunction(value => window.copied === value, text);
+        };
+        const fits = async (locator, minimumHeight) => {
+          const box = await locator.boundingBox();
+          assert.ok(box && box.x >= 0 && box.x + box.width <= width + 1 && box.height >= minimumHeight,
+            `element at viewport ${width}: ${JSON.stringify(box)}`);
+        };
+        await page.goto(origin + '/?publication-title=1');
+        await open();
+        const cases = [['wechat', '视频号', '#校友'], ['douyin', '抖音', '#摄影']];
+        const editedTitles = new Map();
+        for (const [key, label, tags] of cases) {
+          await platform.selectOption(key);
+          const oldBody = `旧${label}正文`;
+          assert.equal(await title.inputValue(), '');
+          assert.equal(await body.inputValue(), oldBody);
+          assert.equal(await button(panel, '复制标题').isDisabled(), true);
+          await button(panel, '从来稿选段').click();
+          const adopt = button(excerpts, '采用来稿标题');
+          await adopt.waitFor();
+          await fits(adopt, mobile ? 44 : 1);
+          if (mobile) await adopt.tap();
+          else await adopt.click();
+          assert.equal(await button(excerpts, '已采用来稿标题').isDisabled(), true);
+          assert.equal(await title.inputValue(), '来稿标题');
+          assert.equal(await body.inputValue(), oldBody);
+          assert.equal(await topics.inputValue(), tags);
+          await excerpts.getByRole('checkbox', { name: '可单独选用的来稿段落。', exact: true }).check();
+          await button(excerpts, '追加到文案').click();
+          const revisedTitle = label + '独立标题'.repeat(12);
+          editedTitles.set(key, revisedTitle);
+          await title.fill(revisedTitle);
+          await fits(title, 1);
+          await fits(button(panel, '复制标题'), mobile ? 44 : 1);
+          await copy('复制标题', revisedTitle);
+          await copy('复制文案', [oldBody, '可单独选用的来稿段落。', tags].join('\n\n'));
+        }
+        await page.reload();
+        await open();
+        for (const [key, label, tags] of cases) {
+          await platform.selectOption(key);
+          assert.equal(await title.inputValue(), editedTitles.get(key));
+          await copy('复制文案', [`旧${label}正文`, '可单独选用的来稿段落。', tags].join('\n\n'));
+        }
+
+        await button(panel, '从本机稿件选段').click();
+        await excerpts.getByRole('heading', { name: /原本机标题/ }).waitFor();
+        await page.evaluate(key => {
+          const saved = JSON.parse(localStorage.getItem(key));
+          saved.channelContent.press_release.title = '更新后的本机标题';
+          localStorage.setItem(key, JSON.stringify(saved));
+        }, newsKey);
+        await button(excerpts, '采用来稿标题').click();
+        await excerpts.getByRole('heading', { name: /更新后的本机标题/ }).waitFor();
+        assert.equal(await title.inputValue(), editedTitles.get('douyin'));
+        await button(excerpts, '采用来稿标题').click();
+        assert.equal(await title.inputValue(), '更新后的本机标题');
+        await button(excerpts, '取消').click();
+        await copy('复制标题', '更新后的本机标题');
+        await copy('复制文案', '旧抖音正文\n\n可单独选用的来稿段落。\n\n#摄影');
+        await platform.selectOption('wechat');
+        assert.equal(await title.inputValue(), editedTitles.get('wechat'));
+        await title.fill('');
+        await page.reload();
+        await open();
+        assert.equal(await title.inputValue(), '');
+        assert.equal(await button(panel, '复制标题').isDisabled(), true);
+        assert.deepEqual(errors, []);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(external, []);
+      } finally { await context.close(); }
+    }
+  } finally { await browser.close(); }
 });

@@ -1,0 +1,63 @@
+import React from 'react';
+import { getVideoProject } from './services/videoEditorService';
+
+const EMPTY_HISTORY = { status: 'loading', jobs: [], nextBeforeId: null, loadingMore: false, error: '' };
+
+export default function useVideoRenderHistory(projectId, generation, headers, completedRenderId) {
+  const scope = React.useMemo(() => ({ projectId }), [projectId, generation, headers, completedRenderId]);
+  const [history, setHistory] = React.useState(null);
+  const requestRef = React.useRef(null);
+  const load = React.useCallback(async (request, beforeId) => {
+    if (request.busy || request.controller.signal.aborted) return;
+    request.busy = true;
+    const { signal } = request.controller;
+    setHistory(current => beforeId && current?.scope === scope
+      ? { ...current, loadingMore: true, error: '' } : { ...EMPTY_HISTORY, scope });
+    try {
+      const response = await getVideoProject(scope.projectId, headers, { includeRenderHistory: true, beforeId, signal });
+      if (signal.aborted) return;
+      if (String(response?.project?.id) !== String(scope.projectId)) throw new Error('工程回执不匹配');
+      if (!Object.hasOwn(response, 'renderHistory') && !beforeId) {
+        setHistory({ ...EMPTY_HISTORY, scope, status: 'legacy' });
+        return;
+      }
+      const page = response.renderHistory;
+      if (!Array.isArray(page?.jobs) || (page.nextBeforeId !== null &&
+        (typeof page.nextBeforeId !== 'string' || !/^[1-9]\d{0,19}$/.test(page.nextBeforeId) ||
+          (beforeId && BigInt(page.nextBeforeId) >= BigInt(beforeId))))) {
+        throw new Error('导出历史回执无效');
+      }
+      const jobs = page.jobs.filter(job => job?.id && job.status === 'completed' && job.outputUrl &&
+        String(job.projectId) === String(scope.projectId));
+      setHistory(current => {
+        const merged = new Map((beforeId && current?.scope === scope ? current.jobs : []).map(job => [String(job.id), job]));
+        for (const job of jobs) merged.set(String(job.id), job);
+        return { ...EMPTY_HISTORY, scope, status: 'cloud', jobs: [...merged.values()], nextBeforeId: page.nextBeforeId };
+      });
+    } catch (error) {
+      if (signal.aborted) return;
+      const denied = [401, 403, 404].includes(error.status);
+      setHistory(current => beforeId && !denied && current?.scope === scope
+        ? { ...current, loadingMore: false, error: '暂时无法加载更多导出，请重试。' }
+        : { ...EMPTY_HISTORY, scope, status: 'error', accessDenied: denied,
+          error: denied ? '当前无法访问此工程的导出历史。' : '暂时无法读取导出历史，请重试。' });
+    } finally {
+      request.busy = false;
+    }
+  }, [headers, scope]);
+
+  React.useEffect(() => {
+    if (!projectId) return;
+    const request = { scope, controller: new AbortController(), busy: false };
+    requestRef.current = request;
+    load(request);
+    return () => request.controller.abort();
+  }, [load, projectId, scope]);
+
+  const current = history?.scope === scope ? history : EMPTY_HISTORY;
+  const continueHistory = () => {
+    const request = requestRef.current;
+    if (request?.scope === scope) load(request, current.nextBeforeId);
+  };
+  return { ...current, continueHistory };
+}

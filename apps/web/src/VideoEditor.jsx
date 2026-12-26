@@ -5,6 +5,7 @@ import { prepareRoughCutSources } from '../../server/lib/editor_shared/roughCutS
 import VideoTrackEditor from './VideoTrackEditor';
 import { buildOffsets, captionRange, clamp, clipDuration, clipFraming, isCaptionAtTail, renderLimitMessage, tailCaptionRange, timelineDuration, timelineItemIndex, trackClips, transcriptCaptions, videoCanvas, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import VideoPreview from './VideoPreview';
+import useVideoRenderHistory from './useVideoRenderHistory';
 import { changedCreationReceipt, createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob.js';
 import { promoteVideoPublicationDraft, videoPublicationKey } from './utils/videoPublicationDraft.mjs';
@@ -319,10 +320,18 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const [cloudBusy, setCloudBusy] = React.useState(false);
   const [uploadingCount, setUploadingCount] = React.useState(0);
   const [renderJob, setRenderJob] = React.useState(null);
-  const [renderHistory, setRenderHistory] = React.useState([]);
+  const [localRenderEntries, setLocalRenderEntries] = React.useState([]);
+  const [selectedRender, setSelectedRender] = React.useState(null);
   const renderViewRequest = React.useRef(0);
   const renderJobId = renderJob?.id ?? null;
   const renderJobStatus = renderJob?.status ?? null;
+  const cloudRenders = useVideoRenderHistory(projectId, generation.current, scopeHeaders,
+    renderJobStatus === 'completed' && !renderJob.legacyRestored ? renderJobId : null);
+  const legacyRenderHistory = cloudRenders.status === 'legacy';
+  const renderHistory = legacyRenderHistory ? localRenderEntries.slice().reverse() : cloudRenders.jobs;
+  const selectedCloudJob = cloudRenders.jobs.find(job => job.id === selectedRender?.id);
+  const shownRender = selectedRender ? selectedCloudJob
+    : !renderJob?.legacyRestored || legacyRenderHistory ? renderJob : null;
   const [history, setHistory] = React.useState([]);
   const [future, setFuture] = React.useState([]);
   const projectIdRef = React.useRef(null);
@@ -375,10 +384,16 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     setSelectedProjects(restored.filter(projectIdentity));
     setSelectedClipId(clips[0]?.id || null);
     setSelectedSourceId(null); setHistory([]); setFuture([]); setPlayhead(0); setRenderJob(null); setAiResult(null);
-    setRenderHistory(readVideoRenderHistory(videoRenderHistoryKey(userId, workspaceId, id)));
+    setSelectedRender(null); setLocalRenderEntries([]);
     setSavedAt(saved.updatedAt || '');
     setCloudBusy(false);
-  }, [userId, workspaceId]);
+  }, []);
+
+  React.useEffect(() => {
+    if (!legacyRenderHistory || !projectId) return;
+    const stored = readVideoRenderHistory(videoRenderHistoryKey(userId, workspaceId, projectId));
+    setLocalRenderEntries(current => [...new Map([...stored, ...current].map(entry => [entry.id, entry])).values()]);
+  }, [legacyRenderHistory, projectId, userId, workspaceId]);
 
   React.useEffect(() => {
     const { draft } = readDraftSnapshot(draftKey);
@@ -411,8 +426,10 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     const poll = async () => {
       try {
         const { job } = await getVideoRender(renderJobId, scopeHeaders);
-        if (!active) return;
-        setRenderJob(current => current?.id === job.id && ['queued','running'].includes(current.status) ? job : current);
+        if (!active || projectIdRef.current !== projectId) return;
+        if (job.projectId != null && String(job.projectId) !== String(projectId)) throw new Error('渲染任务工程不匹配');
+        setRenderJob(current => current?.id === job.id && ['queued','running'].includes(current.status)
+          ? { ...job, localCut: current.localCut, legacyRestored: current.legacyRestored } : current);
         if (job.status === 'completed') Toast.success('视频导出完成');
         if (job.status === 'failed') Toast.error(job.error || '视频导出失败');
       } catch { /* Retry a temporary read failure. */ }
@@ -420,7 +437,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     };
     timer = setTimeout(poll, 1500);
     return () => { active = false; clearTimeout(timer); };
-  }, [renderJobId, renderJobStatus, scopeHeaders]);
+  }, [renderJobId, renderJobStatus, projectId, scopeHeaders]);
 
   const snapshot = React.useCallback(() => ({ clips, audioClips, captions }), [clips, audioClips, captions]);
   const snapshotRef = React.useRef(snapshot);
@@ -888,14 +905,22 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   }), [projectName, aspectRatio, sources, clips, audioClips, captions, sourceProjects, brief, targetDuration, editStyle]);
   const latestDraft = React.useRef(draft);
   latestDraft.current = draft;
-  const checkingDelivery = publicationScope === draftKey || renderHistory.length > 0;
+  const checkingDelivery = publicationScope === draftKey || Boolean(renderJob?.localCut);
   const cutFingerprint = React.useMemo(() => checkingDelivery ? videoCutFingerprint(draft) : null, [checkingDelivery, draft]);
   const draftFingerprint = React.useMemo(() => projectFingerprint(draft), [draft]);
   const version = !conflict && projectId && draftFingerprint === lastServerFingerprintRef.current ? cloudVersion.current : null;
   const currentCut = { fingerprint: cutFingerprint, version };
   const currentCutLabel = version ? `当前剪辑 v${version}` : cloudVersion.current
     ? `当前为本机剪辑（最近保存 v${cloudVersion.current}）` : '当前剪辑未保存到服务端';
-  const viewedRender = renderHistory.find(item => item.id === renderJobId);
+  const viewedRender = selectedCloudJob ? null : shownRender?.localCut;
+  const savedRenderVersion = selectedCloudJob ? selectedCloudJob.projectVersion
+    : shownRender?.legacyRestored ? shownRender.options?.projectVersion
+    : viewedRender?.version ?? shownRender?.options?.projectVersion;
+  const renderedVersion = Number.isSafeInteger(savedRenderVersion) && savedRenderVersion > 0 ? savedRenderVersion : null;
+  const renderComparison = selectedCloudJob
+    ? !renderedVersion ? '' : version === renderedVersion ? ' · 画面与当前剪辑一致' : version ? ' · 旧版成片' : ' · 需核对当前剪辑'
+    : renderedVersion && viewedRender?.version === renderedVersion
+      ? (viewedRender.fingerprint === cutFingerprint ? ' · 画面与当前剪辑一致' : ' · 旧版成片') : '';
 
   const persistDraft = React.useCallback((project, id, synced, conflict = '') => {
     try {
@@ -909,7 +934,9 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     if (asCopy) {
       generation.current++; savePromiseRef.current = null;
       creationKey.current = null; cloudVersion.current = null; projectIdRef.current = null; lastServerFingerprintRef.current = '';
-      setProjectId(null); setConflict(''); setPublicationScope(null); setRenderJob(null); setRenderHistory([]);
+      renderViewRequest.current++;
+      setProjectId(null); setConflict(''); setPublicationScope(null);
+      setRenderJob(null); setSelectedRender(null); setLocalRenderEntries([]);
       persistDraft(latestDraft.current, null, false);
     }
     const epoch = generation.current, project = latestDraft.current;
@@ -1057,6 +1084,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     if (renderLimit) return Toast.warning(renderLimit);
     const signal = workSignal();
     renderViewRequest.current++;
+    setSelectedRender(null);
     setCloudBusy(true);
     try {
       const project = latestDraft.current;
@@ -1066,10 +1094,11 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         expectedVersion: receipt.version, aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
         burnCaptions: canBurnCaptions && burnCaptions,
       }, scopeHeaders);
-      if (signal.aborted) return;
+      if (signal.aborted || projectIdRef.current !== receipt.id) return;
       const entry = { id: response.job.id, version: receipt.version, fingerprint: videoCutFingerprint(project) };
-      setRenderHistory(rememberVideoRender(videoRenderHistoryKey(userId, workspaceId, receipt.id), entry, renderHistory));
-      setRenderJob(response.job);
+      const stored = rememberVideoRender(videoRenderHistoryKey(userId, workspaceId, receipt.id), entry, localRenderEntries);
+      setLocalRenderEntries(stored);
+      setRenderJob({ ...response.job, localCut: entry });
       Toast.success('FFmpeg 导出任务已提交');
     } catch (error) {
       if (signal.aborted) return;
@@ -1078,14 +1107,23 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     }
     finally { if (!signal.aborted) setCloudBusy(false); }
   }, [clips, hasUnrenderableClips, renderLimit, uploadingCount, saveProject, scopeHeaders, workSignal,
-    userId, workspaceId, renderHistory, canBurnCaptions, burnCaptions]);
+    userId, workspaceId, localRenderEntries, canBurnCaptions, burnCaptions]);
 
   const viewSavedRender = async entry => {
+    if (!legacyRenderHistory) {
+      setSelectedRender({ id: entry.id });
+      return;
+    }
     const signal = workSignal();
     const request = ++renderViewRequest.current;
+    const targetProjectId = projectIdRef.current;
     try {
       const { job } = await getVideoRender(entry.id, scopeHeaders);
-      if (!signal.aborted && request === renderViewRequest.current) setRenderJob(job);
+      if (signal.aborted || request !== renderViewRequest.current || projectIdRef.current !== targetProjectId) return;
+      if (String(job.projectId) !== String(targetProjectId) || String(job.id) !== String(entry.id)) {
+        return Toast.warning('这次导出不属于当前工程');
+      }
+      setRenderJob({ ...job, localCut: entry, legacyRestored: true });
     } catch (error) {
       if (!signal.aborted && request === renderViewRequest.current) Toast.warning(error.message || '暂时无法打开这次导出');
     }
@@ -1096,7 +1134,8 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
     try {
       const response = await cancelVideoRender(renderJob.id, scopeHeaders);
       const job = response.job || (await getVideoRender(renderJob.id, scopeHeaders)).job;
-      if (!signal.aborted) setRenderJob(current => current?.id === job.id ? job : current);
+      if (!signal.aborted) setRenderJob(current => current?.id === job.id
+        ? { ...job, localCut: current.localCut, legacyRestored: current.legacyRestored } : current);
     } catch (error) { if (!signal.aborted) Toast.error(error.message || '取消导出失败'); }
   };
 
@@ -1666,22 +1705,31 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
             ) : <div className="ve-properties-empty">在时间线上选择一个片段，可调整入点、出点、速度和转场。</div>}
           </section>
 
-          {(renderJob || renderHistory.length > 0) && <section className="ve-render-card">
+          {(shownRender || renderHistory.length > 0 || cloudRenders.nextBeforeId || cloudRenders.error) && <section className="ve-render-card">
             <div><strong>导出任务</strong><span>{currentCutLabel}</span></div>
-            {renderJob && <>
-              <span role="status">导出自剪辑 v{viewedRender?.version || renderJob.options?.projectVersion || '未知'}
-                {viewedRender && (viewedRender.fingerprint === cutFingerprint ? ' · 画面与当前剪辑一致' : ' · 旧版成片')}</span>
-              <progress max="100" value={renderJob.progress || 0} />
-              <small>{renderJob.progress || 0}% · {renderJob.stage || renderJob.status}</small>
-              {renderJob.outputUrl && <a href={renderJob.outputUrl} download>下载 MP4</a>}
-              {['queued', 'running'].includes(renderJob.status) && <button type="button" onClick={cancelRender}>取消导出</button>}
-              {renderJob.error && <p>{renderJob.error}</p>}
+            {shownRender && <>
+              <span role="status">{renderedVersion ? '导出自剪辑 v' + renderedVersion : '导出版本未知'}{renderComparison}</span>
+              <progress max="100" value={shownRender.progress || 0} />
+              <small>{shownRender.progress || 0}% · {shownRender.stage || shownRender.status}</small>
+              {shownRender.outputUrl && !cloudRenders.accessDenied && <a href={shownRender.outputUrl} download>下载 MP4</a>}
+              {['queued', 'running'].includes(shownRender.status) && <button type="button" onClick={cancelRender}>取消导出</button>}
+              {shownRender.error && <p>{shownRender.error}</p>}
             </>}
-            {renderHistory.some(item => item.id !== renderJobId) && <details>
+            {(cloudRenders.nextBeforeId || renderHistory.some(item => item.id !== shownRender?.id)) && <details>
               <summary>历史导出</summary>
-              {renderHistory.slice().reverse().filter(item => item.id !== renderJobId).map(item => <button key={item.id}
-                type="button" disabled={cloudBusy} onClick={() => viewSavedRender(item)}>查看 v{item.version} 导出</button>)}
+              {renderHistory.filter(item => item.id !== shownRender?.id).map(item => {
+                const version = legacyRenderHistory ? item.version : item.projectVersion;
+                return <button key={item.id} type="button" disabled={cloudBusy} onClick={() => viewSavedRender(item)}
+                  title={item.finishedAt ? new Date(item.finishedAt).toLocaleString() : undefined}>
+                  {Number.isSafeInteger(version) && version > 0 ? '查看 v' + version + ' 导出' : '查看版本未知的导出'}
+                </button>;
+              })}
+              {cloudRenders.nextBeforeId && <button type="button" disabled={cloudBusy || cloudRenders.loadingMore} onClick={cloudRenders.continueHistory}>
+                {cloudRenders.loadingMore ? '正在加载…' : '加载更多导出'}
+              </button>}
             </details>}
+            {cloudRenders.error && <p role="status">{cloudRenders.error}</p>}
+            {cloudRenders.status === 'error' && <button type="button" disabled={cloudBusy} onClick={cloudRenders.continueHistory}>重试读取历史</button>}
           </section>}
         </aside>
       </div>

@@ -463,12 +463,56 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
   res.status(201).json({ project: { ...receipt, project } });
 });
 
+const RENDER_HISTORY_PAGE_SIZE = 30;
+
+function isRenderHistoryId(value) {
+  return typeof value === 'string' && /^[1-9]\d{0,19}$/.test(value) && BigInt(value) <= 18446744073709551615n;
+}
+
+async function completedRenderHistory({ project, userId, orgId, unitId, beforeId }) {
+  const rows = await videoDao.listCompletedProjectRenders(pool, {
+    projectId: String(project.id), userId, orgId, unitId, beforeId, limit: RENDER_HISTORY_PAGE_SIZE + 1,
+  });
+  const page = rows.slice(0, RENDER_HISTORY_PAGE_SIZE);
+  const jobs = [];
+  for (const row of page) {
+    const key = videoStorage.verifiedRenderOutputKey(
+      { orgId, userId, projectId: project.id, jobId: row.id }, row.output_path?.trim() || row.output_url
+    );
+    if (!key) continue;
+    const job = renderDto({ ...row, output_path: key, output_url: null });
+    if (!job.outputUrl) continue;
+    const version = job.options?.projectVersion;
+    jobs.push({ ...job, projectVersion: Number.isSafeInteger(version) && version > 0 ? version : null });
+  }
+  return { jobs, nextBeforeId: rows.length > page.length ? String(page.at(-1).id) : null };
+}
+
 router.get('/:id', requirePermission('ai.generate'), async (req, res, next) => {
   if (!/^\d+$/.test(req.params.id)) return next();
-  const scope = workspaceUnitScope(await resolveWorkspace(req));
-  const row = await videoDao.findOwnedProject(pool, { id: req.params.id, userId: req.user.id, scope });
+  const includeHistory = req.query.includeRenderHistory === '1';
+  const beforeId = req.query.renderBeforeId;
+  if (includeHistory) {
+    res.set('Cache-Control', 'private, no-store');
+    if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
+    if (beforeId !== undefined && !isRenderHistoryId(beforeId)) {
+      return res.status(400).json({ error: 'INVALID_VIDEO_RENDER_CURSOR' });
+    }
+  }
+  const workspace = await resolveWorkspace(req);
+  // History exposes freshly signed downloads. Keep legacy projects in the legacy workspace.
+  const scope = workspaceUnitScope(includeHistory ? { ...workspace, enabled: true } : workspace);
+  const userId = req.user.id;
+  const orgId = workspace.orgId ?? null;
+  const row = await videoDao.findOwnedProject(pool, { id: req.params.id, userId, scope, orgId: includeHistory ? orgId : undefined });
   if (!row) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
-  res.json({ project: projectDto(row, true) });
+  const response = { project: projectDto(row, true) };
+  if (includeHistory) {
+    response.renderHistory = await completedRenderHistory({
+      project: row, userId, orgId, unitId: workspace.unitId ?? null, beforeId,
+    });
+  }
+  res.json(response);
 });
 
 router.put('/:id', requirePermission('ai.generate'), async (req, res) => {

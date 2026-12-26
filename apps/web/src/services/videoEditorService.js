@@ -151,8 +151,12 @@ async function createVideoProject(payload, headers) {
   return videoRequest('/video-projects', { method: 'POST', data: payload, headers });
 }
 
-async function getVideoProject(id, headers) {
-  return videoRequest(`/video-projects/${id}`, { headers });
+async function getVideoProject(id, headers, { includeRenderHistory, beforeId, signal } = {}) {
+  return videoRequest(`/video-projects/${encodeURIComponent(id)}`, {
+    headers, signal,
+    ...(includeRenderHistory ? { cache: 'no-store', timeoutMs: 12000,
+      data: { includeRenderHistory: '1', renderBeforeId: beforeId } } : {}),
+  });
 }
 
 async function updateVideoProject(id, payload, headers) {
