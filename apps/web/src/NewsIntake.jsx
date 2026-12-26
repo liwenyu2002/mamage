@@ -1,11 +1,31 @@
 import React from 'react';
 import { FileInput, PenLine, ArrowRightLeft } from 'lucide-react';
 import { Button, Modal, Toast } from './ui';
+import PreviewBody from './ui/PreviewBody';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
-import { articleBodyMarkdown } from './utils/newsArticle';
+import { articleBodyMarkdown, renderDraftArticle } from './utils/newsArticle';
+import { sanitizeArticleBody } from './utils/newsMarkdown';
 import { manuscriptAvailability, manuscriptMaterialText, manuscriptTopics, normalizeManuscriptHandoff, plainTextToManuscriptMarkdown } from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
 import './NewsIntake.css';
+
+function wordTablePreview(markdown) {
+  // Word import emits either Markdown table rows or HTML for merged/complex cells.
+  if (!/<table[\s>]|^\s*\|/im.test(markdown)) return null;
+  const body = sanitizeArticleBody(renderDraftArticle(markdown));
+  if (!body) return null;
+  const tables = Array.from(body.querySelectorAll('table')).filter(table => !table.parentElement.closest('table'));
+  if (!tables.length) return null;
+  const fragments = tables.map(table => {
+    // Images stay in the existing matching workflow. Reference links are shown as labels.
+    table.querySelectorAll('img').forEach(image => image.remove());
+    table.querySelectorAll('a[href]').forEach(link => link.removeAttribute('href'));
+    const fragment = body.ownerDocument.createDocumentFragment();
+    fragment.appendChild(table);
+    return fragment;
+  });
+  return { tables: fragments, text: newsPlainText(body.innerHTML) };
+}
 
 export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError }) {
   const field = React.useRef(null);
@@ -39,9 +59,12 @@ export function ImportManuscript({ selectedPhotos, workspaceId, busy, hasDraft, 
           if (!doc.title && !doc.markdown.trim()) return;
         }
       }
-      if (request === read.current) setFile({ name: selected.name, title: doc.title, markdown: doc.markdown,
-        text: doc.markdown.includes('<table>') ? newsPlainText(doc.markdown) : undefined,
-        omittedImages: doc.omittedImages, tableLayoutWarnings: doc.tableLayoutWarnings, review });
+      if (request !== read.current) return;
+      const tablePreview = /\.docx$/i.test(selected.name) ? wordTablePreview(doc.markdown) : null;
+      setFile({ name: selected.name, title: doc.title, markdown: doc.markdown,
+        text: tablePreview?.text ?? (doc.markdown.includes('<table>') ? newsPlainText(doc.markdown) : undefined),
+        previewTables: tablePreview?.tables, omittedImages: doc.omittedImages,
+        tableLayoutWarnings: doc.tableLayoutWarnings, review });
     } catch (error) {
       if (request === read.current) Toast.error(error.message || '读取稿件失败');
     } finally {
@@ -134,6 +157,11 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
           有 {draft.tableLayoutWarnings} 个表格的行列或合并布局无法完整导入。已按原顺序保留可读取的内容，请核对。
         </span>}
         <ManuscriptPreview body={draft.text ?? draft.markdown} />
+        {draft.previewTables?.length > 0 && <div className="news-import-tables">
+          <span>表格可横向滚动核对。</span>
+          {draft.previewTables.map((table, index) => <PreviewBody key={index} className="news-import-table"
+            role="region" aria-label={`表格 ${index + 1}`} tabIndex={0} value={table} />)}
+        </div>}
         {hashtags?.length > 0 && <span>带入话题：{hashtags.join('、')}</span>}
         {Review && <Review images={draft.review.images} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
           matches={matches} onChange={setMatches} />}

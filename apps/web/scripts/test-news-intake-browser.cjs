@@ -4,7 +4,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { after, before, test } = require('node:test');
-const { Document, ExternalHyperlink, HeadingLevel, ImageRun, Packer, Paragraph, TextRun } = require('docx');
+const { Document, ExternalHyperlink, HeadingLevel, ImageRun, Packer, Paragraph, Table, TableCell, TableRow, TextRun } = require('docx');
+const JSZip = require('jszip');
 const webpack = require('webpack');
 const HtmlWebpackPlugin = require('html-webpack-plugin');
 const { createServer, root } = require('./serve-news-usability.cjs');
@@ -359,4 +360,58 @@ test('手机导入长稿，读到末段收起后回到开头，摘要不残留 M
   assert.match(await body.textContent(), /^现场交流 第1段/);
   await more.click();
   assert.equal(await body.evaluate(node => node.scrollTop), 0);
+}));
+
+test('手机 eventSpec Word 导入确认保留行列、合并表头和降级提示', async () => offlineWriter(async page => {
+  const cell = (text, options = {}) => new TableCell({ ...options, children: [new Paragraph(text)] });
+  const row = (values, tableHeader = false) => new TableRow({ tableHeader, children: values.map(text => cell(text)) });
+  const headings = ['时间', '环节', '地点', '带队教师', '分工', '备注'];
+  const session = ['09:30', '学生交流', '主会场', '周老师', '引导签到', '携带学生证'];
+  const doc = new Document({ sections: [{ children: [
+    new Paragraph({ heading: HeadingLevel.TITLE, text: '活动执行安排' }),
+    new Paragraph('按下表核对活动安排。'),
+    new Table({ rows: [row(headings, true), row(session)] }),
+    new Table({ rows: [
+      new TableRow({ tableHeader: true, children: [cell('人员分工', { columnSpan: 2 })] }),
+      row(['签到', '场务组']),
+    ] }),
+    new Table({ rows: [row(['旧表左列', '旧表右列'], true), row(['左列内容', '右列内容'])] }),
+  ] }] });
+  const zip = await JSZip.loadAsync(await Packer.toBuffer(doc));
+  const xml = await zip.file('word/document.xml').async('string');
+  const withLegacyLayout = xml.replace(/<w:trPr><w:tblHeader\/><\/w:trPr>/g, (header, offset) =>
+    offset > xml.indexOf('人员分工') ? header.replace('</w:trPr>', '<w:gridBefore w:val="1"/></w:trPr>') : header);
+  assert.notEqual(withLegacyLayout, xml, 'the last table exercises Word layout fallback');
+  zip.file('word/document.xml', withLegacyLayout);
+  const file = { name: 'eventSpec.docx', buffer: await zip.generateAsync({ type: 'nodebuffer' }),
+    mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' };
+
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    const dialog = await chooseManuscript(page, file);
+    await dialog.getByText('活动执行安排', { exact: true }).waitFor();
+    assert.deepEqual(await dialog.getByRole('status').filter({ hasText: '表格的行列或合并布局无法完整导入' }).allTextContents(),
+      ['有 1 个表格的行列或合并布局无法完整导入。已按原顺序保留可读取的内容，请核对。']);
+    const table = dialog.getByRole('table');
+    assert.equal(await table.count(), 3);
+    assert.deepEqual(await table.nth(0).getByRole('columnheader').allTextContents(), headings);
+    assert.deepEqual(await table.nth(0).getByRole('cell').allTextContents(), session);
+    assert.equal(await table.nth(1).getByRole('columnheader', { name: '人员分工' }).getAttribute('colspan'), '2');
+    assert.deepEqual((await table.nth(2).getByRole('cell').allTextContents()).map(value => value.trim()), ['左列内容', '右列内容']);
+    const firstTable = dialog.getByRole('region', { name: '表格 1', exact: true });
+    await firstTable.focus();
+    assert.ok(await firstTable.evaluate(el => el.scrollWidth > el.clientWidth));
+    await firstTable.press('ArrowRight');
+    await page.waitForFunction(el => el.scrollLeft > 0, await firstTable.elementHandle());
+    assert.ok(await dialog.evaluate(el => el.getBoundingClientRect().width <= innerWidth && el.scrollWidth <= el.clientWidth + 1));
+    await button(dialog, width === 320 ? '取消' : '直接编辑').click();
+    await dialog.waitFor({ state: 'detached' });
+    if (width === 320) {
+      assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.press_release, draftKey), undefined);
+    } else {
+      const imported = (await savedDraft(page, '学生交流')).channelContent.press_release;
+      assert.match(imported.markdownText, /<th colspan="2">/);
+      assert.match(imported.markdownText, /左列内容.*右列内容/s);
+    }
+  }
 }));
