@@ -358,9 +358,9 @@ async function requestWithUploadProgress({ url, method = 'POST', headers = {}, b
   });
 }
 
-async function getPhotoPersonObservations(photoId, { signal } = {}) {
+async function getPhotoPersonObservations(photoId, { signal, headers } = {}) {
   if (!/^\d+$/.test(String(photoId))) throw new Error('Invalid photo ID');
-  return request(`/api/photos/${encodeURIComponent(String(photoId))}/faces/observations`, { method: 'GET', signal });
+  return request(`/api/photos/${encodeURIComponent(String(photoId))}/faces/observations`, { method: 'GET', signal, headers });
 }
 
 async function updatePhoto(photoId, data = {}, { signal } = {}) {

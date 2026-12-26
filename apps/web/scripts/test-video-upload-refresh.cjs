@@ -476,3 +476,61 @@ test('download titles use one extension and keep Chinese, dates and complete UTF
   assert.equal(long, '会'.repeat(59) + '_8');
   assert.equal(Buffer.from(long).toString(), long);
 });
+
+test('staggered photo checks receive one shared result, including a terminal access change', async t => {
+  const { createPhotoStatusPolling } = await import('../src/services/photoStatusPolling.js');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  for (const denied of [false, true]) {
+    const reads = [], applied = [], ended = [];
+    const poller = createPhotoStatusPolling(async id => {
+      reads.push(id);
+      if (denied) throw Object.assign(Error('changed'), { code: 'AUTH_SESSION_CHANGED' });
+      return { id };
+    });
+    const detach = poller.attach();
+    const stages = ['analysis', 'playback', 'transcript'];
+    for (const kind of stages) {
+      poller.start(kind, 81, photo => { applied.push(kind + photo.id); return true; }, () => ended.push(kind));
+    }
+    t.mock.timers.tick(350);
+    await Promise.resolve();
+    assert.deepEqual(ended.sort(), stages);
+    assert.deepEqual(applied.sort(), denied ? [] : stages.map(kind => kind + '81'));
+    t.mock.timers.tick(2500);
+    await Promise.resolve();
+    assert.deepEqual(reads, ['81']);
+    if (denied) assert.equal(poller.start('analysis', '81', () => true), false);
+    detach();
+  }
+});
+
+test('transient errors, staggered retries and cancellation preserve each subscription budget', async t => {
+  const { createPhotoStatusPolling } = await import('../src/services/photoStatusPolling.js');
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const reads = [], applied = [], ended = [];
+  const poller = createPhotoStatusPolling(async id => {
+    reads.push([id, Date.now()]);
+    if (reads.length === 1) throw Object.assign(Error('unavailable'), { status: 503 });
+    return { id };
+  }, { analysis: { initial: 5, interval: 10, attempts: 4 }, playback: { initial: 20, interval: 40, attempts: 2 } });
+  const detach = poller.attach();
+  for (const kind of ['analysis', 'playback']) {
+    poller.start(kind, 84, () => { applied.push(kind); return false; }, () => ended.push(kind));
+  }
+  for (const step of [5, 10, 10, 10]) {
+    t.mock.timers.tick(step);
+    await Promise.resolve();
+  }
+  assert.deepEqual(ended, ['analysis']);
+  assert.equal(applied.filter(item => item === 'playback').length, 3);
+  assert.equal(reads.length, 4);
+  t.mock.timers.tick(40);
+  await Promise.resolve();
+  assert.deepEqual(ended, ['analysis', 'playback']);
+  assert.equal(reads.length, 5);
+  poller.cancel('playback', 84);
+  assert.equal(poller.start('playback', 84, () => true), true);
+  detach();
+  t.mock.timers.tick(100);
+  assert.equal(reads.length, 5);
+});

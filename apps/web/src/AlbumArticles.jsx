@@ -180,6 +180,7 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
   const [removed, setRemoved] = React.useState(null);
   const [revision, refresh] = React.useReducer(n => n + 1, 0);
   const opener = React.useRef(null);
+  const photoOpener = React.useRef(null);
   const automatic = manualOpen == null && !compact && Boolean(query || photos.length);
   const [checked, checkPhoto] = useNavigationState('checkPublication', false);
   const showInspector = !query && previewing && inspector?.outlet && inspector.photoId;
@@ -208,6 +209,7 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
 
   function readFromPhoto(article) {
     if (openReader({ projectId, assetId: article.id, position: 0 }, { omitParams: ['photoId'] })) {
+      photoOpener.current = { photoId: inspector.photoId, articleId: String(article.id) };
       inspector.remember();
     }
   }
@@ -233,6 +235,19 @@ export default function AlbumArticles({ projectId, scope, compact, query, photos
     (opener.current.isConnected ? opener.current : toggleRef.current)?.focus({ preventScroll: true });
     opener.current = null;
   }, [modalOpen, toggleRef]);
+
+  // The viewer and its portal remount after returning from the article. A
+  // reference to the old button is no longer usable. Keep the viewer's
+  // default focus if the photo, edition or access changed in the meantime.
+  React.useLayoutEffect(() => {
+    if (visit || !showInspector || !photoOpener.current) return;
+    const { photoId, articleId } = photoOpener.current;
+    photoOpener.current = null;
+    if (inspector.photoId !== photoId) return;
+    const buttons = inspector.outlet.querySelectorAll('button[data-article-id]');
+    const button = Array.from(buttons).find(item => item.dataset.articleId === articleId);
+    button?.focus({ preventScroll: true });
+  }, [visit, showInspector, inspector]);
 
   // Matching can finish after the reader opens. Use the same filtered order as the card.
   const result = reading && reports.find(report => report.article.id === reading.id)?.result;

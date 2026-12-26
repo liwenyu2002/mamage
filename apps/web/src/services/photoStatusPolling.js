@@ -9,11 +9,20 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
   const jobs = new Map();
   const waiting = new Map();
   const reading = new Map();
+  // A result only ever fans out to the few kinds for this id. Never scan
+  // the album's other pending uploads (including dormant watches).
+  const kinds = Object.keys(policies);
   let attached = false;
 
-  function finishAttempt(job, photo, error) {
-    if (jobs.get(job.key) !== job) return;
-    const denied = error?.code === 'AUTH_SESSION_CHANGED' || [401, 403, 404].includes(Number(error?.status ?? error?.statusCode));
+  function finishAttempt(job, photo, error, denied, now) {
+    if (job.ended || jobs.get(job.key) !== job) return;
+    clearTimeout(job.timer);
+    // A faster sibling refreshes this snapshot too. Charge at most one
+    // attempt per interval so a 1.8s check cannot exhaust a 5s watch.
+    if (job.budgetAt == null || now >= job.budgetAt) {
+      job.attempts++;
+      job.budgetAt = now + job.policy.interval;
+    }
     let done = false;
     if (!error) {
       try { done = job.apply(photo); }
@@ -21,6 +30,7 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
     }
     if (done || denied || job.attempts >= job.policy.attempts) {
       // Keep a denied/exhausted watch dormant: another photo updating the list must not restart it.
+      job.ended = true;
       if (done) jobs.delete(job.key);
       job.onEnd?.();
       return;
@@ -40,7 +50,14 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
       if (reading.get(id) === batch) reading.delete(id);
     }
     if (!controller.signal.aborted) {
-      for (const job of batch.jobs) finishAttempt(job, photo, error);
+      const now = Date.now();
+      const denied = error?.code === 'AUTH_SESSION_CHANGED' || [401, 403, 404].includes(Number(error?.status ?? error?.statusCode));
+      // Even watches whose initial delay has not elapsed see fresh data
+      // or an access loss. A transient failure affects only due checks.
+      for (const kind of kinds) {
+        const job = jobs.get(kind + ':' + id);
+        if (job && (!error || denied || batch.jobs.has(job))) finishAttempt(job, photo, error, denied, now);
+      }
     }
     drain();
   }
@@ -55,8 +72,7 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
   }
 
   function enqueue(job) {
-    if (jobs.get(job.key) !== job) return;
-    job.attempts++;
+    if (job.ended || jobs.get(job.key) !== job) return;
     let batch = reading.get(job.id) || waiting.get(job.id);
     if (!batch) {
       batch = { jobs: new Set() };

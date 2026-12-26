@@ -60,7 +60,7 @@ async function bundle() {
 async function scenario(browser, app, { mobile = false, openRail = true, items = articles, photos = project.photos, replies = [{ matches }] }, check) {
   const page = await browser.newPage({ viewport: mobile ? { width: 320, height: 568 } : { width: 1280, height: 800 },
     isMobile: mobile, hasTouch: mobile, serviceWorkers: 'block' });
-  const calls = [], errors = [];
+  const calls = [], errors = [], details = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => {
     if (/two children with the same key|unique "key" prop/i.test(message.text())) errors.push('duplicate key');
@@ -79,6 +79,11 @@ async function scenario(browser, app, { mobile = false, openRail = true, items =
       if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript',
         body: asset.code || asset.source });
       if (p === '/api/projects/8') return route.fulfill({ json: { ...project, photos } });
+      if (/^\/api\/photos\/\d+$/.test(p)) {
+        const id = Number(p.split('/').at(-1));
+        details.push({ id, workspace: request.headers()['x-mamage-unit-id'] });
+        return route.fulfill({ json: { ...photo(id), ocrText: '论坛 ' + id, detailedDescription: '现场 ' + id } });
+      }
       if (p.startsWith(api)) calls.push(p.slice(api.length));
       if (p === api + 'articles') return route.fulfill({ json: { articles: items } });
       if (p === api + 'article-photos') {
@@ -104,7 +109,7 @@ async function scenario(browser, app, { mobile = false, openRail = true, items =
     }
     const usage = rail.locator('.article-usage');
     const summary = usage.getByRole('button', { name: /照片刊用线索/ });
-    await check({ page, rail, usage, summary, calls, mobile });
+    await check({ page, rail, usage, summary, calls, mobile, details });
     assert.deepEqual(errors, []);
   } finally { await page.close(); }
 }
@@ -179,10 +184,12 @@ async function main() {
       await reader.getByRole('img', { name: '开幕合影' }).waitFor();
       assert.equal(new URL(page.url()).searchParams.has('photoId'), false);
       assert.equal(await viewer.count(), 0);
-      await reader.getByRole('button', { name: '关闭', exact: true }).click();
+      if (mobile) await page.goBack();
+      else await reader.getByRole('button', { name: '关闭', exact: true }).click();
       await viewer.getByText('1 / 3 · 文章配图').waitFor();
       assert.equal(new URL(page.url()).searchParams.get('photoId'), '103');
       await panel.waitFor();
+      await panel.locator('button:focus').filter({ hasText: '论坛现场' }).waitFor();
       await page.keyboard.press('ArrowRight');
       await viewer.getByText('2 / 3 · 文章配图').waitFor();
       assert.equal(await panel.getByRole('button').count(), 1);
@@ -192,6 +199,32 @@ async function main() {
       await panel.getByRole('button', { name: /嘉宾访谈/ }).waitFor();
       assert.equal(await panel.getByRole('button').count(), 1);
       assert.deepEqual(calls, ['articles', 'article-photos', 'articles/1', 'articles/1/images/' + imageKey]);
+    });
+    await scenario(browser, app, { mobile: true, openRail: false }, async ({ page, calls, details }) => {
+      await page.locator('[data-photo-id="101"] img').first().tap();
+      const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+      const show = viewer.getByRole('button', { name: '显示信息' });
+      const hide = viewer.getByRole('button', { name: '隐藏信息' });
+      await show.waitFor();
+      for (const [button, id] of [['下一张', 102], ['下一张', 103], ['上一张', 102], ['上一张', 101]]) {
+        await viewer.getByRole('button', { name: button, exact: true }).tap();
+        await page.waitForURL(url => url.searchParams.get('photoId') === String(id));
+        await show.waitFor();
+      }
+      assert.deepEqual(details, [], '浏览时不预取隐藏信息栏的 OCR 和详情');
+      const ocr = viewer.getByText('图中文字 · AI 识别', { exact: true });
+      await show.tap();
+      await ocr.waitFor();
+      await hide.tap();
+      await show.tap();
+      await ocr.waitFor();
+      assert.deepEqual(details, [{ id: 101, workspace: '11' }], '同图折叠再展开复用本次已读详情');
+      await viewer.getByRole('button', { name: '下一张', exact: true }).tap();
+      await ocr.waitFor();
+      await ocr.tap();
+      await viewer.getByText('论坛 102', { exact: true }).waitFor();
+      assert.deepEqual(details, [{ id: 101, workspace: '11' }, { id: 102, workspace: '11' }]);
+      assert.deepEqual(calls, [], '查看详情不触发文章比对');
     });
     await scenario(browser, app, { mobile: true, openRail: false }, async ({ page, calls }) => {
       await page.locator('[data-photo-id="101"] img').first().tap();

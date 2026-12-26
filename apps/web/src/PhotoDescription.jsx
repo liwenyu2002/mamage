@@ -86,19 +86,20 @@ function PhotoTextDetails({ label, text, copyLabel, matchTerm }) {
   </details>;
 }
 
-export default function PhotoDescription({ photoId, matchEvidence, summary, summaryLabel, descriptionSource, tags, tagsSource, initialDetail, initialOcr, initialPeopleEnabled, analysisStatus, loadPhoto, loadPeople }) {
+export default function PhotoDescription({ photoId, active = true, matchEvidence, summary, summaryLabel, descriptionSource, tags, tagsSource, initialDetail, initialOcr, initialPeopleEnabled, analysisStatus, loadPhoto, loadPeople }) {
   const [loaded, setLoaded] = React.useState(null);
   const needsDetail = initialDetail === undefined || initialOcr === undefined || initialPeopleEnabled === undefined;
+  const ready = loaded?.id === photoId && loaded?.status === analysisStatus && loaded?.read === loadPhoto;
   React.useEffect(() => {
-    if (!photoId || !loadPhoto || !needsDetail
+    if (!active || ready || !photoId || !loadPhoto || !needsDetail
       || ['pending', 'queued', 'running', 'processing'].includes(analysisStatus)) return;
     const controller = new AbortController();
     loadPhoto(photoId, { signal: controller.signal, timeoutMs: 8000 }).then(photo => {
-      if (!controller.signal.aborted) setLoaded({ id: photoId, photo });
+      if (!controller.signal.aborted) setLoaded({ id: photoId, status: analysisStatus, read: loadPhoto, photo });
     }).catch(() => {});
     return () => controller.abort();
-  }, [photoId, needsDetail, analysisStatus, loadPhoto]);
-  const photo = loaded && loaded.id === photoId ? loaded.photo : null;
+  }, [active, ready, photoId, needsDetail, analysisStatus, loadPhoto]);
+  const photo = ready ? loaded?.photo : null;
   const detail = initialDetail === undefined ? photo?.detailedDescription : initialDetail;
   const ocr = initialOcr === undefined ? photo?.ocrText : initialOcr;
   const peopleEnabled = initialPeopleEnabled ?? photo?.personObservationsEnabled;
@@ -108,7 +109,7 @@ export default function PhotoDescription({ photoId, matchEvidence, summary, summ
       <PhotoTextDetails label="详细描述" text={detail} />
       <PhotoTextDetails label="图中文字 · AI 识别" text={ocr} copyLabel="复制图中文字"
         matchTerm={matchEvidence?.source === 'ocr' ? matchEvidence.text : undefined} />
-      {peopleEnabled && loadPeople ? <PersonObservations key={photoId} photoId={photoId} loadPeople={loadPeople} /> : null}
+      {active && peopleEnabled && loadPeople ? <PersonObservations key={photoId} photoId={photoId} loadPeople={loadPeople} /> : null}
       {tags?.length > 0 && <><SourceCaption name="标签" source={tagsSource} />
         <div className="viewer-semantic-tags">{tags.map((tag, i) => <span key={i} className="viewer-semantic-tag">{tag}</span>)}</div></>}
     </>

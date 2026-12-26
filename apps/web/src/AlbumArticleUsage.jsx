@@ -39,7 +39,7 @@ export function photoUsage(reports) {
 
 function ReportSource({ article, source, onRead }) {
   const { title, publishedAt } = article;
-  return <button type="button" className="article-usage__report" aria-haspopup="dialog"
+  return <button type="button" className="article-usage__report" data-article-id={article.id} aria-haspopup="dialog"
     aria-label={`查看匹配依据：${source}《${title}》${publishedAt || ''}`} title={title}
     onClick={event => onRead(article, event.currentTarget)}>
     <strong>{source}</strong>
