@@ -12,6 +12,7 @@
     "dev:stop": "node scripts/development/start.cjs --stop",
     "dev:api": "node scripts/development/start.cjs --api",
     "dev:sync": "node scripts/development/sync.cjs",
+    "dev:report": "node scripts/development/reports.cjs",
     "test:dev": "node --test scripts/development/*.test.cjs",
     "deploy": "node scripts/deploy.cjs",
     "test:deploy": "node --test scripts/deploy.test.cjs scripts/deploy-kubernetes.test.cjs scripts/release-retention.test.cjs",

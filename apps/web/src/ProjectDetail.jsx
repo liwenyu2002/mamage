@@ -509,7 +509,8 @@ function ProjectDetailInner({
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
-  const [activityAssetsOpen, setActivityAssetsOpen] = React.useState(false);
+  const [activityAssetsFrom, setActivityAssetsFrom] = React.useState(null);
+  const articlesToggleRef = React.useRef(null);
 
   // edit modal
   const [editVisible, setEditVisible] = React.useState(false);
@@ -3864,7 +3865,7 @@ function ProjectDetailInner({
       onClick: closeAndRunAlbumAction(() => onFocusHeaderSearch ? onFocusHeaderSearch() : setSearchOpen(true)) },
     activityProjectId && {
       key: 'activity-assets', label: '活动资料', icon: <Newspaper />, note: '关联场次与报道',
-      onClick: closeAndRunAlbumAction(() => setActivityAssetsOpen(true)),
+      onClick: closeAndRunAlbumAction(() => setActivityAssetsFrom('functions')),
     },
     canManageAlbumActions && {
       key: 'edit', label: '修改信息', ariaLabel: '修改相册信息', icon: <IconInfoEdit />, note: '标题/日期/标签',
@@ -4010,9 +4011,11 @@ function ProjectDetailInner({
         </div>
       </div>, document.body)}
 
-      {activityProjectId && !activityAssetsOpen && !detailSearchVisible && !recommendationReview &&
+      {activityProjectId && activityAssetsFrom !== 'functions' && !detailSearchVisible && !recommendationReview &&
         !selectingGallery && !uploadMode && !onlyOwnUploads && mediaFilter !== 'video' &&
         <AlbumArticles key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
+          reviewing={Boolean(activityAssetsFrom)} toggleRef={articlesToggleRef}
+          onReview={() => setActivityAssetsFrom('articles')}
           projectId={activityProjectId} photos={photoMetas} onPreview={(index, indexes) => {
             openViewerAt(index);
             setViewerSeq({ label: '文章配图', indexes });
@@ -4210,12 +4213,13 @@ function ProjectDetailInner({
         {albumTransfer && <AlbumPhotoTransferDialog {...albumTransfer}
           onClose={() => setAlbumTransfer(null)} onComplete={handleAlbumTransferComplete} />}
 
-        {activityAssetsOpen && activityProjectId && <ActivityAssetsPanel
+        {activityAssetsFrom && activityProjectId && <ActivityAssetsPanel
           key={`${activityProjectId}:${shareUnitId}:${currentUser.id}`}
-          projectId={activityProjectId} albumTitle={title} albumDate={startText}
+          projectId={activityProjectId} albumTitle={title} albumDate={eventDateKey(resolvedProject?.eventDate)}
           onClose={() => {
-            setActivityAssetsOpen(false);
-            focusAfterReview(() => albumFunctionsRef.current, { preventScroll: true });
+            setActivityAssetsFrom(null);
+            focusAfterReview(() => activityAssetsFrom === 'articles' ? articlesToggleRef.current : albumFunctionsRef.current,
+              { preventScroll: true });
           }} />}
 
         {!isMobile && fileDragActive && canUploadPhotos ?

@@ -21,7 +21,13 @@ async function seedArticle(db, article, project) {
 async function seed(db, profile) {
   await db.query('CREATE TABLE IF NOT EXISTS dev_seed (id VARCHAR(24) PRIMARY KEY)');
   const [rows] = await db.query('SELECT id FROM dev_seed');
-  if (rows.length) return;
+  if (rows.length) {
+    // Older snapshots used a nonexistent JPEG as the URL for videos without posters.
+    // Only fix that generated path. Never overwrite local uploads or real posters.
+    await db.query(`UPDATE photos SET url=CONCAT('/uploads/units/1/snapshot/',id,'.mp4')
+      WHERE type='video' AND thumb_url IS NULL AND url=CONCAT('/uploads/units/1/snapshot/',id,'.jpg')`);
+    return;
+  }
   const { unit, projects, photos, groups, sections, article } = catalog(profile);
   await db.beginTransaction();
   try {
@@ -43,9 +49,9 @@ async function seed(db, profile) {
     }
     for (let i = 0; i < photos.length; i += 250) {
       const records = photos.slice(i, i + 250).map(photo => {
-        const image = '/uploads/units/1/snapshot/' + photo.id + '.jpg';
+        const url = '/uploads/units/1/snapshot/' + photo.id + (photo.missing && photo.type === 'video' ? '.mp4' : '.jpg');
         return [photo.id, randomUUID(), photo.project_id, sectionIds.has(photo.timeline_section_id) ? photo.timeline_section_id : null,
-          image, photo.missing ? null : image, photo.title, JSON.stringify(photo.tags), photo.type,
+          url, photo.missing ? null : url, photo.title, JSON.stringify(photo.tags), photo.type,
           photo.capture_time, photo.created_at, 1, 1, 1];
       });
       await db.query(`INSERT INTO photos (id,uuid,project_id,timeline_section_id,url,thumb_url,title,tags,type,

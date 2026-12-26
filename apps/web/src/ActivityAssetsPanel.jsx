@@ -28,22 +28,36 @@ function scopeLabel(event) {
 }
 
 function uniqueReports(items, assets = []) {
-  // The two sources have independent IDs but can recommend the same URL.
-  const keys = ({ articleId, intelId, url }) => [
-    articleId != null && `article-${articleId}`, intelId != null && `intel-${intelId}`, url,
+  // Sources have independent IDs but can recommend the same URL.
+  const keys = ({ articleId, intelId, reportKey, url }) => [
+    articleId != null && `article-${articleId}`, intelId != null && `intel-${intelId}`,
+    reportKey && `report-${reportKey}`, url,
   ].filter(Boolean);
   const known = new Set(assets.flatMap(keys));
   return items.filter(item => {
     const ids = keys(item);
-    if (ids.some(id => known.has(id))) return false;
+    // Saved reports may only retain the URL. Remember the candidate key as well.
+    const duplicate = ids.some(id => known.has(id));
     ids.forEach(id => known.add(id));
-    return true;
+    return !duplicate;
   });
 }
 
-function reportKey(item) {
+function reportRowKey(item) {
   if (item.id != null) return `asset-${item.id}`;
-  return item.intelId != null ? `intel-${item.intelId}-${item.version}` : `article-${item.articleId}-${item.revisionId}`;
+  if (item.reportKey) return `report-${item.reportKey}`;
+  if (item.intelId != null) return `intel-${item.intelId}-${item.version}`;
+  if (item.articleId != null) return `article-${item.articleId}-${item.revisionId}`;
+  return item.url;
+}
+
+function reportOrigin(item, previewSource) {
+  if (item.reportKey) return '受信来源';
+  if (previewSource) return previewSource;
+  if (item.intelId != null) return '情报引擎';
+  if (item.articleId != null) return '公众号观察库';
+  // Saved trusted reports can share the same channel and empty IDs as manual entries.
+  return item.sourceLabel || item.channel === '其他' ? '' : '手动补充';
 }
 
 function AlbumNames({ albums }) {
@@ -110,13 +124,15 @@ function ExistingEvents({ associated, busy, onSelect, initialQuery }) {
 }
 
 function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, onCancel }) {
+  const suggestion = album.events.length ? null : album.suggestedEvent;
   const [mode, setMode] = React.useState('existing');
-  const [name, setName] = React.useState(albumTitle);
-  const [date, setDate] = React.useState(albumDate);
+  const [name, setName] = React.useState(suggestion?.name?.trim() || albumTitle);
+  const [date, setDate] = React.useState(suggestion?.date || albumDate);
   const [sectionId, setSectionId] = React.useState(null);
   const nameId = React.useId();
-  const hints = album.canEdit && !album.events.length && Array.isArray(album.intelHints)
-    ? uniqueReports(album.intelHints) : [];
+  const monitor = Array.isArray(album.monitorHints) ? album.monitorHints : [];
+  const intel = Array.isArray(album.intelHints) ? album.intelHints : [];
+  const hints = album.canEdit && !album.events.length ? uniqueReports([...monitor, ...intel]) : [];
   return <>
     <div className="activity-row">
       <strong>{album.events.length ? '添加场次' : '本册还没有关联场次'}</strong>
@@ -124,9 +140,10 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, onSubmit, 
     </div>
     <p className="activity-muted">{albumTitle} · 同一场次下的相册共用报道和核对结果。</p>
     {hints.length > 0 && <details className="activity-hints">
-      <summary>情报引擎推荐 · {hints.length} 条</summary>
+      <summary>{monitor.length ? '推荐报道' : '情报引擎推荐'} · {hints.length} 条</summary>
       <p className="activity-muted">请先选对场次，再逐条核对。关联场次不会自动确认报道。</p>
-      {hints.map(item => <Report key={item.url} item={item} preview />)}
+      {hints.map(item => <Report key={reportRowKey(item)} item={item}
+        previewSource={monitor.includes(item) ? '公众号观察库' : '情报引擎'} />)}
     </details>}
     <GlassTabs className="activity-tabs" aria-label="添加场次方式" value={mode}
       onValueChange={next => { if (!busy) setMode(next); }}
@@ -218,14 +235,15 @@ function ManualReport({ busy, onSubmit, onCancel }) {
   </>;
 }
 
-function Report({ item, preview, canEdit, busy, onReview }) {
+function Report({ item, previewSource, canEdit, busy, onReview }) {
   const link = reportLink(item.url);
   const review = item.state || 'pending';
+  const source = reportOrigin(item, previewSource);
   return <article className="activity-report">
     <div className="activity-meta">
-      <span>{item.channel}</span>
+      <span>{item.sourceLabel || item.channel}</span>
       {item.publishedAt && <span>{item.publishedAt} 发布</span>}
-      {item.intelId != null ? <span>情报引擎</span> : !preview && !item.articleId && <span>手动补充</span>}
+      {source && <span>{source}</span>}
     </div>
     <h3>{link ? <a href={link.href} target="_blank" rel="noopener noreferrer">
       {item.title} <ExternalLink size={14} aria-hidden="true" />
@@ -271,7 +289,7 @@ function Reports({ assets, suggestions, tab, onTab, onRetry, ...reviewProps }) {
       }))} />
     {current === 'pending' && (!suggestions ? <p role="status">正在查找推荐报道…</p>
       : suggestions.error && <Retry message={suggestions.error} onRetry={onRetry} />)}
-    {groups[current].map(item => <Report key={reportKey(item)} item={item} {...reviewProps} />)}
+    {groups[current].map(item => <Report key={reportRowKey(item)} item={item} {...reviewProps} />)}
     {!groups[current].length && (current !== 'pending' || suggestions?.candidates) &&
       <p className="activity-empty">暂无{states[current]}的报道</p>}
   </>;
@@ -407,6 +425,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
       if (item.id != null) return activityRequest(`${path}/${item.id}`, {
         method: 'PATCH', body: { state, previousState: item.state }, signal,
       });
+      if (item.reportKey) return activityRequest(path, { method: 'POST', body: { reportKey: item.reportKey, state }, signal });
       const body = item.intelId != null ? { intelId: item.intelId, version: item.version, state }
         : { articleId: item.articleId, revisionId: item.revisionId, state };
       return activityRequest(path, { method: 'POST', body, signal });

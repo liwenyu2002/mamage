@@ -6,12 +6,44 @@ const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
 const { openPublicHttps } = require('./public_remote_fetch');
 const { fetchWechatArticleHtml, assertAllowedWechatUrl } = require('./wechat_article_source');
 const { unwrapProxyUrl } = require('./wechat_image_rehost');
-const { hash, parsed } = require('./wechat_monitor_content');
+const { hash, parsed, dateTimestamp } = require('./wechat_monitor_content');
 const { readThumbnail } = require('./read_thumbnail');
 
 const MAX_ILLUSTRATIONS = 60;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const BATCH = 128;
 const TIMEOUT = 45000;
+const REPORT_URL = /^https:\/\/www\.sohu\.com\/a\/\d+_\d+$/;
+const REPORT_IMAGE = /^https:\/\/q\d{1,62}\.itc\.cn\/q_70\/images03\/([1-9]\d{3})(\d{2})(\d{2})\/[a-f0-9]{32}\.jpeg$/;
+
+// Check the original spelling before URL parsing can remove ports, whitespace or dot segments.
+function checkReportImage(value) {
+  const match = typeof value === 'string' && REPORT_IMAGE.exec(value);
+  if (!match) throw Error('UNSUPPORTED_IMAGE');
+  dateTimestamp(match[1] + '-' + match[2] + '-' + match[3]);
+}
+
+function normalizeReportImages(articleUrl, urls) {
+  if (typeof articleUrl !== 'string' || !REPORT_URL.test(articleUrl)) throw Error('INVALID_REPORT_URL');
+  if (!Array.isArray(urls) || urls.length > MAX_ILLUSTRATIONS) throw Error('INVALID_REPORT_IMAGES');
+  const unique = new Set();
+  for (const url of urls) {
+    checkReportImage(url);
+    unique.add(url);
+  }
+  return [...unique];
+}
+
+// Snapshot the trusted manifest before hashing. A bad list disables only its own article.
+function prepareArticle({ illustrationUrls, ...article }) {
+  if (illustrationUrls === undefined) return article;
+  try {
+    article.illustrationUrls = normalizeReportImages(article.url, illustrationUrls);
+  } catch {
+    article.unavailable = true;
+  }
+  return article;
+}
 
 function checkImage(url) {
   if (url.protocol !== 'https:' || !/^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)
@@ -44,7 +76,9 @@ function illustrations(html, live = false) {
 
 async function source(article) {
   if (article.unavailable) return null;
+  if (article.illustrationUrls !== undefined) return { urls: article.illustrationUrls, skipped: false };
   if (article.revisionId) {
+    if (article.url != null) assertAllowedWechatUrl(article.url);
     const blocks = parsed(article.blocks);
     return Array.isArray(blocks) && blocks.every(b => typeof b === 'string') ? illustrations(blocks.join('')) : null;
   }
@@ -55,20 +89,35 @@ async function source(article) {
   return illustrations(html, true);
 }
 
-async function download(url, signal) {
-  const { response } = await openPublicHttps(url, { validateUrl: checkImage, timeoutMs: 6000, maxRedirects: 1 });
+function download(url, signal) {
+  return downloadImage(url, signal, checkImage);
+}
+
+async function downloadReportImage(url, signal) {
+  checkReportImage(url);
+  return downloadImage(url, signal, next => checkReportImage(next.href));
+}
+
+function downloadIllustration(url, signal) {
+  return REPORT_IMAGE.test(url) ? downloadReportImage(url, signal) : download(url, signal);
+}
+
+async function downloadImage(url, signal, validateUrl) {
+  signal.throwIfAborted();
+  const { response } = await openPublicHttps(url, { validateUrl, timeoutMs: 6000, maxRedirects: 1 });
   const chunks = [];
   let size = 0;
   const abort = () => response.destroy();
   signal.addEventListener('abort', abort, { once: true });
   try {
     signal.throwIfAborted();
-    if (response.statusCode !== 200 || !/^image\/(png|jpeg|webp|gif|avif)/i.test(response.headers['content-type'])) {
+    if (response.statusCode !== 200 || !/^image\/(png|jpeg|webp|gif|avif)\s*(;|$)/i.test(response.headers['content-type'])) {
       throw Error('INVALID_IMAGE');
     }
+    if (Number(response.headers['content-length']) > MAX_IMAGE_BYTES) throw Error('IMAGE_TOO_LARGE');
     for await (const chunk of response) {
       size += chunk.length;
-      if (size > 8 * 1024 * 1024) throw Error('IMAGE_TOO_LARGE');
+      if (size > MAX_IMAGE_BYTES) throw Error('IMAGE_TOO_LARGE');
       chunks.push(chunk);
     }
     return Buffer.concat(chunks);
@@ -162,20 +211,21 @@ async function match({ articles, photos }, deps, signal) {
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
 // Each request has already rechecked access and supplied its own visible photo manifest.
 function createMatcher(overrides = {}) {
-  const deps = { readThumbnail, download, compare, ...overrides };
+  const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides };
   const cache = new Map();
   let active = 0;
   return async input => {
-    const { scope, projectId, articles, photos } = input;
-    const key = hash([scope, projectId, articles.map(({ id, revisionId, intelId, url, sectionId, unavailable }) =>
-      [id, revisionId, intelId, url, sectionId, unavailable]), photos]);
+    const { scope, projectId, photos } = input;
+    const articles = input.articles.map(prepareArticle);
+    const key = hash([scope, projectId, articles.map(a =>
+      [a.id, a.revisionId, a.intelId, a.version, a.reportKey, a.url, a.sectionId, a.unavailable, a.illustrationUrls]), photos]);
     const previous = cache.get(key);
     if (previous?.expires > Date.now()) return previous.result;
     if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
     active++;
     const item = { expires: Infinity };
     const signal = AbortSignal.timeout(TIMEOUT);
-    item.result = match(input, deps, signal).then(result => {
+    item.result = match({ articles, photos }, deps, signal).then(result => {
       item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
       return result;
     }).catch(() => {
@@ -188,4 +238,7 @@ function createMatcher(overrides = {}) {
   };
 }
 
-module.exports = { createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage };
+module.exports = {
+  createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage,
+  normalizeReportImages, downloadReportImage,
+};

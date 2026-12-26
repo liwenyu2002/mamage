@@ -63,8 +63,8 @@ function pageUrl(feed, from, to, cursor) {
   params.set('date_from', wechat ? from + 'T00:00:00+08:00' : from);
   params.set('date_to', wechat ? to + 'T23:59:59.999999+08:00' : to);
   if (wechat) {
-    // wechat-mp-posts 不接收 source_id，只在返回页内精确比对。
-    if (feed.account) params.set('account_name', feed.account);
+    // 部分公众号按名称查询会漏稿。有明确的信源 ID 和公开词时，逐页按 ID 本地核验。
+    if (feed.account && !feed.sourceId) params.set('account_name', feed.account);
   } else {
     params.set('source_id', feed.sourceId);
     params.set('count_exact', 'false');

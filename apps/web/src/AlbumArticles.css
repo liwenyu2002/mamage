@@ -28,6 +28,7 @@
 }
 
 .album-articles p [role="status"] { color: var(--glass-ink); }
+.album-articles__empty { align-items: center; }
 .album-articles__photos {
   margin-top: 10px;
   display: grid;

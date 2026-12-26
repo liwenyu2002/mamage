@@ -1,15 +1,152 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { Readable } = require('node:stream');
 const sharp = require('sharp');
 const { sandbox } = require('./test_activity_assets_mysql');
-const { createMatcher, illustrations, best } = require('../lib/activity_article_photos');
+const { createMatcher, illustrations, best, normalizeReportImages, downloadReportImage, download } =
+  require('../lib/activity_article_photos');
 
 const src = 'https://mmbiz.qpic.cn/mmbiz_jpg/a/640';
 const html = `<img data-src="${src}" src="data:placeholder"><img src="${src}">`;
 const blocks = JSON.stringify([html]);
 const article = { id: 1, revisionId: 1, sectionId: 11, blocks };
 const photos = [1, 2].map(id => ({ id, sectionId: 11, thumbUrl: 'thumb/' + id }));
+const reportUrl = 'https://www.sohu.com/a/1234567890_123456789';
+const report = { id: 2, sectionId: 11, url: reportUrl, version: 'v1' };
+const cdn = 'https://q2.itc.cn/q_70/images03/20260715/0123456789abcdef0123456789abcdef.jpeg';
+const other = 'https://q8.itc.cn/q_70/images03/20240229/abcdef0123456789abcdef0123456789.jpeg';
+
+test('reviewed report images require canonical article and original CDN URLs, in first-seen order', () => {
+  assert.deepEqual(normalizeReportImages(reportUrl, [other, cdn, other]), [other, cdn]);
+  assert.deepEqual(normalizeReportImages('https://www.sohu.com/a/1_2', []), []);
+  const many = Array.from({ length: 61 }, (_, i) => cdn.replace(/[a-f0-9]{32}/, String(i).padStart(32, '0')));
+  assert.deepEqual(normalizeReportImages(reportUrl, many.slice(0, 60)), many.slice(0, 60));
+  assert.throws(() => normalizeReportImages(reportUrl, many));
+  for (const bad of [null, new URL(reportUrl), 'https://mp.weixin.qq.com/s/news', reportUrl + '/',
+    reportUrl + '?', reportUrl + '#x', reportUrl.replace('https:', 'http:'), reportUrl.replace('www.', 'x@www.'),
+    reportUrl.replace('.com', '.com:443'), reportUrl.replace('.com', '.com.invalid'),
+    reportUrl.replace('/a/', '/x/../a/'), reportUrl.replace('_', '-')]) {
+    assert.throws(() => normalizeReportImages(bad, [cdn]));
+  }
+  for (const bad of [undefined, null, cdn, {}, [null], [new URL(cdn)], [[cdn]], Array(1)]) {
+    assert.throws(() => normalizeReportImages(reportUrl, bad));
+  }
+  for (const bad of [src, cdn + '?size=640', cdn + '#', ' ' + cdn, cdn + '\n', cdn.replace('https:', 'http:'),
+    cdn.replace('q2.', 'q2.itc.cn@q2.'), cdn.replace('q2.', 'q2x.'), cdn.replace('q2.', 'q2.evil.'),
+    cdn.replace('.cn', '.cn:8443'), cdn.replace('.cn', '.cn:443'), cdn.replace('.cn', '.cn.invalid'),
+    cdn.replace('q_70', 'q_90'), cdn.replace('q_70', 'x/%2e%2e/q_70'), cdn.replace('images03', 'images04'),
+    cdn.replace('20260715', '20260229'), cdn.replace('0123', 'z'), cdn.replace('.jpeg', '.svg')]) {
+    assert.throws(() => normalizeReportImages(reportUrl, [cdn, bad]));
+  }
+  assert.deepEqual(illustrations('<img src="' + cdn + '">'), { urls: [], skipped: true });
+});
+
+// Keep the real public HTTPS policy and redirect handling, with no DNS or network access.
+function offlineHttps(t, responses = [], privateHost) {
+  const requests = [];
+  t.mock.method(require('node:dns').promises, 'lookup', async host =>
+    [{ address: host === privateHost ? '127.0.0.1' : '93.184.216.34', family: 4 }]);
+  t.mock.method(require('node:https'), 'request', (url, options, done) => {
+    requests.push(url.href);
+    const next = responses.shift();
+    if (!next) throw Error('UNEXPECTED_DOWNLOAD');
+    const request = new EventEmitter();
+    request.setTimeout = () => request;
+    request.end = () => done(Object.assign(Readable.from([next.body || Buffer.alloc(0)]), {
+      statusCode: next.location ? 302 : 200,
+      headers: { location: next.location, 'content-type': next.type || 'image/jpeg', 'content-length': next.length },
+    }));
+    return request;
+  });
+  return requests;
+}
+
+test('downloaders enforce separate allowlists on every hop and bound report image responses', async t => {
+  const body = Buffer.from('fixture');
+  const responses = [];
+  const requests = offlineHttps(t, responses);
+  const signal = AbortSignal.timeout(5000);
+  await assert.rejects(downloadReportImage(cdn.replace('q_70', 'x/../q_70'), signal));
+  await assert.rejects(downloadReportImage(src, signal));
+  await assert.rejects(download(cdn, signal));
+  await assert.rejects(downloadReportImage(cdn, AbortSignal.abort()), { name: 'AbortError' });
+  assert.deepEqual(requests, []);
+
+  responses.push({ location: other }, { body, type: 'image/jpeg; charset=binary' }, { body });
+  assert.deepEqual(await downloadReportImage(cdn, signal), body);
+  assert.deepEqual(await download(src, signal), body);
+  assert.deepEqual(requests, [cdn, other, src]);
+  responses.push({ location: cdn });
+  await assert.rejects(download(src, signal), /UNSUPPORTED_IMAGE/);
+  for (const location of [src, other + '?x', other.replace('.cn', '.cn.invalid')]) {
+    responses.push({ location });
+    await assert.rejects(downloadReportImage(cdn, signal), /UNSUPPORTED_IMAGE/);
+  }
+  responses.push({ location: other }, { location: cdn });
+  await assert.rejects(downloadReportImage(cdn, signal), { code: 'SOURCE_REDIRECT' });
+  responses.push({ type: 'text/html' }, { type: 'image/jpeg-fake' });
+  await assert.rejects(downloadReportImage(cdn, signal), /INVALID_IMAGE/);
+  await assert.rejects(downloadReportImage(cdn, signal), /INVALID_IMAGE/);
+  const overLimit = 8 * 1024 * 1024 + 1;
+  responses.push({ length: String(overLimit) }, { body: Buffer.alloc(overLimit) });
+  await assert.rejects(downloadReportImage(cdn, signal), /IMAGE_TOO_LARGE/);
+  await assert.rejects(downloadReportImage(cdn, signal), /IMAGE_TOO_LARGE/);
+});
+
+test('a permitted CDN redirect must still resolve to a public address', async t => {
+  const requests = offlineHttps(t, [{ location: other }], new URL(other).hostname);
+  await assert.rejects(downloadReportImage(cdn, AbortSignal.timeout(5000)), { code: 'PRIVATE_ADDRESS' });
+  assert.deepEqual(requests, [cdn]);
+});
+
+test('only explicit verified lists supply third-party images, with no fallback to pages or blocks', async t => {
+  const requests = offlineHttps(t);
+  const tiny = await sharp({ create: { width: 60, height: 60, channels: 3, background: 'blue' } }).png().toBuffer();
+  const downloads = [];
+  const match = createMatcher({
+    async download(url, signal) {
+      downloads.push(url);
+      signal.throwIfAborted();
+      if (url === other) throw Error('MISSING');
+      return tiny;
+    },
+    async readThumbnail() { return tiny; },
+    async compare(queries) { return queries.map(() => [[.99, true, 1]]); },
+  });
+  const articles = [article, { ...report, illustrationUrls: [cdn, cdn, other] },
+    { ...report, id: 3, illustrationUrls: [other] }, { ...report, id: 4, illustrationUrls: [] },
+    { ...report, id: 5 }, { ...report, id: 6, intelId: 1 }, { ...report, id: 7, revisionId: 1, blocks },
+    { ...report, id: 8, illustrationUrls: [cdn, src] }, { ...report, id: 9, illustrationUrls: [cdn], unavailable: true },
+    { ...report, id: 10, url: 'https://example.org/article', illustrationUrls: [cdn] }];
+  const { matches } = await match({ scope: '1:2', projectId: 1, photos, articles });
+  assert.deepEqual(matches.slice(0, 4), [
+    { id: 1, state: 'ready', photoIds: [1] }, { id: 2, state: 'partial', photoIds: [1] },
+    { id: 3, state: 'unavailable', photoIds: [] }, { id: 4, state: 'empty', photoIds: [] },
+  ]);
+  assert.deepEqual(matches.slice(4), articles.slice(4).map(({ id }) => ({ id, state: 'unavailable', photoIds: [] })));
+  assert.deepEqual(downloads, [src, cdn, other]);
+  assert.deepEqual(requests, []);
+});
+
+test('default matcher downloads only listed CDN images and keys results by list and article version', async t => {
+  const body = await sharp({ create: { width: 60, height: 60, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  const requests = offlineHttps(t, Array(4).fill({ body }));
+  const match = createMatcher({ async readThumbnail() { return body; }, async compare() { return [[[.99, true, 2]]]; } });
+  const run = async fields => (await match({ scope: '1:2', projectId: 1, photos,
+    articles: [{ ...report, ...fields }] })).matches[0];
+  assert.equal((await run({})).state, 'unavailable');
+  assert.equal((await run({ illustrationUrls: [] })).state, 'empty');
+  const hit = { id: report.id, state: 'ready', photoIds: [2] };
+  assert.deepEqual(await run({ illustrationUrls: [cdn, cdn] }), hit);
+  assert.deepEqual(await run({ illustrationUrls: [cdn] }), hit);
+  assert.deepEqual(await run({ illustrationUrls: [other] }), hit);
+  assert.deepEqual(await run({ illustrationUrls: [other], version: 'v2' }), hit);
+  assert.deepEqual(await run({ illustrationUrls: [other], version: 'v2', reportKey: 'edited' }), hit);
+  assert.equal((await run({ illustrationUrls: [new URL(cdn)] })).state, 'unavailable');
+  assert.deepEqual(requests, [cdn, other, other, other]);
+});
 
 test('only actual WeChat body images, deduplicated, never arbitrary remote links', () => {
   const markup = `<img src="${src}2"><div id="js_content">${html}
@@ -66,7 +203,7 @@ test('real visual match against compressed crop in the bound section only', {
 
 test('a recurring gallery corner stamp can differ, a changed subject or one-off graphic cannot', {
   skip: !hasOpenCV() && 'requires opencv-python-headless',
-}, async () => {
+}, async t => {
   const gallery = [], thumbs = new Map();
   const render = async (seed, stamp, change = false) => {
     const marks = Array.from({ length: 155 }, (_, i) =>
@@ -89,6 +226,19 @@ test('a recurring gallery corner stamp can differ, a changed subject or one-off 
   assert.deepEqual((await match({ ...input, photos: gallery.slice(0, 1) })).matches[0].photoIds, []);
   const { matches } = await match({ ...input, photos: gallery });
   assert.deepEqual(matches.map(m => m.photoIds), [[1], []]);
+
+  await t.test('three reviewed JPEGs match the stamped album in report order', async t => {
+    const requests = offlineHttps(t);
+    const originals = new Map([[cdn, 7], [other, 1], [cdn.replace('0123', '9876'), 4]]);
+    const reviewed = createMatcher({
+      async readThumbnail(p) { return thumbs.get(p.id); },
+      async download(url) { return sharp(await render(originals.get(url), false)).jpeg({ quality: 85 }).toBuffer(); },
+    });
+    const result = await reviewed({ ...input, photos: gallery,
+      articles: [{ ...report, illustrationUrls: [...originals.keys()] }] });
+    assert.deepEqual(result.matches, [{ id: report.id, state: 'ready', photoIds: [7, 1, 4] }]);
+    assert.deepEqual(requests, []);
+  });
 });
 
 test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', {

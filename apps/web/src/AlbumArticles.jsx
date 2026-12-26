@@ -16,8 +16,8 @@ function matchText(result, count) {
   return '本册未找到同图';
 }
 
-function ArticleList({ projectId, photos, onPreview }) {
-  const [articles, setArticles] = React.useState(null);
+function ArticleList({ projectId, photos, onPreview, onReview }) {
+  const [{ articles, canReview }, setList] = React.useState({});
   const [matches, setMatches] = React.useState(null);
   const [failed, setFailed] = React.useState(false);
   const indexes = React.useMemo(() => new Map(photos.map((photo, i) => [getPhotoRecordId(photo), i])), [photos]);
@@ -27,10 +27,11 @@ function ArticleList({ projectId, photos, onPreview }) {
     const { signal } = controller;
     const root = `/albums/${projectId}/`;
     async function load() {
-      const { articles: items } = await activityRequest(root + 'articles', { signal });
+      const { articles: items, canReview } = await activityRequest(root + 'articles', { signal });
       if (signal.aborted) return;
-      setArticles(items);
-      if (!items.length) return;
+      const linked = items.filter(item => item.state == null || item.state === 'linked');
+      setList({ articles: linked, canReview });
+      if (!linked.length) return;
       const data = await activityRequest(root + 'article-photos', { signal });
       if (!signal.aborted) setMatches(new Map(data.matches.map(row => [row.id, row])));
     }
@@ -38,7 +39,11 @@ function ArticleList({ projectId, photos, onPreview }) {
     return () => controller.abort();
   }, [projectId]);
 
-  if (!articles?.length) return <p role="status">{failed ? '文章暂时无法加载' : articles ? '暂无相关文章' : '加载中…'}</p>;
+  if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
+  if (!articles.length) return <p className="album-articles__empty">
+    <span role="status">暂无相关文章</span>
+    {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
+  </p>;
   return articles.map(article => {
     const result = matches?.get(article.id) || (failed || matches ? { state: 'error' } : null);
     const matched = (result?.photoIds || []).map(id => indexes.get(String(id))).filter(i => i != null);
@@ -47,7 +52,7 @@ function ArticleList({ projectId, photos, onPreview }) {
       <h3>{link ? <a href={link} target="_blank" rel="noopener noreferrer">
         {article.title} <ExternalLink size={14} aria-hidden="true" />
       </a> : article.title}</h3>
-      <p>{[article.channel, article.publishedAt, article.sectionName].filter(Boolean).join(' · ')}
+      <p>{[article.sourceLabel || article.channel, article.publishedAt, article.sectionName].filter(Boolean).join(' · ')}
         <span role="status">{matchText(result, matched.length)}</span>
       </p>
       {matched.length > 0 && <div className="album-articles__photos">
@@ -60,11 +65,13 @@ function ArticleList({ projectId, photos, onPreview }) {
   });
 }
 
-export default function AlbumArticles(props) {
+export default function AlbumArticles({ reviewing, toggleRef, ...props }) {
   const [open, setOpen] = React.useState(false);
   const id = React.useId();
+  // Keep the disclosure open, but reload confirmed articles when the panel closes.
+  if (reviewing) return null;
   return <section className="album-articles" aria-label="相关文章">
-    <Button size="small" icon={<Newspaper size={16} />} aria-expanded={open} aria-controls={id}
+    <Button ref={toggleRef} size="small" icon={<Newspaper size={16} />} aria-expanded={open} aria-controls={id}
       onClick={() => setOpen(value => !value)}>
       相关文章<ChevronDown size={14} aria-hidden="true" />
     </Button>

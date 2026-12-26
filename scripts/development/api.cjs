@@ -3,6 +3,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { serverRequire, init, socket, version, catalog } = require('./paths.cjs');
 const { localStorage } = require('./storage.cjs');
+const { indexFile, imageFile } = require('./reports.cjs');
 
 init();
 const profile = version(process.env.MAMAGE_DEV_PROFILE);
@@ -26,12 +27,13 @@ net.Socket.prototype.connect = function (...args) {
 const storage = serverRequire('./lib/cos_storage');
 Object.assign(storage, localStorage(profile, storage));
 const matcher = serverRequire('./lib/activity_article_photos');
+process.env.ACTIVITY_REPORTS_FILE = fs.existsSync(indexFile(profile)) ? indexFile(profile) : '';
 const article = catalog(profile).article;
 matcher.matchArticlePhotos = matcher.createMatcher({
   download: async (url, signal) => {
     const index = article?.urls.indexOf(url) ?? -1;
-    if (index < 0) throw Error('Illustration outside snapshot');
-    return fs.promises.readFile(path.join(profile.snapshot, 'article', String(index)), { signal });
+    const file = index < 0 ? imageFile(profile, url) : path.join(profile.snapshot, 'article', String(index));
+    return fs.promises.readFile(file, { signal });
   },
 });
 

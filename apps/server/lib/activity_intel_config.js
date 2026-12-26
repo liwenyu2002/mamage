@@ -15,7 +15,9 @@ function subscriptions(env = process.env) {
     const feedMap = new Map();
     for (const source of feeds) {
       const feed = validateFeed(source);
-      feedMap.set(hash(feed), feed);
+      // 查询参数变化时不能沿用按 account_name 分页的旧游标。
+      const key = feed.kind === 'wechat' && feed.account && feed.sourceId ? hash(['local-source-v1', feed]) : hash(feed);
+      feedMap.set(key, feed);
     }
     sources.set(scope, feedMap);
   }

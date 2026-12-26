@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { DatabaseSync } = require('node:sqlite');
-const { findCandidates, rankCandidates, readCandidate } = require('../lib/activity_candidates');
+const { albumClues, findCandidates, rankCandidates, readCandidate } = require('../lib/activity_candidates');
 const { assetValues } = require('../lib/activity_values');
 
 const event = { id: 1, name: '零一大讲堂 · 第 16 期', date: '2026-09-23', albumTitle: '零一大讲堂', sectionName: null };
@@ -11,6 +11,71 @@ function article(id, overrides = {}) {
     publishedAt: '2026-09-23', summary: '', plainText: '', ...overrides };
 }
 const ids = result => result.map(item => item.articleId);
+
+const congressName = '共青团北京中关村学院第一次代表大会';
+const congress = Object.freeze({ name: '团代会', albumTitle: '2026 团代会', date: null,
+  albumDescription: congressName + '胜利召开\n\n7月14日下午，' + congressName + '在学院C7三层大报告厅召开。' });
+const report = (id, overrides) => article(id, { title: congressName + '胜利召开', publishedAt: '2026-07-15',
+  plainText: '7月14日下午，' + congressName + '召开。', ...overrides });
+
+test('整册简称用描述首行核对正式标题，结合册名年份与导语的月日给出待核对的依据', () => {
+  const result = rankCandidates(congress, [
+    report(1, { channel: '官网新闻', url: 'https://example.org/news/1' }),
+    report(2, { title: '北京中关村学院第1次团代会召开' }),
+    report(3, { title: '中国共产主义青年团北京中关村学院第一次代表大会闭幕' }),
+    report(4, { publishedAt: '2026-10-14' }),
+  ]);
+  assert.deepEqual(ids(result).sort(), [1, 2, 3]);
+  assert.match(result[0].reason, /相册描述.*7月14日.*后 1 天/);
+  assert.doesNotMatch(result[0].reason, /大报告厅/);
+  const full = { ...congress, name: congressName + '胜利召开' };
+  assert.equal(albumClues(full).date, '2026-07-14');
+  assert.deepEqual(ids(rankCandidates(full, [report(1)])), [1]);
+});
+
+test('别校、不同期次或其他报道中顺带提及的团代会不借用正文证据', () => {
+  const unrelated = [
+    '共青团海滨大学第一次代表大会胜利召开', '海滨大学第一次团代会召开', '学院第一次团代会',
+    '北京中关村学院团代会', '共青团北京中关村学院第二次代表大会召开',
+    '北京中关村学院第一届团代会', '共青团北京中关村学院第一次代表大会第二场分组讨论',
+    '北京中关村学院第一次团代会筹备会', '北京中关村学院工作简报',
+  ].map((title, i) => report(i + 1, { title }));
+  unrelated.push(report(20, { plainText: '7月15日，' + congressName + '召开。' }));
+  assert.deepEqual(ids(rankCandidates(congress, unrelated)), []);
+  const noDay = { ...congress, albumDescription: congressName + '胜利召开' };
+  assert.deepEqual(ids(rankCandidates(noDay, [report(1), report(2, { publishedAt: '2025-07-15' })])), [1]);
+  const vague = '我校第一次团代会胜利召开';
+  assert.deepEqual(rankCandidates({ ...congress, albumDescription: vague }, [report(1, { title: vague })]), []);
+  const another = { ...congress, albumTitle: '2026 海滨大学团代会' };
+  assert.equal(albumClues(another).date, null);
+  assert.deepEqual(rankCandidates(another, [report(1)]), []);
+  assert.deepEqual(ids(rankCandidates({ ...congress, name: '团代会 · 第二场' }, [report(1)])), []);
+  assert.deepEqual(ids(rankCandidates({ ...congress, name: '第二次团代会' }, [report(1)])), []);
+  assert.deepEqual(ids(rankCandidates({ ...congress, name: '团代会 · 志愿服务论坛' }, [report(1)])), []);
+  for (const albumDescription of [null, '团代会', '校园快讯\n' + congress.albumDescription]) {
+    assert.deepEqual(ids(rankCandidates({ ...congress, albumDescription }, unrelated)), []);
+  }
+});
+
+test('描述只补缺失的日期和同主题标题，保留具体场次，忽略相册随笔和分区外信息', () => {
+  const title = '松涛大学第八届青年创意节';
+  const festival = { name: '2025 青年创意节', albumDescription: title + '顺利举行\n9月23日，' + title + '举行。' };
+  const rows = ['松涛大学第8届青年创意节开幕', '松涛大学第九届青年创意节', '滨海大学第八届青年创意节'].map(
+    (name, i) => article(i + 1, { title: name, publishedAt: '2025-09-24' }));
+  assert.deepEqual(ids(rankCandidates(festival, rows)), [1]);
+  assert.equal(albumClues(festival).date, '2025-09-23');
+  const confirmed = { ...festival, date: '2025-05-01' };
+  assert.equal(albumClues(confirmed).date, confirmed.date);
+  assert.deepEqual(rankCandidates(confirmed, rows), []);
+  for (const section of [{ sectionId: 11 }, { sectionName: '开幕式' }]) {
+    assert.equal(albumClues({ ...congress, ...section }).date, null);
+    assert.deepEqual(rankCandidates({ ...congress, ...section }, [report(1)]), []);
+  }
+  const dated = { ...event, date: null, albumDescription: '活动时间：2026-09-23' };
+  assert.equal(albumClues(dated).date, '2026-09-23');
+  const plain = { ...event, albumDescription: '整理了零一大讲堂的照片，供大家下载。' };
+  assert.deepEqual(ids(rankCandidates(plain, [article(1)])), [1]);
+});
 
 test('正文、摘要、标题可分别提供证据，区分举办日、预告和迟发回顾', () => {
   const rows = [
@@ -105,6 +170,27 @@ test('先规范网址再排除和择优去重，同标题不同链接保留，�
   assert.deepEqual(rankCandidates(event, [...rows].reverse(), excluded), result);
   assert.deepEqual([...excluded], [url(3)]);
   assert.equal(rankCandidates(event, Array.from({ length: 60 }, (_, i) => article(i + 1))).length, 20);
+});
+
+test('受信报道以独立 SHA-256 键返回，按规范网址排除、去重并稳定排序', () => {
+  const a = 'a'.repeat(64), b = 'b'.repeat(64);
+  const external = { reportKey: a, title: congressName, publishedAt: '2026-07-15', summary: '活动要点',
+    channel: '其他', url: 'https://example.org/news/1' };
+  const rows = [
+    { ...external, channel: '官网新闻', url: external.url + '?utm_source=test' },
+    { ...external, reportKey: b, url: 'https://example.org/news/2' },
+    { ...external, reportKey: 'c'.repeat(64), url: external.url + '#share' },
+    ...[null, 'a'.repeat(63), 'z'.repeat(64), 'A'.repeat(64), [a]].map((reportKey, i) => ({
+      ...external, reportKey, url: 'https://example.org/bad/' + i,
+    })),
+    { ...report(3), reportKey: b }, { ...external, intelId: 1, version: a, url: 'https://example.org/bad/mixed' },
+  ];
+  const result = rankCandidates(congress, rows);
+  assert.deepEqual(result.map(item => item.reportKey), [a, b]);
+  assert.deepEqual(result[0], { ...external, reason: result[0].reason });
+  assert.match(result[0].reason, /第1次/);
+  assert.deepEqual(rankCandidates(congress, rows.reverse()), result);
+  assert.deepEqual(rankCandidates(congress, rows, new Set([external.url])), result.slice(1));
 });
 
 test('纯匹配保留其他渠道，忽略损坏的记录，原因由证据重新生成', () => {
@@ -221,6 +307,19 @@ test('无日期也限量读正文和结果，无有效线索不查库', async t 
   assert.equal(calls.length, 1);
   assert.ok(calls[0].count <= 200);
   assert.match(calls[0].sql, /SUBSTR\(r\.plain_text,\s*1,\s*\d+\)/i);
+});
+
+test('描述日期让本地观察库按历史活动日限量召回，同名异日和正文后段不作证', async t => {
+  const { db, add, calls } = monitor(t);
+  add(1, { title: congressName, time: '2026-07-15T00:01:00+08:00', text: '7月14日下午，大会召开。' });
+  add(2, { title: congressName, time: '2026-07-16T00:01:00+08:00', text: '7月15日上午，大会召开。' });
+  for (let i = 3; i <= 350; i++) add(i, { title: '校园资讯' });
+  const result = await findCandidates(db, '1:2', congress);
+  assert.deepEqual(ids(result), [1]);
+  assert.match(result[0].reason, /相册描述.*2026-07-14/);
+  assert.equal(calls[0].count, 2);
+  assert.deepEqual(await findCandidates(db, '1:2', congress, new Set([url(1)])), []);
+  assert.deepEqual(rankCandidates(event, [article(1, { title: '学院动态', plainText: '字'.repeat(2000) + '零一大讲堂第十六期' })]), []);
 });
 
 test('高发稿量时优先读活动日前后的文章，不让较远日期挤掉预告和当日报道', async t => {

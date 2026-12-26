@@ -9,7 +9,8 @@ const available = '(a.article_id IS NULL OR r.id IS NOT NULL)';
 const albumFields = 'p.id, p.name, p.organization_id, p.unit_id, p.restricted_to_user_id, p.admin_id';
 
 async function project(db, projectId, lock = false) {
-  const [rows] = await db.query(`SELECT ${albumFields} FROM projects p WHERE p.id=?${lock ? ' FOR UPDATE' : ''}`, [projectId]);
+  const [rows] = await db.query(`SELECT ${albumFields}, SUBSTR(p.description,1,2000) AS albumDescription,
+    DATE_FORMAT(p.event_date,'%Y-%m-%d') AS albumDate FROM projects p WHERE p.id=?${lock ? ' FOR UPDATE' : ''}`, [projectId]);
   return rows[0];
 }
 

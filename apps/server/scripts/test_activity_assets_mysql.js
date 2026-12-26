@@ -20,7 +20,7 @@ async function seed(db) {
   await db.query(sql('20261025_001_wechat_monitor'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_001_activity_assets'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_002_activity_intelligence'));
-  await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL;
+  await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
   for (const [n, scope] of [[1, '10:20'], [2, '10:30']]) {
     await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
@@ -32,7 +32,7 @@ async function seed(db) {
   }
 }
 
-async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos) {
+async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos, reports = new Map()) {
   if (!socketPath || !path.isAbsolute(socketPath) || !fs.statSync(socketPath).isSocket()) throw Error('A local test socket is required');
   const name = 'mamage_activity_test_' + crypto.randomBytes(8).toString('hex');
   const conn = { socketPath, user: 'root', charset: 'utf8mb4' };
@@ -45,7 +45,7 @@ async function sandbox(run, intelFeeds = new Map(), matchArticlePhotos) {
     const app = express();
     app.use(express.json());
     const { createRouter } = require('../routes/activity_assets');
-    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos,
+    app.use('/api/activity-assets', createRouter({ pool: db, intelFeeds, matchArticlePhotos, reports,
       requirePermission: (req, res, next) => req.get('x-test-denied') ? res.sendStatus(403) : next(),
       resolveWorkspace: req => ({ userId: Number(req.get('x-test-user') || 7), enabled: true, orgId: 10, ownPhotosOnly: !!req.get('x-test-own'),
         unitId: Number(req.get('x-test-unit') || 20), role: req.get('x-test-role') || 'manager' }) }));
@@ -148,5 +148,64 @@ if (require.main === module) test('activity assets: migration, review, recovery,
   const [[{ n }]] = await db.query('SELECT COUNT(*) AS n FROM activity_history WHERE event_id=?', [id]);
   assert.ok(n >= 9);
 }));
+
+if (require.main === module) test('whole-album report from a scoped catalog stays private until reviewed', {
+  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
+}, async () => {
+  const { reportCatalog } = require('../lib/activity_reports');
+  const title = '共青团春山学院第一次代表大会胜利召开';
+  const url = 'https://www.sohu.com/a/1111111111_222222222';
+  const image = 'https://q2.itc.cn/q_70/images03/20250715/0123456789abcdef0123456789abcdef.jpeg';
+  const report = { title, url, publishedAt: '2025-07-15', illustrationUrls: [image] };
+  const catalog = reportCatalog({ '10:20': [report], '10:30': [report] });
+  const key = catalog.get('10:20').get(url).reportKey;
+  const otherKey = catalog.get('10:30').get(url).reportKey;
+  assert.notEqual(key, otherKey);
+  assert.throws(() => reportCatalog({ '10:20': [report, report] }));
+  assert.throws(() => reportCatalog({ '*': [report] }));
+  const requests = [];
+  await sandbox(async (db, base) => {
+    await db.query(`ALTER TABLE photos ADD COLUMN organization_id INT DEFAULT 10, ADD COLUMN unit_id INT DEFAULT 20,
+      ADD COLUMN thumb_url TEXT, ADD COLUMN url TEXT, ADD COLUMN type TEXT, ADD COLUMN playback_url TEXT;
+      INSERT INTO photos(id,project_id,type) VALUES (10,1,'image'),(11,1,'video');
+      UPDATE projects SET name='2025 团代会',description=? WHERE id=1`,
+    [title + '\n7月14日下午，共青团春山学院第一次代表大会在报告厅召开。']);
+    const viewer = { 'x-test-role': 'contributor', 'x-test-user': '8' };
+    async function api(path, body, status = body ? 201 : 200, headers = {}) {
+      const res = await fetch(base + '/api/activity-assets' + path, { method: body ? 'POST' : 'GET',
+        headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) });
+      assert.equal(res.status, status, path);
+      return res.json();
+    }
+    const album = '/albums/1';
+    const hints = await api(album);
+    assert.deepEqual(hints.suggestedEvent, { name: '2025 团代会', date: '2025-07-14' });
+    assert.deepEqual(hints.monitorHints.map(a => a.reportKey), [key]);
+    assert.equal(JSON.stringify(hints).includes(image), false);
+    assert.equal((await api(album, undefined, 200, viewer)).monitorHints, undefined);
+    assert.deepEqual(await api(album + '/articles'), { articles: [], canReview: true });
+    assert.deepEqual(await api(album + '/articles', undefined, 200, viewer), { articles: [] });
+    const event = await api(album + '/events', hints.suggestedEvent);
+    const root = '/events/' + event.id;
+    const review = { reportKey: key, state: 'linked' };
+    await api(root + '/assets', { ...review, intelId: 1 }, 400);
+    await api(root + '/assets', { ...review, reportKey: otherKey }, 409);
+    await api(root + '/assets', review, 403, viewer);
+    assert.deepEqual((await api(root + '/candidates')).candidates.map(c => c.reportKey), [key]);
+    await api(root + '/assets', { ...review, title: '改写', url: 'https://example.org/', illustrationUrls: [] });
+    await api(root + '/assets', review, 409);
+    assert.deepEqual((await api(root + '/candidates')).candidates, []);
+    assert.equal((await api(root)).assets[0].sourceLabel, '搜狐转载');
+    const result = await api(album + '/articles', undefined, 200, viewer);
+    assert.equal(result.articles[0].title, title);
+    assert.equal(result.articles[0].url, url);
+    assert.equal(result.articles[0].sourceLabel, '搜狐转载');
+    assert.equal(JSON.stringify(result).includes(image), false);
+    assert.equal(requests.length, 0);
+    await api(album + '/article-photos');
+    assert.deepEqual(requests[0].photos.map(p => p.id), [10]);
+    assert.deepEqual(requests[0].articles[0].illustrationUrls, [image]);
+  }, new Map(), input => { requests.push(input); return { matches: [] }; }, catalog);
+});
 
 module.exports = { sandbox };

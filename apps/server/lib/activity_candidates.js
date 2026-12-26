@@ -4,6 +4,7 @@ const { dateTimestamp } = require('./wechat_monitor_content');
 const DAY = 86400000;
 const BEFORE = 14, AFTER = 30;
 const TEXT_LIMIT = 2000, RESULT_LIMIT = 20;
+const ALBUM_DESCRIPTION_LIMIT = 2000;
 const chinaDay = ms => new Date(ms + 8 * 3600000).toISOString().slice(0, 10);
 const clean = value => String(value || '').replace(/[\s\u0000-\u001f]+/g, ' ').trim();
 // 中文和数字间可有空格，英文词之间要保留边界。
@@ -44,36 +45,112 @@ function editions(text) {
   return found;
 }
 
-function topic(text) {
-  const name = letters(text.replace(DATE, '').replace(EDITION, '').replace(YEAR, '')
+function topicName(text) {
+  return letters(text.replace(DATE, '').replace(EDITION, '').replace(YEAR, '')
     .replace(/活动回顾|活动预告|回顾|预告|现场照片|会务拍摄|相册|图集/g, ''));
+}
+
+function topic(text) {
+  const name = topicName(text);
   const specific = GENERIC.reduce((value, pattern) => value.replace(pattern, ''), name);
   if (name.length < 3 || !/\p{Script=Han}{2}|[a-z]{3}/iu.test(specific)) return null;
   // name 只含字母、数字和空格。英文缩写不能从另一个英文词中截取。
   const left = /^[a-z]/i.test(name) ? '(?<![a-z])' : '';
   const right = /[a-z]$/i.test(name) ? '(?![a-z])' : '';
-  return { name, pattern: new RegExp(left + name + right, 'iu') };
+  // “我校团代会”等跨校通用名称只能用来核对更具体的正式标题。
+  const needsOrganization = /^(?:[我本][校院])?团代会$/.test(specific);
+  return { name, pattern: new RegExp(left + name + right, 'iu'), needsOrganization };
+}
+
+// 同一主体的正式团名与简称共用一条检索线索，保留主办单位及届次。
+function shortTitle(text) {
+  return text.replace(/(?:中国共产主义青年团|共青团)([\p{Script=Han}\da-z]{2,48}?)代表大会/giu, '$1团代会');
+}
+
+const REPORT_END = /(?:胜利|顺利|成功|圆满)?(?:召开|举行|举办|开幕|闭幕|落幕)$/;
+function reportTitle(text) {
+  return shortTitle(text).replace(/[!。！]+$/, '').replace(REPORT_END, '');
+}
+
+function nonEventDate(before, after) {
+  return /(?:报名|截止|截稿|发布|推送|上传|发稿)(?:时间|日期)?[:至为于]?$/.test(before) ||
+    /^(?:上午|下午|中午|晚上)?(?:截止|发布|推送|开放报名|报名|上传|发稿)/.test(after);
+}
+
+// 只采信明确标注的举办日期，或含同一主题和举办动作的导语。年份不能从当前时间补。
+function descriptionDate(text, names, heading) {
+  if (!text || text.length > 300) return null;
+  const dates = [...text.matchAll(DATE)];
+  if (dates.length !== 1) return null;
+  const [match] = dates;
+  const [, y, m, d, isoY, isoM, isoD] = match;
+  const before = text.slice(0, match.index), after = text.slice(match.index + match[0].length);
+  if (!isoY && !/[日号]$/.test(match[0])) return null;
+  if (nonEventDate(before, after) || /^(?:至|到|[-~—、]\d)/.test(after)) return null;
+  if (!/^(?:活动|举办|开幕|会议|讲座)(?:时间|日期)[:为]?$/.test(before)) {
+    if (before && !/于$/.test(before)) return null;
+    if (!/召开|举行|举办|开展|开幕/.test(text) || !heading.pattern.test(topicName(shortTitle(text)))) return null;
+    if ([...editions(names + '\n' + text).values()].some(n => !n)) return null;
+  }
+  const years = new Set((names.match(YEAR) || []).map(year => year.slice(0, 4)));
+  if (y || isoY) {
+    if (!/^(?:19|20)/.test(y || isoY)) return null;
+    years.add(y || isoY);
+  }
+  if (years.size !== 1) return null;
+  const [year] = years;
+  const date = [year, (m || isoM).padStart(2, '0'), (d || isoD).padStart(2, '0')].join('-');
+  try { dateTimestamp(date); } catch { return null; }
+  return date;
+}
+
+function albumClues(event) {
+  const known = { date: event.date || null };
+  if (event.sectionId != null || clean(event.sectionName) || typeof event.albumDescription !== 'string') return known;
+  const [first, lead] = event.albumDescription.slice(0, ALBUM_DESCRIPTION_LIMIT).split(RELATED_HEADING, 1)[0]
+    .split(/[\r\n。！？]+/).filter(line => line.trim()).slice(0, 2)
+    .map(line => fold(line.replace(/\s+\d{1,2}[:：]\d{2}(?::\d{2})?/g, '')));
+  const name = fold(event.name), album = fold(event.albumTitle), primary = topic(reportTitle(name));
+  if (!first || !primary) return known;
+  const names = [name, album, first].join('\n');
+  // 单行举办时间可以补日期，不能把整段说明当成要求逐字命中的标题。
+  if (first.match(DATE)) return { date: known.date || descriptionDate(first, names, primary) };
+  if (first.length > 120) return known;
+  const title = reportTitle(first), heading = topic(title);
+  if (!heading || heading.needsOrganization || !primary.pattern.test(heading.name)) return known;
+  const collection = topic(reportTitle(album));
+  if (collection && primary.pattern.test(collection.name) && !collection.pattern.test(heading.name)) return known;
+  if (!REPORT_END.test(first) && !/代表大会$/.test(first) &&
+    !(lead && heading.pattern.test(topicName(shortTitle(lead))))) return known;
+  const issues = editions(title);
+  for (const [unit, number] of editions(names)) {
+    if (!number || issues.get(unit) !== number) return known;
+  }
+  return { title, date: known.date || descriptionDate(lead, names, heading) };
 }
 
 function clues(event) {
+  const { date, title } = albumClues(event);
   const name = fold(event.name), section = fold(event.sectionName), album = fold(event.albumTitle);
   const primary = topic(name), part = topic(section), collection = topic(album);
   const subject = primary || part || collection;
-  if (!subject) return null;
+  if (!subject || (subject.needsOrganization && !title)) return null;
   // 大会名与分场名可分别出现在标题、正文中。两者都有辨识度时，必须同时命中。
   const parts = name.split(/[|丨:·—()]/).map(topic).filter(Boolean);
   const required = parts.length > 1 ? parts : [subject];
-  const issues = editions([name, section].join('\n'));
+  const issues = editions([name, section, title].join('\n'));
   if ((!primary && !part && !issues.size) || [...issues.values()].some(n => !n)) return null;
-  const year = name.match(YEAR)?.[0].slice(0, 4) || event.date?.slice(0, 4);
-  const day = event.date ? dateTimestamp(event.date) : null;
+  const yearSource = title ? [name, album, title].join('\n') : name;
+  const year = date?.slice(0, 4) || yearSource.match(YEAR)?.[0].slice(0, 4);
+  const day = date ? dateTimestamp(date) : null;
   const first = day ?? (year && dateTimestamp(year + '-01-01'));
   const last = day ?? (year && dateTimestamp(year + '-12-31'));
   const from = first == null ? 1 : first - BEFORE * DAY;
   const until = last == null ? Infinity : last + (AFTER + 1) * DAY - 1;
   const extra = [part, collection].filter(term => term && !subject.name.includes(term.name));
   if (extra.length === 2 && part.name === collection.name) extra.pop();
-  return { required, extra, issues, year, day, from, until };
+  return { required, extra, issues, year, day, from, until,
+    heading: title && topicName(title), inferred: date && (!event.date || event.dateFromDescription) };
 }
 
 function dateEvidence(fields, day) {
@@ -85,7 +162,7 @@ function dateEvidence(fields, day) {
     for (const match of field.matchAll(DATE)) {
       const before = field.slice(Math.max(0, match.index - 10), match.index);
       const after = field.slice(match.index + match[0].length);
-      if (/(报名|截止|截稿|发布|推送)(时间|日期)?[:至为]?$/.test(before) || /^(截止|发布|推送|开放报名|报名截止)/.test(after)) continue;
+      if (nonEventDate(before, after)) continue;
       const [, y, m, d, isoY, isoM, isoD] = match;
       const same = Number(y || isoY || year) === year && Number(m || isoM) === month && Number(d || isoD) === date;
       if (/(活动|举办|开幕|会议|讲座)(时间|日期)[:为]?$/.test(before) || /^(举行|举办|开幕)/.test(after)) return same;
@@ -104,21 +181,27 @@ function excerpt(value, limit) {
 // 观察库用换行保留段落。只在独立的推荐栏标题处截断，避免引用的另一篇推送干扰日期、期次。
 const RELATED_HEADING = /\n[ \t\u3000]*[【[]?(?:往期回顾|往期推荐|推荐阅读|相关阅读|延伸阅读)[】\]]?[ \t\u3000]*(?:[:：\r\n]|$)/;
 function bodyText(row) {
-  return String(row.plainText || '').split(RELATED_HEADING, 1)[0];
+  return String(row.plainText || '').slice(0, TEXT_LIMIT).split(RELATED_HEADING, 1)[0];
 }
 
 function candidate(row, reason) {
-  const identity = row.intelId != null
-    ? { intelId: Number(row.intelId), version: row.version }
-    : { articleId: Number(row.articleId), revisionId: Number(row.revisionId) };
   const title = excerpt(row.title, 255);
   if (!title) return null;
-  if (row.intelId != null) {
+  let identity;
+  if (row.reportKey != null) {
+    if (row.articleId != null || row.intelId != null || typeof row.reportKey !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(row.reportKey)) return null;
+    identity = { reportKey: row.reportKey };
+  } else if (row.intelId != null) {
+    identity = { intelId: Number(row.intelId), version: row.version };
     if (!validId(identity.intelId) || !/^[0-9a-f]{64}$/.test(identity.version)) return null;
-  } else if (!validId(identity.articleId) || !validId(identity.revisionId)) return null;
+  } else {
+    identity = { articleId: Number(row.articleId), revisionId: Number(row.revisionId) };
+    if (!validId(identity.articleId) || !validId(identity.revisionId)) return null;
+  }
   let url;
   try { url = normalizeUrl(row.url); } catch { return null; }
-  return { ...identity, title, url, channel: row.channel, publishedAt: row.publishedAt || null,
+  return { ...identity, title, url, channel: identity.reportKey ? '其他' : row.channel, publishedAt: row.publishedAt || null,
     summary: excerpt(row.summary || bodyText(row), 200), reason };
 }
 
@@ -132,13 +215,20 @@ function match(clue, row) {
   const names = fields.map(letters);
   const reasons = [];
   let source = 0;
-  for (const term of required) {
-    const index = names.findIndex(text => term.pattern.test(text));
-    if (index < 0) return null;
-    reasons.push(`${['标题', '摘要', '正文'][index]}提及“${term.name}”`);
-    source = Math.max(source, index);
+  if (clue.heading) {
+    // 描述补全的正式名称必须在标题中完整命中。正文不能补齐标题缺少的编号。
+    if (topicName(reportTitle(fields[0])).toLowerCase() !== clue.heading.toLowerCase()) return null;
+    reasons.push(`标题与相册描述的主题“${clue.heading}”一致`);
+  } else {
+    for (const term of required) {
+      const index = names.findIndex(text => term.pattern.test(text));
+      if (index < 0) return null;
+      reasons.push(`${['标题', '摘要', '正文'][index]}提及“${term.name}”`);
+      source = Math.max(source, index);
+    }
   }
-  const found = editions(fields.join('\n'));
+  const found = editions(clue.heading ? fields[0] : fields.join('\n'));
+  if (clue.heading && found.size !== issues.size) return null;
   for (const [unit, number] of issues) {
     if (found.get(unit) !== number) return null;
     reasons.push(`同为第${number}${unit}`);
@@ -147,6 +237,7 @@ function match(clue, row) {
   if (year && years && !years.some(item => item.startsWith(year))) return null;
   const sameDate = dateEvidence(fields, day);
   if (sameDate === false) return null;
+  if (clue.inferred) reasons.push(`相册描述推测活动日为${chinaDay(day)}，待核对`);
   if (sameDate) {
     const [, m, d] = chinaDay(day).split('-');
     reasons.push(`文中日期与活动日一致（${Number(m)}月${Number(d)}日）`);
@@ -178,8 +269,9 @@ function rank(clue, rows, excludedUrls = new Set()) {
   }
   matches.sort((a, b) => b.score - a.score || a.distance - b.distance ||
     (b.item.publishedAt || '').localeCompare(a.item.publishedAt || '') ||
-    (b.item.articleId ?? b.item.intelId) - (a.item.articleId ?? a.item.intelId) ||
-    (b.item.revisionId || 0) - (a.item.revisionId || 0));
+    (b.item.articleId ?? b.item.intelId ?? 0) - (a.item.articleId ?? a.item.intelId ?? 0) ||
+    (b.item.revisionId || 0) - (a.item.revisionId || 0) ||
+    (a.item.reportKey || '').localeCompare(b.item.reportKey || ''));
   const best = new Map();
   for (const { item } of matches) {
     if (!best.has(item.url)) best.set(item.url, item);
@@ -229,4 +321,5 @@ async function readCandidate(db, scope, articleId, revisionId) {
   return row ? candidate(monitorRow(row), '当前工作空间的公众号文章，版本已核对') : null;
 }
 
-module.exports = { findCandidates, readCandidate, rankCandidates, chinaDay, BEFORE, AFTER };
+module.exports = { findCandidates, readCandidate, rankCandidates, albumClues, chinaDay,
+  BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT };

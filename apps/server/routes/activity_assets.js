@@ -8,10 +8,12 @@ const { id } = require('../lib/activity_values');
 const activities = require('../lib/activity_assets');
 const { matchArticlePhotos } = require('../lib/activity_article_photos');
 const { configuredFeeds } = require('../lib/activity_intel_config');
+const { configuredReports } = require('../lib/activity_reports');
 
 function createRouter(dependencies = {}) {
   const db = dependencies.pool || pool;
   const feeds = dependencies.intelFeeds || configuredFeeds();
+  const reports = dependencies.reports || configuredReports();
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));
   router.use(async (req, res, next) => {
@@ -19,7 +21,7 @@ function createRouter(dependencies = {}) {
     try {
       const workspace = await (dependencies.resolveWorkspace || resolveWorkspace)(req, db);
       const scope = scopeFor(workspace);
-      req.activity = { workspace, scope, intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
+      req.activity = { workspace, scope, reports: reports.get(scope), intelKeys: [...(feeds.get(scope)?.keys() || [])].sort() };
       next();
     } catch (error) { next(error); }
   });

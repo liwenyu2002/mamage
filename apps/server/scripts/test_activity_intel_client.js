@@ -100,6 +100,19 @@ test('主题订阅逐页读取并复用操作 ID，公众号信源仅本地精�
   }
 });
 
+test('已指定公众号信源和公开词时避免上游账号名漏检，逐条核验信源和返回的账号名', async () => {
+  const feed = { ...account, ...topic, sourceId: post.source_id };
+  const mock = mockPages({ items: [post, { ...post, source_id: 'other' },
+    { ...post, account_name: '其他账号' }, { ...post, source_id: null }] });
+  const result = await request(mock.fetch, { feed });
+  assert.equal(result.items.length, 1);
+  assert.equal(result.skipped, 3);
+  const params = mock.calls[0].url.searchParams;
+  assert.equal(params.has('account_name'), false);
+  assert.equal(params.has('source_id'), false);
+  assert.equal(params.get('keyword'), topic.keyword);
+});
+
 test('公众号账号只用 account_name 定向及核对，署名不作为账号证据', async () => {
   const mock = mockPages({ items: [
     post, { ...post, account_name: account.account, author: '另一位作者' },

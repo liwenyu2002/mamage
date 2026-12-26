@@ -1,4 +1,4 @@
-const { BEFORE, AFTER, chinaDay, rankCandidates } = require('./activity_candidates');
+const { BEFORE, AFTER, ALBUM_DESCRIPTION_LIMIT, TEXT_LIMIT, chinaDay, albumClues, rankCandidates } = require('./activity_candidates');
 const { hash, dateTimestamp, parsed } = require('./wechat_monitor_content');
 
 const DAY = 86400000;
@@ -12,6 +12,7 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
   if (projectId) { conditions.push('p.id=? AND b.event_id IS NULL'); params.push(projectId); }
   if (eventIds) { conditions.push('b.event_id IN (?)'); params.push(eventIds); }
   const [rows] = await db.query(`SELECT p.id AS projectId,p.name AS albumTitle,
+    CASE WHEN b.section_id IS NULL THEN SUBSTR(p.description, 1, ${ALBUM_DESCRIPTION_LIMIT}) END AS albumDescription,
     DATE_FORMAT(p.event_date,'%Y-%m-%d') AS albumDate, e.id AS eventId, e.name AS eventName,
     DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate, b.section_id AS sectionId, s.name AS sectionName,
     f.id AS photoId, DATE_FORMAT(f.capture_time,'%Y-%m-%d') AS captureDate,
@@ -30,13 +31,22 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
 
   return rows.map(row => {
     const { projectId, eventId, eventName, albumTitle, sectionName, sectionId, photoId } = row;
-    const date = row.eventDate || (sectionId ? row.captureDate : row.albumDate || row.captureDate);
+    const knownDate = row.eventDate || (sectionId != null ? row.captureDate : row.albumDate || row.captureDate);
     // Camera folders often start with MMDD or YYYYMMDD. Only strip a prefix
     // consistent with the metadata. Never derive the year from an upload.
-    const compact = date?.replaceAll('-', '');
+    const compact = knownDate?.replaceAll('-', '');
     let name = eventName || albumTitle;
     if (compact && name === albumTitle) name = name.replace(new RegExp(`^(?:${compact}|${compact.slice(4)})(?!\\d)[\\s_-]*`), '');
-    const event = { name, date, albumTitle, sectionName };
+    const event = { name, date: knownDate, albumTitle, sectionName };
+    if (sectionId == null && row.albumDescription) {
+      event.albumDescription = row.albumDescription.slice(0, ALBUM_DESCRIPTION_LIMIT);
+      const hint = !knownDate && albumClues(event).date;
+      if (hint) {
+        event.date = hint;
+        event.dateFromDescription = true;
+      }
+    }
+    const { date } = event;
     const from = shift(date || today, date ? -BEFORE : -44);
     const to = date ? shift(date, AFTER) : today;
     const fingerprint = hash([keys, event, sectionId, photoId, from, to]);
@@ -50,7 +60,7 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
 async function recommend(db, scope, keys, target) {
   const { event, from, to } = target;
   const columns = `SELECT id AS intelId,version,channel,title,source_url AS url,
-    DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,plain_text AS plainText
+    DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text, 1, ${TEXT_LIMIT}) AS plainText
     FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?`;
   const [rows] = event.date
     ? await db.query(`(${columns} ORDER BY published_at DESC,id DESC LIMIT 90)

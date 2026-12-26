@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const { sandbox } = require('./test_activity_assets_mysql');
 const { createWorker, duePages } = require('../lib/activity_intel_worker');
 const { subscriptions } = require('../lib/activity_intel_config');
+const { targets } = require('../lib/activity_intel_matches');
 const { acquireJobLock } = require('../lib/job_lock');
 
 const scope = '10:20';
@@ -22,6 +23,11 @@ test('only explicit workspaces and allowlisted feeds; no default sources', () =>
     assert.throws(() => subscriptions({ ...env, ACTIVITY_INTEL_FEEDS: JSON.stringify(bad) }));
   }
   assert.deepEqual([...sources.keys()], [scope]);
+  const { hash } = require('../lib/wechat_monitor_content');
+  const scoped = { ...feed, account: '校园通讯', sourceId: 'campus' };
+  const config = subscriptions({ ...env, ACTIVITY_INTEL_FEEDS: JSON.stringify({ [scope]: [scoped, feed] }) });
+  assert.ok(config.get(scope).has(hash(feed)));
+  assert.ok(!config.get(scope).has(hash(scoped)), 'do not reuse account-filtered pagination cursors');
 });
 
 test('Shanghai days, leap month, bounded backfill and overlap after an outage', () => {
@@ -30,6 +36,72 @@ test('Shanghai days, leap month, bounded backfill and overlap after an outage', 
   const result = duePages(feeds, [{ feedKey, slot: 'recent', completedDay: '2025-09-11' }], albums,
     Date.parse('2025-10-10T16:01:00Z'));
   assert.deepEqual(result.map(r => [r.from, r.to]), [['2025-09-04', '2025-10-11'], ['2024-02-01', '2024-02-29']]);
+});
+
+const congress = '共青团星海大学第三次代表大会';
+const album = { projectId: 1, photoId: 5, albumTitle: '2026团代会', albumDate: null, captureDate: null,
+  albumDescription: congress + '胜利召开\n\n7月14日下午，' + congress + '在学校礼堂召开。' };
+async function target(changes = {}) {
+  const db = { query: async () => [[{ ...album, ...changes }]] };
+  const [result] = await targets(db, scope, [...sources.get(scope).keys()], '2026-12-11');
+  return result;
+}
+
+test('缺少元数据时回查描述所指的历史月份，编辑描述后不复用原推荐', async () => {
+  const first = await target();
+  assert.deepEqual([first.event.date, first.from, first.to], ['2026-07-14', '2026-06-30', '2026-08-13']);
+  const pages = duePages(sources.get(scope), [], [first], Date.parse('2026-12-11T00:00:00+08:00'));
+  assert.deepEqual(pages.map(job => job.slot), ['recent', '2026-06']);
+  const previous = first.fingerprint;
+  assert.deepEqual((await target({ previous, suggestions: '[]' })).cached, []);
+  const edited = await target({ previous, albumDescription: album.albumDescription.replace('学校礼堂', '报告厅') });
+  assert.equal(edited.changed, true);
+  assert.equal(edited.cached, null);
+  const moved = await target({ previous, albumDescription: album.albumDescription.replace('7月14日', '4月5日') });
+  assert.deepEqual([moved.changed, moved.from, moved.to], [true, '2026-03-22', '2026-05-05']);
+});
+
+test('已有场次、整册、拍摄日依次优先，分区与整册描述及整册日期隔离', async () => {
+  const dates = { eventDate: '2026-01-02', albumDate: '2026-02-03', captureDate: '2026-03-04' };
+  const whole = await target(dates);
+  assert.equal(whole.event.date, dates.eventDate);
+  assert.equal((await target({ ...dates, eventDate: null })).event.date, dates.albumDate);
+  assert.equal((await target({ captureDate: dates.captureDate })).event.date, dates.captureDate);
+  const section = { eventId: 2, sectionId: 11, sectionName: '场次一', albumDate: dates.albumDate };
+  const scoped = await target(section);
+  assert.equal(scoped.event.date, null);
+  assert.equal(scoped.event.albumDescription, undefined);
+  assert.equal((await target({ ...section, albumDescription: '改写相册描述' })).fingerprint, scoped.fingerprint);
+  assert.equal((await target({ ...section, captureDate: dates.captureDate })).event.date, dates.captureDate);
+  assert.equal((await target({ ...section, ...dates })).event.date, dates.eventDate);
+});
+
+test('只采用可验证的举办日，避免上传年份、报名日、其他会议或多日期定错窗口', async () => {
+  const withLead = lead => congress + '胜利召开\n' + lead;
+  for (const changes of [
+    { albumTitle: '团代会' },
+    { albumTitle: '2025-2026 团代会' },
+    { eventName: '志愿者工作交流会' },
+    { eventName: '第二次团代会' },
+    { albumDescription: withLead('2025年7月14日，' + congress + '召开。') },
+    { albumDescription: withLead('2月29日，' + congress + '召开。') },
+    { albumDescription: withLead('7月14日至16日，' + congress + '召开。') },
+    { albumDescription: withLead('7月14日、7月15日，' + congress + '召开。') },
+    { albumDescription: withLead('7月14日发布' + congress + '召开通知。') },
+    { albumDescription: withLead('发稿于7月14日下午，' + congress + '召开。') },
+    { albumDescription: withLead('7月14日下午发布通知，' + congress + '即将召开。') },
+    { albumDescription: withLead('报名截止时间：7月14日，' + congress + '即将召开。') },
+    { albumDescription: withLead('7月14日，迎新筹备会在学校礼堂召开。') },
+    { albumDescription: withLead('往期回顾\n7月14日，' + congress + '召开。') },
+    { albumDescription: ' '.repeat(2000) + album.albumDescription },
+  ]) {
+    const result = await target(changes);
+    assert.deepEqual([result.event.date, result.from, result.to], [null, '2026-10-28', '2026-12-11'], JSON.stringify(changes).slice(0, 100));
+  }
+  const exact = await target({ albumTitle: '团代会', albumDescription: withLead('２０２４ 年 ２ 月 ２９ 日，' + congress + '召开。') });
+  assert.equal(exact.event.date, '2024-02-29');
+  const label = await target({ albumTitle: '团代会', albumDescription: withLead('活动时间：2025-12-31 16:00') });
+  assert.equal(label.event.date, '2025-12-31');
 });
 
 test('scheduler wakes once at startup and every five minutes, shutdown cancels the timer', async t => {
@@ -161,6 +233,33 @@ integration('late photo triggers history, reuses local reports on a new binding,
   assert.equal((await recommendations()).length, 1);
   await pool.query('DELETE FROM project_timeline_sections WHERE id=11');
   assert.deepEqual(await recommendations(), []);
+});
+
+integration('无相册日期和拍摄日时回查历史报道，改描述后旧建议立即失效且不自动建场次', async (pool, api) => {
+  let now = Date.parse('2026-12-11T08:00:00+08:00');
+  await pool.query('UPDATE projects SET name=?,description=? WHERE id=1', [album.albumTitle, album.albumDescription]);
+  await pool.query('INSERT INTO photos VALUES(1,1,NULL,NULL)');
+  const sent = [];
+  const worker = createWorker({ ...options, pool, clock: () => now, pull: async req => {
+    sent.push(req);
+    return req.from === '2026-07-01' ? page({ ...article, title: congress + '胜利召开',
+      publishedAt: '2026-07-15', summary: '', plainText: '7月14日下午，大会召开。' }) : page();
+  } });
+  await worker.pump();
+  now += tick;
+  await worker.pump();
+  assert.deepEqual(sent.map(r => r.from), ['2026-12-04', '2026-06-01', '2026-07-01']);
+  assert.ok(sent.every(r => !/星海大学|学校礼堂|团代会/.test(JSON.stringify(r))));
+  const hints = async () => (await api('/albums/1')).intelHints || [];
+  const [hint] = await hints();
+  assert.equal(hint.url, article.url);
+  assert.match(hint.reason, /相册描述.*2026-07-14/);
+  await pool.query('UPDATE projects SET description=? WHERE id=1', [album.albumDescription.replaceAll('星海大学', '海滨大学')]);
+  assert.deepEqual(await hints(), []);
+  now += tick;
+  assert.equal((await worker.pump())[scope].refreshed, 1);
+  assert.deepEqual(await hints(), []);
+  assert.deepEqual((await api('/events')).events, []);
 });
 
 integration('same URL in monitor and intel has a single review path, deleted or disabled sources cannot be confirmed', async (pool, api) => {

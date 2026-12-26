@@ -3,7 +3,7 @@ const { listTimelineSectionsByProjects } = require('./queries/projects');
 const { metadataEditScope, canAccessProject } = require('./workspace_access');
 const { hash, invalid } = require('./wechat_monitor_content');
 const { id, field, date, assetValues, normalizeUrl, materialText } = require('./activity_values');
-const { findCandidates, readCandidate } = require('./activity_candidates');
+const { albumClues, findCandidates, readCandidate, rankCandidates } = require('./activity_candidates');
 const { suggestions } = require('./activity_intel_matches');
 
 const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
@@ -63,6 +63,23 @@ async function getEvent(db, ctx, eventId, write = false, recovery = false) {
   return event;
 }
 
+function withSource(ctx, item) {
+  const report = ctx.reports?.get(item.url);
+  return report ? { ...item, sourceLabel: report.sourceLabel } : item;
+}
+
+async function localCandidates(db, ctx, event, excluded = new Set()) {
+  const rows = await findCandidates(db, ctx.scope, event, excluded);
+  if (!ctx.reports?.size) return rows;
+  const reports = rankCandidates(event, ctx.reports.values(), excluded);
+  return [...rows, ...reports.map(item => withSource(ctx, item))];
+}
+
+function withoutDuplicates(rows, existing) {
+  const seen = new Set(existing.map(row => row.url));
+  return rows.filter(row => !seen.has(row.url));
+}
+
 async function forAlbum(db, ctx, projectId) {
   const project = await album(db, ctx, projectId);
   const sections = await listTimelineSectionsByProjects(db, [projectId]);
@@ -71,8 +88,18 @@ async function forAlbum(db, ctx, projectId) {
   const ids = events.filter(e => e.canEdit).map(e => e.id);
   const intel = canEdit && (!events.length || ids.length)
     ? await suggestions(db, ctx, events.length ? { eventIds: ids } : { projectId }) : new Map();
-  return { canEdit, sections: sections.map(({ id, name }) => ({ id, name })),
-    ...(intel.has(0) && { intelHints: intel.get(0) }),
+  const hints = {};
+  if (canEdit && !events.length) {
+    const target = { name: project.name, albumTitle: project.name, date: project.albumDate,
+      albumDescription: project.albumDescription };
+    const { date } = albumClues(target);
+    if (date) hints.suggestedEvent = { name: project.name, date };
+    const local = await localCandidates(db, ctx, target);
+    if (local.length) hints.monitorHints = local;
+    const other = withoutDuplicates(intel.get(0) || [], local);
+    if (other.length) hints.intelHints = other;
+  }
+  return { canEdit, sections: sections.map(({ id, name }) => ({ id, name })), ...hints,
     events: events.map(({ albums, ...event }) => {
       const { sectionId, sectionName, needsReview } = albums.find(a => a.projectId === projectId);
       return { ...event, sectionId, sectionName, needsReview,
@@ -81,12 +108,15 @@ async function forAlbum(db, ctx, projectId) {
 }
 
 async function articles(db, ctx, projectId, withPhotos = false) {
-  await album(db, ctx, projectId);
+  const project = await album(db, ctx, projectId);
   const events = await list(db, ctx, { projectId });
   const bindings = new Map(events.map(event => [event.id, event.albums.find(a => a.projectId === projectId)]));
   const rows = await dao.linkedArticles(db, ctx.scope, [...bindings.keys()]);
-  if (!withPhotos) return { articles: rows.map(({ id, title, channel, url, publishedAt, eventId }) =>
-    ({ id, title, channel, url, publishedAt, sectionName: bindings.get(Number(eventId)).sectionName })) };
+  if (!withPhotos) return {
+    ...(!rows.length && editable(ctx.workspace, project) && { canReview: true }),
+    articles: rows.map(({ id, title, channel, url, publishedAt, eventId }) => withSource(ctx,
+      { id, title, channel, url, publishedAt, sectionName: bindings.get(Number(eventId)).sectionName })),
+  };
 
   const snapshots = await dao.articleSnapshots(db, ctx.scope, rows);
   const sections = new Set();
@@ -99,7 +129,12 @@ async function articles(db, ctx, projectId, withPhotos = false) {
       article.revisionId = snapshot.id;
       article.blocks = snapshot.blocks;
     }
-    if (!snapshot && !article.intelId) article.unavailable = true;
+    const report = ctx.reports?.get(article.url);
+    if (!snapshot && report) {
+      article.illustrationUrls = report.illustrationUrls;
+      article.reportKey = report.reportKey;
+    }
+    if (!snapshot && !article.intelId && !report) article.unavailable = true;
     else sections.add(binding.sectionId);
   }
   const photos = sections.size ? await dao.albumThumbnails(db, ctx.workspace, projectId, [...sections]) : [];
@@ -161,7 +196,8 @@ async function search(db, ctx, value, reports, attachMode = false) {
 async function detail(db, ctx, eventId) {
   const event = await getEvent(db, ctx, eventId);
   const assets = await dao.assets(db, ctx.scope, eventId);
-  return { ...event, assets: event.canEdit ? assets : assets.filter(a => a.state === 'linked') };
+  const visible = event.canEdit ? assets : assets.filter(a => a.state === 'linked');
+  return { ...event, assets: visible.map(asset => withSource(ctx, asset)) };
 }
 
 async function candidates(db, ctx, eventId) {
@@ -169,19 +205,31 @@ async function candidates(db, ctx, eventId) {
   if (!event.canEdit) throw denied();
   const urls = new Set(event.assets.map(a => a.url));
   const articles = new Set(event.assets.map(a => a.articleId).filter(Boolean));
-  const rows = await findCandidates(db, ctx.scope, { id: event.id, name: event.name, date: event.date,
+  const whole = event.albums.length === 1 && event.albums[0].sectionId == null
+    ? await dao.project(db, event.albums[0].projectId) : null;
+  const rows = await localCandidates(db, ctx, { id: event.id, name: event.name, date: event.date || whole?.albumDate,
+    albumDescription: whole?.albumDescription,
     albumTitle: event.albums.map(a => a.title).join(' '),
     sectionName: event.albums.filter(a => !a.needsReview && a.sectionName).map(a => a.sectionName).join(' ') }, urls);
   const local = rows.filter(c => !articles.has(c.articleId));
   const intel = await suggestions(db, ctx, { eventIds: [eventId] });
-  const localUrls = new Set(local.map(c => c.url));
-  return { candidates: [...local, ...(intel.get(eventId) || []).filter(c => !localUrls.has(c.url))] };
+  return { candidates: [...local, ...withoutDuplicates(intel.get(eventId) || [], local)] };
 }
 
 async function add(db, ctx, eventId, body) {
   await getEvent(db, ctx, eventId, true);
   let state = 'pending', articleId = null, revisionId = null, source = body;
-  if (body.intelId != null) {
+  if (body.reportKey != null) {
+    if (body.articleId != null || body.intelId != null || !['linked', 'excluded'].includes(body.state) ||
+        typeof body.reportKey !== 'string' || !/^[0-9a-f]{64}$/.test(body.reportKey)) {
+      throw invalid('INVALID_STATE', '请选择有效报道并确认或排除');
+    }
+    const pending = await candidates(db, ctx, eventId);
+    const match = pending.candidates.find(row => row.reportKey === body.reportKey);
+    source = match && ctx.reports?.get(match.url);
+    if (!source) throw changed();
+    state = body.state;
+  } else if (body.intelId != null) {
     const intelId = id(body.intelId);
     if (body.articleId != null || !['linked', 'excluded'].includes(body.state)) throw invalid('INVALID_STATE', '请选择确认或排除');
     const intel = await suggestions(db, ctx, { eventIds: [eventId] });

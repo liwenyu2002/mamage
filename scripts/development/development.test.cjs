@@ -8,12 +8,38 @@ const { catalog, version, socket, serverRequire } = require('./paths.cjs');
 const { environment } = require('./database.cjs');
 const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
+const { cacheReport, indexFile, imageFile } = require('./reports.cjs');
 
 function sandbox(t) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-dev-test-'));
   t.after(() => fs.rmSync(base, { force: true, recursive: true }));
   return base;
 }
+
+test('editorial report cache is per snapshot, validates first and publishes only complete downloads', async t => {
+  const base = sandbox(t);
+  const profile = version('20261226100000000', base);
+  const image = 'https://q2.itc.cn/q_70/images03/20250715/0123456789abcdef0123456789abcdef.jpeg';
+  const report = { url: 'https://www.sohu.com/a/1111111111_222222222', title: '学院大会召开',
+    publishedAt: '2025-07-15', illustrationUrls: [image, image] };
+  const calls = [];
+  const download = async url => { calls.push(url); return Buffer.from('cached'); };
+  await assert.rejects(cacheReport(profile, { ...report, illustrationUrls: [image, 'http://localhost/'] }, download));
+  assert.equal(calls.length, 0);
+  assert.equal(await cacheReport(profile, report, download), 1);
+  await cacheReport(profile, report, download);
+  assert.deepEqual(calls, [image]);
+  assert.equal(fs.readFileSync(imageFile(profile, image), 'utf8'), 'cached');
+  const index = indexFile(profile);
+  const { configuredReports } = serverRequire('./lib/activity_reports');
+  assert.deepEqual(configuredReports(index).get('1:1').get(report.url).illustrationUrls, [image]);
+  const saved = fs.readFileSync(index, 'utf8');
+  await assert.rejects(cacheReport(profile, { ...report, illustrationUrls: [image.replace('q2.', 'q3.')] },
+    async () => { throw Error('unavailable'); }));
+  assert.equal(fs.readFileSync(index, 'utf8'), saved);
+  assert.equal(fs.existsSync(indexFile(version('empty', base))), false);
+  assert.equal(fs.existsSync(profile.snapshot), false);
+});
 
 test('sync requires explicit workspace and numeric IDs, with a paired album for the optional article', () => {
   for (const args of [[], ['--unit=1'], ['--unit=2', '--user=0'], ['--unit=2', '--user=1', '--article=9'],
