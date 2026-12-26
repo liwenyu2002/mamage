@@ -26,8 +26,8 @@ test('batch photo details independently enforce the existing read ACL', async t 
     CREATE TABLE organization_admin_grants (organization_id INTEGER, user_id INTEGER);
     CREATE TABLE organization_unit_memberships (user_id INTEGER, unit_id INTEGER, role TEXT, removed_at TEXT);
     INSERT INTO organization_unit_memberships VALUES (7,21,'viewer',NULL),(8,21,'viewer',NULL);
-    CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER);
-    INSERT INTO projects VALUES (1,21,NULL),(2,22,NULL),(3,21,8);
+    CREATE TABLE projects (id INTEGER, unit_id INTEGER, restricted_to_user_id INTEGER, organization_id INTEGER);
+    INSERT INTO projects VALUES (1,21,NULL,1),(2,22,NULL,1),(3,21,8,1);
     CREATE TABLE project_timeline_sections (id INTEGER, project_id INTEGER, section_time TEXT);
     INSERT INTO project_timeline_sections VALUES (11,1,'2026-09-09 09:00:00');
     CREATE TABLE photos (
@@ -106,6 +106,13 @@ test('batch photo details independently enforce the existing read ACL', async t 
 
   const mixed = await (await get('55,51,52,53,54,56,1,999,51')).json();
   assert.deepEqual(mixed.list.map(row => row.id), [55, 51, 1, 51]);
+  assert.match(mixed.list[1].url, /\/51\.jpg\?ma=/);
+  assert.equal(mixed.list[1].projectId, 2);
+  for (const field of ['description', 'tags', 'photographerId', 'photographerName', 'captureTime', 'timelineSectionId', 'timelineSectionTime', 'createdAt', 'updatedAt']) {
+    assert.equal(Object.hasOwn(mixed.list[1], field), false, field);
+  }
+  assert.equal(mixed.list[2].description, '现场描述');
+  assert.deepEqual(mixed.list[2].tags, ['活动']);
   // An own-uploads viewer only sees their photo, even if a different user's photo is shared.
   const own = await (await get('1,51,55', 8)).json();
   assert.deepEqual(own.list.map(row => row.id), [55]);

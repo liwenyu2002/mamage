@@ -37,9 +37,12 @@ async function fixture(t) {
     CREATE TABLE projects (id INTEGER PRIMARY KEY, unit_id INTEGER, organization_id INTEGER, name TEXT, restricted_to_user_id INTEGER);
     INSERT INTO projects VALUES (1,23,1,'本组相册',NULL),(2,23,1,'他人私有',8),(3,23,2,'其他组织',NULL),
       (4,24,1,'整册共享',NULL),(5,24,1,'仅共享一张的相册',NULL),(6,24,1,'另一个用户的共享',NULL),(9,NULL,2,'旧相册',NULL),(10,NULL,2,'旧空间私有',8);
+    ALTER TABLE projects ADD COLUMN event_date TEXT;
+    UPDATE projects SET event_date='2026-12-24' WHERE id=5;
+    UPDATE projects SET event_date='2026-12-25' WHERE id=4;
     CREATE TABLE photos (id INTEGER PRIMARY KEY, organization_id INTEGER, unit_id INTEGER, project_id INTEGER,
       photographer_id INTEGER, type TEXT, url TEXT, thumb_url TEXT, playback_url TEXT, original_filename TEXT,
-      description TEXT, tags TEXT, public_download_url TEXT, adjustments TEXT,
+      description TEXT, tags TEXT, description_source TEXT, tags_source TEXT, public_download_url TEXT, adjustments TEXT,
       capture_time TEXT, created_at TEXT, updated_at TEXT, timeline_section_id INTEGER);
     CREATE TABLE project_timeline_sections (id INTEGER, project_id INTEGER, section_time TEXT);
     CREATE TABLE internal_shares (organization_id INTEGER, revoked_at TEXT, expires_at TEXT, folder_share_id INTEGER,
@@ -61,6 +64,7 @@ async function fixture(t) {
     insert.run(id, orgId, unitId, projectId, userId, type, url, thumb, playback, filename, '内部说明', '["活动"]');
   };
   add(11);
+  sqlite.exec("UPDATE photos SET description_source='editor', tags_source='ai' WHERE id=11");
   add(12, { userId: 8 });
   add(13, { type: 'video', playback: '/uploads/units/23/13.mp4', filename: '现场.mov' });
   add(14, { url: '/integrations/college-window/publication.jpg', thumb: null });
@@ -120,9 +124,10 @@ async function fixture(t) {
       });
       return { status: response.status, body: await response.json() };
     },
-    async request(photoIds, { unit = 23, userId = 7, memo = false, legacyNews = false } = {}) {
+    async request(photoIds, { unit = 23, userId = 7, memo = false, legacyNews = false, stationProjection = false } = {}) {
       queries.length = 0;
-      const endpoint = legacyNews ? '/api/photos?ids=' + encodeURIComponent(photoIds.join(',')) : '/api/photos/station-items';
+      const endpoint = legacyNews ? '/api/photos?ids=' + encodeURIComponent(photoIds.join(',')) +
+        (stationProjection ? '&projection=station' : '') : '/api/photos/station-items';
       const response = await fetch(origin + endpoint, {
         method: legacyNews ? 'GET' : 'POST', headers: {
           'Content-Type': 'application/json',
@@ -165,6 +170,8 @@ test('station-items uses the live workspace authorization and short photo-bound 
     assert.equal(photo.projectTitle, '本组相册');
     assert.equal(photo.photographerName, '拍摄人甲');
     assert.equal(photo.description, '内部说明');
+    assert.equal(photo.descriptionSource, 'editor');
+    assert.equal(photo.tagsSource, 'ai');
     assert.deepEqual(photo.tags, ['活动']);
     assert.equal(unsigned.url, null);
     for (const [field, key] of [[video.url, 'uploads/units/23/13.mp4'],
@@ -202,7 +209,7 @@ test('station-items uses the live workspace authorization and short photo-bound 
     assert.ok(after.url);
     assert.equal(after.projectTitle, null);
     assert.equal(after.originalFilename, null);
-    for (const field of ['description', 'tags', 'photographerName']) assert.equal(Object.hasOwn(after, field), false);
+    for (const field of ['description', 'tags', 'descriptionSource', 'tagsSource', 'photographerName']) assert.equal(Object.hasOwn(after, field), false);
   });
 
   await t.test('a newly restricted album loses its entire receipt even with an active share', async () => {
@@ -210,6 +217,30 @@ test('station-items uses the live workspace authorization and short photo-bound 
     assert.deepEqual((await f.request([11, 41])).body, { items: [] });
     assert.deepEqual((await f.request([11, 41], { legacyNews: true })).body, { list: [] });
     f.sqlite.exec('UPDATE projects SET restricted_to_user_id=NULL WHERE id IN (1,4)');
+  });
+
+  await t.test('station confirmation and compatibility GET apply the same current scope and projection', async () => {
+    const ids = [12, 51, 11, 52];
+    f.sqlite.exec('UPDATE users SET view_organization_photos=0 WHERE id=7');
+    const original = (await f.request(ids)).body.items;
+    const fallback = (await f.request(ids, { legacyNews: true, stationProjection: true })).body;
+    assert.equal(fallback.projection, 'station');
+    const fields = items => items.map(({ url, thumbUrl, ...rest }) => rest);
+    assert.deepEqual(fields(fallback.list), fields(original));
+    assert.deepEqual(original.map(photo => photo.id), [51, 11]);
+    assert.equal(original[0].eventDate, null);
+    assert.equal(original[0].projectTitle, null);
+    assert.equal(original[0].originalFilename, null);
+    for (const field of ['description', 'tags', 'descriptionSource', 'tagsSource', 'photographerName']) assert.equal(Object.hasOwn(original[0], field), false);
+
+    f.sqlite.exec('UPDATE photos SET project_id=4 WHERE id=51');
+    const [moved] = (await f.request(ids)).body.items;
+    assert.deepEqual([moved.id, moved.projectId, moved.projectTitle, moved.eventDate], [51, 4, '整册共享', '2026-12-25']);
+    f.sqlite.exec('UPDATE photos SET project_id=5 WHERE id=51');
+    f.sqlite.exec("UPDATE folder_shares SET revoked_at='2026-12-25' WHERE id=20");
+    assert.deepEqual((await f.request(ids, { legacyNews: true, stationProjection: true })).body.list.map(photo => photo.id), [11]);
+    assert.deepEqual((await f.request([11, 51], { unit: 24 })).body.items.map(photo => photo.id), [51]);
+    f.sqlite.exec('UPDATE folder_shares SET revoked_at=NULL WHERE id=20; UPDATE users SET view_organization_photos=1 WHERE id=7');
   });
 
   await t.test('rechecks own-only and both album and inherited collection revocation', async () => {
@@ -252,8 +283,6 @@ test('station-items uses the live workspace authorization and short photo-bound 
       ALTER TABLE project_timeline_sections ADD COLUMN sort_order INTEGER;
       ALTER TABLE photos ADD COLUMN uuid TEXT;
       ALTER TABLE photos ADD COLUMN title TEXT;
-      ALTER TABLE photos ADD COLUMN description_source TEXT;
-      ALTER TABLE photos ADD COLUMN tags_source TEXT;
       ALTER TABLE photos ADD COLUMN ai_status TEXT;
       ALTER TABLE photos ADD COLUMN ai_error TEXT;
       ALTER TABLE photos ADD COLUMN ai_started_at TEXT;

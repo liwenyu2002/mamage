@@ -221,7 +221,6 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const { doc, blockConfig } = layout;
   const layoutRef = React.useRef(layout);
   const [pickerOpen, setPickerOpen] = React.useState(false);
-  const stationPhotos = useComposerStationPhotos(pickerOpen, currentUser?.id, workspaceId);
   const isMobile = useMaxWidth(768);
   const compact = useMaxWidth(520);
   const narrowStyles = useMaxWidth(968);
@@ -247,6 +246,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const [pendingStyle, setPendingStyle] = React.useState(null);
   // 中转站选图目标：null=插新图块；uid 字符串=给 imageCard 块换图；{uid, imgIndex}=替换 raw 块内第 N 张图
   const [pickerTarget, setPickerTarget] = React.useState(null);
+  const pickerIntent = React.useRef(null);
 
   const applyLayoutChange = React.useCallback((patch, { transient } = {}) => {
     const current = layoutRef.current;
@@ -273,21 +273,6 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const placeholderImageSlots = React.useMemo(() => (doc || [])
     .filter((b) => b.kind === 'styled' && b.type === 'imageCard' && isPlaceholderImage(b.src))
     .map((b) => ({ uid: b.uid, semantic: String(b.caption || '占位图').replace(/^占位图[：:]\s*/, '') || '配图' })), [doc]);
-
-  const handleApplyImagePicks = React.useCallback((picks) => {
-    if (!picks.length) return;
-    const byUid = new Map(picks.map(({ uid, item }) => [uid, item]));
-    let replaced = 0;
-    const next = (currentDraft.current.doc || []).map((b) => {
-      const item = byUid.get(b.uid);
-      if (!item || b.type !== 'imageCard' || !isPlaceholderImage(b.src)) return b;
-      replaced++;
-      return { ...b, ...photoCardContent(item) };
-    });
-    if (!replaced) return;
-    applyDocChange(next);
-    Toast.success(`已替换 ${replaced} 张占位图（图注同步为照片描述）`);
-  }, [applyDocChange]);
 
   const [appliedTemplateKey, setAppliedTemplateKey] = React.useState(null);
   const [aiBusy, setAiBusy] = React.useState(false);
@@ -469,6 +454,25 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     setDeliveryReview(null);
     return () => deliveryCoverRequest.current?.abort();
   }, [active, view, workspaceId]);
+  const { items: stationItems, confirmPhotos, cancelPick } = useComposerStationPhotos({
+    open: pickerOpen, enabled: active && view === 'editor', userId: currentUser?.id, workspaceId,
+  });
+  const openPhotoPicker = React.useCallback(target => {
+    cancelPick();
+    pickerIntent.current = { layout: layoutRef.current, target };
+    setPickerTarget(target);
+    setPickerOpen(true);
+  }, [cancelPick]);
+  const closePhotoPicker = React.useCallback(() => {
+    cancelPick();
+    pickerIntent.current = null;
+    setPickerOpen(false);
+    setPickerTarget(null);
+  }, [cancelPick]);
+  const closeAiImagePicker = React.useCallback(() => {
+    cancelPick();
+    setAiImageOpen(false);
+  }, [cancelPick]);
   const [parkedManual, setParkedManual] = React.useState(() => preferLibrary && initial.view === 'editor');
   const recovery = useWechatDraftRecovery(view === 'manager' ? recoveryDraftKey : null, onOpenContentDraft, onRemoveContentDraft, scopeHeaders);
   const manualLibrary = useManualCompositionDrafts(manualEditor, view === 'manager');
@@ -723,7 +727,40 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     Toast.success('已插入图片卡');
   }, [effectiveConfig.imageCard, insertDocBlock]);
 
-  // 中转站选图确认：pickerTarget 按形态分发——对象={uid,imgIndex} 替换 raw 内第 N 图，
+  const confirmCanvasPhotos = React.useCallback((items, apply, isTargetCurrent) => {
+    const expectedLayout = layoutRef.current;
+    return confirmPhotos(items, fresh => {
+      if (layoutRef.current !== expectedLayout) {
+        Toast.warning('画布已变化，请重新选择照片和位置');
+        return false;
+      }
+      return apply(fresh);
+    }, isTargetCurrent);
+  }, [confirmPhotos]);
+
+  const choosePanelPhoto = React.useCallback((photo, position) => {
+    void confirmCanvasPhotos([photo], ([item]) => insertPanelPhoto(item, position));
+  }, [confirmCanvasPhotos, insertPanelPhoto]);
+
+  const handleApplyImagePicks = React.useCallback(picks => {
+    if (!picks.length) return false;
+    return confirmCanvasPhotos(picks.map(({ item }) => item), fresh => {
+      const byUid = new Map(picks.map(({ uid }, index) => [uid, fresh[index]]));
+      let replaced = 0;
+      const next = layoutRef.current.doc.map(block => {
+        const item = byUid.get(block.uid);
+        if (!item || block.type !== 'imageCard' || !isPlaceholderImage(block.src)) return block;
+        replaced++;
+        return { ...block, ...photoCardContent(item) };
+      });
+      if (!replaced) return false;
+      applyDocChange(next);
+      Toast.success(`已替换 ${replaced} 张占位图（图注同步为照片描述）`);
+      return true;
+    });
+  }, [applyDocChange, confirmCanvasPhotos]);
+
+  // 复核通过后的选图：pickerTarget 按形态分发——对象={uid,imgIndex} 替换 raw 内第 N 图，
   // 字符串=imageCard 换图，null=插入新图片卡块
   const insertPhoto = React.useCallback((item) => {
     const source = photoCardSource(item);
@@ -739,20 +776,36 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       Toast.success('已插入图片卡');
     } else if (pickerTarget && typeof pickerTarget === 'object') {
       const { uid, imgIndex } = pickerTarget;
-      const next = doc.map((b) => (b.uid === uid ? { ...b, html: replaceRawPhotoSrc(b.html || '', imgIndex, url, source) } : b));
-      applyDocChange(next);
-      Toast.success('已替换图片');
+      const previous = doc.find(block => block.uid === uid && block.kind === 'raw');
+      if (!previous) return false;
+      const html = replaceRawPhotoSrc(previous.html || '', imgIndex, url, source);
+      if (html !== previous.html) {
+        applyDocChange(doc.map(block => block === previous ? { ...block, html } : block));
+        Toast.success('已替换图片');
+      }
     } else if (pickerTarget) {
-      const next = doc.map(b => b.uid === pickerTarget && (b.src !== url || (source.photoId && source.photoId !== b.photoId))
-        ? { ...b, ...source } : b);
-      applyDocChange(next);
-      Toast.success('已替换图片');
+      const previous = doc.find(block => block.uid === pickerTarget && block.type === 'imageCard');
+      if (!previous) return false;
+      if (previous.src !== url || previous.photoId !== source.photoId || previous.altText !== source.altText) {
+        applyDocChange(doc.map(block => block === previous ? { ...block, ...source } : block));
+        Toast.success('已替换图片');
+      }
     } else {
       insertPanelPhoto(item);
     }
-    setPickerTarget(null);
-    setPickerOpen(false);
-  }, [pickerTarget, doc, applyDocChange, insertDocBlock, insertPanelPhoto, setMetaField, effectiveConfig]);
+    closePhotoPicker();
+    return true;
+  }, [pickerTarget, doc, applyDocChange, insertDocBlock, insertPanelPhoto, setMetaField, effectiveConfig, closePhotoPicker]);
+
+  const choosePickerPhoto = item => {
+    const intent = pickerIntent.current;
+    if (!intent) return;
+    if (intent.layout !== layoutRef.current || intent.target !== pickerTarget) {
+      Toast.warning('画布已变化，请重新打开选图');
+      return;
+    }
+    void confirmCanvasPhotos([item], ([photo]) => insertPhoto(photo), () => pickerIntent.current === intent);
+  };
 
   const titleLen = React.useMemo(() => Array.from(String(title || '')).length, [title]);
   const digestLen = React.useMemo(() => Array.from(String(digest || '')).length, [digest]);
@@ -838,8 +891,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const nextConfig = effectiveConfig[type] === blockId ? null : { ...effectiveConfig, [type]: blockId };
     if (type === 'imageCard') {
       // 选图确认后才插入并更新样式，取消选择不修改稿件。
-      setPickerTarget({ insertStyle: blockId });
-      setPickerOpen(true);
+      openPhotoPicker({ insertStyle: blockId });
       return;
     }
     // 容器内嵌套：光标在某个 raw 容器内时，样式元素插到光标处而非新建顶层块
@@ -854,7 +906,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       content: DEFAULT_CONTENT[type] || '', accent: null,
     }, undefined, nextConfig);
   }, [replaceTarget, selectedUid, requestStyleReplacement, effectiveConfig, insertDocBlock, DEFAULT_CONTENT,
-    renderStyleBlockHtmlForNest, pickStyle, keepStyleSnapshot, applyLayoutChange]);
+    renderStyleBlockHtmlForNest, pickStyle, keepStyleSnapshot, applyLayoutChange, openPhotoPicker]);
 
   const applyAccent = React.useCallback((hex) => {
     if (hex !== effectiveConfig.accent) handleGlobalProps({ accent: hex });
@@ -1073,7 +1125,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     }
     const idx = Math.max(0, Math.min(Number(insertIndex) || 0, doc.length));
     if (payload.kind === 'photo-item') {
-      insertPanelPhoto(payload.data, idx);
+      choosePanelPhoto(payload.data, idx);
       return;
     }
 
@@ -1091,7 +1143,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         ? base
         : { ...base, content: DEFAULT_CONTENT[data.type] || '' };
     insertDocBlock(block, idx);
-  }, [doc.length, insertDocBlock, insertPanelPhoto, DEFAULT_CONTENT, requestStyleReplacement, pickStyle, keepStyleSnapshot]);
+  }, [doc.length, insertDocBlock, choosePanelPhoto, DEFAULT_CONTENT, requestStyleReplacement, pickStyle, keepStyleSnapshot]);
 
   function closeDeliveryCheck() {
     deliveryCoverRequest.current?.abort();
@@ -1123,8 +1175,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   function locateDeliveryIssue(issue) {
     closeDeliveryCheck();
     if (issue.target === 'coverBig' || issue.target === 'coverSmall') {
-      setPickerTarget({ cover: issue.target === 'coverSmall' ? 'small' : 'big' });
-      setPickerOpen(true);
+      openPhotoPicker({ cover: issue.target === 'coverSmall' ? 'small' : 'big' });
       return;
     }
     if (issue.target === 'block') setSelectedUid(issue.uid);
@@ -1315,8 +1366,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     setHistoryTick((t) => t + 1);
     setSelectedUid(null);
     setReplaceTarget(null);
-    setPickerTarget(null);
-  }, [manualEditor, cancelFill, cancelDraft]);
+    closePhotoPicker();
+    closeAiImagePicker();
+  }, [manualEditor, cancelFill, cancelDraft, closePhotoPicker, closeAiImagePicker]);
 
   // 有未保存改动时拦截"离开当前文件"的动作（返回管理器/打开别的文件/新建），弹三选一确认。
   const guardLeave = React.useCallback((proceed) => {
@@ -1875,7 +1927,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
             {visitedTabs.album && (
               <div className="wxc-tabpane" style={sideTab === 'album' ? undefined : { display: 'none' }}>
                 <AlbumPanel headers={scopeHeaders}
-                  onInsertPhoto={insertPanelPhoto}
+                  onInsertPhoto={choosePanelPhoto}
                   onToggleFavorite={togglePhotoFav}
                   starDisabled={id => favorites.library.busy || Boolean(favorites.library.error) || favorites.isPending('photo', id)}
                   favoritePhotoKeys={favoritePhotoKeys}
@@ -1885,7 +1937,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
             {visitedTabs.tpl && (
               <div className="wxc-tabpane" style={sideTab === 'tpl' ? undefined : { display: 'none' }}>
                 <TemplatePanel
-                  onAutoImageFill={() => setAiImageOpen(true)}
+                  onAutoImageFill={() => { cancelPick(); setAiImageOpen(true); }}
                   placeholderImageCount={placeholderImageSlots.length}
                   onApplyTemplate={handleApplyTemplate}
                   onAppendTemplate={handleAppendTemplate}
@@ -1914,7 +1966,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                     renderBlock={renderBlockPreview}
                     renderSnippet={renderSnippetPreview}
                     onInsertBlock={handleFavInsertBlock}
-                    onInsertPhoto={insertPanelPhoto}
+                    onInsertPhoto={choosePanelPhoto}
                     onInsertSnippet={insertSnippet}
                     onRemoveFav={changeFavorite}
                   />
@@ -2066,10 +2118,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                 editAids={editAids}
                 pageStyle={pageStyle}
                 onRequestStylePicker={(type, uid) => { setSideTab('style'); setLibType(type || 'body'); setReplaceTarget(uid); setLibraryOpen(true); }}
-                onRequestImagePick={(uid, imgIndex) => {
-                  setPickerTarget(imgIndex !== undefined ? { uid, imgIndex } : uid);
-                  setPickerOpen(true);
-                }}
+                onRequestImagePick={(uid, imgIndex) => openPhotoPicker(imgIndex !== undefined ? { uid, imgIndex } : uid)}
                 onRequestImageEdit={handleRequestImageEdit}
                 onManageImages={(uid) => setRawImagesUid(uid)}
                 onExternalDrop={handleExternalDrop}
@@ -2102,7 +2151,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
 
       <AIImageFillModal
         visible={aiImageOpen}
-        onClose={() => setAiImageOpen(false)}
+        onClose={closeAiImagePicker}
         slots={placeholderImageSlots}
         doc={doc}
         headers={scopeHeaders}
@@ -2111,9 +2160,10 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
 
       <PhotoPickerModal headers={scopeHeaders}
         visible={pickerOpen}
-        onClose={() => setPickerOpen(false)}
-        stationItems={stationPhotos.items}
-        onPick={item => { void stationPhotos.confirmPhoto(item, insertPhoto); }}
+        onClose={closePhotoPicker}
+        onSourceChange={cancelPick}
+        stationItems={stationItems}
+        onPick={choosePickerPhoto}
         replacing={!!pickerTarget && !pickerTarget.insertStyle}
       />
 
@@ -2157,7 +2207,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         coverBig={previewMeta.coverBig}
         coverSmall={previewMeta.coverSmall}
         onChangeMeta={setMetaField}
-        onPickCover={(which) => { setPickerTarget({ cover: which }); setPickerOpen(true); }}
+        onPickCover={which => openPhotoPicker({ cover: which })}
         onEditCover={handleRequestCoverEdit}
       />
 
@@ -2200,7 +2250,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         visible={!!rawImagesUid}
         isMobile={isMobile}
         groups={rawImagesGroups}
-        onReplace={(index) => { setPickerTarget({ uid: rawImagesUid, imgIndex: index }); setPickerOpen(true); }}
+        onReplace={index => openPhotoPicker({ uid: rawImagesUid, imgIndex: index })}
         onEdit={(index) => handleRequestImageEdit(rawImagesUid, index)}
         onClose={() => setRawImagesUid(null)}
       />

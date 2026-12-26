@@ -70,7 +70,7 @@ function AiSearchTab({ onPick, headers }) {
   );
 }
 
-export default function PhotoPickerModal({ headers, visible, onClose, stationItems, onPick, replacing }) {
+export default function PhotoPickerModal({ headers, visible, onClose, onSourceChange, stationItems, onPick, replacing }) {
   const [tab, setTab] = React.useState('station');
   const close = React.useCallback(() => { setTab('station'); onClose(); }, [onClose]);
 
@@ -90,7 +90,7 @@ export default function PhotoPickerModal({ headers, visible, onClose, stationIte
             role="tab"
             aria-selected={tab === key}
             className={`ppk-tab${tab === key ? ' is-active' : ''}`}
-            onClick={() => setTab(key)}
+            onClick={() => { if (key !== tab) { onSourceChange?.(); setTab(key); } }}
           >
             {name}
           </button>

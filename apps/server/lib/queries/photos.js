@@ -168,13 +168,13 @@ async function listOriginalPhotoSources(db, ids, orgId) {
 
 async function listStationPhotoDetails(db, ids, orgId) {
   const [rows] = await db.query(
-    `SELECT p.id, p.project_id AS projectId, pr.name AS projectTitle,
+    `SELECT p.id, p.project_id AS projectId, pr.name AS projectTitle, CAST(pr.event_date AS CHAR) AS eventDate,
             p.url, p.thumb_url AS thumbUrl, p.playback_url AS playbackUrl, p.original_filename AS originalFilename,
-            p.type, p.description, p.tags, u.name AS photographerName
-       FROM photos p
-       LEFT JOIN projects pr ON pr.id = p.project_id AND pr.organization_id <=> p.organization_id
+            p.type, p.description, p.description_source AS descriptionSource,
+            p.tags, p.tags_source AS tagsSource, u.name AS photographerName
+       FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
        LEFT JOIN users u ON u.id = p.photographer_id AND u.organization_id <=> p.organization_id
-      WHERE p.id IN (?) AND p.organization_id <=> ? AND (p.project_id IS NULL OR pr.id IS NOT NULL)`,
+      WHERE p.id IN (?) AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH}`,
     [ids, orgId]);
   return rows;
 }

@@ -2,7 +2,8 @@ import { readErrorBody } from './services/httpError.mjs';
 import React from 'react';
 import { Modal, Toast } from './ui';
 import { discardRecoverableWechatDraft, getBatch, listRecoverableWechatDrafts } from './services/newsMatrixService';
-import { loadRecoveryPhotos } from './services/wechatRecoveryPhotosService';
+import { getToken } from './services/sessionToken';
+import { loadRecoveryPhotos, recheckDraftPhotos, recoveryPhotoReferences } from './services/wechatRecoveryPhotosService';
 import { hasNewsDraft } from './utils/newsWriterState';
 import { readDraftSnapshot, removeDraftSnapshot } from './utils/wechatDraftState';
 
@@ -34,6 +35,34 @@ function withoutPendingJobs(draft, jobIds) {
     return false;
   }));
   return { ...draft, pendingResults, processedJobIds: (draft.processedJobIds || []).filter(id => !removed.has(String(id))) };
+}
+
+function withCheckedPhotos(draft, references, { photos, moved, unavailable, retry }) {
+  // Preserve the manuscript and its captions. Remove old gallery projections
+  // for the checked IDs, including copies attached to the current channel.
+  const checked = new Set(references.map(({ id }) => String(id)));
+  const current = new Map(photos.map(photo => [String(photo.id), photo]));
+  const channelContent = Object.fromEntries(Object.entries(draft.channelContent || {}).map(([key, content]) => [
+    key, Array.isArray(content?.photos) ? { ...content, photos: content.photos.flatMap(photo => {
+      const id = String(photo?.id);
+      if (!checked.has(id)) return [photo];
+      const fresh = current.get(id);
+      return fresh ? [{ ...fresh, ...(typeof photo.alt === 'string' && { alt: photo.alt }),
+        ...(typeof photo.caption === 'string' && { caption: photo.caption }) }] : [];
+    }) } : content,
+  ]));
+  const notice = draft.photoRecovery || {};
+  const previousMoves = notice.moved || [];
+  const needsNewSelection = Boolean(notice.batchNeedsNewSelection || moved.length || unavailable.length);
+  const blockedBatchId = needsNewSelection || retry.length ? notice.blockedBatchId || draft.batchId : null;
+  const photoRecovery = {
+    moved: [...new Map([...previousMoves, ...moved].map(photo => [photo.id, photo])).values()],
+    unavailable: [...new Set([...(notice.unavailable || []), ...unavailable])],
+    retry, batchNeedsNewSelection: needsNewSelection, blockedBatchId,
+  };
+  const blocked = photoRecovery.blockedBatchId && sameBatch(photoRecovery.blockedBatchId, draft.batchId);
+  const next = { ...draft, selectedPhotos: photos, channelContent, photoRecovery };
+  return blocked ? withoutPendingJobs(next, new Set(Object.values(draft.pendingResults || {}).map(offer => String(offer?.jobId)))) : next;
 }
 
 export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, headers) {
@@ -79,19 +108,40 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, heade
       return false;
     };
     if (!localStillCurrent()) return;
-    if (item.local && !item.batchId) {
-      if (item.local.key === previousKey) onOpen(item.local.draft);
+    const localDraft = item.local?.draft;
+    const references = localDraft ? recoveryPhotoReferences([
+      ...(localDraft.selectedPhotos || []), ...(localDraft.photoRecovery?.retry || []),
+    ]) : [];
+    if (item.local && !item.batchId && !references.length) {
+      if (item.local.key === previousKey) onOpen(localDraft);
       else onOpen(null, item.local.id || '');
       return;
     }
+    const token = getToken();
     const controller = new AbortController();
     const operation = { key: item.key, action: 'open', controller, scope };
     operationRef.current = operation;
     setBusy(operation);
-    const isCurrent = () => !controller.signal.aborted && operationRef.current === operation && lifecycleRef.current === scope;
+    const isCurrent = () => !controller.signal.aborted && operationRef.current === operation && lifecycleRef.current === scope &&
+      getToken() === token;
     const openLocal = draft => item.local.key === previousKey ? onOpen(draft) : onOpen(draft, item.local.id || '');
+    const checkLocalPhotos = async draft => {
+      if (!references.length) return draft;
+      let checked;
+      try { checked = { ...await recheckDraftPhotos(references, controller.signal, headers), retry: [] }; }
+      catch (error) {
+        if (controller.signal.aborted || error.code === 'AUTH_SESSION_CHANGED') throw error;
+        checked = { photos: [], moved: [], unavailable: [], retry: references };
+      }
+      return withCheckedPhotos(draft, references, checked);
+    };
     let verified = false;
     try {
+      if (item.local && !item.batchId) {
+        const draft = await checkLocalPhotos(localDraft);
+        if (isCurrent() && localStillCurrent()) openLocal(draft);
+        return;
+      }
       const batch = await getBatch(item.batchId, { recover: true, signal: controller.signal, headers });
       if (!isCurrent()) return;
       const recovery = batch.recovery;
@@ -112,8 +162,14 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, heade
           formValues.sourceMaterial = '';
           formValues.activitySources = [];
         }
-        const opened = openLocal({ ...draft, ...sourceState, formValues, channelJobs, batchStatus: batch.status || draft.batchStatus,
-          selectedPhotos: blocked ? [] : draft.selectedPhotos });
+        const restored = { ...draft, ...sourceState, formValues, channelJobs, batchStatus: batch.status || draft.batchStatus,
+          selectedPhotos: blocked ? [] : draft.selectedPhotos };
+        const checked = !blocked && references.length ? await checkLocalPhotos(restored)
+          : blocked && recovery.sourceKind === 'gallery' && references.length ? withCheckedPhotos(restored, references, {
+            photos: [], moved: [], unavailable: references.map(photo => photo.id), retry: [],
+          }) : restored;
+        if (!isCurrent() || !localStillCurrent()) return;
+        const opened = openLocal(checked);
         if (opened !== false && blocked) Toast.warning(recovery.sourceMessage || '部分写作材料已不可用，本机手改稿已保留');
         return;
       }
@@ -132,15 +188,18 @@ export default function useWechatDraftRecovery(draftKey, onOpen, onRemove, heade
       if (opened === false) return;
       if (blocked) Toast.warning(recovery.sourceMessage || '部分写作材料已不可用，请重新选材');
       else if (photos.length < (recovery.selectedPhotoIds?.length || 0)) Toast.info('部分照片暂不可读，稿件文字仍可恢复');
-    } catch (_) {
-      if (!isCurrent()) return;
+    } catch (error) {
+      if (!isCurrent() || error.code === 'AUTH_SESSION_CHANGED') return;
       if (item.local && !verified) {
         if (!localStillCurrent()) return;
         const draft = item.local.draft;
         const affected = new Set(Object.values(draft.pendingResults || {}).map(offer => String(offer?.jobId)));
         const message = '暂时无法核验原批次来源，已打开本机手改稿';
-        const opened = openLocal({ ...withoutPendingJobs(draft, affected), sourceStatus: 'unverified', sourceMessage: message,
-          revalidateNewsSources: true });
+        const fallback = { ...withoutPendingJobs(draft, affected), sourceStatus: 'unverified', sourceMessage: message,
+          revalidateNewsSources: true };
+        const opened = openLocal(references.length ? withCheckedPhotos(fallback, references, {
+          photos: [], moved: [], unavailable: [], retry: references,
+        }) : fallback);
         if (opened !== false) Toast.warning(message);
       } else Toast.error('暂时无法恢复稿件，请重试');
     } finally {

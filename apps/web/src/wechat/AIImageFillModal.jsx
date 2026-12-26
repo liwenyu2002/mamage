@@ -19,6 +19,7 @@ function ImageFill({ onClose, slots, headers, doc, onApply }) {
   const [{ rows: results, usedSources }, setSelection] = React.useState(emptySelection);
   const inLayout = React.useMemo(() => indexLayoutPhotos(listLayoutPhotos(doc), window.location.origin), [doc]);
   const [loading, setLoading] = React.useState(true);
+  const [applying, setApplying] = React.useState(false);
   const active = React.useRef(null);
   const load = React.useCallback(async (pending, signal) => {
     setLoading(true);
@@ -65,9 +66,11 @@ function ImageFill({ onClose, slots, headers, doc, onApply }) {
     return () => controller.abort();
   }, [slots, load]);
 
-  const update = (uid, fields) => setSelection(previous => ({
-    ...previous, rows: { ...previous.rows, [uid]: { ...previous.rows[uid], ...fields } },
-  }));
+  const update = (uid, fields) => {
+    if (!applying) setSelection(previous => ({
+      ...previous, rows: { ...previous.rows, [uid]: { ...previous.rows[uid], ...fields } },
+    }));
+  };
   const failed = slots.filter(slot => results[slot.uid]?.failed);
   const picks = slots.map(({ uid }) => ({ uid, item: selectedPhoto(results[uid]) })).filter(pick => pick.item);
 
@@ -77,11 +80,15 @@ function ImageFill({ onClose, slots, headers, doc, onApply }) {
     {slots.map(slot => results[slot.uid] && <ImageSlot key={slot.uid} slot={slot} row={results[slot.uid]}
       usedSources={usedSources} onChange={update} />)}
     <div className="aif-actions">
-      {failed.length > 0 && <button type="button" className="tpl-btn" disabled={loading}
+      {failed.length > 0 && <button type="button" className="tpl-btn" disabled={loading || applying}
         onClick={() => load(failed, active.current.signal)}>
         重试 {failed.length} 个图位</button>}
-      <button type="button" className="tpl-btn is-primary" disabled={loading || !picks.length}
-        onClick={() => { onApply(picks); onClose(); }}>替换 {picks.length} 张占位图</button>
+      <button type="button" className="tpl-btn is-primary" disabled={loading || applying || !picks.length}
+        onClick={async () => {
+          setApplying(true);
+          try { if (await onApply(picks)) onClose(); }
+          finally { setApplying(false); }
+        }}>{applying ? '正在核对所选照片…' : `替换 ${picks.length} 张占位图`}</button>
     </div>
   </Modal>;
 }

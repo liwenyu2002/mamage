@@ -19,12 +19,20 @@ const MEDIA_TYPES = new Map(Object.entries({
   '.mts': 'video/mp2t', '.m2ts': 'video/mp2t', '.3gp': 'video/3gpp',
 }));
 
-function presentStationItem(row, access, workspace) {
+function stationPhotoPermissions(access, workspace) {
+  const sourceUnit = parseRecordId(access.unit_id);
+  const canReadLocalDetails = sourceUnit === workspace.unitId &&
+    (!workspace.enabled || workspace.collegeAdmin || !sourceUnit || unitRoleAllows(workspace.role, 'read'));
+  const canReadProject = !sourceUnit || canReadLocalDetails || workspace.collegeAdmin || access.hasAlbumShare;
+  return { canReadLocalDetails, canReadProject };
+}
+
+function presentStationItem(row, access, workspace, maxAgeSeconds) {
   const id = Number(row.id);
   const resolve = raw => {
     const key = keyFromUrlOrPath(mediaPath(raw));
     if (!key?.startsWith('uploads/') || !isSafeKey(key)) return null;
-    return buildMediaUrl(raw, { userId: workspace.userId, photoId: id, workspaceId: workspace.unitId, maxAgeSeconds: 300 });
+    return buildMediaUrl(raw, { userId: workspace.userId, photoId: id, workspaceId: workspace.unitId, maxAgeSeconds });
   };
   const mediaType = getMediaKind(row);
   const isVideo = mediaType === 'video';
@@ -33,19 +41,20 @@ function presentStationItem(row, access, workspace) {
   const thumbnail = row.thumbUrl || (isVideo && isImageUrl(row.url) ? row.url : null);
   const url = resolve(original), thumbUrl = resolve(thumbnail), playbackUrl = resolve(playback);
   const mimeSource = url ? original : playbackUrl ? playback : !isVideo && thumbUrl ? thumbnail : null;
-  const sourceUnit = parseRecordId(access.unit_id);
-  const canReadLocalDetails = sourceUnit === workspace.unitId &&
-    (!workspace.enabled || workspace.collegeAdmin || !sourceUnit || unitRoleAllows(workspace.role, 'read'));
-  const canReadProject = !sourceUnit || canReadLocalDetails || workspace.collegeAdmin || access.hasAlbumShare;
+  const { canReadLocalDetails, canReadProject } = stationPhotoPermissions(access, workspace);
 
   return {
     id, url, thumbUrl, playbackUrl,
     projectId: row.projectId ?? null,
     projectTitle: canReadProject ? row.projectTitle ?? null : null,
+    eventDate: canReadProject ? row.eventDate ?? null : null,
     originalFilename: canReadProject ? row.originalFilename ?? null : null,
     mediaType, mimeType: MEDIA_TYPES.get(mediaFileExtension(mimeSource)) || 'application/octet-stream',
     ...(canReadLocalDetails && row.photographerName ? { photographerName: row.photographerName } : {}),
-    ...(canReadLocalDetails && !isVideo ? { description: row.description ?? null, tags: readPhotoTags(row.tags) } : {}),
+    ...(canReadLocalDetails && !isVideo ? {
+      description: row.description ?? null, tags: readPhotoTags(row.tags),
+      descriptionSource: row.descriptionSource ?? null, tagsSource: row.tagsSource ?? null,
+    } : {}),
   };
 }
 
@@ -54,8 +63,20 @@ async function readStationItems(pool, req) {
   if (!Array.isArray(values) || !values.length) throw new WorkspaceAccessError('INVALID_PHOTO_IDS', 400);
   if (values.length > MAX_STATION_ITEMS) throw new WorkspaceAccessError('TOO_MANY_PHOTOS', 413);
   if (values.some(id => !Number.isSafeInteger(id) || id < 1)) throw new WorkspaceAccessError('INVALID_PHOTO_IDS', 400);
-  const ids = [...new Set(values)];
+  return readStationPhotos(pool, req, values, { maxAgeSeconds: req.body.projection === 'editor' ? null : 300 });
+}
 
+function readStationPhotos(pool, req, ids, { maxAgeSeconds } = {}) {
+  const ordered = [...new Set(ids)];
+  return withReadableStationPhotos(pool, req, ordered, async (db, workspace, accessById) => {
+    if (!accessById.size) return [];
+    const rows = await listStationPhotoDetails(db, [...accessById.keys()], workspace.orgId);
+    const byId = new Map(rows.map(row => [Number(row.id), row]));
+    return ordered.flatMap(id => byId.has(id) ? [presentStationItem(byId.get(id), accessById.get(id), workspace, maxAgeSeconds)] : []);
+  });
+}
+
+function withReadableStationPhotos(pool, req, ids, read) {
   return withTransaction(pool, async db => {
     // Re-read membership and own-only in the same snapshot as the items.
     const accessRequest = { user: req.user, get: name => req.get(name) };
@@ -75,12 +96,9 @@ async function readStationItems(pool, req) {
       const restricted = parseRecordId(row.restricted_to_user_id);
       return !restricted || restricted === workspace.userId;
     });
-    if (!visible.length) return [];
     const accessById = new Map(visible.map(row => [Number(row.id), row]));
-    const rows = await listStationPhotoDetails(db, [...accessById.keys()], workspace.orgId);
-    const byId = new Map(rows.map(row => [Number(row.id), row]));
-    return ids.flatMap(id => byId.has(id) ? [presentStationItem(byId.get(id), accessById.get(id), workspace)] : []);
+    return read(db, workspace, accessById);
   });
 }
 
-module.exports = { readStationItems };
+module.exports = { readStationItems, readStationPhotos, withReadableStationPhotos, stationPhotoPermissions };

@@ -3,31 +3,40 @@ import { Toast } from '../ui';
 import { subscribe } from '../services/transferStore';
 import { getToken, tabWorkspaceHeaders } from '../services/sessionToken';
 import { readableStationPhotos } from '../services/newsStationPhotos';
+import { getMediaKind, getPhotoId } from '../utils/photoMedia';
 import { pickerPhoto } from './pickerPhoto';
 
 const stationRead = Symbol('stationRead');
 
 async function readStationItems(photos, workspaceId, signal) {
-  // Start with identifiers and candidate URLs only. Editor captions and other
-  // metadata must come from the current workspace's response.
-  const candidates = photos.map(photo => pickerPhoto(photo)).filter(Boolean).map(({ id, url }) => ({ id, url }));
+  // The candidates supply IDs only. Never reuse their cached URLs or metadata.
+  const candidates = photos.filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
+    .map(getPhotoId).filter(Boolean).map(id => ({ id }));
   const items = await readableStationPhotos(candidates, { workspaceId, signal });
   return items.map(photo => pickerPhoto(photo)).filter(Boolean);
 }
 
-export default function useComposerStationPhotos(open, userId, workspaceId) {
+export default function useComposerStationPhotos({ open, enabled, userId, workspaceId }) {
   const token = getToken();
-  const scope = React.useMemo(() => ({ open, userId, workspaceId, token }), [open, userId, workspaceId, token]);
+  const scope = React.useMemo(() => ({ enabled, userId, workspaceId, token }), [enabled, userId, workspaceId, token]);
   const [result, setResult] = React.useState(null);
   const current = React.useRef(null);
   const mountedScope = React.useRef(null);
+  const picking = React.useRef(null);
+  const cancelPick = React.useCallback(() => {
+    picking.current?.controller.abort();
+    picking.current = null;
+  }, []);
   React.useLayoutEffect(() => {
     mountedScope.current = scope;
-    return () => { mountedScope.current = null; };
-  }, [scope]);
+    return () => {
+      mountedScope.current = null;
+      cancelPick();
+    };
+  }, [scope, cancelPick]);
 
   React.useEffect(() => {
-    if (!scope.open || !scope.userId || scope.workspaceId === undefined || !scope.token) return undefined;
+    if (!open || !scope.enabled || !scope.userId || scope.workspaceId === undefined || !scope.token) return undefined;
     const binding = tabWorkspaceHeaders(scope.token);
     const entry = {
       scope,
@@ -36,8 +45,8 @@ export default function useComposerStationPhotos(open, userId, workspaceId) {
     };
     current.current = entry;
     const unsubscribe = subscribe(photos => {
+      if (entry.list && picking.current?.station === entry.list) cancelPick();
       entry.list?.abort();
-      entry.pick?.abort();
       const controller = new AbortController();
       entry.list = controller;
       setResult(null);
@@ -50,34 +59,47 @@ export default function useComposerStationPhotos(open, userId, workspaceId) {
       });
     });
     return () => {
+      if (entry.list && picking.current?.station === entry.list) cancelPick();
       current.current = null;
       entry.list?.abort();
-      entry.pick?.abort();
       unsubscribe();
     };
-  }, [scope]);
+  }, [open, scope, cancelPick]);
 
-  const confirmPhoto = async (item, onPick) => {
-    const entry = current.current;
-    if (!item[stationRead]) {
-      entry?.pick?.abort();
-      onPick(item);
-      return;
+  const confirmPhotos = React.useCallback(async (photos, accept, isTargetCurrent = () => true) => {
+    if (mountedScope.current !== scope || !scope.enabled || !scope.userId || scope.workspaceId === undefined ||
+      !scope.token || scope.token !== getToken() || !isTargetCurrent()) return false;
+    const ids = photos.map(getPhotoId);
+    if (!ids.length || ids.some(id => !id)) {
+      Toast.warning('该照片缺少可核对的图库编号');
+      return false;
     }
-    if (entry?.scope !== scope || entry.list !== item[stationRead] || !entry.isCurrent()) return;
-    entry.pick?.abort();
+    const station = photos.find(item => item[stationRead])?.[stationRead];
+    if (station && (current.current?.list !== station || !current.current?.isCurrent())) return false;
+
+    cancelPick();
     const controller = new AbortController();
-    entry.pick = controller;
+    const binding = tabWorkspaceHeaders(scope.token);
+    const pending = { controller, station };
+    picking.current = pending;
+    const isCurrent = () => picking.current === pending && !controller.signal.aborted &&
+      mountedScope.current === scope && getToken() === scope.token &&
+      tabWorkspaceHeaders(scope.token) === binding && isTargetCurrent();
     try {
-      const [photo] = await readStationItems([item], scope.workspaceId, controller.signal);
-      if (!entry.isCurrent() || controller.signal.aborted) return;
-      if (photo) onPick(photo);
-      else Toast.warning('该照片已无法在当前小组使用');
-    } catch {
-      if (entry.isCurrent() && !controller.signal.aborted) Toast.warning('暂时无法核对该照片，请重试');
+      const fresh = await readStationItems(photos, scope.workspaceId, controller.signal);
+      if (!isCurrent()) return false;
+      const byId = new Map(fresh.map(photo => [getPhotoId(photo), photo]));
+      if (ids.every(id => byId.has(id))) return accept(ids.map(id => byId.get(id))) !== false;
+      Toast.warning('所选照片已无法在当前小组使用，请重新选图');
+    } catch (error) {
+      if (isCurrent()) Toast.warning([401, 403, 404].includes(error?.status)
+        ? '所选照片已无法在当前小组使用，请重新选图' : '暂时无法核对所选照片，请重试');
+    } finally {
+      if (picking.current === pending) picking.current = null;
     }
-  };
+    return false;
+  }, [scope, cancelPick]);
 
-  const items = result?.entry.scope === scope && result.entry.isCurrent() ? result.items : [];
-  return { items, confirmPhoto };
+  const items = open && result?.entry.scope === scope && result.entry.isCurrent() ? result.items : [];
+  return { items, confirmPhotos, cancelPick };
 }

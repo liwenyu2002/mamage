@@ -1,5 +1,5 @@
-const { withTransaction } = require('./db_transaction');
-const { resolveWorkspace, listReadablePhotos, WorkspaceAccessError } = require('./workspace_access');
+const { WorkspaceAccessError } = require('./workspace_access');
+const { withReadableStationPhotos, stationPhotoPermissions } = require('./photo_station');
 const { parseRecordId } = require('./record_id');
 const { listRecoveryPhotoDetails } = require('./queries/photo_recovery');
 const { buildMediaUrl } = require('./media_access');
@@ -19,17 +19,21 @@ function parseRecoveryIds(value) {
 }
 
 async function readRecoveryPhotos(pool, req, ids) {
-  return withTransaction(pool, async db => {
-    const workspace = await resolveWorkspace(req, db);
-    if (!workspace.orgId) return [];
-    const rows = await listRecoveryPhotoDetails(db, [...new Set(ids)], workspace.orgId);
-    const photos = rows.filter(row => getMediaKind(row) !== 'video' && (row.url || row.thumbUrl));
-    const readable = await listReadablePhotos(req, photos.map(photo => photo.id), db);
-    const allowed = new Set(readable.map(photo => Number(photo.id)));
-    const display = new Map(photos.filter(photo => allowed.has(Number(photo.id))).map(photo => {
-      const resolve = raw => raw ? buildMediaUrl(raw, { userId: req.user.id, photoId: photo.id, workspaceId: workspace.unitId }) : null;
-      return [Number(photo.id), { ...photo, ...photoMediaFields(photo, resolve), tags: readPhotoTags(photo.tags, null) }];
-    }));
+  return withReadableStationPhotos(pool, req, [...new Set(ids)], async (db, workspace, accessById) => {
+    if (!accessById.size) return [];
+    const rows = await listRecoveryPhotoDetails(db, [...accessById.keys()], workspace.orgId);
+    const display = new Map();
+    for (const photo of rows) {
+      if (getMediaKind(photo) === 'video' || !(photo.url || photo.thumbUrl)) continue;
+      const resolve = raw => raw ? buildMediaUrl(raw, { userId: workspace.userId, photoId: photo.id, workspaceId: workspace.unitId }) : null;
+      const { canReadLocalDetails, canReadProject } = stationPhotoPermissions(accessById.get(Number(photo.id)), workspace);
+      const { id, projectId, type, timelineSectionId, timelineSectionTime, captureTime, createdAt, updatedAt,
+        description, tags, photographerId, photographerName } = photo;
+      display.set(Number(id), { id, projectId, type, ...photoMediaFields(photo, resolve),
+        ...(canReadProject ? { timelineSectionId, timelineSectionTime } : {}),
+        ...(canReadLocalDetails ? { captureTime, createdAt, updatedAt, description, tags: readPhotoTags(tags, null),
+          photographerId, photographerName } : {}) });
+    }
     return ids.flatMap(id => display.has(id) ? [display.get(id)] : []);
   });
 }

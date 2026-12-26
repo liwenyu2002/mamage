@@ -77,7 +77,7 @@ const { getMediaKind, isImageUrl, mediaFileExtension } = require('../lib/editor_
 const { storedVideoFile } = require('../lib/video_semantic_source');
 const { createVideoDownloads, parseZipIds, archiveName, archiveRevision } = require('../lib/video_download');
 const { readPhotoDeliverySources } = require('../lib/photo_delivery');
-const { readStationItems } = require('../lib/photo_station');
+const { readStationItems, readStationPhotos } = require('../lib/photo_station');
 const { parseRecoveryIds, readRecoveryPhotos } = require('../lib/photo_recovery');
 const videoDownloads = createVideoDownloads({
   pool, storage: cosStorage, requirePhotosAccess, buildMediaUrl, maxIds: MAX_ZIP_PHOTOS,
@@ -476,6 +476,9 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
       res.vary('Authorization');
       res.vary('x-mamage-unit-id');
       const ids = parseRecoveryIds(req.query.ids);
+      if (req.query.projection === 'station') {
+        return res.json({ projection: 'station', list: await readStationPhotos(pool, req, ids) });
+      }
       return res.json({ list: await readRecoveryPhotos(pool, req, ids) });
     }
 
@@ -620,6 +623,12 @@ router.get('/search', async (req, res) => {
     const faceSearchAllowed = (await require('../lib/face_access').getFacePermissions(workspace)).search;
     const smartRaw = String(req.query.smart || req.query.mode || '').trim().toLowerCase();
     const smart = smartRaw === '1' || smartRaw === 'true' || smartRaw === 'smart' || smartRaw === 'ai';
+    const snapshot = req.query.snapshot === '1';
+    const pollId = snapshot && req.query.stream === '1' ? req.query.visualPollPersonId : undefined;
+    const visualPollPersonId = pollId === undefined ? null : Number(pollId);
+    if (pollId !== undefined && (typeof pollId !== 'string' || !Number.isSafeInteger(visualPollPersonId) || visualPollPersonId <= 0)) {
+      return res.status(400).json({ error: 'invalid visualPollPersonId' });
+    }
     telemetryContext = { authorized: true, demo: isDemoRequest(req), q: req.query.q, page: req.query.page,
       orgId, userId, unitId: scopedProject ? scopedProject.unit_id : workspace.unitId, projectId, smart };
     if (req.query.stream === '1') {
@@ -648,13 +657,15 @@ router.get('/search', async (req, res) => {
       // 公开演示口禁用付费模型，登录用户显式 smart=1 才调用；无论如何都有增强检索兜底。
       enableAi: Boolean(userId && smart && await allowAiSearchForUser(userId)),
       ...(stream ? {
-        signal: stream.signal, onProgress: stream.send, snapshot: req.query.snapshot === '1',
+        signal: stream.signal, onProgress: stream.send, snapshot, visualPollPersonId,
         revalidateScope: () => revalidateSearchScope(req, {
           workspace, project: scopedProject, searchScope, faceSearchAllowed, startedAt: authorizedAt,
         }),
       } : {}),
     });
-    if (stream) {
+    if (stream && visualPollPersonId) {
+      stream.endSnapshot(result);
+    } else if (stream) {
       const { list, ...metadata } = result;
       await stream.send({ type: 'complete', data: metadata });
       stream.end();
