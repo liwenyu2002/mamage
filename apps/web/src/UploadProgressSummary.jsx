@@ -10,6 +10,16 @@ import {
 } from './utils/uploadProgress';
 import './UploadProgressSummary.css';
 
+export function UploadReceiptNotice({ count }) {
+  if (!count) return null;
+  return (
+    <div className="upload-summary upload-review" role="status">
+      <strong>{count} 个文件尚未确认上传结果，已锁定原环节</strong>
+      <p>点「核对并重试」可收回执或继续完成原环节的上传。确认后如需换环节，请在相册中移动。刷新或关闭后，请从上传窗口恢复。如果找不到记录，请先到原环节核对再重新选图。</p>
+    </div>
+  );
+}
+
 export function UploadReviewNotice({ files, projectId }) {
   if (!files.length) return null;
   return (

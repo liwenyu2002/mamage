@@ -67,7 +67,7 @@ function harness({ failAllCompletions = false, failThumbnail = false } = {}) {
     uploadViaApi: async () => ({ id: ++proxyWrites }),
   });
   loadPhotoService(batch.context, [
-    'ordinaryPhotoRequests', 'resetPhotoUploadIntent', 'photoUploadScope', 'matchingPhotoUploadIntent', 'assertPhotoUploadScope',
+    'ordinaryPhotoRequests', 'resetPhotoUploadIntent', 'pendingPhotoReceipt', 'photoUploadScope', 'matchingPhotoUploadIntent', 'assertPhotoUploadDestination', 'assertPhotoUploadScope',
     'isRetryablePhotoUploadError', 'MAX_PHOTO_RETRY_WAIT_MS', 'photoRetryAfterMs', 'waitForPhotoRetry', 'uploadOrdinaryPhoto', 'isDirectUploadUnavailable', 'uploadPhotos', 'uploadPhotoFiles',
   ]);
   const files = [file, {...file, name: 'next.jpg'}];

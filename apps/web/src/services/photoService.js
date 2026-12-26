@@ -197,12 +197,19 @@ function resolveUploadApiUrl(path, uploadApiBase = '') {
 async function requestUploadJson(path, options = {}, uploadApiBase = '') {
   const base = normalizeApiBase(uploadApiBase);
   const timeoutMs = path.endsWith('/complete') ? UPLOAD_CONFIRMATION_TIMEOUT_MS : 30000;
-  if (!base) return request(path, { ...options, timeoutMs });
+  const { scope, ...requestOptions } = options;
+  if (scope) assertPhotoUploadScope(scope);
+  const requestHeaders = scope ? { ...options.headers, ...scope.headers } : options.headers;
+  if (!base) {
+    const response = await request(path, { ...requestOptions, headers: requestHeaders, timeoutMs });
+    if (scope) assertPhotoUploadScope(scope);
+    return response;
+  }
 
   const method = (options.method || 'GET').toUpperCase();
   let url = resolveUploadApiUrl(path, base);
-  const token = getToken();
-  const headers = sessionHeaders(token, { 'Content-Type': 'application/json', ...options.headers });
+  const token = scope ? scope.token : getToken();
+  const headers = sessionHeaders(token, { 'Content-Type': 'application/json', ...requestHeaders });
   const fetchOpts = {
     method,
     headers,
@@ -218,7 +225,8 @@ async function requestUploadJson(path, options = {}, uploadApiBase = '') {
   try {
     const resp = await fetch(url, { ...fetchOpts, signal: deadline.signal });
     const text = await resp.text();
-    assertCurrentSession(token);
+    if (scope) assertPhotoUploadScope(scope);
+    else assertCurrentSession(token);
     if (!resp.ok) {
       const err = new Error(`Request failed ${resp.status} ${resp.statusText}`);
       err.status = resp.status;
@@ -790,11 +798,11 @@ async function putSignedObject(uploadTarget, body, onProgress) {
   }
 }
 
-async function abortDirectUpload(initData, uploadApiBase = '') {
+async function abortDirectUpload(initData, uploadApiBase = '', scope) {
   if (!initData || !initData.original && !initData.thumb) return;
   try {
     await requestUploadJson('/api/upload/photo/direct/abort', {
-      method: 'POST',
+      scope, method: 'POST',
       data: {
         sessionToken: initData.sessionToken,
         originalKey: initData.original && initData.original.key,
@@ -806,11 +814,11 @@ async function abortDirectUpload(initData, uploadApiBase = '') {
     // cleanup is best-effort
   }}
 
-function completeDirectUpload(path, data, uploadApiBase) {
-  return confirmDirectUpload(() => requestUploadJson(path, { method: 'POST', data }, uploadApiBase));
+function completeDirectUpload(path, data, uploadApiBase, scope) {
+  return confirmDirectUpload(() => requestUploadJson(path, { method: 'POST', data, scope }, uploadApiBase));
 }
 
-async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = '' } = {}) {
+async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = '', scope } = {}) {
   const initPayload = {
     projectId: fields.projectId,
     timelineSectionId: fields.timelineSectionId,
@@ -829,7 +837,7 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     total: file.size || 0
   });
   const initData = await requestUploadJson('/api/upload/photo/direct/init', {
-    method: 'POST',
+    scope, method: 'POST',
     data: initPayload
   }, uploadApiBase);
 
@@ -856,6 +864,7 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
         total
       });
     };
+    if (scope) assertPhotoUploadScope(scope);
     const uploads = await Promise.allSettled([
     putSignedObject(initData.original, file, (event) => {
       if (event.total) totalByPart.original = event.total;
@@ -886,7 +895,7 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     const response = await completeDirectUpload('/api/upload/photo/direct/complete', {
       ...initPayload, sessionToken:initData.sessionToken,
       originalKey:initData.original?.key, thumbKey:initData.thumb?.key,
-    }, uploadApiBase);
+    }, uploadApiBase, scope);
     emitUploadProgress(onProgress, {
       file,
       phase: 'done',
@@ -896,7 +905,7 @@ async function uploadViaDirectCos(file, fields, { onProgress, uploadApiBase = ''
     });
     return response;
   } catch (err) {
-    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectUpload(initData, uploadApiBase);
+    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectUpload(initData, uploadApiBase, scope);
     err.directUploadFailed = true;
     throw err;
   }
@@ -907,27 +916,45 @@ const ordinaryPhotoRequests = new WeakMap();
 // File identity separates two selections of the same local filename.
 function resetPhotoUploadIntent(file) {
   const intent = ordinaryPhotoRequests.get(file);
-  ordinaryPhotoRequests.delete(file);
-  intent?.active?.controller.abort();
+  if (!intent?.needsReceipt && !intent?.active) ordinaryPhotoRequests.delete(file);
+  intent?.controller?.abort();
 }
 
-function photoUploadScope() {
+function pendingPhotoReceipt(error, message = '上传结果待核对，请按原环节重试。确认后如需换环节，可在相册中移动。') {
+  error.uploadReceiptPending = true;
+  return markUploadUnconfirmed(error, message);
+}
+
+function photoUploadScope(signal) {
   const token = getToken();
   const headers = sessionHeaders(token);
   const workspace = Object.entries(headers).find(([name]) => name.toLowerCase() === 'x-mamage-unit-id')?.[1];
-  return { token, headers, workspace };
+  return { token, headers, workspace, signal };
 }
 
 function matchingPhotoUploadIntent(file, signature, scope) {
   const previous = ordinaryPhotoRequests.get(file);
   return previous?.signature === signature && previous.token === scope.token && previous.workspace === scope.workspace
-    ? previous : null;
+    && previous.scopeSignal === scope.signal ? previous : null;
+}
+
+function assertPhotoUploadDestination(file) {
+  const prior = ordinaryPhotoRequests.get(file);
+  if (prior?.needsReceipt || prior?.active) {
+    throw pendingPhotoReceipt(new Error('原上传仍待核对'),
+      '原上传仍待核对，请恢复原工作区、相册和环节后重试，或先在原相册核对。');
+  }
 }
 
 function assertPhotoUploadScope(scope) {
-  assertCurrentSession(scope.token);
-  if (photoUploadScope().workspace !== scope.workspace) {
-    throw new Error('工作区已切换，请在当前工作区重新确认上传');
+  if (!scope) return;
+  const current = photoUploadScope();
+  if (scope.changed || scope.signal?.aborted || current.token !== scope.token || current.workspace !== scope.workspace) {
+    scope.changed = true;
+    const message = current.token === scope.token && current.workspace !== scope.workspace
+      ? '工作区已切换，请回到原工作区重试'
+      : '上传身份已切换，请回到原账号和工作区重试';
+    throw Object.assign(new Error(message), { code: 'UPLOAD_SCOPE_CHANGED', userMessage: message });
   }
 }
 
@@ -973,9 +1000,21 @@ async function waitForPhotoRetry(intent, file, onProgress, controller) {
 
 async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
   assertPhotoUploadScope(scope);
-  const intent = matchingPhotoUploadIntent(file, signature, scope)
-    || { signature, token: scope.token, workspace: scope.workspace, id: createClientRequestId() };
-  if (intent.active) return intent.active.promise;
+  const previous = matchingPhotoUploadIntent(file, signature, scope);
+  if (!previous) assertPhotoUploadDestination(file);
+  const { recoveryScope, recoveryRecord } = options;
+  const section = formData.get('timelineSectionId') || '';
+  // Only the existing album uploader can restore requests, and it sends just album and section.
+  const canRecover = recoveryScope && recoveryScope.token === scope.token && recoveryScope.workspace === scope.workspace
+    && recoveryScope.key.endsWith(':' + formData.get('projectId'))
+    && Array.from(formData.keys()).every(key => ['file', 'projectId', 'timelineSectionId'].includes(key));
+  if (recoveryRecord && (!canRecover || recoveryRecord.section !== section
+      || (previous && previous.id !== recoveryRecord.id))) {
+    throw pendingPhotoReceipt(new Error('请在原工作区和环节核对上传'));
+  }
+  const intent = previous || { signature, token: scope.token, workspace: scope.workspace, scopeSignal: scope.signal,
+    id: recoveryRecord?.id || createClientRequestId(), needsReceipt: Boolean(recoveryRecord) };
+  if (intent.active) return intent.active;
   formData.set('clientRequestId', intent.id);
 
   const controller = new AbortController();
@@ -988,14 +1027,48 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
       signal.throwIfAborted();
       assertPhotoUploadScope(scope);
       try {
-        const receipt = await uploadViaApi(formData, { ...options, file, headers: scope.headers, signal });
+        if (canRecover && !intent.journalChecked) {
+          if (recoveryRecord) {
+            const saved = recoveryScope.read()?.find(item => item.id === recoveryRecord.id);
+            if (saved?.version !== 2 || !saved.fingerprint || saved.section !== section
+                || await recoveryScope.fingerprint(file) !== saved.fingerprint) {
+              throw Object.assign(new Error('恢复记录已失效或文件不匹配，请核对原环节'), { uploadRecoveryMismatch: true });
+            }
+            signal.throwIfAborted();
+            assertPhotoUploadScope(scope);
+            intent.journalSaved = true;
+          } else if (recoveryScope.canFingerprint(file)) {
+            // Hash alongside the request. A refresh before the digest is ready allows manual review only.
+            intent.journalSaved = recoveryScope.remember(intent.id, null, section);
+            if (intent.journalSaved) {
+              void recoveryScope.fingerprint(file).then(digest => recoveryScope.completeFingerprint(intent.id, digest));
+            }
+          }
+          intent.journalChecked = true;
+        }
+        const receipt = await uploadViaApi(formData, { ...options, file, headers: scope.headers, signal, scope });
+        intent.needsReceipt = true;
         signal.throwIfAborted();
         assertPhotoUploadScope(scope);
+        if (intent.journalSaved) recoveryScope?.forget(new Set([intent.id]));
         if (ordinaryPhotoRequests.get(file) === intent) ordinaryPhotoRequests.delete(file);
         return receipt;
       } catch (error) {
+        const code = readErrorBody(error)?.error;
+        if (recoveryRecord && code === 'UPLOAD_REQUEST_CHANGED') {
+          error.uploadRecoveryMismatch = true;
+          error.userMessage = '服务器确认文件或上传参数不同，请重新选择原照片';
+        }
+        const busy = error.status === 409 && code === 'UPLOAD_REQUEST_BUSY';
+        // These errors come from decoding after the route claimed the receipt lease.
+        if (error.status === 422 && (code === 'IMAGE_DECODE_FAILED' || code === 'RAW_NO_PREVIEW')) {
+          intent.needsReceipt = false;
+          error.uploadReceiptRejected = true;
+        }
+        if (busy || error.uploadCompletionUnknown || code === 'UPLOAD_REQUEST_CHANGED' || code === 'UPLOADED_PHOTO_UNAVAILABLE') {
+          intent.needsReceipt = true;
+        }
         signal.throwIfAborted();
-        const busy = error.status === 409 && readErrorBody(error)?.error === 'UPLOAD_REQUEST_BUSY';
         if (!busy && !isRetryablePhotoUploadError(error)) throw error;
         if (busy) {
           const now = Date.now();
@@ -1004,21 +1077,31 @@ async function uploadOrdinaryPhoto(file, formData, signature, scope, options) {
           intent.busyError = error;
         }
         if (attempt === 0) continue;
-        // A lost receipt remains retryable with the original key.
-        delete error.uploadCompletionUnknown;
-        if (!busy) error.userMessage = '上传暂未确认，可重试同一次上传';
         throw error;
       }
     }
   }
 
-  const promise = Promise.resolve().then(send);
-  intent.active = { controller, promise };
-  try { return await promise; }
-  finally { delete intent.active; }
+  intent.controller = controller;
+  intent.active = Promise.resolve().then(send).catch(error => {
+    if (!intent.needsReceipt && intent.journalSaved) {
+      recoveryScope?.forget(new Set([intent.id]));
+      delete intent.journalChecked;
+      delete intent.journalSaved;
+    }
+    if (!intent.needsReceipt || error.uploadRecoveryMismatch) throw error;
+    // Abort reasons can be reused by callers, so keep this classification on a fresh error.
+    const pending = Object.assign(new Error(error.message), { name: error.name, status: error.status, code: error.code, cause: error });
+    throw pendingPhotoReceipt(pending, canRecover && !intent.journalSaved
+      ? '上传结果待核对。此文件未保存刷新恢复记录，请留在本页按原环节重试。' : undefined);
+  }).finally(() => {
+    delete intent.controller;
+    delete intent.active;
+  });
+  return intent.active;
 }
 
-async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '', headers, signal } = {}) {
+async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '', headers, signal, scope } = {}) {
   const target = file || formData.get('file');
   const path = isVideoFile(target) ? '/api/upload/video' : '/api/upload/photo';
   let total = target.size;
@@ -1031,6 +1114,7 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '', he
   };
   report('uploading', 0);
   try {
+    if (scope) assertPhotoUploadScope(scope);
     const response = await requestWithUploadProgress({
       url:resolveUploadApiUrl(path, uploadApiBase), method:'POST', body:formData,
       headers:headers || sessionHeaders(getToken()), withCredentials:true, signal,
@@ -1054,9 +1138,12 @@ async function uploadViaApi(formData, { onProgress, file, uploadApiBase = '', he
     emitUploadProgress(onProgress, {file:target, phase:'done', status:'fulfilled', loaded:total, total});
     return receipt;
   } catch (error) {
-    signal?.throwIfAborted();
     // Fetch does not expose upload progress, so a transport failure may happen after registration.
     const mayHaveTransferred = transferred || typeof XMLHttpRequest === 'undefined';
+    if (signal?.aborted && mayHaveTransferred) {
+      throw markUploadUnconfirmed(Object.assign(new Error(error.message), { name: error.name, cause: error }));
+    }
+    signal?.throwIfAborted();
     if (error.status >= 500 || (mayHaveTransferred && (!error.status || error.status === 408))) {
       throw markUploadUnconfirmed(error);
     }
@@ -1069,10 +1156,10 @@ const DIRECT_VIDEO_PART_URL_BATCH = 12;
 // 代理直传走站点同源链路（可能经 Cloudflare），并发和分片都更保守，避免单请求超过源站 100s 超时。
 const DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY = 2;
 
-async function abortDirectVideoUpload(sessionId, uploadApiBase = '') {
-  if (!sessionId) return;
+async function abortDirectVideoUpload(sessionId, uploadApiBase = '', scope) {
+  if (!sessionId || scope?.signal?.aborted || scope?.changed) return;
   try {
-    await requestUploadJson('/api/upload/video/direct/abort', { method: 'POST', data: { sessionId } }, uploadApiBase);
+    await requestUploadJson('/api/upload/video/direct/abort', { scope, method: 'POST', data: { sessionId } }, uploadApiBase);
   } catch (e) {
 
     // 服务端会按 TTL 回收未完成的 multipart；这里不把清理失败覆盖上传原错误。
@@ -1086,7 +1173,8 @@ const NON_RETRYABLE_DIRECT_VIDEO_ERRORS = new Set([
 'DIRECT_VIDEO_PART_ETAG_MISSING']
 );
 function isNetworkLevelError(err) {
-  if (!err || NON_RETRYABLE_DIRECT_VIDEO_ERRORS.has(err.message)) return false;
+  if (!err || err.name === 'AbortError' || err.code === 'UPLOAD_SCOPE_CHANGED' ||
+    NON_RETRYABLE_DIRECT_VIDEO_ERRORS.has(err.message)) return false;
   const status = Number(err.status);
   return status === 0 || !Number.isFinite(status);
 }
@@ -1106,83 +1194,104 @@ async function runVideoPartWorkers(count, work) {
   if (failed) throw failure;
 }
 
-async function uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApiBase = '' } = {}) {
-  const sessionId = init && init.sessionId;
-  const partSize = Math.max(5 * 1024 * 1024, Number(init && init.partSize) || 0);
-  const partCount = Math.max(1, Number(init && init.partCount) || 0);
-  const partUrlTemplate = String(init && init.partUploadUrlPath || '');
-  if (!sessionId || !partSize || !partCount || !partUrlTemplate.includes('{partNumber}')) {
-    throw new Error('DIRECT_VIDEO_INIT_INVALID');
-  }
+async function uploadVideoMultipart(init, file, { onProgress, uploadApiBase = '', scope } = {}) {
+  const { sessionId, partSize, partCount, transport, partUploadUrlPath } = init || {};
+  const proxy = transport === 'proxy';
+  const signal = scope?.signal;
+  try {
+    if (!sessionId || !Number.isSafeInteger(partSize) || partSize < 5 * 1024 * 1024 ||
+      !Number.isSafeInteger(partCount) || partCount < 1 || partCount !== Math.ceil(file.size / partSize) ||
+      (proxy && (typeof partUploadUrlPath !== 'string' || !partUploadUrlPath.includes('{partNumber}')))) {
+      throw new Error('DIRECT_VIDEO_INIT_INVALID');
+    }
 
-  const loadedByPart = new Map();
-  const etags = new Array(partCount);
-  let nextPartNumber = 1;
-  const report = () => {
+    const loadedByPart = new Float64Array(partCount);
+    const parts = new Array(partCount);
     let loaded = 0;
-    loadedByPart.forEach((bytes) => {loaded += Number(bytes) || 0;});
-    emitUploadProgress(onProgress, { file, phase: 'uploading', loaded: Math.min(file.size || loaded, loaded), total: file.size || 0 });
-  };
-
-  const uploadPart = async (partNumber, isStopped, attempt = 1) => {
-    const start = (partNumber - 1) * partSize;
-    const body = file.slice(start, Math.min(file.size, start + partSize));
-    const uploadUrl = resolveUploadApiUrl(partUrlTemplate.replace('{partNumber}', String(partNumber)), uploadApiBase);
-    const response = await requestWithUploadProgress({
-      url: uploadUrl,
-      method: 'PUT',
-      headers: sessionHeaders(getToken(), { 'Content-Type': 'application/octet-stream' }),
-      body,
-      withCredentials: true,
-      onProgress: (event) => {
-        loadedByPart.set(partNumber, Number(event && event.loaded) || 0);
-        report();
-      }
-    });
-    if (response.status < 200 || response.status >= 300) {
-      // 429（并发上限）/5xx（存储抖动）值得退避后重试同一分片，其他错误直接抛。
-      if ((response.status === 429 || response.status >= 500) && attempt < 4) {
-        await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
-        if (!isStopped()) return uploadPart(partNumber, isStopped, attempt + 1);
+    let nextPartNumber = 1;
+    const uploadPart = async (partNumber, uploadUrl, isStopped) => {
+      if (!uploadUrl) throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
+      const start = (partNumber - 1) * partSize;
+      const body = file.slice(start, Math.min(file.size, start + partSize));
+      const index = partNumber - 1;
+      const reportPart = bytes => {
+        const next = Math.min(body.size, Number(bytes) || 0);
+        if (next <= loadedByPart[index]) return;
+        loaded += next - loadedByPart[index];
+        loadedByPart[index] = next;
+        emitUploadProgress(onProgress, { file, phase: 'uploading', loaded, total: file.size });
+      };
+      for (let attempt = 1; !isStopped(); attempt++) {
+        if (scope) assertPhotoUploadScope(scope);
+        const response = await requestWithUploadProgress({
+          url: uploadUrl, method: 'PUT', body, signal, withCredentials: proxy,
+          ...(proxy && { headers: { 'Content-Type': 'application/octet-stream', ...(scope?.headers || sessionHeaders(getToken())) } }),
+          onProgress: event => reportPart(event?.loaded),
+        });
+        if (response.status < 200 || response.status >= 300) {
+          // Only the proxy retries throttling and upstream storage errors on the same part.
+          if (proxy && (response.status === 429 || response.status >= 500) && attempt < 4) {
+            if (!isStopped()) await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+            continue;
+          }
+          throw Object.assign(new Error(`${proxy ? 'proxy' : 'direct'} video part upload failed ${response.status}`), {
+            status: response.status, body: response.responseText || '',
+          });
+        }
+        let etag;
+        if (proxy) {
+          try { etag = JSON.parse(response.responseText || '')?.etag; } catch { /* Try the response header. */ }
+        }
+        etag ||= readHeader(response.headers, 'etag');
+        if (!etag) throw new Error('DIRECT_VIDEO_PART_ETAG_MISSING');
+        parts[index] = { partNumber, etag };
+        reportPart(body.size);
         return;
       }
-      const err = new Error(`proxy video part upload failed ${response.status}`);
-      err.status = response.status;
-      err.body = response.responseText || '';
-      throw err;
-    }
-    let etag = null;
-    try {
-      const parsed = JSON.parse(response.responseText || '');
-      etag = parsed && parsed.etag;
-    } catch (e) {/* body 解析失败再看头 */}
-    if (!etag) etag = readHeader(response.headers, 'etag');
-    if (!etag) throw new Error('DIRECT_VIDEO_PART_ETAG_MISSING');
-    loadedByPart.set(partNumber, body.size);
-    etags[partNumber - 1] = { partNumber, etag };
-    report();
-  };
+    };
 
-  try {
-    await runVideoPartWorkers(Math.min(DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY, partCount), async (isStopped) => {
+    const concurrency = proxy ? DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY : DIRECT_VIDEO_UPLOAD_CONCURRENCY;
+    await runVideoPartWorkers(Math.min(concurrency, partCount), async isStopped => {
       while (!isStopped() && nextPartNumber <= partCount) {
-        const partNumber = nextPartNumber;
-        nextPartNumber += 1;
-        await uploadPart(partNumber, isStopped);
+        if (proxy) {
+          const partNumber = nextPartNumber++;
+          const url = resolveUploadApiUrl(partUploadUrlPath.replace('{partNumber}', String(partNumber)), uploadApiBase);
+          await uploadPart(partNumber, url, isStopped);
+          continue;
+        }
+        // A worker fetches a batch of signatures but only uploads one part at a time.
+        const batch = [];
+        while (batch.length < DIRECT_VIDEO_PART_URL_BATCH && nextPartNumber <= partCount) batch.push(nextPartNumber++);
+        const urlData = await requestUploadJson('/api/upload/video/direct/parts', {
+          scope, signal, method: 'POST', data: { sessionId, partNumbers: batch },
+        }, uploadApiBase);
+        if (isStopped()) return;
+        const targets = new Map((Array.isArray(urlData?.parts) ? urlData.parts : [])
+          .map(target => [Number(target?.partNumber), target?.uploadUrl]));
+        if (batch.some(partNumber => typeof targets.get(partNumber) !== 'string' || !targets.get(partNumber))) {
+          throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
+        }
+        for (const partNumber of batch) {
+          if (isStopped()) return;
+          await uploadPart(partNumber, targets.get(partNumber), isStopped);
+        }
       }
     });
-    emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-    const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
-    emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
+    emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size, total: file.size });
+    if (scope) assertPhotoUploadScope(scope);
+    const response = await confirmDirectUpload(() => requestUploadJson('/api/upload/video/direct/complete', {
+      scope, signal, method: 'POST', data: { sessionId, parts },
+    }, uploadApiBase));
+    emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size, total: file.size });
     return response;
   } catch (err) {
-    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
+    if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase, scope);
     err.directUploadFailed = true;
     throw err;
   }
 }
 
-async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = '' } = {}) {
+async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = '', scope } = {}) {
   const initPayload = {
     projectId: fields.projectId,
     timelineSectionId: fields.timelineSectionId,
@@ -1197,111 +1306,47 @@ async function uploadViaDirectVideo(file, fields, { onProgress, uploadApiBase = 
     clientProtocol: typeof window !== 'undefined' && window.location && window.location.protocol || ''
   };
   emitUploadProgress(onProgress, { file, phase: 'preparing', loaded: 0, total: file.size || 0 });
-  let init = await requestUploadJson('/api/upload/video/direct/init', { method: 'POST', data: initPayload }, uploadApiBase);
+  const signal = scope?.signal;
+  const init = await requestUploadJson('/api/upload/video/direct/init', { method: 'POST', data: initPayload, scope, signal }, uploadApiBase);
   if (init && init.transport === 'proxy') {
-    return uploadViaDirectVideoPartProxy(init, file, { onProgress, uploadApiBase });
+    return uploadVideoMultipart(init, file, { onProgress, uploadApiBase, scope });
   }
 
   const sessionId = init && init.sessionId;
   if (sessionId && init && init.upload && init.upload.uploadUrl && init.upload.formFields) {
     try {
+      if (scope) assertPhotoUploadScope(scope);
       await putSignedObject(init.upload, file, (event) => {
         emitUploadProgress(onProgress, {
           file, phase: 'uploading', loaded: Number(event && event.loaded) || 0, total: Number(event && event.total) || file.size || 0
         });
       });
       emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-      const response = await completeDirectUpload('/api/upload/video/direct/complete', {sessionId}, uploadApiBase);
+      const response = await completeDirectUpload('/api/upload/video/direct/complete', {sessionId}, uploadApiBase, scope);
       emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
       return response;
     } catch (err) {
-      if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase);
+      if (!err.directUploadCompletionUnknown && !err.directUploadCompletionRejected) await abortDirectVideoUpload(sessionId, uploadApiBase, scope);
       err.directUploadFailed = true;
       throw err;
     }
   }
-  const partSize = Math.max(5 * 1024 * 1024, Number(init && init.partSize) || 0);
-  const partCount = Math.max(1, Number(init && init.partCount) || 0);
-  if (!sessionId || !partSize || !partCount) throw new Error('DIRECT_VIDEO_INIT_INVALID');
-
-  const loadedByPart = new Map();
-  const etags = new Array(partCount);
-  let nextPartNumber = 1;
-  const report = () => {
-    let loaded = 0;
-    loadedByPart.forEach((bytes) => {loaded += Number(bytes) || 0;});
-    emitUploadProgress(onProgress, { file, phase: 'uploading', loaded: Math.min(file.size || loaded, loaded), total: file.size || 0 });
-  };
-
-  const uploadPart = async (partNumber, target) => {
-    if (!target || !target.uploadUrl) throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
-    const start = (partNumber - 1) * partSize;
-    const body = file.slice(start, Math.min(file.size, start + partSize));
-    const response = await requestWithUploadProgress({
-      url: target.uploadUrl, method: 'PUT', body, withCredentials: false,
-      onProgress: (event) => {
-        loadedByPart.set(partNumber, Number(event && event.loaded) || 0);
-        report();
-      }
-    });
-    if (response.status < 200 || response.status >= 300) {
-      const err = new Error(`direct video part upload failed ${response.status}`);
-      err.status = response.status;
-      err.body = response.responseText || '';
-      throw err;
-    }
-    const etag = readHeader(response.headers, 'etag');
-    if (!etag) throw new Error('DIRECT_VIDEO_PART_ETAG_MISSING');
-    loadedByPart.set(partNumber, body.size);
-    etags[partNumber - 1] = { partNumber, etag };
-    report();
-  };
-
   try {
-    await runVideoPartWorkers(Math.min(DIRECT_VIDEO_UPLOAD_CONCURRENCY, partCount), async (isStopped) => {
-      while (!isStopped() && nextPartNumber <= partCount) {
-        const batch = [];
-        while (batch.length < DIRECT_VIDEO_PART_URL_BATCH && nextPartNumber <= partCount) {
-          batch.push(nextPartNumber);
-          nextPartNumber += 1;
-        }
-        const urlData = await requestUploadJson('/api/upload/video/direct/parts', {
-          method: 'POST', data: { sessionId, partNumbers: batch }
-        }, uploadApiBase);
-        const targets = new Map(
-          (urlData && Array.isArray(urlData.parts) ? urlData.parts : []).
-          map((target) => [Number(target && target.partNumber), target])
-        );
-        if (batch.some((partNumber) => !targets.has(partNumber))) {
-          throw new Error('DIRECT_VIDEO_PART_URL_MISSING');
-        }
-        // 每个 worker 只负责一个批次，保持总并发为 DIRECT_VIDEO_UPLOAD_CONCURRENCY，
-        // 同时把 100GB 文件的签名请求从数千次降到数百次。
-        for (const partNumber of batch) {
-          if (isStopped()) return;
-          await uploadPart(partNumber, targets.get(partNumber));
-        }
-      }
-    });
-    emitUploadProgress(onProgress, { file, phase: 'completing', loaded: file.size || 0, total: file.size || 0 });
-    const response = await completeDirectUpload('/api/upload/video/direct/complete', { sessionId, parts:etags }, uploadApiBase);
-    emitUploadProgress(onProgress, { file, phase: 'done', status: 'fulfilled', loaded: file.size || 0, total: file.size || 0 });
-    return response;
+    return await uploadVideoMultipart(init, file, { onProgress, uploadApiBase, scope });
   } catch (err) {
     // 直传分片遇到网络级失败（如 HTTPS 页面指向不可达端点、跨网防火墙）时，
     // 放弃该会话并改走代理通道重试一次；HTTP 层错误（4xx/5xx）不重试。
-    err.directUploadFailed = true;
     if (err.directUploadCompletionUnknown || err.directUploadCompletionRejected) throw err;
-    await abortDirectVideoUpload(sessionId, uploadApiBase);
+    if (scope) assertPhotoUploadScope(scope);
     if (isNetworkLevelError(err)) {
       try {
         const retryInit = await requestUploadJson('/api/upload/video/direct/init', {
-          method: 'POST', data: { ...initPayload, transport: 'proxy' }
+          scope, signal, method: 'POST', data: { ...initPayload, transport: 'proxy' }
         }, uploadApiBase);
         if (retryInit && retryInit.transport === 'proxy') {
-          return uploadViaDirectVideoPartProxy(retryInit, file, { onProgress, uploadApiBase });
+          return uploadVideoMultipart(retryInit, file, { onProgress, uploadApiBase, scope });
         }
-        if (retryInit && retryInit.sessionId) await abortDirectVideoUpload(retryInit.sessionId, uploadApiBase);
+        if (retryInit && retryInit.sessionId) await abortDirectVideoUpload(retryInit.sessionId, uploadApiBase, scope);
       } catch (retryErr) {
         if (retryErr && retryErr.status) throw retryErr;
         throw err;
@@ -1329,7 +1374,9 @@ function isDirectUploadUnavailable(err) {
 
 // 上传图片，参数为 FormData 或者一个包含 { file, projectId, title, type, tags } 的对象
 // 如果 tags 为数组，会自动转为 JSON 字符串
-async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
+async function uploadPhotos(formDataOrObj, { onProgress, batchRoute, recoveryScope, recoveryRecord } = {}) {
+  const scope = batchRoute?.scope || photoUploadScope();
+  assertPhotoUploadScope(scope);
   const { file, fields, formData } = normalizeUploadPayload(formDataOrObj);
   if (!file || typeof file.size !== 'number') {
     const message = '请选择要上传的照片或视频';
@@ -1338,9 +1385,8 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
   const limitError = getUploadFileLimitError(file);
   if (limitError) throw limitError;
   const video = isVideoFile(file);
-  const scope = video ? null : photoUploadScope();
   let photoForm, signature, previous;
-  if (scope) {
+  if (!video) {
     // Snapshot the actual multipart fields before probing the route or starting a direct attempt.
     photoForm = new FormData();
     for (const [key, value] of formData) {
@@ -1348,15 +1394,25 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
     }
     signature = JSON.stringify(Array.from(photoForm).filter(([key]) => key !== 'file'));
     previous = matchingPhotoUploadIntent(file, signature, scope);
-    if (!previous) resetPhotoUploadIntent(file);
+    if (!previous) {
+      assertPhotoUploadDestination(file);
+      resetPhotoUploadIntent(file);
+    }
   }
   const uploadApiBase = await getUploadApiBase();
-  if (scope) assertPhotoUploadScope(scope);
-  if (video || (!previous && !batchRoute?.photoProxy && canTryDirectUpload(file))) {
+  assertPhotoUploadScope(scope);
+  if (!video) {
+    previous = matchingPhotoUploadIntent(file, signature, scope);
+    if (!previous) assertPhotoUploadDestination(file);
+  }
+  if (recoveryRecord && video) throw new Error('仅普通照片支持重新选择后核对');
+  if (video || (!recoveryRecord && !previous && !batchRoute?.photoProxy && canTryDirectUpload(file))) {
     const direct = video ? uploadViaDirectVideo : uploadViaDirectCos;
     try {
-      return await direct(file, fields, {onProgress, uploadApiBase});
+      return await direct(file, fields, {onProgress, uploadApiBase, scope});
     } catch (error) {
+      if (video && (error.directUploadCompletionUnknown || error.directUploadCompletionRejected)) throw error;
+      assertPhotoUploadScope(scope);
       if (isDirectUploadUnavailable(error) && typeof window !== 'undefined') {
         window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
       }
@@ -1370,11 +1426,12 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute } = {}) {
       emitUploadProgress(onProgress, {file, phase:'fallback', loaded:0, total:file.size});
     }
   }
-  if (video) return uploadViaApi(formData, {onProgress, file, uploadApiBase});
-  return uploadOrdinaryPhoto(file, photoForm, signature, scope, {onProgress, uploadApiBase});
+  if (video) return uploadViaApi(formData, {onProgress, file, uploadApiBase, headers: scope.headers, scope});
+  return uploadOrdinaryPhoto(file, photoForm, signature, scope, {onProgress, uploadApiBase, recoveryScope, recoveryRecord});
 }
 
-async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, description, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {} } = {}) {
+async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, description, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {}, recoveryScope, recoveryRecords } = {}) {
+  batchRoute.scope ??= photoUploadScope();
   return mapConcurrent(files, Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, async (file, index) => {
     const report = (event) => emitUploadProgress(onProgress, {
       ...(event || {}),
@@ -1396,7 +1453,7 @@ async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, de
         loaded: 0,
         total: file && file.size ? file.size : 0
       });
-      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, description, type, tags }, { onProgress: report, batchRoute });
+      const response = await uploadPhotos({ file, projectId, timelineSectionId, title, description, type, tags }, { onProgress: report, batchRoute, recoveryScope, recoveryRecord: recoveryRecords?.get(file) });
       report({
         phase: 'done',
         status: 'fulfilled'
@@ -1488,6 +1545,7 @@ export {
   uploadPhotos,
   uploadPhotoFiles,
   resetPhotoUploadIntent,
+  photoUploadScope,
   warmUploadApiProbe,
   deletePhotos,
   startGroupRescue,

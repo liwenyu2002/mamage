@@ -546,4 +546,306 @@ async function main() {
     await close();
   }
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+async function refreshRecovery() {
+  const { build } = await import('vite');
+  const outDir = path.join(output, 'refresh-fixture');
+  const entry = 'virtual:upload-refresh-fixture.jsx';
+  // Bundle only the album detail component and its dependencies. Do not load app configuration.
+  await build({
+    root, configFile: false, envDir: false, publicDir: false, logLevel: 'error',
+    plugins: [{
+      name: 'offline-upload-refresh',
+      resolveId: id => id === entry ? '\0' + entry : null,
+      load: id => id === '\0' + entry ? `
+        import React from ${JSON.stringify(path.join(root, 'node_modules/react/index.js'))};
+        import { createRoot } from ${JSON.stringify(path.join(root, 'node_modules/react-dom/client.js'))};
+        import ProjectDetail from ${JSON.stringify(path.join(root, 'src/ProjectDetail.jsx'))};
+        import { setPermissions } from ${JSON.stringify(path.join(root, 'src/permissions/permissionStore.js'))};
+        import { bindTabWorkspace } from ${JSON.stringify(path.join(root, 'src/services/sessionToken.js'))};
+        const userId = Number(new URLSearchParams(location.search).get('user')) || 7;
+        localStorage.setItem('mamage_jwt_token', 'local-fixture-user-' + userId);
+        bindTabWorkspace({ 'x-mamage-unit-id': '1' });
+        window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
+        const currentUser = { id: userId, organization_id: 2, activeUnitId: 1, workspaceEnabled: true,
+          role: 'admin', unitRole: 'manager', permissions: ['projects.view', 'photos.view', 'upload.photo'] };
+        setPermissions(currentUser.permissions);
+        createRoot(document.getElementById('fixture')).render(
+          <ProjectDetail currentUser={currentUser} projectId={9001} onBack={() => {}} />);
+      ` : null,
+    }],
+    build: { outDir, minify: false, cssCodeSplit: false, rolldownOptions: {
+      input: entry, output: { entryFileNames: 'entry.js', assetFileNames: '[name][extname]' },
+    } },
+  });
+  const css = fs.readdirSync(outDir).filter(name => name.endsWith('.css'));
+  fs.writeFileSync(path.join(outDir, 'index.html'), '<!doctype html><meta charset="UTF-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' +
+    css.map(name => '<link rel="stylesheet" href="/' + name + '">').join('') +
+    '<div id="fixture"></div><script type="module" src="/entry.js"></script>');
+
+  const { base, browser, close } = await openOfflineWeb(chromium, outDir);
+  const posts = [], records = new Map(), errors = [];
+  const storageKey = 'mamage:photo-upload-recovery:v1';
+  const photo = (name, buffer = png) => ({ ...media[0], name, buffer });
+  const acknowledged = photo('confirmed-fixture.png');
+  const pending = photo('pending-fixture.png', Buffer.concat([png, Buffer.alloc(128 * 1024)]));
+  const album = () => ({ id: 9001, unitId: 1, title: 'Local album', adminId: 7,
+    timelineEnabled: true, timelineSections: sections.slice(0, 2),
+    images: Array.from(records.values(), row => row.photo) });
+  try {
+    const context = await browser.newContext({ viewport: { width: 390, height: 850 }, isMobile: true,
+      hasTouch: true, reducedMotion: 'reduce', serviceWorkers: 'block' });
+    if (process.argv.includes('--without-subtle')) {
+      await context.addInitScript(() => Object.defineProperty(crypto, 'subtle', { value: undefined }));
+    }
+    let unblock;
+    const blockedResponse = new Promise(resolve => { unblock = resolve; });
+    await context.route('**/*', async route => {
+      const req = route.request(), url = new URL(req.url());
+      if (url.origin !== base) { errors.push(url.origin); return route.abort(); }
+      if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (url.pathname === '/api/upload/photo' && req.method() === 'POST') {
+        const form = await new Response(req.postDataBuffer(), { headers: { 'Content-Type': req.headers()['content-type'] } }).formData();
+        const file = form.get('file');
+        const key = form.get('clientRequestId'), section = form.get('timelineSectionId');
+        const hash = createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex');
+        posts.push({ key, name: file.name, section, hash });
+        assert.equal(req.headers()['authorization'], 'Bearer local-fixture-user-7');
+        assert.equal(req.headers()['x-mamage-unit-id'], '1');
+        assert.equal(form.get('projectId'), '9001');
+        assert.match(key, /^[a-f\d-]{32,36}$/);
+        const stored = records.get(key);
+        if (stored) {
+          if (stored.hash !== hash || stored.section !== section || stored.photo.title !== file.name) {
+            return route.fulfill({ status: 409, json: { error: 'UPLOAD_REQUEST_CHANGED' } });
+          }
+          return route.fulfill({ json: stored.photo });
+        }
+        const row = { id: records.size + 100, projectId: 9001, unitId: 1, photographerId: 7,
+          type: 'normal', title: file.name, timelineSectionId: Number(section), aiStatus: 'skipped',
+          url: '/api/image/fixture.png', thumbUrl: '/api/image/fixture.png' };
+        records.set(key, { hash, section, photo: row });
+        if (file.name === pending.name) {
+          // The server has committed, but the original document must never receive this response.
+          await blockedResponse;
+          return route.abort().catch(() => {});
+        }
+        return route.fulfill({ json: row });
+      }
+      if (url.pathname.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/png', body: png });
+      if (url.pathname === '/api/projects/9001') return route.fulfill({ json: album() });
+      if (url.pathname === '/api/photos') return route.fulfill({ json: { list: album().images, total: records.size } });
+      if (req.method() !== 'GET') { errors.push(req.method() + ' ' + url.pathname); return route.abort(); }
+      return route.fulfill({ json: {} });
+    });
+    const page = await context.newPage();
+    page.setDefaultTimeout(7000);
+    page.on('pageerror', error => errors.push(error.message));
+    page.on('dialog', dialog => dialog.accept());
+    const dock = page.getByRole('navigation', { name: '相册底部操作' });
+    const modal = page.getByRole('dialog', { name: '上传照片与视频' });
+    const open = async () => {
+      await dock.getByRole('button', { name: '上传照片或视频', exact: true }).click();
+      await modal.waitFor();
+    };
+    const choose = async (name, files) => {
+      const chooser = page.waitForEvent('filechooser');
+      await modal.getByRole('button', { name, exact: true }).click();
+      await (await chooser).setFiles(files);
+    };
+    try {
+      await page.goto(base + '/?projectId=9001');
+      await open();
+      await modal.getByRole('radio', { name: 'Closing', exact: true }).click();
+      await choose('添加照片或视频', [acknowledged, pending]);
+      await modal.getByRole('button', { name: '确认上传', exact: true }).click();
+      await page.waitForFunction(key => {
+        const entries = JSON.parse(sessionStorage.getItem(key) || '[]');
+        return entries.length === 1 && entries[0].section === '22' && entries[0].version === 2 && entries[0].fingerprint;
+      }, storageKey);
+      for (let i = 0; i < 150 && records.size < 2; i++) await page.waitForTimeout(20);
+      assert.equal(records.size, 2);
+      const saved = await page.evaluate(key => sessionStorage.getItem(key), storageKey);
+      assert.deepEqual(Object.keys(JSON.parse(saved)[0]).sort(), ['expires', 'fingerprint', 'id', 'scope', 'section', 'version']);
+      assert.doesNotMatch(saved, /fixture|\.png|Bearer/);
+      await page.reload();
+      unblock();
+      await open();
+      await modal.getByRole('button', { name: '重新选择原照片', exact: true }).waitFor();
+      await modal.getByRole('radio', { name: 'Opening', exact: true }).click();
+      const wrong = Buffer.from(pending.buffer);
+      wrong[wrong.length - 1] ^= 1;
+      await choose('重新选择原照片', [acknowledged, photo(pending.name, wrong)]);
+      await page.getByText('未匹配、已选过或已确认的文件未加入恢复，请重新选择待核对的原照片').waitFor();
+      assert.ok(await modal.getByRole('button', { name: '确认上传', exact: true }).isDisabled());
+      assert.equal(posts.length, 2);
+
+      await page.goto(base + '/?projectId=9001&user=8');
+      await open();
+      assert.equal(await modal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
+      await page.goto(base + '/?projectId=9001');
+      await page.setViewportSize({ width: 1440, height: 850 });
+      const transfer = await page.evaluateHandle(({ name, data }) => {
+        const dt = new DataTransfer();
+        dt.items.add(new File([Uint8Array.from(atob(data), byte => byte.charCodeAt(0))], name, { type: 'image/png' }));
+        return dt;
+      }, { name: pending.name, data: pending.buffer.toString('base64') });
+      await dock.getByRole('button', { name: '上传照片或视频', exact: true }).dispatchEvent('drop', { dataTransfer: transfer });
+      await transfer.dispose();
+      await modal.getByRole('button', { name: '重新选择原照片' }).waitFor();
+      assert.equal(await modal.locator('.detail-upload-preview-item').count(), 0);
+      assert.equal(posts.length, 2);
+      const sameSample = Buffer.from(pending.buffer);
+      sameSample[32 * 1024] ^= 1;
+      await choose('重新选择原照片', [photo(pending.name, sameSample)]);
+      await modal.getByText('未匹配、已选过或已确认的文件未加入恢复，请重新选择待核对的原照片').waitFor();
+      assert.equal(records.size, 2);
+      assert.equal(posts.length, 2, 'A full-file mismatch never reaches the server');
+      await choose('重新选择原照片', [pending, pending, acknowledged]);
+      const grid = modal.locator('.detail-upload-preview-grid');
+      await grid.getByRole('group', { name: pending.name }).waitFor();
+      assert.equal(await grid.getByRole('group').count(), 1);
+      const assignment = grid.getByRole('combobox', { name: '调整媒体环节' });
+      assert.ok(await assignment.isDisabled());
+      assert.equal(await assignment.inputValue(), '22');
+      await modal.getByRole('button', { name: '核对并重试', exact: true }).click();
+      await modal.waitFor({ state: 'hidden' });
+      assert.equal(posts.length, 3);
+      assert.deepEqual(posts[2], posts[1]);
+      assert.equal(records.size, 2);
+      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
+      await page.evaluate(({ storageKey, saved }) => {
+        const [legacy] = JSON.parse(saved);
+        delete legacy.version;
+        sessionStorage.setItem(storageKey, JSON.stringify([legacy]));
+      }, { storageKey, saved });
+      await open();
+      await modal.getByText(/缺少完整文件摘要/).waitFor();
+      assert.equal(await modal.getByRole('button', { name: '重新选择原照片' }).count(), 0);
+      await modal.getByRole('button', { name: '放弃恢复', exact: true }).click();
+      assert.equal(await page.evaluate(key => sessionStorage.getItem(key), storageKey), null);
+      assert.equal(posts.length, 3);
+      assert.deepEqual(errors, []);
+      console.log('PASS: real browser reload after commit, scoped reselection, original key and section, dock guard, 2 writes / 3 posts');
+    } catch (error) {
+      console.error({ errors, posts, text: (await page.locator('body').innerText()).slice(0, 1500) });
+      throw error;
+    } finally { unblock(); await context.close(); }
+  } finally { await close(); }
+}
+
+async function digestBundleFixture() {
+  const { build } = await import('vite');
+  const webpack = require('webpack');
+  const work = path.join(output, 'digest-bundles');
+  fs.mkdirSync(work);
+  const entry = path.join(work, 'fixture.mjs');
+  fs.writeFileSync(entry, `
+    import { photoUploadRecoveryScope } from ${JSON.stringify(path.join(root, 'src/services/photoUploadRecovery.js'))};
+    const scope = photoUploadRecoveryScope(7, 2, 1, 9001, 'fixture');
+    globalThis.fixtureDigest = files => Promise.all(files.map(file => scope.fingerprint(file)));
+  `);
+  const viteDir = path.join(work, 'vite');
+  await build({ root, configFile: false, envDir: false, publicDir: false, logLevel: 'error', build: {
+    outDir: viteDir, rolldownOptions: { input: entry, output: { entryFileNames: 'entry.js' } },
+  } });
+  const writeIndex = (dir, scripts) => fs.writeFileSync(path.join(dir, 'index.html'),
+    '<!doctype html><meta charset="UTF-8">' + scripts.map(name => '<script type="module" src="/' + name + '"></script>').join(''));
+  writeIndex(viteDir, ['entry.js']);
+
+  // Load the production config from a temporary fixture with no .env. Keep its
+  // loaders, runtime and splitChunks. Scope the entry and output to this test.
+  fs.symlinkSync(path.join(root, 'node_modules'), path.join(work, 'node_modules'), 'dir');
+  fs.symlinkSync(path.join(root, 'api-docs'), path.join(work, 'api-docs'), 'dir');
+  const webpackConfig = path.join(work, 'webpack.config.cjs');
+  fs.copyFileSync(path.join(root, 'webpack.config.js'), webpackConfig);
+  const config = require(webpackConfig)({}, { mode: 'production' });
+  const webpackDir = path.join(work, 'webpack');
+  config.mode = 'production';
+  config.context = root;
+  config.entry = { main: entry };
+  config.output.path = webpackDir;
+  config.plugins = [];
+  const compiled = await new Promise((resolve, reject) => {
+    const compiler = webpack(config);
+    compiler.run((error, stats) => compiler.close(closeError => {
+      const failure = error || closeError;
+      if (failure) return reject(failure);
+      if (stats.hasErrors()) return reject(new Error(stats.toString({ all: false, errors: true })));
+      resolve(stats.toJson({ all: false, entrypoints: true }).entrypoints.main.assets.map(asset => asset.name));
+    }));
+  });
+  writeIndex(webpackDir, compiled);
+
+  const { base, browser, close } = await openOfflineWeb(chromium, viteDir);
+  try {
+    for (const [name, dir] of [['vite', viteDir], ['webpack', webpackDir]]) {
+      const origin = 'http://mamage-upload.test';
+      const context = await browser.newContext({ serviceWorkers: 'block' });
+      const workerStarts = [], secureRequests = [];
+      const csp = "default-src 'self'; script-src 'self'; worker-src 'self'; object-src 'none'";
+      try {
+        await context.route('**/*', route => {
+          const url = new URL(route.request().url());
+          if (url.origin !== origin && url.origin !== base) return route.abort();
+          if (url.origin === base) secureRequests.push(url.pathname);
+          const file = path.resolve(dir, '.' + (url.pathname === '/' ? '/index.html' : url.pathname));
+          if (!file.startsWith(dir + path.sep) || !fs.existsSync(file)) return route.abort();
+          const policy = url.searchParams.has('blockWorker') ? csp.replace("worker-src 'self'", "worker-src 'none'") : csp;
+          return route.fulfill({ path: file, headers: { 'Content-Security-Policy': policy } });
+        });
+        const page = await context.newPage();
+        const errors = [];
+        page.on('pageerror', error => errors.push(error.message));
+        page.on('worker', worker => workerStarts.push(worker.url()));
+        await page.goto(base);
+        await page.waitForFunction(() => typeof window.fixtureDigest === 'function');
+        const native = await page.evaluate(async () => ({
+          secure: isSecureContext,
+          digest: (await fixtureDigest([new File(['abc'], '相册📷.jpg')]))[0],
+        }));
+        const known = createHash('sha256').update(JSON.stringify(['相册📷.jpg', 3]) + '\nabc').digest('hex');
+        assert.deepEqual(native, { secure: true, digest: known });
+        assert.deepEqual(workerStarts, [], name + ' must not start the fallback on a secure page');
+
+        await page.goto(origin);
+        await page.waitForFunction(() => typeof window.fixtureDigest === 'function');
+        const fallback = await page.evaluate(async () => {
+          const noSubtle = !globalThis.crypto?.subtle;
+          const nativeRead = Blob.prototype.arrayBuffer;
+          let mainReads = 0;
+          Blob.prototype.arrayBuffer = function () { mainReads++; return nativeRead.call(this); };
+          const payload = new Uint8Array(2 * 1024 * 1024).fill(131);
+          const files = Array.from({ length: 54 }, (_, i) => new File([payload], 'photo-' + i + '.jpg'));
+          let heartbeats = 0;
+          const start = performance.now();
+          const timer = setInterval(() => heartbeats++, 16);
+          try {
+            const hashes = await fixtureDigest([new File(['abc'], '相册📷.jpg'), ...files]);
+            return { secure: isSecureContext, noSubtle, hashes, heartbeats, mainReads, ms: Math.round(performance.now() - start) };
+          } finally { clearInterval(timer); Blob.prototype.arrayBuffer = nativeRead; }
+        });
+        assert.equal(fallback.secure, false);
+        assert.equal(fallback.noSubtle, true);
+        assert.equal(fallback.mainReads, 0);
+        assert.ok(fallback.heartbeats >= 5);
+        const bytes = Buffer.alloc(2 * 1024 * 1024, 131);
+        const expected = Array.from({ length: 54 }, (_, i) => createHash('sha256')
+          .update(JSON.stringify(['photo-' + i + '.jpg', bytes.length]) + '\n').update(bytes).digest('hex'));
+        assert.deepEqual(fallback.hashes, [known, ...expected]);
+        assert.equal(workerStarts.length, 1, name + ' reuses one worker for the entire selection');
+        assert.ok(workerStarts[0].startsWith(origin + '/'));
+        assert.ok(!secureRequests.includes(new URL(workerStarts[0]).pathname), name + ' keeps the worker off the initial route');
+        await page.goto(origin + '/?blockWorker');
+        await page.waitForFunction(() => typeof window.fixtureDigest === 'function');
+        assert.deepEqual(await page.evaluate(() => fixtureDigest([new File(['abc'], 'sample.jpg')])), ['']);
+        assert.deepEqual(errors, []);
+        console.log(`PASS ${name}: HTTP SHA-256 in one worker, 54 x 2 MiB, ${fallback.heartbeats} UI ticks in ${fallback.ms} ms`);
+      } finally { await context.close(); }
+    }
+  } finally { await close(); }
+}
+
+const run = process.argv.includes('--digest-only') ? digestBundleFixture
+  : process.argv.includes('--refresh-only') ? refreshRecovery : main;
+run().catch(error => { console.error(error); process.exitCode = 1; });

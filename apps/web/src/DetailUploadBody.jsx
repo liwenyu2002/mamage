@@ -1,13 +1,16 @@
 import React from 'react';
 import { AlbumMediaPicker } from './AlbumFormModal';
 import StagedMediaPreview from './StagedMediaPreview';
-import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
+import UploadProgressSummary, { UploadReceiptNotice, UploadReviewNotice } from './UploadProgressSummary';
 import { isExternalFileDrag } from './utils/photoDrag';
 
 export default function DetailUploadBody({
   isMobile, sections, selectedId, onSelect, staging, uploading, progress, projectId, onPick, onFiles, onRemove,
+  recoveryCount, manualRecoveryCount, recoveryHint, selectingRecovery, onRecover, onDiscardRecovery,
 }) {
   const { rows, review, assign, previewFailed } = staging;
+  const recoveryInput = React.useRef(null);
+  const hasRecovery = recoveryCount > 0 || manualRecoveryCount > 0;
   const [dropTarget, setDropTarget] = React.useState(null);
   const selectedRow = React.useRef(null);
   const selected = sections.find(section => section.id && section.id === selectedId);
@@ -39,7 +42,7 @@ export default function DetailUploadBody({
 
   // The main pane stages files. Only a drop on a named destination requests upload.
   function dropProps(sectionId = '') {
-    if (isMobile || uploading) return {};
+    if (isMobile || uploading || hasRecovery) return {};
     return {
       onDragOver(event) {
         if (!isExternalFileDrag(event.dataTransfer)) return;
@@ -58,6 +61,7 @@ export default function DetailUploadBody({
     };
   }
 
+  const receiptCount = rows.filter(row => row.needsReceipt).length;
   const pickerText = rows.length ? `继续添加（已选 ${rows.length} 个）` :
     isMobile ? '添加照片或视频' : '选择或拖入照片、视频';
 
@@ -86,8 +90,26 @@ export default function DetailUploadBody({
 
       <div className="detail-upload-main" {...dropProps()}>
         <UploadProgressSummary progress={progress} />
+        <UploadReceiptNotice count={receiptCount} />
         <UploadReviewNotice files={review} projectId={projectId} />
-        {!uploading && (
+        {hasRecovery && (
+          <div className="upload-summary upload-review" role="status">
+            {recoveryCount > 0 && <>
+              <strong>有 {recoveryCount} 个普通照片上传待核对</strong>
+              <p>请重新选择原照片。核对时会按原环节取回回执或完成未完成的上传。</p>
+              <input type="file" multiple hidden ref={recoveryInput} onChange={event => {
+                const files = Array.from(event.target.files || []);
+                event.target.value = '';
+                if (files.length) onRecover(files);
+              }} />
+              <button type="button" disabled={uploading || selectingRecovery} onClick={() => recoveryInput.current?.click()}>重新选择原照片</button>
+            </>}
+            {manualRecoveryCount > 0 && <p>{manualRecoveryCount} 条记录缺少完整文件摘要。请先到原环节人工核对，再放弃恢复。</p>}
+            {recoveryHint && <p>{recoveryHint}</p>}
+            <button type="button" disabled={uploading || selectingRecovery} onClick={onDiscardRecovery}>放弃恢复</button>
+          </div>
+        )}
+        {!uploading && !hasRecovery && (
           <div className={`detail-upload-action${dropTarget === '' ? ' is-drag-over' : ''}`}>
             {selected && !isMobile && (
               <div className="detail-upload-destination">
@@ -102,7 +124,7 @@ export default function DetailUploadBody({
             {dropSection && (
               <div className="detail-upload-destination is-drop-target" role="status">
                 <strong>{dropSection.name}</strong>
-                <span>{counts.has('') ? '松开暂存' : rows.length ? '松开上传全部' : '松开直接上传'}</span>
+                <span>{receiptCount || counts.has('') ? '松开暂存' : rows.length ? '松开上传全部' : '松开直接上传'}</span>
               </div>
             )}
           </div>

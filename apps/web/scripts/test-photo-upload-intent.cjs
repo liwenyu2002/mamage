@@ -2,11 +2,13 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
+const { createHash } = require('node:crypto');
+const recovery = require('../src/services/photoUploadRecovery.js');
 const loadPhotoService = require('./fixtures/photo-service.cjs');
 const { createClientRequestId } = require('../src/utils/clientRequestId.js');
 const { readErrorBody } = require('../src/services/httpError.mjs');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
-const { createInitialUploadProgress, reduceUploadProgress } = require('../src/utils/uploadProgress.js');
+const { createInitialUploadProgress, reduceUploadProgress, getUploadFileKey, getUploadFileMetadataKey } = require('../src/utils/uploadProgress.js');
 
 const newPhoto = () => new File(['image'], 'sample.jpg', { type: 'image/jpeg', lastModified: 1 });
 const timeout = () => Object.assign(new Error('上传确认超时'), { status: 0 });
@@ -14,7 +16,8 @@ const success = id => ({ status: 200, responseText: JSON.stringify({ id }) });
 
 function harness({ manualClock = false } = {}) {
   let directPhoto = false, token = 'fixture', workspace = '1';
-  const posts = [], direct = [], timers = new Map();
+  const posts = [], direct = [], timers = new Map(), previews = new Set();
+  let rows = [], nextPreview = 0;
   let now = Date.UTC(2026, 11, 26), timerId = 0;
   function advance(ms) {
     now += ms;
@@ -34,10 +37,14 @@ function harness({ manualClock = false } = {}) {
       return id;
     },
     clearTimeout: id => timers.delete(id),
-    React: { useState: initial => [initial, () => {}], useRef: current => ({ current }),
+    React: { useState: initial => [initial, value => { rows = value; }], useRef: current => ({ current }),
       useMemo: compute => compute(), useEffect() {} },
-    URL: { createObjectURL: () => 'blob:fixture', revokeObjectURL() {} },
-    getUploadFileKey: file => file.name, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
+    URL: { createObjectURL() {
+      const preview = 'blob:fixture-' + ++nextPreview;
+      previews.add(preview);
+      return preview;
+    }, revokeObjectURL: preview => previews.delete(preview) },
+    getUploadFileKey, getUploadFileMetadataKey, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
     DEFAULT_UPLOAD_CONCURRENCY: 1,
     MAX_VIDEO_API_FALLBACK_BYTES: 5 * 1024 ** 3,
     mapConcurrent: require('../../server/lib/editor_shared/mapConcurrent.mjs').mapConcurrent,
@@ -59,14 +66,14 @@ function harness({ manualClock = false } = {}) {
   };
   loadPhotoService(ctx, [
     'UPLOAD_CONFIRMATION_TIMEOUT_MS', 'VIDEO_API_CONFIRMATION_TIMEOUT_MS', 'normalizeUploadPayload',
-    'ordinaryPhotoRequests', 'resetPhotoUploadIntent', 'photoUploadScope', 'matchingPhotoUploadIntent',
+    'ordinaryPhotoRequests', 'resetPhotoUploadIntent', 'pendingPhotoReceipt', 'photoUploadScope', 'matchingPhotoUploadIntent', 'assertPhotoUploadDestination',
     'assertPhotoUploadScope', 'isRetryablePhotoUploadError', 'MAX_PHOTO_RETRY_WAIT_MS', 'photoRetryAfterMs',
     'waitForPhotoRetry', 'uploadOrdinaryPhoto', 'readHeader', 'uploadViaApi',
     'shouldFallbackToApi', 'isDirectUploadUnavailable', 'uploadPhotos', 'uploadPhotoFiles',
   ]);
   const staging = fs.readFileSync(require.resolve('../src/useUploadStaging.js'), 'utf8');
-  vm.runInNewContext(staging.slice(staging.indexOf('function release(row)')).replace('export default ', ''), ctx);
-  return { ctx, posts, direct, timers, advance, allowDirect: () => { directPhoto = true; },
+  vm.runInNewContext(staging.slice(staging.indexOf('export function stagedFilesBySection(')).replace(/export (?:default )?/g, ''), ctx);
+  return { ctx, posts, direct, timers, advance, previews, rows: () => rows, allowDirect: () => { directPhoto = true; },
     setWorkspace: value => { workspace = value; }, setToken: value => { token = value; } };
 }
 
@@ -81,13 +88,15 @@ test('ordinary photo replays the same key after a lost receipt and remains retry
   const upload = () => ctx.uploadPhotoFiles([file], { projectId: 7, timelineSectionId: 3, onProgress: event => phases.push(event.phase) });
   const [unconfirmed] = await upload();
   assert.equal(unconfirmed.status, 'rejected');
-  assert.equal(unconfirmed.error.uploadCompletionUnknown, undefined, 'the staged row must remain eligible for manual retry');
-  assert.equal(phases.at(-1), 'failed');
+  assert.equal(unconfirmed.error.uploadCompletionUnknown, true);
+  assert.equal(unconfirmed.error.uploadReceiptPending, true, 'the staged row must remain eligible for its original retry');
+  assert.equal(phases.at(-1), 'unconfirmed');
   assert.match(posts[0].id, /^[0-9a-f]{8}-/i);
   assert.equal(posts[1].id, posts[0].id, 'automatic retry reused the key after confirmation timeout');
   const staging = ctx.useUploadStaging();
-  staging.add([file], '3', false);
-  staging.add([file], '3'); // skipped duplicate selection must retain the pending key
+  await staging.add([file], '3', false);
+  staging.applyResults([unconfirmed]);
+  await staging.add([file], '3'); // skipped duplicate selection must retain the pending key
   allowDirect();
 
   const [recovered] = await upload();
@@ -101,13 +110,15 @@ test('changing destination, workspace or metadata and reselecting a file each st
   const { ctx, posts, setWorkspace, setToken } = harness();
   let input = { file: newPhoto(), projectId: 7, timelineSectionId: 3, title: '旧标题' };
   const keys = new Set();
-  ctx.reply = () => { throw timeout(); };
+  ctx.reply = () => ({ status: 422, responseText: '{"error":"IMAGE_DECODE_FAILED"}' });
   async function checkNew() {
-    await assert.rejects(ctx.uploadPhotos(input), /上传确认超时/);
-    const [first, retry] = posts.slice(-2);
-    assert.ok(!keys.has(first.id));
-    assert.deepEqual(retry.ids, [first.id]);
-    keys.add(first.id);
+    const count = posts.length;
+    await assert.rejects(ctx.uploadPhotos(input), error => error.status === 422 && !error.uploadReceiptPending);
+    assert.equal(posts.length, count + 1);
+    const { id, ids } = posts.at(-1);
+    assert.ok(!keys.has(id));
+    assert.deepEqual(ids, [id]);
+    keys.add(id);
   }
 
   await checkNew();
@@ -125,12 +136,12 @@ test('changing destination, workspace or metadata and reselecting a file each st
   setToken('next-fixture');
   await checkNew();
   const staging = ctx.useUploadStaging();
-  staging.add([input.file], '4', false);
-  staging.remove(input.file.name);
-  staging.add([input.file], '4');
+  await staging.add([input.file], '4', false);
+  staging.remove(getUploadFileKey(input.file));
+  await staging.add([input.file], '4');
   await checkNew();
-  staging.assign(input.file.name, '5');
-  staging.assign(input.file.name, '4');
+  staging.assign(getUploadFileKey(input.file), '5');
+  staging.assign(getUploadFileKey(input.file), '4');
   await checkNew();
   input.file = newPhoto();
   await checkNew();
@@ -148,19 +159,25 @@ test('legacy FormData is unchanged; malformed receipts stay in review and ordina
   const oldKey = posts[0].id;
   form.set('sectionId', '6');
   ctx.reply = () => success(12);
+  await assert.rejects(ctx.uploadPhotos(form), { uploadReceiptPending: true });
+  assert.equal(posts.length, 1);
+  form.set('sectionId', '5');
+  await ctx.uploadPhotos(form);
+  assert.equal(posts.at(-1).id, oldKey);
+  form.set('sectionId', '6');
   await ctx.uploadPhotos(form);
   assert.notEqual(posts.at(-1).id, oldKey);
 
   ctx.reply = () => { throw timeout(); };
   const video = new File(['video'], 'sample.mp4', { type: 'video/mp4' });
   await assert.rejects(ctx.uploadPhotos({ file: video }), { uploadCompletionUnknown: true });
-  assert.equal(posts.length, 3, 'ordinary video without idempotency never replays an ambiguous write');
+  assert.equal(posts.length, 4, 'ordinary video without idempotency never replays an ambiguous write');
   assert.equal(posts.at(-1).url, '/api/upload/video');
   assert.equal(posts.at(-1).id, null);
 
   allowDirect();
   await ctx.uploadPhotos({ file: newPhoto(), projectId: 7 });
-  assert.equal(posts.length, 3);
+  assert.equal(posts.length, 4);
   assert.equal(direct[0].clientRequestId, undefined);
 });
 
@@ -171,9 +188,12 @@ test('automatic retry cannot cross a workspace switch during a timed-out request
   await assert.rejects(ctx.uploadPhotos(input), /工作区已切换/);
   assert.equal(posts.length, 1);
   ctx.reply = () => success(72);
+  await assert.rejects(ctx.uploadPhotos(input), { uploadReceiptPending: true });
+  assert.equal(posts.length, 1);
+  setWorkspace('1');
   await ctx.uploadPhotos(input);
-  assert.equal(posts[1].headers['X-Mamage-Unit-Id'], '2');
-  assert.notEqual(posts[1].id, posts[0].id);
+  assert.equal(posts[1].headers['X-Mamage-Unit-Id'], '1');
+  assert.equal(posts[1].id, posts[0].id);
 });
 
 test('lease contention retries the original key, while a changed request conflict is final', async () => {
@@ -240,25 +260,378 @@ test('canceling via upload progress stops the timer and preserves the key for ma
   assert.equal(posts[1].id, posts[0].id);
 });
 
-test('a section change cancels the old wait; a very long Retry-After yields without a timer', async () => {
-  const { ctx, posts, timers, advance } = harness({ manualClock: true });
+
+test('pending receipts lock the section and a long Retry-After yields without a timer', async () => {
+  const { ctx, posts, timers, rows } = harness({ manualClock: true });
   const file = newPhoto(), staging = ctx.useUploadStaging();
-  staging.add([file], '3');
-  const upload = timelineSectionId => ctx.uploadPhotos({ file, projectId: 7, timelineSectionId });
-  ctx.reply = () => busy('3');
-  const stale = assert.rejects(upload(3), { name: 'AbortError' });
-  await flush();
-  staging.assign(file.name, '4');
-  await stale;
-  advance(3000);
+  await staging.add([file], '3');
+  const upload = sectionId => ctx.uploadPhotoFiles([file], { projectId: 7, timelineSectionId: sectionId });
+  ctx.reply = () => busy('120');
+  const results = await upload(3);
+  staging.applyResults(results);
+  staging.assign(getUploadFileKey(file), '4');
+  staging.remove(getUploadFileKey(file));
+  assert.equal(rows()[0].sectionId, '3');
+  assert.equal(rows()[0].needsReceipt, true);
+  assert.equal((await upload(4))[0].error.uploadReceiptPending, true);
+  assert.equal((await upload(3))[0].error.status, 409);
   assert.equal(timers.size, 0);
   assert.equal(posts.length, 1);
+});
 
-  ctx.reply = () => busy('120');
-  await assert.rejects(upload(4), { status: 409 });
-  await assert.rejects(upload(4), { status: 409 });
-  assert.equal(timers.size, 0);
+function fakePhotoReceiptRoute() {
+  const source = fs.readFileSync(require.resolve('../../server/routes/upload.js'), 'utf8');
+  const receipts = new Map();
+  const writes = [];
+  const route = vm.runInNewContext(source.slice(source.indexOf('const uploadRequestBusy ='),
+    source.indexOf('async function storePhotoUpload(')) + '\nprocessUpload;', {
+    createHash, pool: {}, uuidv4: () => 'fixture-lease',
+    validCreationKey: key => typeof key === 'string' && key.length > 0,
+    getOrgId: () => 7, resolveWorkspace: async () => ({ enabled: true, unitId: 1 }),
+    ensureProjectInScope: async (_pool, projectId) => assert.equal(projectId, 7),
+    ensureTimelineSectionInProject: async (_pool, _project, _org, section) => assert.ok(section >= 301 && section <= 318),
+    readPhotoMetadata: body => ({ projectId: Number(body.projectId), timelineSectionId: Number(body.timelineSectionId) }),
+    normalizeOriginalFilename: name => name, inferImageMime: type => type,
+    getPhotographerName: async () => 'fixture', makeResponsePayload: ({ insertedId }) => ({ id: insertedId }),
+    uploadDao: {
+      claimPhotoUpload: async (_pool, { scopeKey }) => !receipts.has(scopeKey),
+      findPhotoUploadReceipt: async (_pool, { scopeKey }) => receipts.get(scopeKey),
+      releasePhotoUpload: async () => {},
+    },
+    storePhotoUpload(req, res, { scopeKey, requestHash }) {
+      const section = Number(req.body.timelineSectionId);
+      if (req.file.originalname === '54.jpg' && section === 318) {
+        return res.status(422).json({ error: 'IMAGE_DECODE_FAILED' });
+      }
+      const id = writes.length + 1;
+      writes.push({ name: req.file.originalname, section });
+      receipts.set(scopeKey, { id, photoId: id, requestHash });
+      return res.json({ id });
+    },
+  });
+  return { writes, async request({ fields }) {
+    const { file, ...body } = fields;
+    const req = { body, user: { id: 8 }, file: {
+      originalname: file.name, mimetype: file.type, buffer: Buffer.from(await file.arrayBuffer()),
+    } };
+    const res = { code: 200, status(code) { this.code = code; return this; }, set() {},
+      json(payload) { return { status: this.code, responseText: JSON.stringify(payload) }; } };
+    return route(req, res);
+  } };
+}
+
+test('54 photos across 18 sections recover two lost receipts and move only the definite failure', async () => {
+  const { ctx, posts, previews, rows } = harness();
+  const { request, writes } = fakePhotoReceiptRoute();
+  const staging = ctx.useUploadStaging();
+  const bytes = new Uint8Array(1024 * 1024);
+  const files = Array.from({ length: 54 }, (_, index) => {
+    bytes[0] = index;
+    return new File([bytes], (index + 1) + '.jpg', { type: 'image/jpeg', lastModified: 1 });
+  });
+  for (let i = 0; i < 18; i++) await staging.add(files.slice(i * 3, i * 3 + 3), 301 + i);
+  const lost = new Map([['52.jpg', 2], ['53.jpg', 2]]);
+  ctx.reply = async post => {
+    const response = await request(post);
+    const name = post.fields.file.name;
+    if (lost.get(name) > 0) {
+      assert.equal(response.status, 200);
+      lost.set(name, lost.get(name) - 1);
+      throw timeout();
+    }
+    return response;
+  };
+  const submit = () => ctx.uploadFileGroups(ctx.stagedFilesBySection(rows(), true), { projectId: 7 });
+  const first = await submit();
+  staging.applyResults(first);
+  assert.equal(first.filter(row => row.status === 'fulfilled').length, 51);
+  assert.equal(writes.length, 53);
+  assert.equal(posts.length, 56);
+  assert.equal(previews.size, 1, 'pending receipts release their previews');
+  assert.deepEqual(Array.from(rows(), row => Boolean(row.needsReceipt)), [true, true, false]);
+  staging.assign(getUploadFileKey(files[51]), 301);
+  assert.equal(rows()[0].sectionId, '318');
+  await assert.rejects(ctx.uploadPhotos({ file: files[51], projectId: 7, timelineSectionId: '301' }),
+    { uploadReceiptPending: true });
+  assert.equal(posts.length, 56, 'a changed destination must not write or replay in the background');
+  staging.assign(getUploadFileKey(files[53]), 301);
+
+  const retried = await submit();
+  staging.applyResults(retried);
+  assert.equal(retried.filter(row => row.status === 'fulfilled').length, 3);
+  assert.equal(posts.length, 59);
+  assert.equal(writes.length, 54);
+  assert.equal(new Set(writes.map(write => write.name)).size, 54);
+  assert.deepEqual(writes.slice(-3), [
+    { name: '52.jpg', section: 318 }, { name: '53.jpg', section: 318 }, { name: '54.jpg', section: 301 },
+  ]);
+  const keysFor = name => new Set(posts.filter(post => post.fields.file.name === name).map(post => post.id));
+  assert.equal(keysFor('52.jpg').size, 1);
+  assert.equal(keysFor('53.jpg').size, 1);
+  assert.equal(keysFor('54.jpg').size, 2);
+  assert.equal(rows().length, 0);
+  assert.equal(previews.size, 0);
+});
+
+test('same name, size and modification time do not merge files with different bytes', async () => {
+  const { ctx, rows, posts } = harness();
+  const file = newPhoto();
+  const different = new File(['other'], file.name, { type: file.type, lastModified: file.lastModified });
+  const staging = ctx.useUploadStaging();
+  assert.equal(await staging.add([file, different, newPhoto()], 3), 2);
+  assert.notEqual(rows()[0].key, rows()[1].key);
+  ctx.reply = () => success(posts.length);
+  const results = await ctx.uploadFileGroups(ctx.stagedFilesBySection(rows(), true), { projectId: 7 });
+  assert.notEqual(posts[0].id, posts[1].id);
+  staging.applyResults(results.slice(0, 1));
+  assert.equal(rows()[0].file, different);
+});
+
+test('a confirmed decode rejection unlocks a pending file, while a permission rejection does not', async () => {
+  const { ctx, posts, rows } = harness();
+  const file = newPhoto();
+  const staging = ctx.useUploadStaging();
+  await staging.add([file], '3');
+  const retry = async () => {
+    const results = await ctx.uploadFileGroups(ctx.stagedFilesBySection(rows(), true), { projectId: 7 });
+    staging.applyResults(results);
+  };
+  ctx.reply = () => { throw timeout(); };
+  await retry();
+  assert.equal(rows()[0].needsReceipt, true);
+  ctx.reply = () => ({ status: 403, responseText: '{"error":"FORBIDDEN"}' });
+  await retry();
+  assert.equal(rows()[0].needsReceipt, true);
+  ctx.reply = () => ({ status: 422, responseText: '{"error":"IMAGE_DECODE_FAILED"}' });
+  await retry();
+  assert.equal(rows()[0].needsReceipt, false);
+  assert.equal(posts[3].id, posts[0].id);
+  staging.assign(getUploadFileKey(file), '4');
+  ctx.reply = () => success(80);
+  await retry();
+  assert.equal(rows().length, 0);
+  assert.equal(posts[4].fields.timelineSectionId, '4');
+  assert.notEqual(posts[4].id, posts[0].id);
+});
+
+function tempSessionStorage(t) {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  const values = new Map();
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() {
+    return { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
+      removeItem: key => values.delete(key) };
+  } });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, 'sessionStorage', original);
+    else delete globalThis.sessionStorage;
+  });
+  return values;
+}
+
+test('ordinary upload journals a scoped key, hashes alongside sending, and clears the receipt on replay', async t => {
+  const values = tempSessionStorage(t);
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const { ctx, posts } = harness();
+  const file = newPhoto();
+  ctx.reply = post => {
+    const [entry] = scope.read();
+    assert.equal(entry.id, post.id);
+    assert.equal(entry.section, '3');
+    assert.doesNotMatch([...values.values()][0], /sample\.jpg|Bearer|token|fixture|"file"/i);
+    throw timeout();
+  };
+  await assert.rejects(ctx.uploadPhotos({ file, projectId: 7, timelineSectionId: '3' }, { recoveryScope: scope }),
+    { uploadReceiptPending: true });
+  await scope.fingerprint(file);
+  const records = scope.read();
+  assert.equal(records.length, 1);
+  const newContext = harness();
+  const selected = newPhoto();
+  const wrong = new File(['other'], selected.name, { type: selected.type, lastModified: selected.lastModified });
+  assert.deepEqual((await recovery.matchPhotoUploadFiles([wrong, selected, newPhoto()], records)).map(item => item.file), [selected]);
+  for (const other of [[8, 2, 1, 7], [7, 3, 1, 7], [7, 2, 2, 7], [7, 2, 1, 8]]) {
+    assert.deepEqual(recovery.photoUploadRecoveryScope(...other, 'fixture').read(), []);
+  }
+  newContext.allowDirect();
+  const again = { file: selected, projectId: 7, timelineSectionId: '3' };
+  const options = { recoveryScope: scope, recoveryRecord: records[0] };
+  await assert.rejects(newContext.ctx.uploadPhotos({ ...again, timelineSectionId: '4' }, options), { uploadReceiptPending: true });
+  await assert.rejects(newContext.ctx.uploadPhotos({ ...again, title: 'changed' }, options), { uploadReceiptPending: true });
+  assert.equal(newContext.posts.length, 0);
+  assert.deepEqual(newContext.direct, []);
+  newContext.ctx.reply = () => success(77);
+  assert.equal((await newContext.ctx.uploadPhotos(again, options)).id, 77);
+  assert.equal(newContext.posts[0].id, posts[0].id);
+  assert.equal(values.size, 0);
+});
+
+test('storage denial preserves normal upload, and video, direct and large files create no recovery record', async t => {
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const values = tempSessionStorage(t);
+  const { ctx, posts, direct, allowDirect } = harness();
+  const options = { recoveryScope: scope };
+  ctx.reply = () => {
+    assert.equal(values.size, 0);
+    return success(19);
+  };
+  await ctx.uploadPhotos({ file: new File(['v'], 'video.mp4', { type: 'video/mp4' }), projectId: 7 }, options);
+  const large = Object.assign(new File(['a'], 'large.jpg', { type: 'image/jpeg' }), {
+    slice() { assert.fail('large files must not be sampled'); },
+  });
+  Object.defineProperty(large, 'size', { value: 31 * 1024 * 1024 });
+  await ctx.uploadPhotos({ file: large, projectId: 7 }, options);
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get() { throw new Error('denied'); } });
+  await ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, options);
+  assert.equal(posts.length, 3);
+  assert.equal(scope.read(), null);
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+    removeItem: key => values.delete(key),
+  } });
+  allowDirect();
+  await ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, options);
+  assert.equal(direct.length, 1);
+  assert.equal(posts.length, 3);
+  assert.equal(values.size, 0);
+});
+
+test('discard and expiration only clear the applicable short-lived recovery records', async t => {
+  const values = tempSessionStorage(t);
+  const original = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const otherAlbum = recovery.photoUploadRecoveryScope(7, 2, 1, 8, 'fixture');
+  const file = newPhoto();
+  const fingerprint = await original.fingerprint(file);
+  const id = createClientRequestId(), otherId = createClientRequestId();
+  assert.ok(original.remember(id, fingerprint, '3'));
+  assert.ok(otherAlbum.remember(otherId, fingerprint, ''));
+  assert.ok(original.forget(new Set([id])));
+  assert.deepEqual(original.read(), []);
+  assert.equal(otherAlbum.read()[0].id, otherId);
+  const [[key, saved]] = values;
+  values.set(key, JSON.stringify(JSON.parse(saved).map(record => ({ ...record, expires: Date.now() - 1 }))));
+  assert.deepEqual(otherAlbum.read(), []);
+  assert.equal(values.size, 0);
+});
+
+for (const changed of ['account credentials', 'workspace', 'organization with identical credentials']) {
+  test('batch stops unsent groups after switching ' + changed + ' and preserves the first receipt', async t => {
+    tempSessionStorage(t);
+    const { ctx, posts, setToken, setWorkspace } = harness();
+    const original = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+    const controller = new AbortController();
+    const first = newPhoto(), second = newPhoto();
+    const started = Promise.withResolvers(), release = Promise.withResolvers();
+    ctx.reply = async () => {
+      started.resolve();
+      await release.promise;
+      return success(51);
+    };
+    const pending = ctx.uploadFileGroups(new Map([['3', [first]], ['4', [second]]]), {
+      projectId: 7, recoveryScope: original, uploadScope: ctx.photoUploadScope(controller.signal),
+    });
+    await started.promise;
+    if (changed === 'account credentials') setToken('same-user-new-credential');
+    if (changed === 'workspace') setWorkspace('2');
+    if (changed.startsWith('organization')) controller.abort();
+    release.resolve();
+    const [unconfirmed, unsent] = await pending;
+    assert.equal(unconfirmed.error.uploadReceiptPending, true);
+    assert.equal(unsent.error.code, 'UPLOAD_SCOPE_CHANGED');
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].headers.Authorization, 'Bearer fixture');
+    assert.equal(posts[0].headers['X-Mamage-Unit-Id'], '1');
+
+    await original.fingerprint(first);
+    const [record] = original.read();
+    assert.equal(record.id, posts[0].id);
+    const back = harness();
+    back.ctx.reply = () => success(51);
+    await back.ctx.uploadPhotos({ file: newPhoto(), projectId: 7, timelineSectionId: '3' }, {
+      recoveryScope: original, recoveryRecord: record,
+    });
+    assert.equal(back.posts[0].id, posts[0].id);
+    assert.deepEqual(original.read(), []);
+  });
+}
+
+test('only identical full files can recover an unseen key; legacy and unfinished records require manual review', async t => {
+  const values = tempSessionStorage(t);
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const bytes = Buffer.alloc(128 * 1024, 7);
+  const altered = Buffer.from(bytes);
+  altered[24 * 1024] = 8;
+  const file = new File([bytes], 'same.jpg', { type: 'image/jpeg' });
+  const neighbor = new File([altered], file.name, { type: file.type });
+  const original = harness();
+  original.ctx.reply = () => { throw timeout(); };
+  const input = { file, projectId: 7, timelineSectionId: '3' };
+  await assert.rejects(original.ctx.uploadPhotos(input, { recoveryScope: scope }), { uploadReceiptPending: true });
+  await scope.fingerprint(file);
+  const [record] = scope.read();
+  assert.notEqual(await scope.fingerprint(file), await scope.fingerprint(neighbor));
+  const refreshed = harness();
+  refreshed.ctx.reply = () => success(90);
+  const options = { recoveryScope: scope, recoveryRecord: record };
+  assert.deepEqual(await recovery.matchPhotoUploadFiles([neighbor], [record]), []);
+  await assert.rejects(refreshed.ctx.uploadPhotos({ ...input, file: neighbor }, options), { uploadRecoveryMismatch: true });
+  assert.equal(refreshed.posts.length, 0);
+
+  const [key] = values.keys();
+  const legacy = { ...record };
+  delete legacy.version;
+  values.set(key, JSON.stringify([legacy]));
+  assert.deepEqual(await recovery.matchPhotoUploadFiles([file], scope.read()), []);
+  await assert.rejects(harness().ctx.uploadPhotos(input, options), { uploadRecoveryMismatch: true });
+
+  values.set(key, JSON.stringify([{ ...record, fingerprint: null }]));
+  assert.deepEqual(await recovery.matchPhotoUploadFiles([file], scope.read()), []);
+  values.set(key, JSON.stringify([record]));
+  await refreshed.ctx.uploadPhotos(input, options);
+  assert.equal(refreshed.posts[0].id, original.posts[0].id);
+  assert.deepEqual(scope.read(), []);
+});
+
+test('without Web Crypto or Worker, normal uploads still work and keep same-page retries', async t => {
+  const values = tempSessionStorage(t);
+  const found = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  const worker = Object.getOwnPropertyDescriptor(globalThis, 'Worker');
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { randomUUID: () => 'fixture-id' } });
+  Object.defineProperty(globalThis, 'Worker', { configurable: true, value: undefined });
+  t.after(() => {
+    Object.defineProperty(globalThis, 'crypto', found);
+    if (worker) Object.defineProperty(globalThis, 'Worker', worker);
+    else delete globalThis.Worker;
+  });
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const { ctx, posts } = harness();
+  ctx.reply = () => { throw timeout(); };
+  await assert.rejects(ctx.uploadPhotos({ file: newPhoto(), projectId: 7 }, { recoveryScope: scope }),
+    error => error.uploadReceiptPending && /未保存刷新恢复记录/.test(error.userMessage));
   assert.equal(posts.length, 2);
-  assert.equal(posts[1].fields.timelineSectionId, '4');
-  assert.notEqual(posts[1].id, posts[0].id);
+  assert.equal(values.size, 0);
+});
+
+test('a 54-file selection serializes full-file hashing and bounds each digest input', async t => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  const subtle = globalThis.crypto.subtle;
+  let active = 0, peak = 0, calls = 0, inputLimit = 0;
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { subtle: {
+    async digest(algorithm, input) {
+      calls++;
+      inputLimit = Math.max(inputLimit, input.byteLength);
+      peak = Math.max(peak, ++active);
+      try { return await subtle.digest(algorithm, input); }
+      finally { active--; }
+    },
+  } } });
+  t.after(() => Object.defineProperty(globalThis, 'crypto', original));
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const bytes = new Uint8Array(1024 * 1024);
+  const files = Array.from({ length: 54 }, (_, i) => new File([bytes], i + '.jpg'));
+  const hashes = await Promise.all(files.map(file => scope.fingerprint(file)));
+  assert.equal(hashes.every(hash => /^[a-f\d]{64}$/.test(hash)), true);
+  assert.equal(peak, 1);
+  assert.equal(calls, 54);
+  assert.ok(inputLimit >= bytes.length && inputLimit < bytes.length + 100);
 });

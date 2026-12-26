@@ -1,7 +1,7 @@
 import React from 'react';
 import { Toast } from './ui';
-import { getUnsupportedReason, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, isNeverBrowserPreviewable, isVideoFile, resetPhotoUploadIntent, uploadPhotoFiles } from './services/photoService';
-import { getUploadFileKey } from './utils/uploadProgress';
+import { getUnsupportedReason, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, isNeverBrowserPreviewable, isVideoFile, resetPhotoUploadIntent, photoUploadScope, uploadPhotoFiles } from './services/photoService';
+import { getUploadFileKey, getUploadFileMetadataKey } from './utils/uploadProgress';
 
 // Extension filters can route a mobile picker away from the photo library.
 export { DESKTOP_MEDIA_ACCEPT } from './services/photoService';
@@ -30,22 +30,36 @@ export function groupStagedFiles(rows, groups, fallback) {
 
 export function stagedFilesBySection(rows, useSections) {
   const groups = new Map();
-  for (const {file, sectionId} of rows) {
-    const key = useSections ? sectionId : '';
+  for (const {file, sectionId, recovery} of rows) {
+    const key = useSections || recovery ? sectionId : '';
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(file);
   }
   return groups;
 }
 
-export async function uploadFileGroups(groups, { projectId, onProgress }) {
+export async function uploadFileGroups(groups, { projectId, onProgress, recoveryScope, recoveryRecords, uploadScope = photoUploadScope() }) {
   const results = [];
-  const batchRoute = {};
+  const batchRoute = { scope: uploadScope };
   for (const [sectionId, files] of groups) {
-    const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined, onProgress, batchRoute});
+    const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined, onProgress, batchRoute, recoveryScope, recoveryRecords});
     results.push(...batch);
   }
   return results;
+}
+
+// Only compare bytes if picker metadata collides. Keep memory bounded for large files.
+async function sameStagedPhoto(first, second) {
+  const chunkSize = 1024 * 1024;
+  try {
+    for (let offset = 0; offset < first.size; offset += chunkSize) {
+      const end = offset + chunkSize;
+      const [a, b] = await Promise.all([first.slice(offset, end).arrayBuffer(), second.slice(offset, end).arrayBuffer()]);
+      const bytes = new Uint8Array(b);
+      if (new Uint8Array(a).some((value, index) => value !== bytes[index])) return false;
+    }
+    return true;
+  } catch { return false; }
 }
 
 function release(row) {
@@ -60,34 +74,63 @@ function discard(row) {
 export default function useUploadStaging() {
   const [rows, setRows] = React.useState([]);
   const current = React.useRef(rows);
+  const generation = React.useRef(0);
   const actions = React.useMemo(() => {
     function publish(next) {
       current.current = next;
       setRows(next);
     }
-    function add(files, sectionId, newSelection = true) {
-      const seen = new Set(current.current.map(row => row.key));
-      const fresh = [];
-      for (const file of files) {
-        const key = getUploadFileKey(file);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        // Returning a failed direct drop to staging keeps its ordinary upload intent.
-        if (newSelection) resetPhotoUploadIntent(file);
-        let preview = '';
-        if (!isVideoFile(file) && !isNeverBrowserPreviewable(file)) {
-          try { preview = URL.createObjectURL(file); } catch { /* The file can still be uploaded without a preview. */ }
+    async function add(files, sectionId, newSelection = true, recovery) {
+      const started = generation.current;
+      while (started === generation.current) {
+        const previous = current.current;
+        if (recovery && previous.some(row => row.recovery?.id === recovery.id)) return 0;
+        const byMetadata = new Map();
+        const remember = file => {
+          const key = getUploadFileMetadataKey(file);
+          const matches = byMetadata.get(key) || [];
+          matches.push(file);
+          byMetadata.set(key, matches);
+        };
+        previous.forEach(row => remember(row.file));
+        const accepted = [];
+        for (const file of files) {
+          const matches = byMetadata.get(getUploadFileMetadataKey(file)) || [];
+          let duplicate = false;
+          for (const candidate of matches) {
+            if (candidate === file || newSelection && (isVideoFile(file) || await sameStagedPhoto(candidate, file))) {
+              duplicate = true;
+              break;
+            }
+          }
+          if (!duplicate) {
+            remember(file);
+            accepted.push(file);
+          }
         }
-        fresh.push({ key, file, preview, sectionId: String(sectionId || '') });
+        if (started !== generation.current) return 0;
+        if (current.current !== previous) continue;
+        const fresh = accepted.map(file => {
+          // Returning a failed direct drop to staging keeps its ordinary upload intent.
+          if (newSelection) resetPhotoUploadIntent(file);
+          let preview = '';
+          if (!isVideoFile(file) && !isNeverBrowserPreviewable(file)) {
+            try { preview = URL.createObjectURL(file); } catch { /* The file can still be uploaded without a preview. */ }
+          }
+          return { key: getUploadFileKey(file), file, preview, sectionId: String(sectionId || ''),
+            ...(recovery && { recovery, needsReceipt: true }) };
+        });
+        const skipped = files.length - fresh.length;
+        if (newSelection && skipped) Toast.warning(`已跳过 ${skipped} 个重复文件`);
+        if (fresh.length) publish([...previous, ...fresh]);
+        return fresh.length;
       }
-      const skipped = files.length - fresh.length;
-      if (newSelection && skipped) Toast.warning(`已跳过 ${skipped} 个重复文件`);
-      if (fresh.length) publish([...current.current, ...fresh]);
+      return 0;
     }
     function remove(keys) {
       const selected = new Set(Array.isArray(keys) ? keys : [keys]);
       const keep = current.current.filter(row => {
-        if (!selected.has(row.key)) return true;
+        if (!selected.has(row.key) || row.needsReceipt) return true;
         discard(row);
         return false;
       });
@@ -97,6 +140,10 @@ export default function useUploadStaging() {
       const nextSectionId = String(sectionId || '');
       publish(current.current.map(row => {
         if (row.key !== key || row.sectionId === nextSectionId) return row;
+        if (row.needsReceipt) {
+          Toast.warning('请先核对原上传，再调整环节');
+          return row;
+        }
         resetPhotoUploadIntent(row.file);
         return {...row, sectionId:nextSectionId};
       }));
@@ -104,7 +151,7 @@ export default function useUploadStaging() {
     function unassignSection(sectionId) {
       if (current.current.some(row => row.sectionId === String(sectionId))) {
         publish(current.current.map(row => {
-          if (row.sectionId !== String(sectionId)) return row;
+          if (row.sectionId !== String(sectionId) || row.needsReceipt) return row;
           resetPhotoUploadIntent(row.file);
           return {...row, sectionId:''};
         }));
@@ -117,31 +164,38 @@ export default function useUploadStaging() {
       publish(current.current.map(item => item === row ? {...item, preview:''} : item));
     }
     function applyResults(results) {
-      const completed = new Set();
-      const review = new Set();
-      for (const {file, status, error} of results) {
-        if (status === 'fulfilled') completed.add(getUploadFileKey(file));
-        else if (error?.uploadCompletionUnknown) review.add(getUploadFileKey(file));
-      }
+      const outcomes = new Map(results.map(result => [result.file, result]));
       const next = [];
       for (const row of current.current) {
-        if (completed.has(row.key)) release(row);
-        else if (review.has(row.key)) {
+        const result = outcomes.get(row.file);
+        if (result?.status === 'fulfilled' || result?.error?.uploadRecoveryMismatch) release(row);
+        else if (result?.error?.uploadCompletionUnknown) {
           release(row);
-          next.push({...row, preview:'', needsReview:true});
+          next.push({...row, preview:'', needsReceipt: Boolean(result.error.uploadReceiptPending),
+            needsReview: !result.error.uploadReceiptPending});
+        } else if (result?.error?.uploadReceiptRejected && row.needsReceipt) {
+          next.push({ ...row, needsReceipt: false, recovery: undefined });
         } else next.push(row);
       }
       publish(next);
       return next.length;
     }
     function clear() {
+      generation.current++;
       if (!current.current.length) return;
       current.current.forEach(discard);
       publish([]);
     }
     return { add, remove, assign, unassignSection, previewFailed, applyResults, clear };
   }, []);
-  React.useEffect(() => () => { current.current.forEach(discard); current.current = []; }, []);
+  React.useEffect(() => () => { generation.current++; current.current.forEach(discard); current.current = []; }, []);
+  const hasPendingReceipt = rows.some(row => row.needsReceipt);
+  React.useEffect(() => {
+    if (!hasPendingReceipt) return undefined;
+    const warn = event => { event.preventDefault(); event.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [hasPendingReceipt]);
   const pending = React.useMemo(() => rows.filter(row => !row.needsReview), [rows]);
   const review = React.useMemo(() => rows.filter(row => row.needsReview), [rows]);
   const files = React.useMemo(() => pending.map(row => row.file), [pending]);

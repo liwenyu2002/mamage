@@ -1,10 +1,19 @@
-export function getUploadFileKey(file) {
+export function getUploadFileMetadataKey(file) {
   if (!file) return '';
   return [
     file.name || 'photo',
     Number(file.size) || 0,
     Number(file.lastModified) || 0,
   ].join('::');
+}
+
+const uploadFileKeys = new WeakMap();
+let nextUploadFileKey = 0;
+
+export function getUploadFileKey(file) {
+  if (!file) return '';
+  if (!uploadFileKeys.has(file)) uploadFileKeys.set(file, String(++nextUploadFileKey));
+  return uploadFileKeys.get(file);
 }
 
 function clampPercent(value) {

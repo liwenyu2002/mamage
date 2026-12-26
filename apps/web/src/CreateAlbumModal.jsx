@@ -10,7 +10,7 @@ import { Button, DateTimePicker, Input, SegmentedControl, Toast } from './ui';
 import { IconClose, IconPlus, IconTimelineFlow, IconDownload } from './ui/icons';
 import AlbumDetailsFields, { AlbumTitleInput } from './AlbumDetailsFields';
 import AlbumFormModal, { AlbumMediaPicker } from './AlbumFormModal';
-import UploadProgressSummary, { UploadReviewNotice } from './UploadProgressSummary';
+import UploadProgressSummary, { UploadReceiptNotice, UploadReviewNotice } from './UploadProgressSummary';
 import { sectionTimeToInputValue, inputValueToSectionTime } from './utils/sectionTime';
 import './CreateAlbumModal.css';
 import { getProjectById } from './services/projectService';
@@ -135,11 +135,11 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
 
   React.useEffect(() => { if (isMobileLayout) setDraggingOverGroup(null); }, [isMobileLayout]);
 
-  const handleFilesSelected = React.useCallback((files, sectionKey = '') => {
+  const handleFilesSelected = React.useCallback(async (files, sectionKey = '') => {
     if (submitting) return;
     const accepted = acceptedUploadFiles(files);
     if (!accepted.length) return;
-    add(accepted, sectionKey);
+    await add(accepted, sectionKey);
     setUploadProgress(null);
   }, [submitting, add]);
 
@@ -269,7 +269,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
       okButtonProps={{ loading: submitting, disabled: createdAlbum ? !staged.length : isFolder ? !folderName.trim() : (!name.trim() && !externalImportUrl.trim()) }}
       footer={createdAlbum && !staged.length ? <Button type="primary" loading={submitting} onClick={dismiss}>完成</Button> : undefined}
       cancelText={createdAlbum ? '完成' : '取消'}
-      okText={createdAlbum ? `重试 ${staged.length} 个文件` : isFolder ? '创建文件夹' : externalImportUrl.trim() ? '创建并转存' : '创建'}
+      okText={createdAlbum ? (staged.some(row => row.needsReceipt) ? '核对并重试' : `重试 ${staged.length} 个文件`) : isFolder ? '创建文件夹' : externalImportUrl.trim() ? '创建并转存' : '创建'}
       closable={!submitting}
     >
       {createdAlbum ? <div className="cam-form">
@@ -284,6 +284,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
         {!unconfirmedSections.length && !uploadProgress && staged.length > 0 &&
           <p role="status">已保留 {staged.length} 个待上传文件，重试后按所选环节上传。</p>}
         <UploadProgressSummary progress={uploadProgress} />
+        <UploadReceiptNotice count={staged.filter(row => row.needsReceipt).length} />
         <UploadReviewNotice files={review} projectId={createdAlbum.projectId} />
       </div> : <fieldset className="cam-form" disabled={submitting}>
         {parentName && <p className="cam-create-location">创建到 <strong>{parentName}</strong></p>}

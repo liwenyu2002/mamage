@@ -83,13 +83,14 @@ import { navigate, getNavigation, navigatePhotoSearch, openMediaRoute, closeMedi
 import { updateProject, deleteProject } from './services/projectService';
 import { canEditMetadata } from './utils/metadataEditPermissions';
 import { getToken } from './services/authService';
-import { assertCurrentSession, tabWorkspaceHeaders } from './services/sessionToken';
+import { assertCurrentSession, subscribeSessionChange, tabWorkspaceHeaders } from './services/sessionToken';
+import { canReplayPhotoUpload, matchPhotoUploadFiles, photoUploadRecoveryScope } from './services/photoUploadRecovery';
 import { createPhotoStatusPolling } from './services/photoStatusPolling';
 import useProjectDetailGallery, {
   albumPhotographerName, getPhotoOriginalCandidate, getPhotoThumbCandidate, getVideoPlaybackCandidate,
   getVideoUploadState, isVideoMeta, normalizeProjectImageMeta,
 } from './useProjectDetailGallery';
-import { getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
+import { isVideoFile, photoUploadScope, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { readSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
@@ -586,6 +587,17 @@ function ProjectDetailInner({
 
   // upload / staging
   const [uploadMode, setUploadMode] = React.useState(false);
+  const [recoveryRecords, setRecoveryRecords] = React.useState([]);
+  const [selectingRecovery, setSelectingRecovery] = React.useState(false);
+  const [recoveryHint, setRecoveryHint] = React.useState('');
+  const recoverySelection = React.useRef(null);
+  const uploadToken = getToken();
+  const uploadUserId = currentUser?.id;
+  const uploadOrgId = currentUser?.organization_id ?? currentUser?.organizationId;
+  const recoveryScope = React.useMemo(() => readOnly ? null
+    : photoUploadRecoveryScope(uploadUserId, uploadOrgId, galleryUnitId, projectId, uploadToken),
+  [readOnly, uploadUserId, uploadOrgId, galleryUnitId, projectId, uploadToken]);
+  React.useEffect(() => () => { recoverySelection.current = null; }, [recoveryScope]);
   const uploadLinkHandled = React.useRef(false);
   const staging = useUploadStaging();
   const { rows: staged, files: stagingFiles, review, add, remove, clear, applyResults } = staging;
@@ -593,6 +605,15 @@ function ProjectDetailInner({
   const [selectedUploadSectionId, setSelectedUploadSectionId] = React.useState('');
   const [uploading, setUploading] = React.useState(false);
   const uploadInFlight = React.useRef(false);
+  const uploadScopeGuard = React.useRef(null);
+  React.useLayoutEffect(() => {
+    const controller = new AbortController();
+    uploadScopeGuard.current = controller;
+    const unsubscribe = subscribeSessionChange(() => {
+      if (getToken() !== uploadToken) controller.abort();
+    });
+    return () => { unsubscribe(); controller.abort(); };
+  }, [uploadToken, uploadUserId, uploadOrgId, galleryUnitId, projectId, readOnly]);
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [externalImportVisible, setExternalImportVisible] = React.useState(false);
   const [externalImportRefreshKey, setExternalImportRefreshKey] = React.useState(0);
@@ -938,7 +959,7 @@ function ProjectDetailInner({
     });
   }, [uploadTimelineEnabled, uploadTimelineSections]);
 
-  const hasUnassignedStagedFiles = staged.some(row => !row.sectionId);
+  const hasUnassignedStagedFiles = staged.some(row => !row.sectionId && !row.recovery);
 
   const upsertVideoUploadPlaceholder = React.useCallback((event, state = 'processing') => {
     const file = event && event.file;
@@ -1201,21 +1222,38 @@ function ProjectDetailInner({
   }, []);
 
   // ========== Upload / Edit / Selection handlers ==========
+  const readActiveUploadRecovery = React.useCallback(() => {
+    if (!recoveryScope || recoveryScope.token !== getToken()) return [];
+    const workspace = tabWorkspaceHeaders(recoveryScope.token)?.['x-mamage-unit-id'] || 'legacy';
+    return workspace === recoveryScope.workspace ? recoveryScope.read() : [];
+  }, [recoveryScope]);
+
   const openUploadPicker = React.useCallback(() => {
     if (DISABLE_UPLOAD_FEATURE) {
       Toast.warning('上传功能已禁用');
       return;
     }
+    const records = readActiveUploadRecovery();
+    if (records === null) Toast.warning('浏览器存储不可用，刷新后无法恢复本次上传');
+    setRecoveryRecords(records || []);
+    setRecoveryHint('');
     setUploadMode(true);
-  }, [DISABLE_UPLOAD_FEATURE]);
+  }, [DISABLE_UPLOAD_FEATURE, readActiveUploadRecovery]);
 
-  const handleFilesSelected = React.useCallback((files, droppedSectionId) => {
+  const handleFilesSelected = React.useCallback(async (files, droppedSectionId) => {
     if (DISABLE_UPLOAD_FEATURE) {
       Toast.warning('上传功能已禁用');
       return;
     }
     if (uploading) {
       Toast.warning('正在上传，请等待完成');
+      return;
+    }
+    const records = readActiveUploadRecovery();
+    if (records?.length) {
+      setRecoveryRecords(records);
+      setRecoveryHint('请先核对或放弃上次上传，再添加新文件');
+      setUploadMode(true);
       return;
     }
     const acceptedList = acceptedUploadFiles(files);
@@ -1230,13 +1268,63 @@ function ProjectDetailInner({
     if (uploadTimelineEnabled && nextSectionId && String(nextSectionId) !== String(selectedUploadSectionId || '')) {
       setSelectedUploadSectionId(nextSectionId);
     }
-    add(acceptedList, uploadTimelineEnabled && uploadTimelineSections.length ? nextSectionId : '');
-    if (droppedSectionId) setAutoUploadFromCount(stagingFiles.length);
+    const added = await add(acceptedList, uploadTimelineEnabled && uploadTimelineSections.length ? nextSectionId : '');
+    if (droppedSectionId && added) setAutoUploadFromCount(stagingFiles.length);
     setUploadMode(true);
     setUploadProgress(null);
-  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading, add, stagingFiles.length]);
+  }, [DISABLE_UPLOAD_FEATURE, selectedUploadSectionId, uploadTimelineEnabled, uploadTimelineSections, uploading, add, stagingFiles.length, readActiveUploadRecovery]);
+
+  const recoverSelectedPhotos = React.useCallback(async (files) => {
+    if (!recoveryScope || uploadInFlight.current || recoverySelection.current) return;
+    const selection = {};
+    recoverySelection.current = selection;
+    setSelectingRecovery(true);
+    setRecoveryHint('');
+    try {
+      const records = readActiveUploadRecovery();
+      if (!records?.length) {
+        setRecoveryHint('恢复记录已过期或不可用，请到原环节核对后再上传');
+        return;
+      }
+      const used = new Set(staged.map(row => row.recovery?.id));
+      const photos = acceptedUploadFiles(files).filter(file => !isVideoFile(file));
+      const matched = await matchPhotoUploadFiles(photos, records, used);
+      if (recoverySelection.current !== selection || getToken() !== recoveryScope.token) return;
+      for (const { file, record } of matched) {
+        if (recoverySelection.current !== selection) return;
+        await add([file], record.section, false, record);
+      }
+      if (matched[0]?.record.section) setSelectedUploadSectionId(matched[0].record.section);
+      if (matched.length !== files.length) {
+        setRecoveryHint('未匹配、已选过或已确认的文件未加入恢复，请重新选择待核对的原照片');
+      }
+      setUploadProgress(null);
+    } finally {
+      if (recoverySelection.current === selection) {
+        recoverySelection.current = null;
+        setSelectingRecovery(false);
+      }
+    }
+  }, [add, recoveryScope, readActiveUploadRecovery, staged]);
+
+  const discardPhotoRecovery = React.useCallback(() => {
+    if (uploadInFlight.current || selectingRecovery || getToken() !== recoveryScope?.token) return;
+    if (!window.confirm('放弃核对前，请确认原环节是否已有这些照片。放弃只会清除本页恢复记录。')) return;
+    if (!recoveryScope.forget(new Set(recoveryRecords.map(item => item.id)))) {
+      Toast.warning('无法清除恢复记录，请检查浏览器存储权限');
+      return;
+    }
+    clear();
+    setRecoveryRecords([]);
+    setRecoveryHint('');
+    setUploadProgress(null);
+  }, [clear, recoveryRecords, recoveryScope, selectingRecovery]);
 
   const cancelUpload = React.useCallback(() => {
+    recoverySelection.current = null;
+    setSelectingRecovery(false);
+    setRecoveryRecords([]);
+    setRecoveryHint('');
     clear();
     setUploadMode(false);
     setUploading(false);
@@ -1251,8 +1339,14 @@ function ProjectDetailInner({
     return () => window.removeEventListener('beforeunload', warnBeforeLeaving);
   }, [uploading]);
 
-  const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress, fromStaging = false) => {
+  const performUploadGroups = React.useCallback(async (groupedFiles, filesForProgress, fromStaging = false, recoveryFiles) => {
     if (!isAlbumReady() || !projectId || uploadInFlight.current) return;
+    const uploadScope = photoUploadScope(uploadScopeGuard.current?.signal);
+    if (uploadScope.token !== uploadToken || (uploadScope.workspace || 'legacy') !== String(galleryUnitId || 'legacy')
+        || uploadScope.signal?.aborted) {
+      Toast.warning('上传身份已切换，请回到原账号和工作区重试');
+      return;
+    }
     uploadInFlight.current = true;
     setUploading(true);
     setUploadProgress(createInitialUploadProgress(filesForProgress));
@@ -1260,6 +1354,7 @@ function ProjectDetailInner({
     const shouldAutoCollapseForVideoProcessing = filesForProgress.length > 0 && filesForProgress.every((file) => isVideoMeta(file));
     try {
       const handleProgress = (event) => {
+        if (uploadScope.signal?.aborted || getToken() !== uploadToken) return;
         if (event && event.phase === 'video-processing') {
           upsertVideoUploadPlaceholder(event, 'processing');
           if (shouldAutoCollapseForVideoProcessing) {
@@ -1271,18 +1366,29 @@ function ProjectDetailInner({
         }
         setUploadProgress((prev) => reduceUploadProgress(prev, event));
       };
-      const results = await uploadFileGroups(groupedFiles, {projectId, onProgress:handleProgress});
+      const results = await uploadFileGroups(groupedFiles, { projectId, onProgress: handleProgress,
+        recoveryScope, recoveryRecords: recoveryFiles, uploadScope });
+      if (uploadScope.signal?.aborted || getToken() !== uploadToken) return;
+      const saved = recoveryScope?.read();
+      const remainingIds = saved && new Set(saved.map(record => record.id));
+      const remainingRecovery = remainingIds
+        ? recoveryRecords.filter(record => remainingIds.has(record.id)) : recoveryRecords;
+      setRecoveryRecords(remainingRecovery);
       const succeeded = results.filter(row => row.status === 'fulfilled');
       const failed = results.filter(row => row.status === 'rejected');
       if (!fromStaging && failed.length) {
         const failedFiles = new Set(failed.map(row => row.file));
-        for (const [sectionId, files] of groupedFiles) add(files.filter(file => failedFiles.has(file)), sectionId, false);
+        for (const [sectionId, files] of groupedFiles) {
+          await add(files.filter(file => failedFiles.has(file)), sectionId, false);
+        }
       }
       const remaining = applyResults(results);
-      if (remaining) setUploadMode(true);
+      if (remaining || remainingRecovery.length) setUploadMode(true);
       else cancelUpload();
       if (!failed.length) Toast.success('上传成功');
-      else if (!failed.some(row => row.error?.uploadCompletionUnknown)) {
+      else if (failed.some(row => row.error?.uploadRecoveryMismatch)) {
+        setRecoveryHint('照片与原上传不符或恢复记录已失效，请重新选择原文件或到原环节核对');
+      } else if (!failed.some(row => row.error?.uploadCompletionUnknown)) {
         if (!succeeded.length) Toast.error(failed[0].error?.userMessage || '上传失败，可重试');
         else Toast.warning(`成功 ${succeeded.length} 个，${failed.length} 个可重试`);
       }
@@ -1317,7 +1423,7 @@ function ProjectDetailInner({
   upsertVideoUploadPlaceholder,
   removeVideoUploadPlaceholder,
   scheduleAnalysisPolling,
-  reloadGalleryFromServer, refreshAlbumSearch, hasAlbumSearch, isAlbumReady]
+  reloadGalleryFromServer, refreshAlbumSearch, hasAlbumSearch, isAlbumReady, recoveryScope, recoveryRecords, uploadToken, galleryUnitId]
   );
 
   const confirmUpload = React.useCallback(async () => {
@@ -1331,7 +1437,8 @@ function ProjectDetailInner({
       return;
     }
     const groupedFiles = stagedFilesBySection(staged, uploadTimelineEnabled && uploadTimelineSections.length);
-    await performUploadGroups(groupedFiles, stagingFiles, true);
+    await performUploadGroups(groupedFiles, stagingFiles, true,
+      new Map(staged.filter(row => row.recovery).map(row => [row.file, row.recovery])));
   }, [
   stagingFiles,
   staged,
@@ -1347,8 +1454,8 @@ function ProjectDetailInner({
   React.useEffect(() => {
     if (autoUploadFromCount === null) return;
     setAutoUploadFromCount(null);
-    if (stagingFiles.length > autoUploadFromCount) confirmUpload();
-  }, [autoUploadFromCount, stagingFiles.length, confirmUpload]);
+    if (stagingFiles.length > autoUploadFromCount && !staged.some(row => row.needsReceipt)) confirmUpload();
+  }, [autoUploadFromCount, staged, stagingFiles.length, confirmUpload]);
 
   const openEdit = React.useCallback(() => {
     if (!canEditAlbumInfo) return;
@@ -1461,6 +1568,13 @@ function ProjectDetailInner({
     setTimeout(() => {dropGestureGuardRef.current = false;}, 600);
     if (!isAlbumReady() || !canUploadPhotos) {Toast.warning('当前账号没有上传权限');return;}
     if (uploading) {Toast.warning('正在上传中，请稍候再拖入');return;}
+    const records = readActiveUploadRecovery();
+    if (records?.length) {
+      setRecoveryRecords(records);
+      setRecoveryHint('请先核对或放弃上次上传，再拖入新文件');
+      setUploadMode(true);
+      return;
+    }
     const accepted = acceptedUploadFiles(e.dataTransfer?.files);
     if (!accepted.length) return;
     const key = uploadTimelineEnabled && uploadTimelineSections.length ? String(sectionId || '') : '';
@@ -1469,7 +1583,7 @@ function ProjectDetailInner({
     if (uploadTimelineEnabled && uploadTimelineSections.length) setSelectedUploadSectionId(key);
     setUploadMode(true);
     performUploadGroups(new Map([[key, accepted]]), accepted);
-  }, [isMobile, canUploadPhotos, uploading, uploadTimelineEnabled, uploadTimelineSections, performUploadGroups, isAlbumReady]);
+  }, [isMobile, canUploadPhotos, uploading, uploadTimelineEnabled, uploadTimelineSections, performUploadGroups, isAlbumReady, readActiveUploadRecovery]);
 
   React.useEffect(() => {directFileDropRef.current = handleDirectFileDrop;}, [handleDirectFileDrop]);
 
@@ -3289,10 +3403,10 @@ function ProjectDetailInner({
     if (!initialOpenUpload) { uploadLinkHandled.current = false; return; }
     if (uploadLinkHandled.current || !gallerySettled) return;
     uploadLinkHandled.current = true;
-    if (!error && project && canUploadPhotos) setUploadMode(true);else
+    if (!error && project && canUploadPhotos) openUploadPicker();else
     if (!error) Toast.warning('当前账号没有该相册的上传权限');
     onInitialUploadHandled?.();
-  }, [initialOpenUpload, gallerySettled, error, project, canUploadPhotos, onInitialUploadHandled]);
+  }, [initialOpenUpload, gallerySettled, error, project, canUploadPhotos, onInitialUploadHandled, openUploadPicker]);
 
   React.useEffect(() => {
     if (!canUploadPhotos) return;
@@ -4333,10 +4447,10 @@ function ProjectDetailInner({
           onCancel={uploading ? () => Toast.warning('正在上传，请等待完成') : cancelUpload}
           okButtonProps={{
             loading: uploading,
-            disabled: !stagingFiles.length || uploadTimelineEnabled && uploadTimelineSections.length && hasUnassignedStagedFiles
+            disabled: selectingRecovery || !stagingFiles.length || uploadTimelineEnabled && uploadTimelineSections.length && hasUnassignedStagedFiles
           }}
           footer={review.length && !stagingFiles.length ? <Button type="primary" disabled={uploading} onClick={cancelUpload}>完成</Button> : undefined}
-          okText="确认上传"
+          okText={staged.some(row => row.needsReceipt) ? '核对并重试' : '确认上传'}
           cancelText="取消"
           closable={!uploading}
           width={isMobile ? 'calc(100vw - 12px)' : 720}
@@ -4346,7 +4460,11 @@ function ProjectDetailInner({
             selectedId={selectedUploadSectionId} onSelect={setSelectedUploadSectionId}
             staging={staging} uploading={uploading} progress={uploadProgress} projectId={projectId}
             onPick={() => fileInputRef.current?.click()} onFiles={handleFilesSelected}
-            onRemove={key => { remove(key); setUploadProgress(null); }} />
+            onRemove={key => { remove(key); setUploadProgress(null); }}
+            recoveryCount={recoveryRecords.filter(canReplayPhotoUpload).length}
+            manualRecoveryCount={recoveryRecords.filter(record => !canReplayPhotoUpload(record)).length}
+            recoveryHint={recoveryHint} selectingRecovery={selectingRecovery}
+            onRecover={recoverSelectedPhotos} onDiscardRecovery={discardPhotoRecovery} />
         </AlbumFormModal>
 
         <Modal

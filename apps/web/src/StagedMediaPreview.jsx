@@ -3,7 +3,7 @@ import { isBrowserUndisplayableImage, isVideoFile, undisplayableFormatLabel } fr
 import { getUploadPhaseLabel } from './utils/uploadProgress';
 
 export default function StagedMediaPreview({ item, prefix, sections, unassignedLabel, disabled, progress, onRemove, onAssign, onPreviewError }) {
-  const { file, preview, key, sectionId } = item;
+  const { file, preview, key, sectionId, needsReceipt } = item;
   const video = isVideoFile(file);
   const showStatus = progress && progress.phase !== 'queued';
   const failed = progress?.status === 'rejected';
@@ -17,13 +17,14 @@ export default function StagedMediaPreview({ item, prefix, sections, unassignedL
       <span className={`${prefix}-video-placeholder`}><span>{placeholder}</span></span>
       {!showStatus && <span className={`${prefix}-video-badge`}>{badge}</span>}
     </>}
-    <button type="button" className={`${prefix}-remove`} aria-label="移除媒体" title="移除" disabled={disabled}
+    <button type="button" className={`${prefix}-remove`} aria-label="移除媒体" title={needsReceipt ? "请先核对原上传" : "移除"} disabled={disabled || needsReceipt}
       onClick={event => { event.stopPropagation(); onRemove(key); }}>×</button>
     {showStatus && <span className={`${prefix}-status${done ? ' is-done' : failed ? ' is-failed' : ''}`}>
       {getUploadPhaseLabel(progress.phase, progress.status)}
     </span>}
     {sections?.length ? <select className={`${prefix}-section`} value={sectionId} aria-label="调整媒体环节"
-      disabled={disabled} onChange={event => onAssign(key, event.target.value)}>
+      disabled={disabled || needsReceipt} title={needsReceipt ? '请先核对原上传，再调整环节' : undefined}
+      onChange={event => onAssign(key, event.target.value)}>
       <option value="">{unassignedLabel}</option>
       {sections.map(section => <option key={section.sectionId} value={section.sectionId}>{section.name || '未命名环节'}</option>)}
     </select> : null}

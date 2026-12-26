@@ -3,6 +3,180 @@ const assert = require('node:assert/strict'), { test } = require('node:test');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
 const session = require('../src/services/sessionToken.js');
 
+const multipartDeclarations = [
+  'DIRECT_VIDEO_UPLOAD_CONCURRENCY', 'DIRECT_VIDEO_PART_URL_BATCH', 'DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY',
+  'NON_RETRYABLE_DIRECT_VIDEO_ERRORS', 'abortDirectVideoUpload', 'isNetworkLevelError', 'completeDirectUpload',
+  'runVideoPartWorkers', 'uploadVideoMultipart', 'uploadViaDirectVideo',
+];
+const partSize = 5 * 1024 ** 2;
+const makeVideo = (size = partSize * 13 + 17) => ({
+  name: 'fixture.mp4', type: 'video/mp4', size,
+  slice: (start, end) => ({ start, end, size: end - start }),
+});
+
+function multipartFixture(transport, file, { write, confirm, proxyFallback = false } = {}) {
+  let token = 'account-a', workspace = '17';
+  const controller = new AbortController();
+  const api = [], parts = [], progress = [];
+  const context = {
+    setTimeout: callback => setTimeout(callback, 1), parseMaybeJsonTags: () => undefined,
+    getToken: () => token,
+    sessionHeaders: value => ({ Authorization: `Bearer ${value}`, 'x-mamage-unit-id': workspace }),
+    emitUploadProgress: (_callback, event) => progress.push(event), resolveUploadApiUrl: path => path,
+    requestWithUploadProgress: async options => {
+      parts.push(options);
+      const number = Number(options.url.split('/').pop());
+      return write ? write(options, number) : {
+        status: 200, responseText: JSON.stringify({ etag: `tag-${number}` }), headers: `etag: tag-${number}`,
+      };
+    },
+    requestUploadJson: async (path, options) => {
+      api.push({ path, ...options });
+      context.assertPhotoUploadScope(options.scope);
+      const { data } = options;
+      if (path.endsWith('/init')) return {
+        sessionId: data.transport ? 'proxy-session' : 'session', partSize, partCount: Math.ceil(file.size / partSize),
+        transport: data.transport && proxyFallback ? 'proxy' : transport, partUploadUrlPath: '/proxy/{partNumber}',
+      };
+      if (path.endsWith('/parts')) return {
+        parts: data.partNumbers.slice().reverse().map(partNumber => ({ partNumber, uploadUrl: '/signed/' + partNumber })),
+      };
+      if (path.endsWith('/complete')) {
+        const receipt = confirm ? await confirm(data) : { id: 28 };
+        context.assertPhotoUploadScope(options.scope);
+        return receipt;
+      }
+      assert.ok(path.endsWith('/abort'));
+      return {};
+    },
+    getUploadFileLimitError: () => null, getUploadApiBase: async () => '',
+    normalizeUploadPayload: () => ({ file, fields: { projectId: 7 }, formData: null }),
+    isVideoFile: () => true,
+    uploadViaApi: async () => assert.fail('video bytes must not fall back to a second upload'),
+    MAX_VIDEO_API_FALLBACK_BYTES: Number.MAX_SAFE_INTEGER,
+    ...receiptHelpers,
+  };
+  loadPhotoService(context, [...multipartDeclarations, 'readHeader', 'photoUploadScope', 'assertPhotoUploadScope',
+    'uploadPhotos', 'shouldFallbackToApi', 'isDirectUploadUnavailable']);
+  const scope = context.photoUploadScope(controller.signal);
+  return {
+    api, parts, progress, controller, scope,
+    upload: () => context.uploadPhotos({}, { batchRoute: { scope } }),
+    switchWorkspace: () => { workspace = '18'; },
+    switchAccount: () => { token = 'account-b'; },
+  };
+}
+
+test('multipart slices and ETags stay ordered across out-of-order replies and bounded signature batches', async () => {
+  for (const transport of ['direct', 'proxy']) {
+    const file = makeVideo();
+    const finished = [];
+    let releaseFirst;
+    const fixture = multipartFixture(transport, file, {
+      async write(options, number) {
+        options.onProgress({ loaded: options.body.size });
+        if (number === 1) await new Promise(resolve => { releaseFirst = resolve; });
+        finished.push(number);
+        return { status: 200, responseText: number % 2 ? `{"etag":"tag-${number}"}` : 'not JSON', headers: `ETag: tag-${number}` };
+      },
+    });
+    const result = fixture.upload();
+    await until(() => finished.length > 0);
+    assert.notEqual(finished[0], 1);
+    releaseFirst();
+    assert.equal((await result).id, 28);
+    for (const part of fixture.parts) {
+      const number = Number(part.url.split('/').pop());
+      assert.deepEqual([part.body.start, part.body.end], [(number - 1) * partSize, Math.min(file.size, number * partSize)]);
+      assert.equal(part.withCredentials, transport === 'proxy');
+      assert.equal(part.headers?.Authorization, transport === 'proxy' ? 'Bearer account-a' : undefined);
+      assert.equal(part.headers?.['x-mamage-unit-id'], transport === 'proxy' ? '17' : undefined);
+    }
+    const batches = fixture.api.filter(call => call.path.endsWith('/parts')).map(call => Array.from(call.data.partNumbers));
+    assert.deepEqual(batches, transport === 'proxy' ? [] : [Array.from({ length: 12 }, (_, i) => 1 + i), [13, 14]]);
+    const completion = fixture.api.find(call => call.path.endsWith('/complete'));
+    assert.deepEqual(Array.from(completion.data.parts, ({ partNumber, etag }) => [partNumber, etag]),
+      Array.from({ length: 14 }, (_, i) => [i + 1, `tag-${i + 1}`]));
+    const loaded = fixture.progress.filter(event => event.phase === 'uploading').map(event => event.loaded);
+    assert.ok(loaded.every((value, i) => value <= file.size && (i === 0 || loaded[i - 1] <= value)));
+    assert.equal(loaded.at(-1), file.size);
+    assert.deepEqual(fixture.progress.slice(-2).map(event => event.phase), ['completing', 'done']);
+  }
+});
+
+test('a scope cancellation aborts active parts and never completes or resends video under new authorization', async () => {
+  for (const transport of ['direct', 'proxy']) for (const change of ['switchWorkspace', 'switchAccount', 'cancel']) {
+    const fixture = multipartFixture(transport, makeVideo(), {
+      write: ({ signal }) => new Promise((resolve, reject) => {
+        if (!signal) { resolve({ status: 200, headers: 'etag: late', responseText: '{"etag":"late"}' }); return; }
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      }),
+    });
+    const upload = fixture.upload();
+    const rejection = assert.rejects(upload, error => error.code === 'UPLOAD_SCOPE_CHANGED');
+    await until(() => fixture.parts.length === 2);
+    fixture[change]?.();
+    fixture.controller.abort();
+    await rejection;
+    assert.equal(fixture.parts.length, 2);
+    assert.ok(fixture.parts.every(part => part.signal === fixture.scope.signal));
+    assert.equal(fixture.api.filter(call => call.path.endsWith('/init')).length, 1);
+    assert.ok(fixture.api.every(call => !call.path.endsWith('/complete') && !call.path.endsWith('/abort')));
+  }
+});
+
+test('a scope change while awaiting completion keeps the original receipt unconfirmed', async () => {
+  for (const transport of ['direct', 'proxy']) {
+    let releaseReceipt;
+    const file = makeVideo(17);
+    const fixture = multipartFixture(transport, file, {
+      confirm: () => new Promise(resolve => { releaseReceipt = resolve; }),
+    });
+    const result = fixture.upload();
+    const rejection = assert.rejects(result, error => error.uploadCompletionUnknown && error.directUploadCompletionUnknown);
+    await until(() => releaseReceipt);
+    fixture.switchWorkspace();
+    fixture.controller.abort();
+    releaseReceipt({ id: 28 });
+    await rejection;
+    assert.equal(fixture.parts.length, 1);
+    assert.equal(fixture.api.filter(call => call.path.endsWith('/init')).length, 1);
+    assert.ok(fixture.api.every(call => !call.path.endsWith('/abort')));
+    assert.ok(fixture.progress.every(event => event.phase !== 'done' && event.phase !== 'fallback'));
+  }
+});
+
+test('a lost proxy completion after signed-route fallback only reconfirms the proxy session', async () => {
+  const fixture = multipartFixture('direct', makeVideo(17), {
+    proxyFallback: true,
+    write: async ({ url }) => {
+      if (url.startsWith('/signed/')) throw Object.assign(new Error('storage unavailable'), { status: 0 });
+      return { status: 200, responseText: '{"etag":"proxy-tag"}' };
+    },
+    confirm: async () => { throw new TypeError('lost completion response'); },
+  });
+  await assert.rejects(fixture.upload(), error => error.uploadCompletionUnknown && error.directUploadCompletionUnknown);
+  assert.deepEqual(fixture.parts.map(part => part.url), ['/signed/1', '/proxy/1']);
+  const calls = fixture.api.map(call => [call.path.split('/').at(-1), call.data.sessionId || call.data.transport]);
+  assert.deepEqual(calls, [['init', undefined], ['parts', 'session'], ['abort', 'session'],
+    ['init', 'proxy'], ['complete', 'proxy-session'], ['complete', 'proxy-session']]);
+});
+
+test('a proxy part retry reuses the slice and its progress never moves backward', async () => {
+  let attempts = 0;
+  const fixture = multipartFixture('proxy', makeVideo(17), {
+    write: async ({ onProgress }) => {
+      attempts++;
+      onProgress({ loaded: attempts === 1 ? 12 : 1 });
+      return attempts === 1 ? { status: 429 } : { status: 200, responseText: '{"etag":"proxy-tag"}' };
+    },
+  });
+  assert.equal((await fixture.upload()).id, 28);
+  assert.equal(fixture.parts.length, 2);
+  assert.equal(fixture.parts[0].body, fixture.parts[1].body);
+  assert.deepEqual(fixture.progress.filter(event => event.phase === 'uploading').map(event => event.loaded), [12, 17]);
+});
+
 test('transcoding is not announced before the server has accepted the uploaded video into the album', async () => {
   const phases = [], calls = [];
   let finishComplete;
@@ -13,8 +187,8 @@ test('transcoding is not announced before the server has accepted the uploaded v
     requestWithUploadProgress: async () => ({ status: 200, responseText: JSON.stringify({ etag: 'part-etag' }), headers: {} }),
     requestUploadJson: async url => { calls.push(url); return new Promise(resolve => { finishComplete = resolve; }); },
   };
-  loadPhotoService(Object.assign(context, receiptHelpers), ['completeDirectUpload', 'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy']);
-  const upload = context.uploadViaDirectVideoPartProxy({ sessionId: 'session', partSize: 5 * 1024 ** 2, partCount: 1, partUploadUrlPath: '/part/{partNumber}' }, file);
+  loadPhotoService(Object.assign(context, receiptHelpers), ['runVideoPartWorkers', 'uploadVideoMultipart']);
+  const upload = context.uploadVideoMultipart({ sessionId: 'session', transport: 'proxy', partSize, partCount: 1, partUploadUrlPath: '/part/{partNumber}' }, file);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(calls.length, 1);
   const beforeAccepted = phases.slice();
@@ -49,11 +223,7 @@ test('all video transports recover the original completion receipt without uploa
         return {id:28};
       },
     };
-    loadPhotoService(Object.assign(ctx, receiptHelpers), [
-      'DIRECT_VIDEO_UPLOAD_CONCURRENCY', 'DIRECT_VIDEO_PART_URL_BATCH', 'DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY',
-      'NON_RETRYABLE_DIRECT_VIDEO_ERRORS', 'abortDirectVideoUpload', 'isNetworkLevelError', 'completeDirectUpload',
-      'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy', 'uploadViaDirectVideo',
-    ]);
+    loadPhotoService(Object.assign(ctx, receiptHelpers), multipartDeclarations);
     const result = ctx.uploadViaDirectVideo(file, {projectId:7});
     if (outcome === 'recovered') assert.equal((await result).id,28);
     else await assert.rejects(result, error => error.uploadCompletionUnknown && error.directUploadCompletionUnknown);
@@ -92,11 +262,7 @@ test('multipart failure drains active parts before abort and stops scheduling ne
         assert.fail('A failed multipart upload cannot complete');
       },
     };
-    loadPhotoService(ctx, [
-      'DIRECT_VIDEO_UPLOAD_CONCURRENCY', 'DIRECT_VIDEO_PART_URL_BATCH', 'DIRECT_VIDEO_PROXY_UPLOAD_CONCURRENCY',
-      'NON_RETRYABLE_DIRECT_VIDEO_ERRORS', 'abortDirectVideoUpload', 'isNetworkLevelError',
-      'runVideoPartWorkers', 'uploadViaDirectVideoPartProxy', 'uploadViaDirectVideo',
-    ]);
+    loadPhotoService(ctx, multipartDeclarations);
     const partSize = 5242880;
     const file = { size: 14 * partSize, slice: (start, end) => ({ size: end - start }) };
     const uploading = ctx.uploadViaDirectVideo(file, { projectId: 7 });
