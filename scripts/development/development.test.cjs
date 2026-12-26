@@ -50,7 +50,7 @@ test('verified WeChat reports keep only selected article images, in original ord
     assert.equal(url, row.url);
     return { html: `<h1 id="activity-name">学院大会召开</h1><a id="js_name">学院研究生会</a>
       <span id="publish_time">2025年7月14日</span><div id="js_content">
-        <img data-src="${image(1)}"><p>七月十四日，学院大会在报告厅召开，学生代表参加会议。</p>
+        <img data-src="${image(1)}"><p style="color:#136">七月十四日，学院大会在报告厅召开，学生代表参加会议。</p>
         <img data-src="${image(2)}"><p>第一场会议</p><img data-src="${image(3)}"></div>` };
   };
   for (const change of [{ url: 'https://example.org/s/test' }, { publisher: '其他账号' },
@@ -68,6 +68,23 @@ test('verified WeChat reports keep only selected article images, in original ord
   assert.equal(item.sourceLabel, row.publisher);
   assert.equal(item.channel, '公众号');
   assert.deepEqual(item.illustrationUrls, calls);
+  assert.match(item.layout, /color:\s*#136/);
+  assert.equal(item.layout.match(/data-article-image/g).length, 2);
+  assert.doesNotMatch(item.layout, /https?:|wx-img/);
+  assert.throws(() => normalizeReport({ ...report, wechatBlocks: ['<p>不同内容</p>'] }), /REPORT_CONTENT_CHANGED/);
+  assert.equal(normalizeReport({ ...report, wechatBlocks: undefined, layout: '<script></script>' }).layout, undefined);
+});
+
+test('a second album reading a seeded revision retains WeChat text, formatting and image order', () => {
+  const { revisionBlocks } = require('./seed.cjs');
+  const { wechatContent } = serverRequire('./lib/activity_article_content');
+  const urls = ['https://mmbiz.qpic.cn/album/640?wx_fmt=jpeg&from=appmsg'];
+  const reading = wechatContent({ blocks: ['<p style="color:#136">活动现场</p><img src="' + urls[0] + '">' +
+    '<section style="background-image:url(' + urls[0] + ')"></section><p>代表发言</p>'] });
+  const reread = o => wechatContent({ blocks: revisionBlocks({ urls, ...o }) });
+  assert.deepEqual(reread({ reading }), reading);
+  assert.deepEqual(reread({ reading: { blocks: reading.blocks } }).blocks, reading.blocks);
+  assert.deepEqual(reread({}).blocks, [{ type: 'image', url: urls[0] }]);
 });
 
 test('sync requires explicit workspace and numeric IDs, with a paired album for the optional article', () => {

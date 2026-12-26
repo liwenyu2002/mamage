@@ -1,16 +1,40 @@
 const { randomUUID, createHash } = require('node:crypto');
-const { catalog } = require('./paths.cjs');
+const { catalog, serverRequire } = require('./paths.cjs');
+
+const digest = s => createHash('sha256').update(s).digest('hex');
+
+// Other albums can link to the same monitor revision after the initial seed.
+// Rebuild it from the safe reading copy instead of reducing it to an image list.
+function revisionBlocks({ reading, urls }) {
+  const $ = serverRequire('cheerio').load(reading?.layout || '', null, false);
+  if (reading?.layout) {
+    const sources = new Map(urls.map(url => [digest(url), url]));
+    $('[data-article-image],[data-article-bg]').each((_, node) => {
+      const el = $(node);
+      const src = sources.get(el.attr('data-article-image') || el.attr('data-article-bg'));
+      if (!src) throw Error('Missing local article image');
+      if (el.is('img')) el.attr('src', src);
+      else el.attr('style', (el.attr('style') || '') + ';background-image:url("' + src + '")');
+      el.removeAttr('data-article-image data-article-bg');
+    });
+    return [$.html()];
+  }
+  const tags = { heading: 'h2', quote: 'blockquote', list: 'li', caption: 'figcaption' };
+  const items = reading?.blocks || urls.map(url => ({ type: 'image', url }));
+  return items.map(b => b.type === 'image' ? $.html($('<img>').attr({ src: b.url, alt: b.alt || '' })) :
+    $.html($('<' + (tags[b.type] || 'p') + '>').text(b.text)));
+}
 
 async function seedArticle(db, article, project) {
-  const digest = s => createHash('sha256').update(s).digest('hex');
-  const blocks = JSON.stringify(article.urls.map(url => '<img src="' + url.replaceAll('&', '&amp;').replaceAll('"', '&quot;') + '">'));
+  const blocks = JSON.stringify(revisionBlocks(article));
+  const text = article.reading?.blocks.map(block => block.text || block.alt).filter(Boolean).join('\n') || '';
   const published = Date.parse(article.day) || 0;
   await db.query(`INSERT INTO wechat_monitor_articles (id,account_id,scope_key,canonical_key,source_url,title,author,
     published_at,identity_status,current_revision_id,first_seen_at,last_seen_at)
     VALUES (?,1,'1:1',?,?,?,?,?,'biz_verified',1,?,?)`,
   [article.id, digest(article.url), article.url, article.title, article.author, published, published, published]);
   await db.query(`INSERT INTO wechat_monitor_revisions (id,article_id,content_hash,blocks,plain_text,style_blocks,visual_features,metadata)
-    VALUES (1,?,?,?,'','[]','{}','{}')`, [article.id, digest(blocks), blocks]);
+    VALUES (1,?,?,?,?,'[]','{}','{}')`, [article.id, digest(blocks), blocks, text]);
   const [{ insertId }] = await db.query(`INSERT INTO activity_events (scope_key,name,event_date,created_by)
     VALUES ('1:1',?,?,1)`, [project.name, project.event_date]);
   await db.query('INSERT INTO activity_albums (event_id, project_id) VALUES (?,?)', [insertId, project.id]);
@@ -18,10 +42,9 @@ async function seedArticle(db, article, project) {
     VALUES (?,?,1,'公众号',?,?,?,?,'linked')`, [insertId, article.id, article.title, article.url, digest(article.url), article.day]);
   // Snapshots made before the reader only have an image manifest.
   if (article.reading) {
-    const { blocks, partial } = article.reading;
-    const text = blocks.map(block => block.text || block.alt).filter(Boolean).join('\n');
-    await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial) VALUES (?,?,?,?)',
-      [asset.insertId, JSON.stringify(blocks), text, partial ? 1 : 0]);
+    const { blocks, partial, layout } = article.reading;
+    await db.query('INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial,wechat_layout) VALUES (?,?,?,?,?)',
+      [asset.insertId, JSON.stringify(blocks), text, partial ? 1 : 0, layout || null]);
   }
 }
 
@@ -74,4 +97,4 @@ async function seed(db, profile) {
     throw error;
   }
 }
-module.exports = { seed };
+module.exports = { seed, revisionBlocks };

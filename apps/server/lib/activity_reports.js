@@ -5,7 +5,7 @@ const path = require('node:path');
 const { assetValues, field } = require('./activity_values');
 const { hash } = require('./wechat_monitor_content');
 const { normalizeReportImages } = require('./activity_article_photos');
-const { validateBlocks } = require('./activity_article_content');
+const { validateBlocks, wechatContent } = require('./activity_article_content');
 
 const MAX_BYTES = 2 * 1024 * 1024;
 function normalizeReport(row) {
@@ -17,8 +17,14 @@ function normalizeReport(row) {
     // an operator-supplied URL list or fall back to another publisher's CDN.
     const blocks = validateBlocks(row.blocks);
     if (!blocks.some(b => b.text)) throw Error('INCOMPLETE_REPORT');
+    let layout;
+    if (row.wechatBlocks) {
+      const copy = wechatContent({ title: report.title, blocks: row.wechatBlocks });
+      if (!copy || copy.partial || hash(copy.blocks) !== hash(blocks)) throw Error('REPORT_CONTENT_CHANGED');
+      layout = copy.layout;
+    }
     const illustrationUrls = [...new Set(blocks.filter(b => b.type === 'image').map(b => b.url))];
-    return { ...report, publisher, illustrationUrls, blocks };
+    return { ...report, publisher, illustrationUrls, blocks, ...(layout && { layout }) };
   }
   const illustrationUrls = normalizeReportImages(row.url, row.illustrationUrls);
   const report = assetValues({ ...row, channel: '其他' });

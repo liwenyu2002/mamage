@@ -55,11 +55,11 @@ function createRouter(dependencies = {}) {
     activities.linkArticle(conn, ctx, id(p.projectId), body), 201));
   router.delete('/albums/:projectId/articles/:assetId', run((conn, ctx, p, body) =>
     activities.unlinkArticle(conn, ctx, id(p.projectId), id(p.assetId), body)));
-  const readingCopy = req => withTransaction(db, conn => activities.articles(conn, req.activity,
-    id(req.params.projectId), false, id(req.params.assetId)));
+  const readingCopy = (req, options) => withTransaction(db, conn => activities.articles(conn, req.activity,
+    id(req.params.projectId), false, id(req.params.assetId), options));
   router.get('/albums/:projectId/articles/:assetId', async (req, res, next) => {
     try {
-      const article = await readingCopy(req);
+      const article = await readingCopy(req, { includeLayout: true });
       await loadContent(article);
       res.json(forReader({ blocks: [], summary: article.summary, ...article.archive }));
     } catch (error) { next(error); }

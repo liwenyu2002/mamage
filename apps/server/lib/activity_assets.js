@@ -124,7 +124,7 @@ async function forAlbum(db, ctx, projectId) {
 // A change of linked albums or sections invalidates an open confirmation dialog.
 const targetVersion = event => hash([event.id, event.albums.map(a => [a.projectId, a.sectionId])]);
 
-async function articles(db, ctx, projectId, withPhotos = false, assetId = null) {
+async function articles(db, ctx, projectId, withPhotos = false, assetId = null, options) {
   const project = await album(db, ctx, projectId);
   const events = await list(db, ctx, { projectId });
   const bindings = new Map(events.map(event => [event.id, event.albums.find(a => a.projectId === projectId)]));
@@ -149,7 +149,7 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null) 
   }
 
   if (assetId && !rows.length) throw missing();
-  await loadArchives(db, ctx, rows);
+  await loadArchives(db, ctx, rows, options);
   if (assetId) return rows[0];
   const sections = new Set();
   for (const article of rows) {

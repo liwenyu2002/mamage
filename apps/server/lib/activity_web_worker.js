@@ -42,9 +42,9 @@ async function discover({ db, job, event, context, photos, query, history, now, 
   const fetched = await mapConcurrent(selected, 2, async row => {
     if (!active()) return;
     try {
-      const { blocks, partial } = await fetchArticle(row);
+      const { blocks, partial, layout } = await fetchArticle(row);
       const plainText = blocks.map(b => b.text).filter(Boolean).join('\n');
-      if (plainText) return { ...row, blocks, partial, plainText };
+      if (plainText) return { ...row, blocks, partial, plainText, layout };
     } catch { /* An unreadable page must not block other publishers. */ }
   });
   if (!active()) return [];

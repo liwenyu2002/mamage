@@ -1,5 +1,8 @@
-// Store ordered reading blocks. Never retain executable markup, inline styles or external links.
+// The searchable, ordered blocks are authoritative even when a layout is available.
 const cheerio = require('cheerio');
+const { extractFullArticleFromHtml } = require('./wechat_article_import');
+const { fetchWechatArticleHtml } = require('./wechat_article_source');
+const { wechatLayout } = require('./activity_wechat_layout');
 const { parsed, hash } = require('./wechat_monitor_content');
 const { wechatImageUrl, normalizeReportImages } = require('./activity_article_photos');
 const { openPublicHttps, readLimitedText } = require('./public_remote_fetch');
@@ -102,13 +105,31 @@ function readBody($, root, title, reportUrls, pageUrl) {
   let prefix = '';
   for (let i = 0; i < Math.min(blocks.length, 6) && blocks[i].text; i++) {
     prefix += same(blocks[i].text);
-    if (prefix === same(title)) { blocks.splice(0, i + 1); break; }
+    if (prefix === same(title)) {
+      blocks.splice(0, i + 1);
+      // The reader already prints this heading. Remove its whole leading
+      // wrapper when it is purely text, including any empty decorative grid.
+      if (!reportUrls && !pageUrl) {
+        for (let first = root.children().first(); first.length; first = first.children().first()) {
+          if (same(first.text()) !== prefix || first.find('img,image,[style*="url("]').addBack('[style*="url("]').length) continue;
+          first.remove();
+          break;
+        }
+      }
+      break;
+    }
     if (!same(title).startsWith(prefix)) break;
   }
   return { blocks: validateBlocks(blocks, reportUrls, pageUrl), partial };
 }
 
 async function fetchWebContent(article, open) {
+  if (new URL(article.url).hostname === 'mp.weixin.qq.com') {
+    const { html } = await fetchWechatArticleHtml(article.url, { open });
+    const content = wechatContent(article, html);
+    if (!content?.blocks.some(b => b.text)) throw Error('NO_VERIFIED_ARTICLE');
+    return content;
+  }
   const { findArticleBody } = require('./activity_page');
   const { $, url } = await fetchPage(article.url, open);
   const found = findArticleBody($, article.title);
@@ -120,14 +141,26 @@ async function fetchWebContent(article, open) {
 }
 
 function wechatContent({ blocks, title }, html) {
-  const source = parsed(blocks);
-  if (!html && (!Array.isArray(source) || !source.every(item => typeof item === 'string'))) return null;
-  const $ = cheerio.load(html || source.join('\n'));
+  let source = parsed(blocks);
   if (html) {
-    const headline = $('#activity-name').first().text() || $('meta[property="og:title"]').attr('content');
-    if (!same(title) || same(headline) !== same(title)) return null;
+    const article = extractFullArticleFromHtml(html);
+    if (!same(title) || same(article.title) !== same(title)) return null;
+    source = article.blocks;
   }
-  return readBody($, html ? $('#js_content').first() : $('body'), title);
+  if (!Array.isArray(source) || !source.every(item => typeof item === 'string')) return null;
+  const $ = cheerio.load(source.join(''));
+  const root = $('body');
+  const content = readBody($, root, title);
+  // The editor only returns element blocks. Some plain posts put text
+  // directly on #js_content, or in one wrapper alongside a bare image.
+  if (html && !content.blocks.some(b => b.text)) {
+    const raw = cheerio.load(html);
+    const fallback = readBody(raw, raw('#js_content').first(), title);
+    if (fallback.blocks.some(b => b.text)) return fallback;
+  }
+  const layout = !content.partial && wechatLayout($, root, content.blocks);
+  if (layout) content.layout = layout;
+  return content;
 }
 
 async function fetchReportBlocks(report, open = openPublicHttps) {
@@ -146,8 +179,8 @@ async function fetchReportBlocks(report, open = openPublicHttps) {
   return blocks;
 }
 
-function forReader({ blocks, partial, summary }) {
-  return { summary, blocks: blocks.map(({ type, text, url, alt }) => type === 'image'
+function forReader({ blocks, partial, summary, layout }) {
+  return { summary, ...(layout && { layout }), blocks: blocks.map(({ type, text, url, alt }) => type === 'image'
     ? { type, key: hash(url), ...(alt && { alt }) } : { type, text }), ...(partial && { partial: true }) };
 }
 

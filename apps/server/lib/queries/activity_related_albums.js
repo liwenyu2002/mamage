@@ -94,8 +94,8 @@ async function copyArticle(db, ctx, article, eventId) {
     SELECT ?,intel_id,version FROM activity_intel_reviews WHERE asset_id=?`, ids);
   await db.query(`INSERT INTO activity_web_reviews(asset_id,candidate_key)
     SELECT ?,candidate_key FROM activity_web_reviews WHERE asset_id=?`, ids);
-  await db.query(`INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
-    SELECT ?,blocks,plain_text,partial FROM activity_article_archives WHERE asset_id=?`, ids);
+  await db.query(`INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial,wechat_layout)
+    SELECT ?,blocks,plain_text,partial,wechat_layout FROM activity_article_archives WHERE asset_id=?`, ids);
   await record(db, ctx, eventId, 'linked', { assetId: result.insertId });
 }
 

@@ -57,6 +57,63 @@ test('legacy WeChat blocks and opaque trusted report placeholders use only their
   await assert.rejects(fetchReportBlocks(report, async () => page('')));
 });
 
+test('the editor reverse import retains WeChat typography and carousel order without remote resources', () => {
+  const image = 'https://mmbiz.qpic.cn/news/640?wx_fmt=jpeg';
+  const frame = '<svg viewBox="0 0 640 480"><g><foreignObject width="640" height="480">' +
+    '<svg style="background-size:cover;background-image:url(' + image + ')"></svg></foreignObject>' +
+    '<animateTransform attributeName="transform" type="translate" dur="8s" values="0 0;640 0"></animateTransform></g></svg>';
+  const html = '<h1 id="activity-name">' + title + '</h1><div id="js_content">' +
+    '<p style="color:#336699;line-height:1.75" onclick="bad()">报道开头</p>' +
+    '<img src="data:image/gif;base64,blank" data-src="' + image + '">' +
+    '<p><a href="https://example.org">与会代表交流</a></p>' + frame +
+    '<p style="font-size:15px;position:fixed;opacity:0">正文结尾</p></div>';
+  const content = wechatContent({ title }, html);
+  const { blocks, layout } = forReader(content);
+  assert.equal(wechatContent({ title: '不相关的报道' }, html), null);
+  assert.deepEqual(blocks.map(b => b.text || b.key), ['报道开头', hash(image), '与会代表交流', hash(image), '正文结尾']);
+  assert.match(layout, /color:\s*#336699.*报道开头.*<img.*与会代表交流.*<svg.*正文结尾/s);
+  assert.match(layout, /<animateTransform[^>]+attributeName="transform"/);
+  assert.ok(layout.includes('data-article-image="' + hash(image) + '"'));
+  assert.ok(layout.includes('data-article-bg="' + hash(image) + '"'));
+  assert.doesNotMatch(layout, /http|wx-img|onclick|fixed|data-src|href|url\(/i);
+});
+
+test('plain text survives reverse import and a duplicate title grid cannot leave a blank header', () => {
+  const article = body => wechatContent({ title }, '<h1 id="activity-name">' + title + '</h1><div id="js_content">' + body + '</div>');
+  const bare = article('开头正文<img src="https://mmbiz.qpic.cn/album/640">结尾正文');
+  assert.deepEqual(bare.blocks.map(b => b.text || b.type), ['开头正文', 'image', '结尾正文']);
+  const decorated = article('<section style="display:grid;aspect-ratio:1"><p>' + title + '</p></section>' +
+    '<p style="color:#fff;background-image:linear-gradient(60deg,#c00,#800)">开幕环节</p>');
+  assert.match(decorated.layout, /linear-gradient/);
+  assert.doesNotMatch(decorated.layout, /grid|海岚大学/);
+  assert.deepEqual(decorated.blocks.map(b => b.text), ['开幕环节']);
+});
+
+test('legacy layout cannot request resources, retarget SVG, or replace readable text', () => {
+  const clean = html => wechatContent({ title, blocks: [html] });
+  const body = '<p style="color:red;fill:url(//tracker);font-family:var(--url)" data-article-bg="spoof" onload="bad()">正文</p>';
+  const data = clean(body + '<!--tracking--><script>hidden</script>');
+  assert.match(data.layout, /color: red/);
+  assert.doesNotMatch(data.layout, /url|spoof|onload|hidden|tracking/);
+  for (const extra of ['<svg><animateTransform attributeName="href" type="translate"/></svg>',
+    '<img data-src="https://example.org/tracker">', '<svg><use href="bad"></use></svg>']) {
+    const article = clean(body + extra);
+    assert.equal(article.layout, undefined);
+    assert.equal(article.blocks[0].text, '正文');
+  }
+});
+
+test('animated WeChat headers survive conversion even if the opening frame is blank', async () => {
+  const source = await sharp(Buffer.from([255, 255, 255, 22, 38, 64]), {
+    raw: { width: 1, height: 2, channels: 3, pageHeight: 1 },
+  }).gif({ delay: [50, 100] }).toBuffer();
+  const image = 'https://mmbiz.qpic.cn/header/640?wx_fmt=gif';
+  const read = createArticleImages({ storage: { isConfigured: () => false }, download: async () => source });
+  const result = await sharp(await read('10:20', image)).metadata();
+  assert.equal(result.format, 'webp');
+  assert.equal(result.pages, 2);
+});
+
 test('private reading images are coalesced within a workspace and isolated across workspaces', async () => {
   const bytes = await sharp({ create: { width: 4, height: 6, channels: 3, background: '#126' } }).png().toBuffer();
   const cached = new Map();

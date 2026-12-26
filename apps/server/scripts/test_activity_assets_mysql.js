@@ -24,6 +24,8 @@ async function seed(db) {
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_004_activity_web'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_005_activity_web_photos'));
   for (let i = 0; i < 2; i++) await db.query(sql('20261226_006_activity_related_albums'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_007_activity_article_layout'));
+  for (let i = 0; i < 2; i++) await db.query(sql('20261226_008_activity_web_layout'));
   await db.query(`ALTER TABLE projects ADD COLUMN event_date DATE NULL, ADD COLUMN description TEXT NULL,
     ADD COLUMN created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
     CREATE TABLE photos(id INT PRIMARY KEY, project_id INT, timeline_section_id INT, capture_time DATE, KEY(project_id));`);
@@ -318,6 +320,60 @@ if (require.main === module) test('whole-album report from a scoped catalog stay
     assert.equal(url, image);
     return Buffer.from('image-data');
   });
+});
+
+if (require.main === module) test('a WeChat reading copy restores only a verified layout and indexes the missing text', {
+  skip: !socketPath && 'Set MAMAGE_ACTIVITY_TEST_SOCKET to an isolated local test socket',
+}, async () => {
+  const { reportCatalog } = require('../lib/activity_reports');
+  const { wechatContent } = require('../lib/activity_article_content');
+  const url = 'https://mp.weixin.qq.com/s/demo-1';
+  const image = 'https://mmbiz.qpic.cn/album/640?wx_fmt=jpeg';
+  const title = '创业企业的财务底层逻辑';
+  const wechatBlocks = ['<p style="color:#125">独立检索词</p>', '<img src="' + image + '">',
+    '<p>会后交流</p>', '<img src="' + image + '">'];
+  const { blocks } = wechatContent({ title, blocks: wechatBlocks });
+  const catalog = reportCatalog({ '10:20': [{ title, url, publisher: '测试', publishedAt: '2025-10-10', blocks, wechatBlocks }] });
+  await sandbox(async (db, base) => {
+    const root = base + '/api/activity-assets';
+    const reader = root + '/albums/1/articles/1';
+    const read = async () => (await fetch(reader)).json();
+    const manifest = [{ type: 'image', url: image }];
+    await db.query(`INSERT INTO activity_events (id,scope_key,name,event_date,created_by) VALUES (1,'10:20','大会','2025-09-23',7);
+      INSERT INTO activity_albums (event_id,project_id) VALUES (1,1);
+      INSERT INTO activity_assets (id,event_id,article_id,revision_id,channel,title,source_url,url_hash,published_at,state)
+        VALUES (1,1,1,1,'公众号',?,?,'1','2025-10-10','linked');
+      UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1;
+      INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES (1,?,'')`,
+    [title, url, JSON.stringify(['<img src="' + image + '">']), JSON.stringify(manifest)]);
+    assert.equal((await fetch(reader, { headers: { 'x-test-unit': '30' } })).status, 404);
+    const original = await read();
+    assert.match(original.layout, /color:\s*#125/);
+    assert.doesNotMatch(JSON.stringify(original), /mmbiz|wx-img/);
+    assert.equal(original.blocks.length, 4);
+    assert.equal(original.blocks[1].key, original.blocks[3].key);
+    assert.equal((await (await fetch(root + '/search?q=独立检索词')).json()).events.length, 1);
+    catalog.get('10:20').clear();
+    assert.deepEqual(await read(), original);
+
+    // Older, full-text copies can inherit styles only from the same content.
+    await db.query('UPDATE wechat_monitor_revisions SET blocks=? WHERE id=1', [JSON.stringify(wechatBlocks)]);
+    await db.query('UPDATE activity_article_archives SET wechat_layout=NULL WHERE asset_id=1');
+    assert.deepEqual(await read(), original);
+    for (const previous of [[{ type: 'image', url: image + '&other=1' }], [{ type: 'paragraph', text: '已确认的不同版本' }]]) {
+      await db.query('UPDATE activity_article_archives SET wechat_layout=NULL,blocks=? WHERE asset_id=1', [JSON.stringify(previous)]);
+      const current = await read();
+      assert.equal(current.layout, undefined);
+      assert.equal(current.blocks.length, 1);
+    }
+    await db.query(`UPDATE activity_article_archives SET wechat_layout=NULL,blocks=?,plain_text='' WHERE asset_id=1;
+      UPDATE wechat_monitor_revisions SET blocks=?,plain_text='从同一版本保留的纯文本' WHERE id=1`,
+    [JSON.stringify(manifest), JSON.stringify(['<img src="' + image + '">'])]);
+    const partial = await read();
+    assert.equal(partial.partial, true);
+    assert.equal(partial.blocks[0].text, '从同一版本保留的纯文本');
+    assert.equal(partial.blocks[1].key, original.blocks[1].key);
+  }, new Map(), undefined, catalog);
 });
 
 module.exports = { sandbox, addPhotoFields };

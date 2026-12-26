@@ -9,39 +9,56 @@ import { cycleDialogTab, useModalFocus } from './ui/dialogFocus';
 import { isComposingKey } from './utils/keyboard';
 import './AlbumArticleReader.css';
 
-const IMAGE_KEY = /^[a-f0-9]{64}$/;
+const validImage = block => block.type === 'image' && typeof block.key === 'string' && /^[a-f0-9]{64}$/.test(block.key);
+const ArticleLayout = React.lazy(() => import('./AlbumArticleLayout').catch(() => ({
+  default: ({ children }) => children,
+})));
+
+// One authenticated request and object URL per key, even for repeated carousel frames.
+function observeImages(path, body, images) {
+  const controller = new AbortController();
+  const { signal } = controller;
+  const loads = new Map(), urls = [];
+  let observer;
+  function load(target) {
+    observer?.unobserve(target);
+    for (const { key, show } of images.get(target)) {
+      if (!loads.has(key)) {
+        loads.set(key, request(`/api/activity-assets${path}/images/${key}`, {
+          signal, cache: 'no-store', readResponse: response => response.blob(),
+        }).then(blob => {
+          if (signal.aborted) return;
+          const url = URL.createObjectURL(blob);
+          urls.push(url);
+          return url;
+        }).catch(() => ''));
+      }
+      loads.get(key).then(url => { if (!signal.aborted) show(url); });
+    }
+  }
+  if ('IntersectionObserver' in window) {
+    observer = new IntersectionObserver(entries => {
+      for (const entry of entries) if (entry.isIntersecting) load(entry.target);
+    }, { root: body, rootMargin: '200px 0px' });
+  }
+  for (const target of images.keys()) {
+    if (observer) observer.observe(target);
+    else load(target);
+  }
+  return () => {
+    observer?.disconnect();
+    controller.abort();
+    for (const url of urls) URL.revokeObjectURL(url);
+  };
+}
 
 function ArticleImage({ path, block, caption, match, onPreview }) {
   const frame = React.useRef(null);
   const [url, setUrl] = React.useState(null);
   const [thumbFailed, setThumbFailed] = React.useState(false);
   const { key, width, height, alt } = block;
-  React.useEffect(() => {
-    const controller = new AbortController();
-    const { signal } = controller;
-    let objectUrl, observer;
-    function load() {
-      observer?.disconnect();
-      request(`/api/activity-assets${path}/images/${key}`, {
-        signal, cache: 'no-store', readResponse: response => response.blob(),
-      }).then(blob => {
-        if (signal.aborted) return;
-        objectUrl = URL.createObjectURL(blob);
-        setUrl(objectUrl);
-      }).catch(() => { if (!signal.aborted) setUrl(''); });
-    }
-    if ('IntersectionObserver' in window) {
-      observer = new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) load();
-      }, { root: frame.current.closest('.mamage-modal-body'), rootMargin: '200px 0px' });
-      observer.observe(frame.current);
-    } else load();
-    return () => {
-      observer?.disconnect();
-      controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
-  }, [path, key]);
+  React.useEffect(() => observeImages(path, frame.current.closest('.mamage-modal-body'),
+    new Map([[frame.current, [{ key, show: setUrl }]]])), [path, key]);
 
   const src = url === '' && !thumbFailed ? match?.thumbSrc : url;
   const ratio = Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0
@@ -68,7 +85,7 @@ function ArticleBlocks({ path, blocks, matchImage, onPreview }) {
     if (type === 'image') {
       const next = blocks[i + 1];
       const caption = next?.type === 'caption' && next.text;
-      if (typeof key !== 'string' || !IMAGE_KEY.test(key)) {
+      if (!validImage(block)) {
         return <p key={i} className="album-reader__note">{caption || '配图暂时无法显示'}</p>;
       }
       return <ArticleImage key={i} path={path} block={block} caption={caption}
@@ -132,10 +149,20 @@ export default function AlbumArticleReader({ projectId, article, matchImage, pre
 
   function renderBody() {
     if (!detail) return <p role="status" className="album-reader__note">正在加载正文…</p>;
-    if (detail.blocks?.length) return <>
-      <ArticleBlocks path={path} blocks={detail.blocks} matchImage={matchImage} onPreview={preview} />
-              {detail.partial && <p role="status" className="album-reader__note">部分图文未收录{article.link && '，可打开原文查看'}。</p>}
-    </>;
+    if (detail.blocks?.length) {
+      const blocks = <ArticleBlocks path={path} blocks={detail.blocks} matchImage={matchImage} onPreview={preview} />;
+      const wechat = article.link?.startsWith('https://mp.weixin.qq.com/s') &&
+        typeof detail.layout === 'string' && detail.layout.trim();
+      return <>
+        {wechat ? <React.Suspense fallback={<p role="status" className="album-reader__note">正在加载排版…</p>}>
+          <ArticleLayout path={path} layout={detail.layout} blocks={detail.blocks} matchImage={matchImage}
+            onPreview={preview} previewing={previewing} observeImages={observeImages} validImage={validImage}>
+            {blocks}
+          </ArticleLayout>
+        </React.Suspense> : blocks}
+        {detail.partial && <p role="status" className="album-reader__note">部分图文未收录{article.link && '，可打开原文查看'}。</p>}
+      </>;
+    }
     const summary = detail.summary || article.summary;
     return <>
       {summary && <><h3>摘要</h3><p>{summary}</p></>}

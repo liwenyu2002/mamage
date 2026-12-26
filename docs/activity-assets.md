@@ -14,6 +14,10 @@
 
 点卡片标题在图库内阅读，点右上角的箭头打开原文。阅读版按原文顺序保留标题、段落、引用、列表、配图和图注。点已匹配的配图可以看本册大图，关闭后回到刚才的阅读位置。卡片最多展示 3 张本册照片，最后一张上的「+N」表示还有 N 张。
 
+有完整排版的公众号推文直接使用编辑台「整文复现」的样式。正文保留在独立的阅读区域，标题、段落、配图和支持的轮播沿用原文顺序。轮播中的「本册」按钮对应当前显示的照片，重复帧只匹配一次。图片通过图库权限校验后加载。排版缺失或含不支持的内容时，自动按图文顺序阅读。搜索仍使用纯文本。
+
+首次打开尚无排版的老存档时，图库只核对当前工作空间已保存的版本和已核实的报道。已有正文和图片顺序一致才能补入排版。只有图片清单的历史副本，可在独立配图地址及顺序完全相符时补回正文。已确认的其他正文保持原样。
+
 - 缩略图来自本册，顺序跟随原文。同一张重复出现只展示一次。文章关联到某个时间线环节时只在该环节内匹配。未确认、已排除的报道和个人草稿不会出现在这里。
 - 优先使用当前工作空间的公众号正文存档。对来自情报订阅且已确认的公众号文章，未存档时尝试读取公开原文，遇到验证即停。其他链接没有可用存档时仍可打开原文。「暂时无法读取配图」和「本册未找到同图」分别表示缺少对比材料和比对后没有可靠结果。
 - 电脑端先查询报道，有已确认链接才开始比对。手机和窄窗口点开后才请求数据。图库照片不会发给公众号或情报引擎。服务端按每批 128 张缩略图处理，单次最多对比 60 幅配图，使用 OpenCV 检查局部特征、裁剪后的几何关系和画面差异。接近的多个候选会被略过。相似连拍、二次编辑或缺失缩略图都可能造成错漏，匹配只用于找图，不自动写入刊用记录。
@@ -134,7 +138,7 @@ ACTIVITY_INTEL_TOKEN_FILE=/run/mamage-intel/token
 ## 接入与验收
 
 - 内部接口挂在 `/api/activity-assets`，沿用登录会话、当前工作空间和 `ai.generate` 权限。读活动须能看见所有关联相册。编辑须对所有关联相册有信息编辑权，不能混用个人受限相册和小组可见相册。跨组照片共享与外部分享链接不开放活动资料。
-- 完整发布按文件顺序执行[活动基础迁移](../apps/server/scripts/migrations/20261226_001_activity_assets.sql)、定时匹配、[阅读版存档](../apps/server/scripts/migrations/20261226_003_activity_article_archives.sql)、[全网检索](../apps/server/scripts/migrations/20261226_004_activity_web.sql)和[配图核对](../apps/server/scripts/migrations/20261226_005_activity_web_photos.sql)迁移。历史报道在有可用资料时按需补存，迁移不会自动确认报道。
+- 完整发布按文件顺序执行[活动基础迁移](../apps/server/scripts/migrations/20261226_001_activity_assets.sql)、定时匹配、[阅读版存档](../apps/server/scripts/migrations/20261226_003_activity_article_archives.sql)、[全网检索](../apps/server/scripts/migrations/20261226_004_activity_web.sql)、[配图核对](../apps/server/scripts/migrations/20261226_005_activity_web_photos.sql)、[关联相册](../apps/server/scripts/migrations/20261226_006_activity_related_albums.sql)、[公众号排版](../apps/server/scripts/migrations/20261226_007_activity_article_layout.sql)和[候选文章排版](../apps/server/scripts/migrations/20261226_008_activity_web_layout.sql)迁移。历史报道在有可用资料时按需补存，迁移不会自动确认报道。
 - [接口](../apps/server/routes/activity_assets.js)与[匹配规则](../apps/server/lib/activity_candidates.js)在服务端统一处理权限、版本、去重与状态。手工条目可在提交前修改，已提交的条目支持核对状态变更。并发覆盖会提示刷新。
 - `npm --prefix apps/server run test:activity-assets` 运行匹配测试。指定独立测试实例的本地 Unix 套接字 `MAMAGE_ACTIVITY_TEST_SOCKET` 时还会创建随机临时库测试迁移及接口，结束后只清理该临时库。
 - `npm --prefix apps/web run test:activity-assets` 运行导入与浏览器回归，需项目 Playwright 的 Chromium。验收时应检查跨期隔离、异组访问、撤销、反查定位和追加时保留原有文字。

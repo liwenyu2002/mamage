@@ -118,6 +118,47 @@ test('pasting a discovered link reuses its archive and removing it keeps it out 
   }, new Map(), null, new Map(), null, scopes);
 });
 
+test('a WeChat result from web discovery keeps the verified layout through review without sending markup to the model', dbTest, async () => {
+  const scopes = scopesFor(config);
+  await sandbox(async (pool, base) => {
+    const api = apiFor(base);
+    const db = await pool.getConnection();
+    try {
+      await seed(db);
+      const event = await api('/albums/1/events', { name, date });
+      const path = '/events/' + event.id;
+      const url = 'https://mp.weixin.qq.com/s/web-report';
+      let reads = 0;
+      const provider = {
+        search: async () => [{ url, title, publishedAt: date }],
+        verify: async (event, confirmed, pages) => {
+          assert.doesNotMatch(JSON.stringify(pages), /style|#136|layout|mmbiz/);
+          return [{ index: 0, sameEvent: true, evidence: lead }];
+        },
+      };
+      const fetchArticle = row => fetchWebContent(row, async target => {
+        reads++;
+        const html = '<h1 id="activity-name">' + title + '</h1><div id="js_content">' +
+          '<p style="color:#136">' + body + '</p><img data-src="https://mmbiz.qpic.cn/news/640"></div>';
+        const response = Readable.from([Buffer.from(html)]);
+        response.headers = { 'content-type': 'text/html' };
+        response.statusCode = 200;
+        return { response, url: target };
+      });
+      const result = await runBatch({ db, scopes, provider, fetchArticle, clock: () => Date.parse('2026-06-04T00:00:00Z') });
+      assert.equal(result.added, 1);
+      const [row] = (await api(path + '/candidates')).candidates;
+      assert.equal(row.layout, undefined);
+      const saved = await api(path + '/assets', { reportKey: row.reportKey, state: 'linked', layout: '<script></script>' });
+      const copy = await api('/albums/1/articles/' + saved.id);
+      assert.match(copy.layout, /color:\s*#136/);
+      assert.doesNotMatch(copy.layout, /mmbiz|script/i);
+      assert.equal(copy.blocks[0].text, body);
+      assert.equal(reads, 1);
+    } finally { db.release(); }
+  }, new Map(), null, new Map(), null, scopes);
+});
+
 test('discovery → private suggestions → manual confirmation → ordered archive → scoped search and next round', dbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async (pool, base) => {

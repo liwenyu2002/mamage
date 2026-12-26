@@ -126,10 +126,10 @@ async function finish(db, job, now, nextRun, accepted, charged) {
     for (const item of accepted) {
       const key = hash([...values(job), item.url]);
       await db.query(`INSERT INTO activity_web_candidates
-        (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`,
+        (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,published_at,reason,plain_text,blocks,partial,discovered_at,wechat_layout)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`,
       [...values(job), key, item.title, item.url, item.publishedAt, item.evidence,
-        item.plainText, JSON.stringify(item.blocks), item.partial ? 1 : 0, now]);
+        item.plainText, JSON.stringify(item.blocks), item.partial ? 1 : 0, now, item.layout || null]);
       if (item.photoRefs) {
         await db.query(`INSERT INTO activity_web_photo_evidence(candidate_key,photo_refs)
           VALUES (?,?) ON DUPLICATE KEY UPDATE candidate_key=candidate_key`, [key, JSON.stringify(item.photoRefs)]);

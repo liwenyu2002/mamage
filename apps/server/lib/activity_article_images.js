@@ -10,6 +10,27 @@ function downloadSource(url, signal) {
     ? downloadIllustration(url, signal) : downloadWebImage(url, signal);
 }
 
+const maxBytes = 8 * 1024 * 1024;
+async function encode(source) {
+  const still = sharp(source, { limitInputPixels: 24000000 });
+  // WeChat banners often open on a white frame. Bound the total decoded
+  // animation as well as the size of the stored WebP.
+  if (source.subarray(0, 3).toString() === 'GIF') {
+    const { width, height, pages } = await still.metadata();
+    if (pages > 1 && pages <= 240 && width * height * pages <= 48000000) {
+      const animated = await sharp(source, { animated: true, limitInputPixels: 48000000 })
+        .resize({ width: 1080, height: 1080, fit: 'inside', withoutEnlargement: true })
+        .webp({ quality: 84, effort: 1 }).toBuffer();
+      if (animated.length <= maxBytes) return animated;
+    }
+  }
+  const bytes = await still.rotate()
+    .resize({ width: 2048, height: 8192, fit: 'inside', withoutEnlargement: true })
+    .webp({ quality: 90 }).toBuffer();
+  if (bytes.length > maxBytes) throw Error('IMAGE_TOO_LARGE');
+  return bytes;
+}
+
 // Both the matcher and reader request exactly the same private copy. Its key
 // cannot be served through the public uploads URL, or reused across workspaces.
 function createArticleImages({ storage = require('./cos_storage'), download = downloadSource } = {}) {
@@ -22,19 +43,24 @@ function createArticleImages({ storage = require('./cos_storage'), download = do
         if (error.code !== 'ENOENT' && error.name !== 'NoSuchKey' && error.$metadata?.httpStatusCode !== 404) throw error;
       }
     }
-    const source = await download(url, signal);
-    const bytes = await sharp(source, { limitInputPixels: 24000000 }).rotate()
-      .resize({ width: 2048, height: 8192, fit: 'inside', withoutEnlargement: true })
-      .webp({ quality: 90 }).toBuffer();
-    if (bytes.length > 8 * 1024 * 1024) throw Error('IMAGE_TOO_LARGE');
+    const bytes = await encode(await download(url, signal));
     if (storage.isConfigured()) {
       await storage.uploadBuffer(key, bytes, { contentType: 'image/webp', cacheControl: 'private, no-store', signal });
     }
     return bytes;
   }
   return (scope, url) => {
-    const key = 'private/activity-articles/' + hash([scope, url]) + '.webp';
-    if (!active.has(key)) active.set(key, load(key, url).finally(() => active.delete(key)));
+    const oldKey = 'private/activity-articles/' + hash([scope, url]) + '.webp';
+    const gif = /(?:\.gif|[?&]wx_fmt=gif)(?:[?&#]|$)/i.test(url);
+    const key = gif ? 'private/activity-articles/' + hash([scope, url, 'animated']) + '.webp' : oldKey;
+    if (!active.has(key)) {
+      const pending = load(key, url).catch(error => {
+        if (!gif || !storage.isConfigured()) throw error;
+        // A publisher may have removed the source since the original import.
+        return readThumbnail({ thumbUrl: oldKey }, AbortSignal.timeout(15000), storage);
+      });
+      active.set(key, pending.finally(() => active.delete(key)));
+    }
     return active.get(key);
   };
 }

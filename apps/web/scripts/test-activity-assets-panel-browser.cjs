@@ -69,7 +69,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-function fixture({ intel, readOnly, articles, canReview, noDate, canSuggestAlbums, related }) {
+function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSuggestAlbums, related }) {
   const discovery = articles === 'empty';
   const calls = [];
   const first = { id: 21, name: '第一场', date: null, canEdit: true, sectionId: 9, needsReview: true,
@@ -113,7 +113,7 @@ function fixture({ intel, readOnly, articles, canReview, noDate, canSuggestAlbum
       if (route === '/albums/8/articles' && discovery) return { canReview, canSuggestAlbums,
         articles: assets.map(item => ({ ...item, channel: '公众号', sourceLabel: '搜狐转载' })) };
       if (route === '/albums/8/articles') return { canReview: true, canSuggestAlbums, pendingWeb: articles === 'many' ? 2 : 0,
-        articles: [{ ...report, id: 12 }, { ...hint, id: 13 }] };
+        articles: [{ ...report, id: 12, url: layout ? wechatUrl : report.url }, { ...hint, id: 13 }] };
       if (route === '/albums/9/articles') return { articles: [{ ...hint, id: 12, title: '新相册的报道' }] };
       if (route === '/albums/9/article-photos') return { matches: [{ id: 12, state: 'empty', photoIds: [] }] };
       if (route === '/albums/8/article-photos' && discovery) return { matches: [
@@ -192,7 +192,24 @@ function fixture({ intel, readOnly, articles, canReview, noDate, canSuggestAlbum
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const tab = (scope, name) => scope.getByRole('radio', { name, exact: true });
 
-async function mockReader(page, data, dark) {
+const wechatUrl = 'https://mp.weixin.qq.com/s/forum';
+const carousel = `<svg style="display:block;pointer-events:none" viewBox="0 0 1080 720">
+  <g><foreignObject width="100%" height="100%"><svg viewBox="0 0 1080 720" style="width:100%;background-size:cover" data-article-bg="${coverKey}"></svg></foreignObject></g>
+  <g><foreignObject width="100%" height="100%"><svg viewBox="0 0 1080 720" style="width:100%;background-size:cover" data-article-bg="${discussionKey}"></svg></foreignObject>
+  <animateTransform attributeName="transform" type="translate" values="0 0;0 0;-1080 0;-1080 0" dur="9s" begin="0s" repeatCount="indefinite"></animateTransform></g>
+</svg>`;
+const readerLayout = `<section style="color:rgb(69,55,51);padding:8px"><strong>原文标题</strong>
+  <img data-article-image="${coverKey}" alt="" style="width:100%;border-radius:8px">
+  <p style="margin-bottom:1200px">图下原文</p>
+  ${carousel}
+  <section style="height:80px;background-size:cover" data-article-bg="${missingKey}"></section>
+  ${carousel}
+  <section style="height:80px;background-size:cover" data-article-bg="${coverKey}"></section>
+</section>`;
+
+async function mockReader(page, data, { dark, layout }) {
+  let markup = readerLayout;
+  data.setLayout = html => { markup = html; };
   const matches = Promise.withResolvers();
   data.showMatches = matches.resolve;
   await page.addInitScript(dark => {
@@ -213,6 +230,13 @@ async function mockReader(page, data, dark) {
   await page.route(album + '/articles/**', route => {
     const req = route.request(), path = req.url().slice(album.length);
     data.calls.push({ method: req.method(), path, headers: req.headers() });
+    if (layout && (path === '/articles/12' || path === '/articles/13')) return route.fulfill({ json: {
+      layout: markup, blocks: [{ type: 'paragraph', text: '纯文本回退' },
+        { type: 'image', key: coverKey, alt: '开幕现场' }, { type: 'image', key: discussionKey, alt: '圆桌交流' },
+        { type: 'image', key: missingKey, alt: '册外图片' }],
+    } });
+    if (layout && path === '/articles/12/images/' + discussionKey) return route.fulfill(imageResponse);
+    if (layout && path === '/articles/12/images/' + missingKey) return route.fulfill({ status: 403 });
     if (path === '/articles/12') return route.fulfill({ json: { partial: true, summary: report.summary, blocks: [
       { type: 'heading', text: '论坛开幕' },
       { type: 'image', key: coverKey, width: 240, height: 160, alt: '开幕现场' },
@@ -313,7 +337,7 @@ async function setup(page, app, scenario) {
     }
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  if (scenario.articles === 'reader') await mockReader(page, data, scenario.dark);
+  if (scenario.articles === 'reader') await mockReader(page, data, scenario);
   if (scenario.related) await mockRelated(page, data, scenario);
   await page.goto(origin + '/?projectId=8');
   if (scenario.articles) return { ...data, errors };
@@ -592,6 +616,99 @@ async function verifyRelatedPolling(page, data) {
   await rail.getByText('原文没有配图').waitFor();
   assert.equal(await rail.locator('.article-albums').count(), 0);
   assert.ok(!data.calls.some(item => item.path === '/albums/9/article-albums'));
+}
+
+async function verifyLayout(page, data, { width }) {
+  const list = page.getByRole('region', { name: '相关文章' });
+  if (width === 320) await button(list, '相关文章').tap();
+  const title = button(list, report.title);
+  await title.click();
+  const reader = page.getByRole('dialog', { name: report.title });
+  const body = reader.locator('.mamage-modal-body');
+  const layout = reader.locator('.album-reader__layout');
+  const cover = layout.locator('img[src^="blob:"]');
+  await cover.waitFor();
+  assert.equal(await reader.getByRole('link').getAttribute('href'), wechatUrl);
+  assert.equal(await layout.evaluate(el => getComputedStyle(el).backgroundColor), 'rgb(255, 255, 255)');
+  assert.equal(await layout.locator('strong').evaluate(el => getComputedStyle(el).color), 'rgb(69, 55, 51)');
+  assert.equal(await cover.evaluate(el => getComputedStyle(el).borderRadius), '8px');
+  assert.deepEqual(await layout.locator('strong,img,p').evaluateAll(nodes => nodes.map(n => n.localName)), ['strong', 'img', 'p']);
+  assert.equal(await reader.getByText('纯文本回退').count(), 0);
+  const blob = await cover.getAttribute('src');
+  const images = () => data.calls.filter(call => call.path.includes('/images/'));
+  assert.deepEqual(images().map(call => call.path), ['/articles/12/images/' + coverKey]);
+  data.showMatches();
+  const viewer = page.getByRole('dialog', { name: '媒体查看器' });
+  const preview = async (photo, number) => {
+    await photo.getByText('本册').waitFor();
+    await photo.evaluate(el => el.scrollIntoView({ block: 'center' }));
+    const position = await body.evaluate(el => el.scrollTop);
+    if (width === 320) await photo.tap();
+    else await photo.click();
+    await viewer.getByText(number + ' / 2 · 文章配图').waitFor();
+    await page.keyboard.press('Escape');
+    await reader.waitFor();
+    assert.ok(await photo.evaluate(el => document.activeElement === el));
+    assert.equal(await body.evaluate(el => el.scrollTop), position);
+    assert.equal(await cover.getAttribute('src'), blob);
+  };
+  await preview(button(layout, '预览本册照片：开幕现场').first(), 1);
+  const sliders = layout.locator('svg:has(> g > foreignObject)');
+  assert.equal(await sliders.count(), 2);
+  assert.equal(await layout.locator('g > animateTransform').count(), 2);
+  await sliders.evaluateAll(nodes => nodes.forEach(svg => { svg.pauseAnimations(); svg.setCurrentTime(1); }));
+  await sliders.first().evaluate(el => el.scrollIntoView({ block: 'center' }));
+  const loaded = layout.locator('foreignObject > svg[data-article-bg][style*="blob:"]');
+  await loaded.last().waitFor({ state: 'attached' });
+  assert.equal(await loaded.count(), 4);
+  const secondBlob = await loaded.nth(1).evaluate(el => el.style.backgroundImage.split('"')[1]);
+  const firstSlider = layout.getByRole('button').nth(1);
+  await preview(firstSlider.and(button(layout, '预览本册照片：圆桌交流')), 2);
+  await sliders.first().evaluate(svg => svg.setCurrentTime(8));
+  await preview(firstSlider.and(button(layout, '预览本册照片：开幕现场')), 1);
+  const background = layout.locator('section[data-article-bg]').last();
+  await background.scrollIntoViewIfNeeded();
+  await layout.locator('section[data-article-bg][style*="blob:"]').waitFor();
+  assert.ok(await background.evaluate((el, url) => el.style.backgroundImage.includes(url), blob));
+  await preview(button(layout, '预览本册照片：开幕现场').last(), 1);
+  await checkFit(reader);
+  assert.deepEqual(images().map(call => call.path).sort(), [coverKey, discussionKey, missingKey].map(k => '/articles/12/images/' + k));
+  for (const call of images()) {
+    assert.equal(call.headers.authorization, 'Bearer reader-session');
+    assert.equal(call.headers['x-mamage-unit-id'], '11');
+  }
+  assert.equal(await layout.locator('section[data-article-bg]').first().evaluate(el => el.style.backgroundImage), '');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(urls => urls.every(url => window.revoked.includes(url)), [blob, secondBlob]);
+  if (width === 320) return;
+
+  // A non-WeChat report must ignore even valid markup. Fail closed on unsafe or stale imports.
+  const fallback = async item => {
+    await button(list, item.title).click();
+    const dialog = page.getByRole('dialog', { name: item.title });
+    await dialog.getByText('纯文本回退').waitFor();
+    assert.equal(await dialog.locator('.album-reader__layout').count(), 0);
+    await button(dialog, '关闭').click();
+  };
+  await fallback(hint);
+  data.setLayout(readerLayout.replace('图下原文', '').replace('原文标题', ''));
+  await fallback(report);
+  data.setLayout('<p>缺少原有配图</p>');
+  await fallback(report);
+  for (const unsafe of [
+    '<img data-article-image="' + 'b'.repeat(64) + '">',
+    '<script>window.articleScript = true</script>',
+    '<img src="https://example.org/tracker">',
+    '<section onclick="window.articleScript = true"></section>',
+    '<section style="background:u&#114;l(/tracker)"></section>',
+    '<section style="background:image-set(&quot;https://example.org/tracker&quot; 1x)"></section>',
+    '<svg><animateTransform attributeName="href" to="https://example.org"></animateTransform></svg>',
+  ]) {
+    data.setLayout(readerLayout + unsafe);
+    await fallback(report);
+  }
+  assert.ok(!images().some(call => call.path.endsWith('b'.repeat(64))));
+  assert.equal(await page.evaluate(() => window.articleScript), undefined);
 }
 
 async function verifyReader(page, data, { width, dark }) {
@@ -1036,6 +1153,8 @@ async function main() {
       { width: 320, allowed: true, unitId: 11, articles: 'empty', canSuggestAlbums: true },
       { width: 1280, allowed: true, unitId: 11, articles: 'edit' },
       { width: 320, allowed: true, unitId: 11, articles: 'edit' },
+      { width: 1280, allowed: true, unitId: 11, articles: 'reader', layout: true },
+      { width: 320, allowed: true, unitId: 11, articles: 'reader', layout: true, dark: true },
       { width: 1280, allowed: true, unitId: 11, articles: 'reader', dark: false },
       { width: 320, allowed: true, unitId: 11, articles: 'reader', dark: true },
       { width: 1280, allowed: true, unitId: 11, visible: true, articles: true },
@@ -1064,6 +1183,7 @@ async function main() {
         else if (scenario.related === 'panel') await verifyRelatedPanel(page, data);
         else if (scenario.related === 'poll') await verifyRelatedPolling(page, data);
         else if (scenario.articles === 'edit') await verifyArticleEdits(page, data, scenario);
+        else if (scenario.layout) await verifyLayout(page, data, scenario);
         else if (scenario.articles === 'reader') await verifyReader(page, data, scenario);
         else if (scenario.articles === 'empty') await verifyDiscovery(page, data, scenario);
         else if (scenario.articles) await verifyArticles(page, data, scenario);

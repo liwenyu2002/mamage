@@ -19,18 +19,20 @@ async function wechatReport(row, fetchPage = serverRequire('./lib/wechat_article
   const { html } = await fetchPage(url);
   const article = parseArticle(html, url, { expected_names: [row.publisher], since_date: '1970-01-01' });
   if (article.title !== row.title || chinaDay(article.publishedAt) !== row.publishedAt) throw Error('REPORT_METADATA_CHANGED');
-  const $ = serverRequire('cheerio').load(html);
+  let wechatBlocks = article.blocks;
   // Overlapping layout ornaments become full-size pictures in a linear reader.
   // An editor can explicitly keep only the numbered photos from the original.
   if (row.imageNumbers != null) {
+    const $ = serverRequire('cheerio').load(html);
     const images = $('#js_content img');
     if (!Array.isArray(row.imageNumbers) || !row.imageNumbers.length ||
         row.imageNumbers.some(n => !Number.isInteger(n) || n < 1 || n > images.length)) throw Error('INVALID_IMAGE_NUMBERS');
     images.filter(i => !row.imageNumbers.includes(i + 1)).remove();
+    wechatBlocks = serverRequire('./lib/wechat_article_import').extractFullArticleFromHtml($.html()).blocks;
   }
-  const content = wechatContent(row, $.html());
+  const content = wechatContent({ ...row, blocks: wechatBlocks });
   if (!content || content.partial) throw Error('INCOMPLETE_REPORT');
-  return { ...row, blocks: content.blocks };
+  return { ...row, blocks: content.blocks, wechatBlocks };
 }
 
 async function cacheReport(profile, row, download) {
@@ -38,7 +40,10 @@ async function cacheReport(profile, row, download) {
   const report = normalizeReport(row);
   const dir = directory(profile), index = indexFile(profile);
   const previous = fs.existsSync(index) ? JSON.parse(fs.readFileSync(index, 'utf8'))['1:1'] : [];
-  const config = { '1:1': [...previous.filter(item => item.url !== report.url), report] };
+  // Persist the editor's source, never trust cached layout HTML on reload.
+  const { layout, ...record } = report;
+  if (layout) record.wechatBlocks = row.wechatBlocks;
+  const config = { '1:1': [...previous.filter(item => item.url !== report.url), record] };
   reportCatalog(config);
   const manifest = JSON.stringify(config);
   if (Buffer.byteLength(manifest) > MAX_BYTES) throw Error('Report catalog too large');

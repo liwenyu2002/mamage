@@ -115,3 +115,21 @@
   .album-reader .mamage-modal-header a { min-height: 44px; }
   .album-reader .mamage-modal-close { flex-basis: 44px; height: 44px; }
 }
+
+.album-reader__layout {
+  contain: paint;
+  color-scheme: light;
+  background: white;
+  color: #333;
+  font: 16px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  text-align: left;
+  white-space: normal;
+}
+.album-reader__layout > .album-reader__photo {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  pointer-events: auto;
+  border-radius: 0;
+}
+.album-reader__layout > .album-reader__photo:focus-visible { outline-offset: -2px; }
