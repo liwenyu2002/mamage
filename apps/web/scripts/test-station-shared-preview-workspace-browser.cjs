@@ -236,7 +236,7 @@ test('共享文件夹切组后重新读取，旧预览的在途请求和缓存�
 });
 
 
-test('共享封面保持可见，触屏按需展开，404 不查询旧照片接口', { timeout: CASE_TIMEOUT }, async t => {
+test('共享预览失败后收起并可单击重试，404 不查询旧照片接口', { timeout: CASE_TIMEOUT }, async t => {
   let previews = 0, legacyReads = 0;
   const page = await fixture(t, (route, url) => {
     if (url.pathname === '/api/folder-shares/6') return route.fulfill({ json: {
@@ -259,10 +259,13 @@ test('共享封面保持可见，触屏按需展开，404 不查询旧照片接�
 
   await Promise.all([page.waitForResponse(response => response.url().endsWith('/api/projects/17/previews') &&
     response.status() === 404), toggle.tap()]);
-  await toggle.and(page.locator('[aria-busy="false"]')).waitFor();
-  await toggle.tap();
-  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-  await toggle.tap();
+  const card = page.getByRole('article', { name: '触屏相册', exact: true });
+  const previewControl = card.locator('button[aria-expanded]');
+  await previewControl.and(page.locator('[aria-busy="false"]')).waitFor();
+  assert.equal(await previewControl.getAttribute('aria-expanded'), 'false', '失败时预览恢复收起');
+  assert.ok(await card.locator('img[src="/fixture/cover.svg"]').isVisible());
+  assert.equal(previews, 1);
+  await card.getByRole('button', { name: /预览失败，重试/ }).tap();
   await page.locator('img[src="/fixture/preview.svg"]').waitFor();
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   assert.equal(previews, 2);

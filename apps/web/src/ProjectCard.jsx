@@ -97,6 +97,7 @@ function ProjectCard({
   const [previewExpanded, setPreviewExpanded] = React.useState(false);
   const [previewResult, setPreviewResult] = React.useState(null);
   const [previewLoading, setPreviewLoading] = React.useState(false);
+  const [failedPreviewKey, setFailedPreviewKey] = React.useState(null);
   const previewPointerInside = React.useRef(false);
   const thumbGridRef = React.useRef(null);
   const previewToggleRef = React.useRef(null);
@@ -117,12 +118,14 @@ function ProjectCard({
   const previewRevision = `${previewVersion}:${updatedAt || ''}:${count ?? ''}:${seedKey}`;
   const userId = previewScope?.userId, unitId = previewScope?.unitId, organizationId = previewScope?.organizationId;
   const previewKey = JSON.stringify([id, previewRevision, userId, unitId, organizationId, allowLegacyPreviewFallback, previewsEnabled]);
+  const previewFailed = failedPreviewKey === previewKey;
   const diverseThumbs = previewResult?.key === previewKey && previewsEnabled ? previewResult.list : null;
   const shouldFetchPreviews = previewSeeded ? previewExpanded && canExtendSeed :
     previewExpanded || (!previewsOnIntent && isVisible);
 
   React.useEffect(() => {
     setPreviewResult(null);
+    setFailedPreviewKey(null);
     setPreviewExpanded(false);
     setHoverPreview(null);
     setFailedMap({});
@@ -138,17 +141,23 @@ function ProjectCard({
       { userId, unitId, organizationId };
     const timer = setTimeout(() => {
       setPreviewLoading(true);
+      if (previewsOnIntent) setFailedPreviewKey(null);
       fetchProjectPreviews(id, { scope, revision: previewRevision, allowLegacyFallback: allowLegacyPreviewFallback, signal }).then(list => {
         if (signal.aborted) return;
         const buttons = [...(thumbGridRef.current?.querySelectorAll('button') || [])];
         const focusedIndex = buttons.indexOf(document.activeElement);
         if (focusedIndex >= 0 && document.activeElement.matches(':focus-visible')) restorePreviewFocus.current = focusedIndex;
         setPreviewResult({ key: previewKey, list });
-      }).catch(() => {}).finally(() => { if (!signal.aborted) setPreviewLoading(false); });
+      }).catch(() => {
+        if (signal.aborted || !previewsOnIntent) return;
+        setFailedPreviewKey(previewKey);
+        setPreviewExpanded(false);
+        setHoverPreview(null);
+      }).finally(() => { if (!signal.aborted) setPreviewLoading(false); });
     }, previewExpanded ? 0 : 240);
     return () => { controller.abort(); clearTimeout(timer); setPreviewLoading(false); };
   }, [id, shouldFetchPreviews, emptyAlbum, selectionMode, resolvedMain, previewExpanded, diverseThumbs,
-    previewRevision, previewKey, userId, unitId, organizationId, previewsEnabled, allowLegacyPreviewFallback]);
+    previewRevision, previewKey, userId, unitId, organizationId, previewsEnabled, previewsOnIntent, allowLegacyPreviewFallback]);
 
   React.useLayoutEffect(() => {
     if (restorePreviewFocus.current === null) return;
@@ -263,9 +272,12 @@ function ProjectCard({
         </span>
       </button>
       {previewsOnIntent && canRequestPreview && <button type="button" ref={previewToggleRef}
-        className="mamage-button mamage-button-borderless mamage-button-small" aria-label={`预览 ${title} 的照片`}
+        className="mamage-button mamage-button-borderless mamage-button-small"
+        aria-label={previewFailed ? `预览失败，重试 ${title} 的照片预览` : `预览 ${title} 的照片`}
         aria-expanded={previewExpanded} aria-busy={previewLoading}
-        onClick={() => previewExpanded ? closePreview() : setPreviewExpanded(true)}>{previewExpanded ? '收起预览' : '照片预览'}</button>}
+        onClick={() => previewExpanded ? closePreview() : setPreviewExpanded(true)}>
+        {previewFailed ? '预览失败，重试' : previewExpanded ? '收起预览' : '照片预览'}
+      </button>}
       {others.length > 0 && (!previewsOnIntent || previewExpanded) && <div ref={thumbGridRef} className={`project-card__thumb-grid${previewExpanded && others.length > 3 ? ' is-expanded' : ''}`} style={{ '--project-preview-columns': previewColumns, '--project-preview-rows': previewRows }} role="group" aria-label={`${title} 照片预览`} aria-busy={previewLoading}
         onPointerEnter={(event) => { if (!selectionMode && event.pointerType === 'mouse') { previewPointerInside.current = true; setPreviewExpanded(true); } }}
         onPointerLeave={() => {
