@@ -31,6 +31,41 @@ async function select(page, start, end, crossParagraph = false) {
   await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).waitFor();
 }
 
+async function verifyRapidBlockInput(page) {
+  const title = page.getByRole('textbox', { name: '稿件标题', exact: true });
+  const body = page.getByRole('textbox', { name: '正文段落 1', exact: true });
+  const headline = '人工修改的标题';
+  const replacement = '人工确认：学生在报告厅展示实践成果，教师参与交流。';
+  await title.fill(headline);
+  await body.evaluate(block => {
+    const editor = block.closest('.ProseMirror');
+    editor.blur();
+    const queued = [];
+    const schedule = window.setTimeout;
+    // Run callbacks scheduled by focus before the browser can report the new range.
+    // This exercises the native input path without a sleep or a scheduling assumption.
+    window.setTimeout = (callback, delay, ...args) => {
+      if (delay === 20) {
+        queued.push(() => callback(...args));
+        return -1;
+      }
+      return schedule(callback, delay, ...args);
+    };
+    try { editor.focus({ preventScroll: true }); }
+    finally { window.setTimeout = schedule; }
+    const range = document.createRange();
+    range.selectNodeContents(block);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    for (const callback of queued) callback();
+  });
+  await page.keyboard.insertText(replacement);
+  assert.equal(await title.textContent(), headline, 'a pending focus callback cannot send body text to the title');
+  assert.equal(await body.textContent(), replacement, 'native input replaces the chosen paragraph');
+  assert.equal(await page.getByRole('textbox', { name: '正文段落 2', exact: true }).textContent(), second);
+}
+
 async function main() {
   const { base, newContext, close } = await openOfflineWorkbench('news-editor-selection');
   try {
@@ -107,6 +142,7 @@ async function main() {
         await page.keyboard.type('本校');
         assert.equal(await highlight.count(), 0, 'manual editing invalidates the previous target');
         assert.equal(await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).isVisible(), false);
+        await verifyRapidBlockInput(page);
         assert.deepEqual(errors, []);
         console.log(JSON.stringify({ width, passed: true, legacySuggestionDiscarded: true, persistentSelection: true }));
       } finally { await context.close(); }

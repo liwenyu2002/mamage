@@ -399,9 +399,16 @@ async function main() {
         }
         await snapshot('news-draft');
         await page.getByRole('tab', { name: '编辑', exact: true }).click();
-        await page.getByRole('textbox', { name: '稿件标题', exact: true }).fill('人工修改的标题');
-        await page.getByRole('textbox', { name: '正文段落 1', exact: true }).fill('人工确认：学生在报告厅展示实践成果，教师参与交流。');
-        await page.getByRole('textbox', { name: '图片说明', exact: true }).first().fill('人工确认的活动现场');
+        const editedTitle = page.getByRole('textbox', { name: '稿件标题', exact: true });
+        const editedBody = page.getByRole('textbox', { name: '正文段落 1', exact: true });
+        const editedCaption = page.getByRole('textbox', { name: '图片说明', exact: true }).first();
+        const confirmedParagraph = '人工确认：学生在报告厅展示实践成果，教师参与交流。';
+        await editedTitle.fill('人工修改的标题');
+        await editedBody.fill(confirmedParagraph);
+        await editedCaption.fill('人工确认的活动现场');
+        assert.equal(await textValue(editedTitle), '人工修改的标题');
+        assert.equal(await textValue(editedBody), confirmedParagraph);
+        assert.equal(await textValue(editedCaption), '人工确认的活动现场');
         assert.equal(await page.evaluate(() => window.__editedArticleParses), 0, 'editing must not render a hidden preview');
         await page.getByRole('tab', { name: '预览', exact: true }).click();
         const article = page.getByRole('tabpanel', { name: '稿件预览' });

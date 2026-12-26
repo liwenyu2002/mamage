@@ -225,6 +225,9 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
         return true;
       },
       handleDOMEvents: {
+        // Native focus can target any block. ProseMirror's delayed focus repair can
+        // restore the previous block before it observes the new browser selection.
+        focus: () => true,
         pointerdown: (editor, event) => {
           locatedSelection.current = null;
           lastCapture.current = null;
