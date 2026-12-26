@@ -40,6 +40,12 @@ function readEvidence(raw, metadata) {
   return Array.isArray(refs) && metadata ? { ...parsed(metadata, {}), refs } : refs;
 }
 
+// Media timestamps are assigned before commit. Persist a signature of the
+// visible scope in the two existing photo cursors instead of comparing clocks.
+// The high bit distinguishes signatures from legacy 32-bit photo IDs.
+const PHOTO_SNAPSHOT = 2 ** 52;
+const photoCursor = job => job.photoSnapshot ?? job.photoId;
+
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
 async function targets(db, scope, config, { now, limit, projectId, eventId, eventIds, localOnly = false } = {}) {
@@ -56,14 +62,20 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     AND (p.timeline_section_id IS NULL OR EXISTS (
       SELECT 1 FROM project_timeline_sections ps WHERE ps.id=p.timeline_section_id AND ps.project_id=album.id))
     AND ${webPhoto}`;
+  // On older albums the ordered lookup can walk most of the photo table
+  // backwards. Exclude that plan without requiring a named secondary index.
+  const latestPhoto = `SELECT p.id FROM photos p IGNORE INDEX (PRIMARY)
+    WHERE ${photoScope} ORDER BY p.id DESC LIMIT 1`;
   const baseApplies = '(w.fingerprint IS NULL OR w.fingerprint=base.fingerprint)';
   const latestSuccess = `GREATEST(COALESCE(w.last_success,0),COALESCE(CASE WHEN ${baseApplies} THEN base.last_success END,0))`;
   const baseNewer = `(${baseApplies} AND (w.fingerprint IS NULL OR base.last_success>w.last_success))`;
-  const localChanged = `COALESCE(w.last_visual_photo,base.last_visual_photo,0)<>f.id OR EXISTS (
-    SELECT 1 FROM photos p WHERE ${photoScope}
-      AND p.activity_media_version>COALESCE(w.last_visual_at,base.last_visual_at,0)
-      AND p.activity_media_version<=?
-  )`;
+  const paidCursor = `COALESCE(CASE WHEN ${baseNewer} THEN base.last_photo END,w.last_photo,base.last_photo,0)`;
+  // Scan only eligible photos of the indexed project and optional section.
+  // The signature is order-independent and needs neither sorting nor image reads.
+  const photoSnapshot = `(SELECT ${PHOTO_SNAPSHOT}+CAST(CONV(SUBSTRING(SHA2(CONCAT_WS(':',
+    COUNT(*),SUM(p.id),SUM(p.activity_media_version),
+    SUM(CRC32(CONCAT_WS(':',p.id,p.activity_media_version)))
+  ),256),1,13),16,10) AS UNSIGNED) FROM photos p WHERE ${photoScope})`;
   const visualRetry = `EXISTS (SELECT 1 FROM activity_web_candidates candidate
     JOIN activity_web_photo_evidence visual ON visual.candidate_key=candidate.candidate_key
     WHERE candidate.scope_key=albumScope.scopeKey AND candidate.project_id=album.id
@@ -73,6 +85,10 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
       AND ${pendingEvidence('COALESCE(e.id,0)', 'candidate')}
   )`;
   const [rows] = await db.query(`SELECT * FROM (
+    ${timed ? `SELECT /*+ NO_MERGE(media) */ media.*,
+      (latestSuccess>0 AND (lastVisualPhoto<>photoSnapshot OR retryDue)) AS localDue,
+      (CASE WHEN paidCursor>=${PHOTO_SNAPSHOT} THEN paidCursor<>photoSnapshot ELSE legacyPhotoChanged END) AS photoChanged
+    FROM (` : ''}
     SELECT album.id AS projectId, UNIX_TIMESTAMP(album.created_at)*1000 AS createdAt,
       COALESCE(e.id,0) AS eventId, COALESCE(e.name,album.name) AS name, s.name AS sectionName, s.id AS sectionId,
       f.id AS photoId,IF(b.section_id IS NULL,LEFT(album.description,2000),NULL) AS albumDescription,
@@ -86,13 +102,13 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
       ${timed ? `${latestSuccess} AS latestSuccess,
       CASE WHEN ${baseNewer} THEN COALESCE(base.next_run,0) ELSE COALESCE(w.next_run,0) END AS effectiveNext,
       CASE WHEN ${baseNewer} THEN COALESCE(base.failures,0) ELSE COALESCE(w.failures,0) END AS effectiveFailures,
-      ((${latestSuccess})>0 AND ((${localChanged}) OR (${visualRetry}
-        AND EXISTS (SELECT 1 FROM photos p WHERE ${photoScope} AND NULLIF(p.thumb_url,'') IS NOT NULL)))) AS localDue,
-      (f.id<>COALESCE(CASE WHEN ${baseNewer} THEN base.last_photo END,
-        w.last_photo,base.last_photo,0) OR EXISTS (
+      ${photoSnapshot} AS photoSnapshot,${paidCursor} AS paidCursor,
+      (w.fingerprint IS NULL OR COALESCE(NOT ${baseNewer},1)) AS ownsPaidCursor,
+      (${visualRetry} AND EXISTS (SELECT 1 FROM photos p WHERE ${photoScope} AND NULLIF(p.thumb_url,'') IS NOT NULL)) AS retryDue,
+      CASE WHEN ${paidCursor}<${PHOTO_SNAPSHOT} THEN f.id<>${paidCursor} OR EXISTS (
         SELECT 1 FROM photos p WHERE ${photoScope}
           AND p.activity_media_version>(${latestSuccess}) AND p.activity_media_version<=?
-      )) AS photoChanged,
+      ) ELSE 0 END AS legacyPhotoChanged,
       (SELECT MAX(UNIX_TIMESTAMP(h.created_at)*1000) FROM activity_history h
         JOIN activity_assets a ON a.id=h.asset_id AND a.event_id=h.event_id AND a.state='linked'
         WHERE h.event_id=e.id AND h.action='linked'
@@ -118,7 +134,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     LEFT JOIN activity_albums b ON b.project_id=album.id AND b.detached=0
     LEFT JOIN activity_events e ON e.id=b.event_id
     LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=album.id
-    JOIN photos f ON f.id=(SELECT p.id FROM photos p WHERE ${photoScope} ORDER BY p.id DESC LIMIT 1)
+    JOIN photos f ON f.id=(${latestPhoto})
     LEFT JOIN activity_web_polls w ON w.project_id=album.id AND w.event_id=COALESCE(b.event_id,0) AND w.scope_key=albumScope.scopeKey
     LEFT JOIN activity_web_polls base ON b.event_id IS NOT NULL AND b.section_id IS NULL
       AND base.scope_key=e.scope_key AND base.project_id=album.id AND base.event_id=0
@@ -127,6 +143,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     WHERE album.organization_id=? AND album.unit_id=? AND album.restricted_to_user_id IS NULL
       AND (e.scope_key=? OR b.event_id IS NULL) AND (b.section_id IS NULL OR s.id IS NOT NULL)
     ${where.map(condition => ' AND ' + condition).join('')}
+    ${timed ? ') media' : ''}
   ) jobs` + (timed ? ` WHERE ${localOnly ? 'localDue' : `(localDue OR (
     latestSuccess<=?
     AND (fingerprint<>baseFingerprint OR COALESCE(baseFailures,0) % ${NO_QUERY}<${ATTEMPT_PENDING} OR baseNext<=?)
@@ -135,7 +152,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
       OR (effectiveFailures=${NO_QUERY} AND photoChanged))
   ))`}
     ORDER BY ${localOnly ? 'lastVisualAt' : 'effectiveNext, lastVisualAt'},createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
-  timed ? [now, now, now, now, chinaDay(now), ...params,
+  timed ? [now, now, now, chinaDay(now), ...params,
     ...(localOnly ? [] : [Math.max(0, now - MIN_POLL_MS), now, now, now]), limit] : params);
   return rows.map(row => {
     // Only the inferred date may leave this process, never the description or photo metadata.
@@ -143,8 +160,12 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     const event = { organization: config.organization, name: row.name, date, sectionName: row.sectionName };
     const sectionId = row.sectionId == null ? null : Number(row.sectionId);
     const fingerprint = hash(sectionId == null ? event : [event, sectionId]);
+    const state = pollState(row, fingerprint, now);
+    const photoSnapshot = timed ? Number(row.photoSnapshot) : null;
+    const seedPaidCursor = timed && state.lastSuccess > 0 && row.ownsPaidCursor &&
+      Number(row.paidCursor) < PHOTO_SNAPSHOT && !state.photoChanged;
     return { scope, projectId: Number(row.projectId), eventId: Number(row.eventId), sectionId, photoId: row.photoId,
-      createdAt: Number(row.createdAt), event, fingerprint, ...pollState(row, fingerprint, now) };
+      createdAt: Number(row.createdAt), event, fingerprint, ...state, photoSnapshot, seedPaidCursor };
   });
 }
 
@@ -303,9 +324,11 @@ async function inheritBoundPoll(db, job, now) {
 }
 
 async function markVisualProgress(db, job, checkedAt) {
-  await db.query(`UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?
+  await db.query(`UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?,
+    last_photo=CASE WHEN ? AND last_photo=? THEN ? ELSE last_photo END
     WHERE scope_key=? AND project_id=? AND event_id=? AND fingerprint=?`,
-  [checkedAt, job.photoId, job.scope, job.projectId, job.eventId, job.pollFingerprint]);
+  [checkedAt, photoCursor(job), job.seedPaidCursor ? 1 : 0, Number(job.lastPhoto) || 0, photoCursor(job),
+    job.scope, job.projectId, job.eventId, job.pollFingerprint]);
 }
 
 // Charge before the external request. If finish never commits, the durable
@@ -316,7 +339,7 @@ async function reserve(db, job, now) {
     VALUES (?,?,?,?,?,?,?,?,1) ON DUPLICATE KEY UPDATE
       quota_used=IF(quota_day=VALUES(quota_day),quota_used+1,1),quota_day=VALUES(quota_day),
       last_photo=VALUES(last_photo),next_run=VALUES(next_run),failures=VALUES(failures)`,
-  [...values(job), now + MIN_POLL_MS, chinaDay(now), job.photoId, pendingFailure(job)]);
+  [...values(job), now + MIN_POLL_MS, chinaDay(now), photoCursor(job), pendingFailure(job)]);
 }
 
 async function finish(db, job, now, nextRun, accepted, charged) {
@@ -341,7 +364,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE fingerprint=VALUES(fingerprint),next_run=VALUES(next_run),
       last_photo=VALUES(last_photo),
       last_success=VALUES(last_success),last_novel=VALUES(last_novel),round_no=VALUES(round_no),failures=VALUES(failures)`,
-    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, storedFailure(job), chinaDay(now), charged ? 1 : 0, job.photoId]);
+    [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, storedFailure(job), chinaDay(now), charged ? 1 : 0, photoCursor(job)]);
     await db.commit();
   } catch (error) { await db.rollback(); throw error; }
 }

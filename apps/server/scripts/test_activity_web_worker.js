@@ -250,6 +250,9 @@ test('a charged interruption survives a restart and new photos until the 12h flo
   sqlite.function('FLOOR', Math.floor);
   sqlite.function('SHA2', (value, _bits) => value == null ? null : createHash('sha256').update(value).digest('hex'));
   sqlite.function('CONCAT', (a, b) => a + b);
+  sqlite.function('CONCAT_WS', { varargs: true }, (separator, ...parts) => parts.filter(part => part != null).join(separator));
+  sqlite.function('CRC32', require('node:zlib').crc32);
+  sqlite.function('CONV', (value, from, to) => parseInt(value, from).toString(to));
   sqlite.function('DATEDIFF', (a, b) => (Date.parse(a) - Date.parse(b)) / 86400000);
   sqlite.function('UNIX_TIMESTAMP', value => Date.parse(value) / 1000);
   sqlite.function('DATE_FORMAT', (value, _format) => value);
@@ -283,7 +286,8 @@ test('a charged interruption survives a restart and new photos until the 12h flo
     async rollback() { sqlite.exec('ROLLBACK'); },
     async query(sql, args) {
       if (/SELECT w.title,w.source_url|WITH numbered AS|SELECT w.candidate_key AS reportKey/.test(sql)) return [[]];
-      const dialect = sql.replace(/LEFT\(([\w.]+),(\d+)\)/g, 'SUBSTR($1,1,$2)')
+      const dialect = sql.replace('IGNORE INDEX (PRIMARY)', '')
+        .replace(/LEFT\(([\w.]+),(\d+)\)/g, 'SUBSTR($1,1,$2)')
         .replace('ON DUPLICATE KEY UPDATE', 'ON CONFLICT(scope_key,project_id,event_id) DO UPDATE SET')
         .replace(/VALUES\((\w+)\)/g, 'excluded.$1');
       const statement = sqlite.prepare(dialect);
@@ -763,7 +767,7 @@ test('whole-album bindings inherit the weekly deadline; video uploads and reappr
       await seed(db);
       assert.equal((await run()).searched, 1);
       await db.query("UPDATE activity_web_polls SET round_no=3; INSERT INTO photos(id,project_id,type) VALUES(30,1,'video'),(31,1,'normal'); UPDATE photos SET playback_url='clip.mp4' WHERE id=31");
-      const [[prior]] = await db.query('SELECT next_run,last_success FROM activity_web_polls');
+      const [[prior]] = await db.query('SELECT next_run,last_success,last_photo FROM activity_web_polls');
       now = first + 13 * hour;
       assert.equal((await run()).searched, 0);
       const event = await api('/albums/1/events', { name, date });
@@ -772,7 +776,7 @@ test('whole-album bindings inherit the weekly deadline; video uploads and reappr
       assert.equal(bound.next_run, prior.next_run);
       assert.equal(bound.last_success, prior.last_success);
       assert.equal(bound.round_no, 3);
-      assert.equal(bound.last_photo, 1);
+      assert.equal(bound.last_photo, prior.last_photo);
       assert.equal(bound.quota_used, 0);
       assert.equal(queries.length, 1);
 
@@ -1204,3 +1208,110 @@ test('a manually removed link suppresses its HTTPS alias beyond the history wind
       } finally { db.release(); }
     }, new Map(), null, new Map(), null, scopes);
   });
+
+test('a late commit to an older photo wakes the full album and its section once, including outside the visual sample',
+  activityDbTest, () => sandbox(async pool => {
+    const db = await pool.getConnection(), writer = await pool.getConnection();
+    const settings = { ...config, projects: [1], dailyLimit: 12 };
+    const scopes = scopesFor(settings);
+    const first = Date.parse('2026-06-04T01:00:00Z');
+    let now = first;
+    let compared = 0;
+    const run = () => runBatch({ db, scopes, clock: () => now, provider: { search: async () => [] },
+      comparePhotos: async () => { compared++; return new Map(); } });
+    const jobs = localOnly => targets(db, '10:20', settings, { now, limit: 3, localOnly });
+    try {
+      await seed(db);
+      await db.query(`UPDATE photos SET timeline_section_id=11 WHERE id=1;
+        UPDATE project_timeline_sections SET name=IF(id=11,'现场报告','会后交流') WHERE project_id=1;
+        INSERT INTO photos(id,project_id,timeline_section_id,thumb_url) VALUES ?;
+        UPDATE photos SET activity_media_version=0;
+        INSERT INTO activity_events(id,scope_key,name,event_date,created_by) VALUES ?;
+        INSERT INTO activity_albums(event_id,project_id,section_id) VALUES (101,1,NULL),(102,1,11),(103,1,12)`, [
+        [...Array.from({ length: 700 }, (_, i) => [i + 10, 1, 11, 'fixture-' + i]), [800, 1, 12, 'other-section']],
+        [101, 102, 103].map(id => [id, '10:20', '海岚大学潮汐大讲堂第十六期', date, 7]),
+      ]);
+      const { albumSample } = require('../lib/queries/activity_web_album');
+      const sample = await albumSample(db, { scope: '10:20', projectId: 1, sectionId: null });
+      const section = await albumSample(db, { scope: '10:20', projectId: 1, sectionId: 11 });
+      const sampled = new Set([...sample, ...section].map(photo => photo.id));
+      const oldPhoto = Array.from({ length: 699 }, (_, i) => i + 10).find(id => !sampled.has(id));
+      assert.ok(oldPhoto, 'the edited photo is older and outside both visual samples');
+      assert.equal((await run()).searched, 3);
+      const blocks = JSON.stringify([{ type: 'paragraph', text: body }, { type: 'image', url: url + '.jpg' }]);
+      const [paid] = await db.query('SELECT event_id,fingerprint FROM activity_web_polls WHERE event_id IN (101,102)');
+      await db.query(`INSERT INTO activity_web_candidates
+        (scope_key,project_id,event_id,fingerprint,candidate_key,title,source_url,reason,plain_text,blocks,partial,discovered_at)
+        VALUES ?`, [paid.map(row => ['10:20', 1, row.event_id,row.fingerprint, '1'.repeat(61) + row.event_id, title, url,
+          lead, body, blocks, 0, first])]);
+      await writer.query("SET time_zone='+08:00'; SET timestamp=?", [(first + hour) / 1000]);
+      await writer.beginTransaction();
+      await writer.query("UPDATE photos SET url='late-replacement.jpg' WHERE id=?", [oldPhoto]);
+      const [[pending]] = await writer.query('SELECT activity_media_version AS version FROM photos WHERE id=?', [oldPhoto]);
+      assert.equal(Number(pending.version), first + hour);
+
+      now = first + 13 * hour;
+      await db.query('UPDATE activity_web_polls SET next_run=?', [now]);
+      assert.equal((await run()).searched, 3, 'last_success advances while the writer remains uncommitted');
+      assert.equal(compared, 2, 'each stored edition gets its initial comparison');
+      assert.deepEqual(await jobs(true), []);
+      await writer.commit();
+
+      now += 5 * 60000;
+      assert.deepEqual((await jobs(true)).map(job => job.eventId).sort(), [101, 102]);
+      assert.equal((await run()).searched, 0, 'local recovery cannot bypass the paid 12 hour floor');
+      assert.deepEqual(await jobs(true), [], 'unchanged gallery does not repeat local work');
+      assert.equal(compared, 2, 'an unsampled change does not download the same article images again');
+      now = first + 25 * hour;
+      assert.deepEqual((await jobs(false)).filter(job => job.due).map(job => job.eventId).sort(), [101, 102]);
+      assert.equal((await run()).searched, 2);
+      assert.deepEqual(await jobs(false), [], 'recovered galleries do not keep waking either queue');
+    } finally {
+      await writer.rollback();
+      writer.release();
+      db.release();
+    }
+  }));
+
+
+test('legacy photo IDs acquire snapshot cursors without an early paid search', activityDbTest, () => sandbox(async pool => {
+  const db = await pool.getConnection();
+  const first = Date.parse('2026-06-04T01:00:00Z');
+  const scopes = scopesFor(config);
+  const run = now => runBatch({ db, scopes, clock: () => now, provider: { search: async () => [] } });
+  try {
+    await seed(db);
+    await db.query('UPDATE photos SET activity_media_version=0');
+    assert.equal((await run(first)).searched, 1);
+    await db.query('UPDATE activity_web_polls SET last_photo=1,last_visual_photo=1,last_visual_at=?', [first]);
+    const now = first + 13 * hour;
+    assert.equal((await run(now)).searched, 0);
+    const [[row]] = await db.query('SELECT last_photo,last_visual_photo,last_success,quota_used FROM activity_web_polls');
+    assert.ok(Number(row.last_photo) > 0xffffffff);
+    assert.equal(row.last_photo, row.last_visual_photo);
+    assert.equal(row.last_success, first);
+    assert.equal(row.quota_used, 1);
+    assert.deepEqual(await targets(db, '10:20', config, { now, limit: 3, localOnly: true }), []);
+  } finally { db.release(); }
+}));
+
+
+test('latest-photo lookup keeps album and section scope without any named secondary photo index',
+  activityDbTest, () => sandbox(async db => {
+    await seed(db);
+    await db.query(`ALTER TABLE photos DROP INDEX ix_photo_activity_media_version, DROP INDEX project_id;
+      INSERT INTO activity_events(id,scope_key,name,event_date,created_by)
+        VALUES(91,'10:20',?,? ,7),(92,'10:20',?,? ,7);
+      INSERT INTO activity_albums(event_id,project_id,section_id) VALUES (91,1,NULL),(92,1,11);
+      INSERT INTO photos(id,project_id,timeline_section_id,organization_id,unit_id,type,url) VALUES
+        (10,1,11,10,20,'image','target.jpg'),(20,1,12,10,20,'image','other-section.jpg'),
+        (21,1,11,10,30,'image','other-unit.jpg'),(22,1,11,11,20,'image','other-org.jpg'),
+        (23,1,11,10,20,'image','clip.mp4'),(24,1,21,10,20,'image','foreign-section.jpg'),
+        (25,2,11,10,20,'image','other-album.jpg')`, [name, date, name, date]);
+    const settings = { ...config, projects: [1] };
+    const options = { projectId: 1, eventIds: [91, 92] };
+    const pairs = rows => rows.map(job => [job.eventId, job.photoId]).sort((a, b) => a[0] - b[0]);
+    assert.deepEqual(pairs(await targets(db, '10:20', settings, options)), [[91, 20], [92, 10]]);
+    assert.deepEqual(pairs(await targets(db, '10:20', settings,
+      { ...options, now: Date.parse('2026-06-04T01:00:00Z'), limit: 3 })), [[91, 20], [92, 10]]);
+  }));
