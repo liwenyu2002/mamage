@@ -158,12 +158,13 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
   }
 
   if (assetId && !rows.length) throw missing();
-  await loadArchives(db, ctx, rows, options);
   if (assetId) {
     rows[0].canEditArchive = bindings.get(Number(rows[0].eventId)) && editable(ctx.workspace, project) &&
       events.some(event => event.id === Number(rows[0].eventId) && event.canEdit);
+    await loadArchives(db, ctx, rows, rows[0].canEditArchive ? options : { ...options, persist: false, capture: false });
     return rows[0];
   }
+  await loadArchives(db, ctx, rows, { ...options, persist: false, matchVersion: true });
   const sections = new Set();
   for (const article of rows) {
     const binding = bindings.get(Number(article.eventId));
@@ -185,12 +186,14 @@ async function articleMatchInput(db, ctx, projectId, assetId, { withPhotos = tru
   if (!article) throw missing();
   const binding = event.albums.find(album => album.projectId === projectId);
   const input = { scope: ctx.scope, projectId, ownPhotoUserId: ctx.workspace.ownPhotosOnly ? ctx.workspace.userId : null,
-    articles: [], ...(withPhotos && { photos: [] }) };
+    articles: [] };
   if (!binding || binding.needsReview) return input;
-  await loadArchives(db, ctx, [article], { persist: false });
+  await loadArchives(db, ctx, [article], { persist: false, matchVersion: true });
   article.sectionId = binding.sectionId;
   input.articles.push(article);
-  if (withPhotos) input.photos = await dao.albumThumbnails(db, ctx.workspace, projectId, [binding.sectionId]);
+  if (typeof withPhotos === 'function' ? await withPhotos(input) : withPhotos) {
+    input.photos = await dao.albumThumbnails(db, ctx.workspace, projectId, [binding.sectionId]);
+  }
   return input;
 }
 

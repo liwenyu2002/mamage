@@ -59,7 +59,8 @@ test('a background gallery read is cancelled on its own deadline', { timeout: 10
   const pending = await match(input, { background: true });
   assert.equal(pending.pending, true);
   const [{ matches }] = await Promise.all([match(input), delay(25)]);
-  assert.equal(matches[0].state, 'partial');
+  assert.equal(matches[0].state, 'unavailable', 'the only eligible thumbnail timed out');
+  assert.deepEqual(matches[0].photoIds, []);
 });
 
 test('related scans flag exhausted reads and retry when capacity returns', async () => {
@@ -119,4 +120,44 @@ test('illustration cancellation closes a stalled HTTPS response body', async t =
   controller.abort();
   await assert.rejects(result);
   assert.equal(body.destroyed, true);
+});
+
+test('OpenCV slots are FIFO, drop expired requests and remain held until a child settles', async () => {
+  const { createComparisonQueue } = require('../lib/activity_photo_batches');
+  const queued = createComparisonQueue(2);
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  const calls = [];
+  const initial = new AbortController(), expired = new AbortController();
+  const a = queued(() => { calls.push(1); return first.promise; }, initial.signal);
+  const b = queued(() => { calls.push(2); return second.promise; });
+  const c = queued(() => calls.push(3), expired.signal);
+  const d = queued(() => calls.push(4));
+  const e = queued(() => calls.push(5));
+  await nextTurn();
+  expired.abort();
+  initial.abort();
+  await assert.rejects(c, { name: 'AbortError' });
+  assert.deepEqual(calls, [1, 2]);
+  first.reject(new Error('worker failed'));
+  await assert.rejects(a, /worker failed/);
+  assert.deepEqual(await Promise.all([d, e]), [3, 4]);
+  second.resolve();
+  await b;
+  assert.deepEqual(calls, [1, 2, 4, 5]);
+  await assert.rejects(queued(() => calls.push(6), expired.signal), { name: 'AbortError' });
+  assert.equal(calls.length, 4);
+});
+
+test('an unreadable section is unavailable, an empty section is ready and an incomplete album remains partial', async () => {
+  const buffer = await require('sharp')({ create: { width: 5, height: 5, channels: 3, background: 'blue' } }).jpeg().toBuffer();
+  const reader = createMatcher({
+    readThumbnail: async photo => { if (photo.id === 1) throw Error('not found'); return buffer; },
+    compare: async q => q.map(() => []),
+  });
+  const articles = [11, 12, 13, null].map((sectionId, id) => ({
+    id: id + 1, sectionId, archive: { blocks: [{ type: 'image', url }] },
+  }));
+  const photos = [11, 12].map((sectionId, i) => ({ sectionId, id: i + 1, thumbUrl: '/thumb/' + i }));
+  const { matches } = await reader({ scope, projectId: 1, photos, articles, readImage: async () => buffer });
+  assert.deepEqual(matches.map(row => row.state), ['unavailable', 'ready', 'ready', 'partial']);
 });

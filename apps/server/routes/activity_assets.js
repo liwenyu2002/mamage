@@ -118,25 +118,39 @@ function createRouter(dependencies = {}) {
         const headers = { ...req.headers, 'x-mamage-unit-id': String(activity.workspace.unitId || 'legacy') };
         delete headers.authorization;
         delete headers.cookie;
+        const forbidden = () => invalid('MATCH_FORBIDDEN', '配图匹配权限已变化', 403);
+        async function freshWorkspace(conn) {
+          // Jobs have no bearer token. Re-read the initiating account and
+          // grant with the exact workspace pinned by the original request.
+          const previous = activity.workspace;
+          const user = await readMatchingUser(previous.userId, authorizedAt, conn);
+          if (!user) throw forbidden();
+          const workspace = await resolveActivityWorkspace({ user, get: name => headers[name.toLowerCase()] }, conn);
+          if (scopeFor(workspace) !== activity.scope || workspace.userId !== previous.userId ||
+              Boolean(workspace.ownPhotosOnly) !== Boolean(previous.ownPhotosOnly) ||
+              !workspacePermission(workspace, 'ai.generate', false)) throw forbidden();
+          return workspace;
+        }
         const load = withPhotos => withTransaction(db, async conn => {
-          let ctx = activity;
-          if (withPhotos) {
-            // Jobs have no bearer token. Re-read the requesting account and
-            // its grant to this exact workspace before loading a manifest.
-            const user = await readMatchingUser(activity.workspace.userId, authorizedAt, conn);
-            if (!user) throw invalid('MATCH_FORBIDDEN', '配图匹配权限已变化', 403);
-            const workspace = await resolveActivityWorkspace({ user, get: name => headers[name.toLowerCase()] }, conn);
-            if (scopeFor(workspace) !== activity.scope || workspace.userId !== activity.workspace.userId ||
-                Boolean(workspace.ownPhotosOnly) !== Boolean(activity.workspace.ownPhotosOnly) ||
-                !workspacePermission(workspace, 'ai.generate', false)) {
-              throw invalid('MATCH_FORBIDDEN', '配图匹配权限已变化', 403);
+          const ctx = withPhotos === true ? { ...activity, workspace: await freshWorkspace(conn) } : activity;
+          const verifyManifest = async input => {
+            if (!withPhotos(input)) return false;
+            const workspace = await freshWorkspace(conn);
+            // Album and event visibility were already checked in this
+            // transaction. Reuse that check only under the same grant.
+            if (['role', 'userRole', 'enabled', 'collegeAdmin'].some(key => workspace[key] !== activity.workspace[key])) {
+              throw forbidden();
             }
-            ctx = { ...activity, workspace };
-          }
-          const input = await activities.articleMatchInput(conn, ctx, projectId, assetId, { withPhotos });
+            return true;
+          };
+          const input = await activities.articleMatchInput(conn, ctx, projectId, assetId,
+            { withPhotos: typeof withPhotos === 'function' ? verifyManifest : withPhotos });
           return { ...input, readArchived };
         });
-        const result = await lookupArticlePhotos(load, { cachedOnly, canStart: () => !res.destroyed });
+        const result = await lookupArticlePhotos({
+          assetId, projectId, scope: activity.scope,
+          ownPhotoUserId: activity.workspace.ownPhotosOnly ? activity.workspace.userId : null,
+        }, load, { cachedOnly, canStart: () => !res.destroyed });
         if (!res.destroyed) res.json(result);
         return;
       }

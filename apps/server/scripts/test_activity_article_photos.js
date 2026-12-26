@@ -207,7 +207,8 @@ test('background matching ranks all 31 batches together, including the last 103 
   assert.equal((await match(input, background)).pending, true);
   const result = await match(input);
   assert.deepEqual(result.matches[0].photoIds, [3943]);
-  assert.deepEqual(batches.flat(), gallery.map(p => p.id));
+  // Independent batches may reach the comparator in either order.
+  assert.deepEqual(batches.sort((a, b) => a[0] - b[0]).flat(), gallery.map(p => p.id));
   assert.equal(batches.length, 31);
   assert.deepEqual(await match(input, background), result);
   assert.equal(deadlines.mock.callCount(), 1);
@@ -251,21 +252,78 @@ test('cached article lookup never starts a comparison and requires the current s
   assert.deepEqual(await match({ ...input, scope: '1:3' }, cachedOnly), { matches: [] });
   assert.deepEqual(await match({ ...input, articles: [{ ...article, revisionId: 2 }] }, cachedOnly), { matches: [] });
   const lookup = createArticlePhotoLookup({ matcher: match, store: createSharedStore('article-photo-warm-fixture', { enabled: false }) });
-  assert.deepEqual(await lookup(async withPhotos => ({ ...input, photos: withPhotos ? photos : undefined }), cachedOnly),
+  assert.deepEqual(await lookup({ scope: input.scope, projectId: input.projectId, assetId: 1 },
+    async withPhotos => ({ ...input, photos: withPhotos(input) ? photos : undefined }), cachedOnly),
     { ...result, state: 'ready' });
   assert.equal(comparisons, 1);
 });
 
-function lookupFixture() {
+test('whole-album and single-article jobs join only with the identical ordered gallery', async () => {
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const calls = [];
+  const matcher = createMatcher({ readThumbnail: async () => tiny, async compare(queries, gallery) {
+    calls.push({ queries: queries.length, ids: gallery.map(photo => photo.id) });
+    entered.resolve();
+    await release.promise;
+    return queries.map(() => [[.98, true, 1]]);
+  } });
+  const saved = { ...article, archive: { blocks: [{ type: 'image', url: src }], imageKeys: [hash(src)] } };
+  const second = { ...saved, id: 2 };
+  const input = { scope: '1:2', projectId: 1, photos, articles: [saved, second], readArchived: async () => tiny };
+  assert.equal((await matcher(input, background)).pending, true);
+  await entered.promise;
+  const waiting = { background: true, wait: true };
+  const single = matcher({ ...input, articles: [saved] }, waiting);
+  const reordered = matcher({ ...input, articles: [saved], photos: [...photos].reverse() }, waiting);
+  release.resolve();
+  assert.deepEqual((await single).matches.map(row => row.id), [1]);
+  await reordered;
+  assert.deepEqual(calls, [{ queries: 2, ids: [1, 2] }, { queries: 1, ids: [2, 1] }]);
+  const noKeys = await matcher({ ...input, projectId: 2, articles: [{ ...saved, archive: { blocks: saved.archive.blocks } }] }, waiting);
+  assert.equal(noKeys.matches[0].state, 'unavailable');
+});
+
+test('a finished mixed-section album is readable one article at a time without sharing different batches', async () => {
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const fixture = lookupFixture(2);
+  const first = await fixture.load(true);
+  const other = { ...first.articles[0], id: 2, sectionId: 12 };
+  const album = { ...first, articles: [first.articles[0], other], readArchived: async () => tiny,
+    photos: [...first.photos, { ...first.photos[0], id: 3, sectionId: 12 }] };
+  const calls = [];
+  const matcher = createMatcher({ readThumbnail: async () => tiny, async compare(queries, gallery) {
+    calls.push(gallery.map(row => row.id));
+    return queries.map(q => [[.98, true, gallery.find(photo => photo.section === q.section).id]]);
+  } });
+  const { matches } = await matcher(album, { background: true, wait: true });
+  assert.deepEqual(matches.map(row => row.photoIds), [[1], [3]]);
+  const single = { ...album, articles: [other], photos: album.photos.slice(2) };
+  assert.deepEqual(await matcher(single, { cachedOnly: true }), { matches: [matches[1]] });
+  assert.deepEqual(await matcher({ ...single, ownPhotoUserId: 9 }, { cachedOnly: true }), { matches: [] });
+  assert.deepEqual(await matcher({ ...single, photos: [] }, { cachedOnly: true }), { matches: [] });
+  assert.deepEqual(calls, [[1, 2, 3]]);
+  await matcher(single, { background: true, wait: true });
+  assert.deepEqual(calls, [[1, 2, 3], [3]], 'a different batch must not be silently treated as the same job');
+});
+
+function lookupFixture(photoCount = 2000) {
   let current = { scope: '1:2', projectId: 1, articles: [{ ...article,
     archive: { blocks: [{ type: 'image', url: src }], imageKeys: [hash(src)] } }] };
-  let manifest = Array.from({ length: 2000 }, (_, i) => ({ id: i + 1, sectionId: 11, thumbUrl: '/fixture/' + i, mediaRevision: 'v1' }));
-  let reads = 0;
+  let manifest = Array.from({ length: photoCount }, (_, i) => ({ id: i + 1, sectionId: 11, thumbUrl: '/fixture/' + i, mediaRevision: 'v1' }));
+  let reads = 0, loads = 0;
   return {
+    identity: { scope: current.scope, projectId: current.projectId, assetId: 1 },
     get reads() { return reads; },
+    get loads() { return loads; },
     revisePhoto() { manifest = [{ ...manifest[0], mediaRevision: 'v2' }, ...manifest.slice(1)]; },
     reviseArticle() { current = { ...current, articles: [{ ...current.articles[0], revisionId: 2 }] }; },
-    load: async withPhotos => withPhotos ? (reads++, { ...current, photos: manifest }) : current,
+    load: async withPhotos => {
+      loads++;
+      if (!(typeof withPhotos === 'function' ? withPhotos(current) : withPhotos)) return current;
+      reads++;
+      return { ...current, photos: manifest };
+    },
   };
 }
 
@@ -294,11 +352,11 @@ test('cold and pending reads skip a 2000-photo manifest; one job serves concurre
   };
   const a = createArticlePhotoLookup({ matcher, store });
   const b = createArticlePhotoLookup({ matcher, store });
-  const read = (lookup = b) => lookup(fixture.load, { cachedOnly: true });
+  const read = (lookup = b) => lookup(fixture.identity, fixture.load, { cachedOnly: true });
   assert.deepEqual(await read(), { state: 'miss', matches: [] });
   assert.equal(fixture.reads, 0);
   try {
-    assert.ok((await Promise.all([a(fixture.load), b(fixture.load)])).every(row => row.pending));
+    assert.ok((await Promise.all([a(fixture.identity, fixture.load), b(fixture.identity, fixture.load)])).every(row => row.pending));
     await entered.promise;
     for (let i = 0; i < 3; i++) assert.equal((await read()).state, 'pending');
     assert.equal(fixture.reads, 1, 'only the job read the manifest');
@@ -306,11 +364,15 @@ test('cold and pending reads skip a 2000-photo manifest; one job serves concurre
     release.resolve();
     assert.deepEqual(await waitForLookup(read), { ...data, state: 'ready' });
     assert.equal(fixture.reads, 3, 'claim, publication and delivery each use a current manifest');
+    const beforeWarm = fixture.loads;
+    assert.deepEqual(await read(), { ...data, state: 'ready' });
+    assert.equal(fixture.loads, beforeWarm + 1, 'ready delivery authorizes, loads its article and validates its manifest together');
+    assert.equal(fixture.reads, 4);
     fixture.revisePhoto();
     assert.deepEqual(await read(), { state: 'miss', matches: [] });
-    assert.equal(fixture.reads, 4);
+    assert.equal(fixture.reads, 5);
     assert.deepEqual(await read(), { state: 'miss', matches: [] });
-    assert.equal(fixture.reads, 4, 'an invalidated entry cannot trigger another scan');
+    assert.equal(fixture.reads, 5, 'an invalidated entry cannot trigger another scan');
   } finally { release.resolve(); }
 });
 
@@ -326,18 +388,18 @@ test('a failure or expired lease is visible and repeated status or trigger reads
     await release.promise;
     throw Error('fixture failure');
   } });
-  assert.equal((await lookup(fixture.load)).state, 'pending');
+  assert.equal((await lookup(fixture.identity, fixture.load)).state, 'pending');
   await entered.promise;
   now.value += 20 * 60_000 + 30_000;
   try {
     for (const cachedOnly of [true, false, false]) {
-      assert.deepEqual(await lookup(fixture.load, { cachedOnly }),
+      assert.deepEqual(await lookup(fixture.identity, fixture.load, { cachedOnly }),
         { state: 'failed', matches: [], error: 'MATCH_TIMEOUT', retryAfterMs: 120_000 });
     }
     assert.equal(comparisons, 1);
     assert.equal(fixture.reads, 1);
     fixture.reviseArticle();
-    assert.equal((await lookup(fixture.load, { cachedOnly: true })).state, 'miss');
+    assert.equal((await lookup(fixture.identity, fixture.load, { cachedOnly: true })).state, 'miss');
   } finally { release.resolve(); }
 });
 
@@ -355,13 +417,58 @@ test('a revoked grant after comparison starts cannot publish its photo IDs', asy
     if (withPhotos && !permitted) throw Object.assign(Error('forbidden'), { status: 403 });
     return fixture.load(withPhotos);
   };
-  assert.equal((await lookup(load)).state, 'pending');
+  assert.equal((await lookup(fixture.identity, load)).state, 'pending');
   await entered.promise;
   permitted = false;
   release.resolve();
-  const result = await waitForLookup(() => lookup(load, { cachedOnly: true }));
+  const result = await waitForLookup(() => lookup(fixture.identity, load, { cachedOnly: true }));
   assert.deepEqual([result.state, result.error, result.matches], ['failed', 'MATCH_CHANGED', []]);
   assert.equal(fixture.reads, 1);
+});
+
+test('single-article candidate read failure cools down, while a legitimate empty result remains ready', async () => {
+  for (const state of ['unavailable', 'ready']) {
+    const { identity, load } = lookupFixture(state === 'ready' ? 0 : 2);
+    let calls = 0;
+    const lookup = createArticlePhotoLookup({ store: createSharedStore('article-photo-state-fixture', { enabled: false }),
+      matcher: async () => {
+        calls++;
+        return { matches: [{ id: 1, state, photoIds: [] }] };
+      },
+    });
+    await lookup(identity, load);
+    const result = await waitForLookup(() => lookup(identity, load, { cachedOnly: true }));
+    if (state === 'ready') assert.deepEqual(result, { matches: [{ id: 1, state, photoIds: [] }], state: 'ready' });
+    else {
+      assert.equal(result.state, 'failed');
+      assert.equal(result.error, 'MATCH_UNAVAILABLE');
+      assert.ok(result.retryAfterMs > 0);
+      assert.equal((await lookup(identity, load)).state, 'failed');
+    }
+    assert.equal(calls, state === 'ready' ? 0 : 1);
+  }
+});
+
+test('an authorized whole-album success takes precedence over a cached single-article failure', async () => {
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const fixture = lookupFixture();
+  const matcher = createMatcher({ readThumbnail: async () => tiny, async compare(queries) {
+    if (queries.length === 1) throw Error('fixture failure');
+    return queries.map(() => [[.98, true, 1]]);
+  } });
+  const load = async withPhotos => {
+    const input = await fixture.load(withPhotos);
+    return { ...input, ...(input.photos && { photos }), readArchived: async () => tiny };
+  };
+  const lookup = createArticlePhotoLookup({ matcher, store: createSharedStore('article-photo-success-fixture', { enabled: false }) });
+  const read = () => lookup(fixture.identity, load, { cachedOnly: true });
+  await lookup(fixture.identity, load);
+  assert.equal((await waitForLookup(read)).state, 'failed');
+  const input = await load(true);
+  await matcher({ ...input, articles: [...input.articles, { ...input.articles[0], id: 2 }] }, { background: true, wait: true });
+  const result = await read();
+  assert.equal(result.state, 'ready');
+  assert.equal(result.matches[0].imageMatches[hash(src)], 1);
 });
 
 test('the job deadline is capped and aborts cannot be cached as negative matches', async t => {
@@ -525,6 +632,11 @@ test('album article endpoints respect workspace, source revision, own photos, vi
     assert.equal((await api('article-photos', { 'x-test-denied': '1' })).status, 403);
     assert.deepEqual(requests[0].photos.map(p => p.id), [1, 2]);
     assert.equal(requests[0].articles[0].blocks, blocks);
+    const member = { 'x-test-role': 'contributor', 'x-test-user': '8' };
+    const reading = await (await api('articles/1', member)).json();
+    assert.ok(reading.blocks.some(block => block.type === 'paragraph'), 'the pinned text is still readable');
+    assert.deepEqual((await db.query('SELECT asset_id FROM activity_article_archives WHERE asset_id=1'))[0], [],
+      'matching or reading without edit rights must not materialize the archive');
     await api('article-photos', { 'x-test-own': '1' });
     assert.deepEqual(requests[1].photos.map(p => p.id), [1]);
     await db.query('DELETE FROM project_timeline_sections WHERE id=11');
@@ -602,13 +714,18 @@ test('single article HTTP keeps cold reads and polling off the album manifest an
       const ready = await waitForLookup(read);
       assert.equal(ready.matches[0].imageMatches[hash(src)], 1);
       assert.deepEqual(manifests, [2000, 2000, 2000]);
+      await db.query('UPDATE activity_article_archive_images SET content_hash=? WHERE asset_id=1', ['1'.repeat(64)]);
+      assert.deepEqual(await read(), { matches: [], state: 'miss' });
+      assert.deepEqual(manifests, [2000, 2000, 2000], 'changed archive version misses before reading the gallery');
+      assert.equal((await (await api('')).json()).pending, true);
+      assert.equal((await waitForLookup(read)).state, 'ready');
       await db.query('UPDATE photos SET updated_at=DATE_ADD(updated_at, INTERVAL 1 SECOND) WHERE id=1');
       assert.deepEqual(await read(), { matches: [], state: 'miss' });
       assert.deepEqual(await read(), { matches: [], state: 'miss' });
-      assert.deepEqual(manifests, [2000, 2000, 2000, 2000]);
+      assert.deepEqual(manifests, Array(7).fill(2000));
       await db.query('INSERT INTO activity_albums(event_id,project_id) VALUES(1,4)');
       assert.equal((await api()).status, 404);
-      assert.equal(jobs, 1);
+      assert.equal(jobs, 2);
     } finally { release.resolve(); }
   }, new Map(), matcher);
 });
@@ -628,16 +745,16 @@ test('two API instances share a durable claim and can read the same terminal fai
   const api = () => createArticlePhotoLookup({ matcher, store: createSharedStore('article-photo-replica-test', { db, enabled: true }) });
   const a = api(), b = api();
   try {
-    assert.ok((await Promise.all([a(fixture.load), b(fixture.load)])).every(data => data.pending));
+    assert.ok((await Promise.all([a(fixture.identity, fixture.load), b(fixture.identity, fixture.load)])).every(data => data.pending));
     await entered.promise;
-    assert.equal((await b(fixture.load, { cachedOnly: true })).state, 'pending');
+    assert.equal((await b(fixture.identity, fixture.load, { cachedOnly: true })).state, 'pending');
     assert.equal(fixture.reads, 1);
     assert.equal(calls, 1);
     release.resolve();
-    const result = await waitForLookup(() => b(fixture.load, { cachedOnly: true }));
+    const result = await waitForLookup(() => b(fixture.identity, fixture.load, { cachedOnly: true }));
     assert.equal(result.state, 'failed');
     assert.equal(result.error, 'MATCH_UNAVAILABLE');
-    assert.equal((await a(fixture.load)).state, 'failed');
+    assert.equal((await a(fixture.identity, fixture.load)).state, 'failed');
     assert.equal(calls, 1);
   } finally { release.resolve(); }
 }));

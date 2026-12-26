@@ -135,6 +135,8 @@ test('compares across both gallery batches before accepting reliable, unambiguou
         : [[[.95, false, 130]], [], [], [], [[.98, true, 129]], []];
     },
   });
+  // Check the two complete slices independently of parallel completion order.
+  batches.sort((left, right) => left[1][0] - right[1][0]);
   assert.deepEqual(batches, [[Array(6).fill(null), range(128)], [Array(6).fill(null), range(128, 129)]]);
   assert.deepEqual(hits, new Map([[a.url, [3, 129]], [b.url, [3]]]));
 });

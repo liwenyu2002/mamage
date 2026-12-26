@@ -10,6 +10,7 @@ const { fetchWechatArticleHtml, assertAllowedWechatUrl } = require('./wechat_art
 const { unwrapProxyUrl } = require('./wechat_image_rehost');
 const { hash, parsed, dateTimestamp } = require('./wechat_monitor_content');
 const { readThumbnail } = require('./read_thumbnail');
+const { lanes, withComparisonSlot } = require('./activity_photo_batches');
 const { createSharedStore } = require('./shared_runtime_state');
 
 const MAX_ILLUSTRATIONS = 60;
@@ -158,6 +159,10 @@ async function reduceImage(bytes) {
 }
 
 function compare(queries, gallery, signal) {
+  return withComparisonSlot(() => compareBatch(queries, gallery, signal), signal);
+}
+
+function compareBatch(queries, gallery, signal) {
   const python = process.env.IMAGE_SIMILARITY_PYTHON_PATH || process.env.PYTHON_PATH || 'python3';
   const script = path.resolve(__dirname, '../scripts/activity_photo_match.py');
   return new Promise((resolve, reject) => {
@@ -225,12 +230,16 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
     return { id, state, indexes };
   });
   const candidates = queries.map(() => []);
-  const missed = new Set();
+  const missed = new Set(), readable = new Set();
   if (queries.length) {
     const sections = new Set(queries.map(q => q.section));
     const eligible = sections.has(null) ? photos : photos.filter(p => sections.has(p.sectionId));
-    for (let i = 0; i < eligible.length; i += BATCH) {
-      const batch = await mapConcurrent(eligible.slice(i, i + BATCH), 4, async photo => {
+    const starts = Array.from({ length: Math.ceil(eligible.length / BATCH) }, (_, n) => n * BATCH);
+    const parallel = starts.length > 1 ? lanes : 1;
+    // Keep a maximum of four thumbnail reads per job. Compare the same
+    // contiguous slices, then merge in album order before applying the margin.
+    const results = await mapConcurrent(starts, parallel, async i => {
+      const batch = await mapConcurrent(eligible.slice(i, i + BATCH), 4 / parallel, async photo => {
         try {
           if (!photo.thumbUrl) throw Error('NO_THUMB');
           const bytes = await deps.readGallery(s => deps.readThumbnail(photo, s), signal);
@@ -243,18 +252,22 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
         }
       }, signal);
       const gallery = batch.filter(Boolean);
-      if (!gallery.length) continue;
+      if (!gallery.length) return null;
+      for (const photo of gallery) readable.add(photo.section);
       signal.throwIfAborted();
       const matches = await deps.compare(queries, gallery, signal);
       if (matches.length !== queries.length) throw Error('INCOMPLETE_BATCH');
-      matches.forEach((ranked, n) => candidates[n].push(...ranked));
-    }
+      return matches;
+    }, signal);
+    for (const matches of results) matches?.forEach((ranked, n) => candidates[n].push(...ranked));
   }
   signal.throwIfAborted();
   const hits = candidates.map(best);
   return { matches: rows.map(({ id, state, indexes }, i) => {
     const section = articles[i].sectionId;
-    if (state === 'ready' && missed.size && (section == null || missed.has(section))) state = 'partial';
+    if (['ready', 'partial'].includes(state) && missed.size && (section == null || missed.has(section))) {
+      state = (section == null ? readable.size > 0 : readable.has(section)) ? 'partial' : 'unavailable';
+    }
     const result = { id, state, photoIds: [...new Set(indexes.map(n => hits[n]).filter(Boolean))] };
     if ((readImage || readArchived) && result.photoIds.length) {
       result.imageMatches = {};
@@ -303,11 +316,17 @@ async function matchBeforeDeadline(input, deps, signal) {
   finally { signal.removeEventListener('abort', abort); }
 }
 
-function articleMatchKey({ scope, projectId, ownPhotoUserId }, article) {
-  return hash([scope, projectId, ownPhotoUserId ?? null, article.id, article.revisionId, article.intelId, article.version,
+const MATCH_VERSION = 2;
+
+function articleScopeKey({ scope, projectId, ownPhotoUserId, assetId }) {
+  return hash([MATCH_VERSION, scope, projectId, ownPhotoUserId ?? null, assetId]);
+}
+
+function articleMatchKey(input, article) {
+  return hash([articleScopeKey({ ...input, assetId: article.id }), article.revisionId, article.intelId, article.version,
     article.reportKey, article.url, article.sectionId, article.unavailable, article.illustrationUrls,
     article.archive?.blocks.filter(block => block.type === 'image').map(block => block.url),
-    article.archive?.partial, article.archive?.imageKeys]);
+    article.archive?.partial, article.archive?.imageKeys, article.archive?.matchVersion]);
 }
 
 // Coalesce simultaneous views. Cache only IDs and status, never the photos themselves.
@@ -316,7 +335,7 @@ function createMatcher(overrides = {}) {
   const readTimeout = overrides.readTimeoutMs ?? READ_TIMEOUT;
   const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides,
     readIllustration: limitPhotoReads(6, readTimeout), readGallery: limitPhotoReads(8, readTimeout) };
-  const cache = new Map(), articleMatches = new Map();
+  const cache = new Map(), articleMatches = new Map(), articleJobs = new Map();
   let active = 0;
   const run = async (input, { background = false, cachedOnly = false, wait = false } = {}) => {
     const { scope, projectId, photos } = input;
@@ -329,15 +348,31 @@ function createMatcher(overrides = {}) {
       }
       return [articleMatchKey(input, article), manifests.get(section)];
     };
+    const scopeKey = article => articleScopeKey({ ...input, assetId: article.id });
     if (cachedOnly) return { matches: articles.flatMap(article => {
-      const [key, manifest] = cacheKey(article);
-      const entry = articleMatches.get(key);
-      return entry?.expiresAt > Date.now() && entry.manifest === manifest ? [entry.match] : [];
+      const [version, manifest] = cacheKey(article);
+      const entry = articleMatches.get(scopeKey(article));
+      return entry?.expiresAt > Date.now() && entry.version === version && entry.manifest === manifest ? [entry.match] : [];
     }) };
-    const key = hash([scope, projectId, !!input.readImage, !!input.readArchived, articles.map(cacheKey), photos]);
+    const versions = articles.map(cacheKey);
+    const photoOrder = hash(photos);
+    const key = hash([scope, projectId, !!input.readImage, !!input.readArchived, versions, photoOrder]);
     let item = cache.get(key);
     if (!item || item.expires <= Date.now()) {
-      if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
+      // Removing an article must leave the gallery batches and illustration
+      // budget unchanged. The verifier treats each article's images as one group.
+      const sameSection = articles.every(article => article.sectionId === articles[0]?.sectionId);
+      const illustrationCount = articles.reduce((n, article) => n + (article.archive?.imageKeys?.length || 0), 0);
+      const share = background && input.readArchived && sameSection && illustrationCount <= MAX_ILLUSTRATIONS;
+      const sharedKeys = share ? versions.map(([version]) => hash([version, photoOrder])) : [];
+      const existing = sharedKeys.map((sharedKey, index) => {
+        const entry = articleMatches.get(scopeKey(articles[index]));
+        if (entry?.version === versions[index][0] && entry.photoOrder === photoOrder &&
+            entry.match.state === 'ready' && entry.expiresAt > Date.now()) return Promise.resolve(entry.match);
+        return articleJobs.get(sharedKey)?.promise;
+      });
+      const missing = articles.flatMap((article, index) => existing[index] ? [] : [{ article, index }]);
+      if (missing.length && active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
       cache.delete(key);
       // Never evict an in-flight job: the next poll must join the same comparison.
       if (cache.size >= 64) {
@@ -345,18 +380,43 @@ function createMatcher(overrides = {}) {
           if (old.expires !== Infinity) { cache.delete(oldKey); break; }
         }
       }
-      active++;
       item = { expires: Infinity };
       cache.set(key, item);
-      const extraBatches = Math.max(0, Math.ceil(photos.length / BATCH) - 1);
-      const budget = background ? Math.min(MAX_JOB_MS, TIMEOUT + extraBatches * 30_000) : TIMEOUT;
-      item.result = matchBeforeDeadline({ ...input, articles }, deps, AbortSignal.timeout(budget)).then(result => {
+      if (missing.length) {
+        active++;
+        const extraBatches = Math.max(0, Math.ceil(photos.length / BATCH) - 1);
+        const budget = background ? Math.min(MAX_JOB_MS, TIMEOUT + extraBatches * 30_000) : TIMEOUT;
+        const task = matchBeforeDeadline({ ...input, articles: missing.map(row => row.article) }, deps, AbortSignal.timeout(budget));
+        missing.forEach(({ index }, position) => {
+          existing[index] = task.then(result => result.matches[position]);
+          if (share) articleJobs.set(sharedKeys[index], { task, promise: existing[index] });
+        });
+        // Keep a slot occupied while actual work, rather than a joined view,
+        // runs. Clean up on both terminal paths without rejecting a detached promise.
+        const finish = () => {
+          active--;
+          for (const { index } of missing) {
+            if (articleJobs.get(sharedKeys[index])?.task === task) articleJobs.delete(sharedKeys[index]);
+          }
+        };
+        void task.then(finish, finish);
+      }
+      item.result = Promise.all(existing).then(matches => {
+        const result = { matches };
         item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
         for (const [index, match] of result.matches.entries()) {
-          if (!match.imageMatches || !Object.keys(match.imageMatches).length) continue;
-          const [articleKey, manifest] = cacheKey(articles[index]);
+          // A delivered hit can be verified against its own section even if
+          // the multi-section job could not be shared. Joining another job
+          // still requires the entire ordered gallery and illustration budget.
+          if (match.state !== 'ready' && !Object.keys(match.imageMatches || {}).length) continue;
+          const [version, manifest] = versions[index];
+          const articleKey = scopeKey(articles[index]);
+          const previous = articleMatches.get(articleKey);
+          if (previous?.version === version && previous.manifest === manifest && previous.expiresAt > Date.now() &&
+              previous.match.state === 'ready' && match.state !== 'ready') continue;
           articleMatches.delete(articleKey);
-          articleMatches.set(articleKey, { match, manifest, expiresAt: item.expires });
+          articleMatches.set(articleKey, { version, match, manifest,
+            photoOrder: input.readArchived && articles.length > 1 && !share ? null : photoOrder, expiresAt: item.expires });
           if (articleMatches.size > 256) articleMatches.delete(articleMatches.keys().next().value);
         }
         return result;
@@ -365,7 +425,7 @@ function createMatcher(overrides = {}) {
         if (background) item.expires = Date.now() + 30_000;
         else cache.delete(key);
         throw Object.assign(Error('配图匹配暂不可用', { cause }), { status: 422, code: 'MATCH_UNAVAILABLE' });
-      }).finally(() => { active--; });
+      });
       if (background) item.result.catch(() => {}); // The initiating reader may have disconnected.
     }
     if (background && !wait && item.expires === Infinity) return { pending: true, matches: [] };
@@ -410,12 +470,16 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
     let result;
     try {
       const input = await load(true);
-      if (lookupKey(input) !== key) throw Object.assign(Error('报道或工作区已变化'), { code: 'MATCH_CHANGED' });
+      if (lookupKey(input) !== claim.version) throw Object.assign(Error('报道或工作区已变化'), { code: 'MATCH_CHANGED' });
       if (now() >= claim.deadline) throw Object.assign(Error('配图匹配超时'), { code: 'MATCH_TIMEOUT' });
       const manifest = hash(input.photos);
-      const data = await matcher(input, { background: true, wait: true });
+      const data = input.photos.length ? await matcher(input, { background: true, wait: true })
+        : { matches: [{ id: input.articles[0].id, state: 'ready', photoIds: [] }] };
+      if (data.matches.some(row => row.state === 'unavailable')) {
+        throw Object.assign(Error('配图匹配暂不可用'), { code: 'MATCH_UNAVAILABLE' });
+      }
       const current = await load(true);
-      if (lookupKey(current) !== key || hash(current.photos) !== manifest) {
+      if (lookupKey(current) !== claim.version || hash(current.photos) !== manifest) {
         throw Object.assign(Error('报道或照片清单已变化'), { code: 'MATCH_CHANGED' });
       }
       const partial = data.matches.some(row => ['partial', 'unavailable'].includes(row.state));
@@ -430,7 +494,7 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       await store.withLock(key, async () => {
         const entry = status(await store.get(key));
         if (entry?.state === 'pending' && entry.jobId === claim.jobId) {
-          await store.set(key, { ...result, jobId: claim.jobId });
+          await store.set(key, { ...result, jobId: claim.jobId, version: claim.version });
         }
       });
     } catch (error) {
@@ -439,41 +503,54 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
     } finally { active--; }
   }
 
-  return async (load, { cachedOnly = false, canStart = () => true } = {}) => {
-    const input = await load(false);
-    const key = lookupKey(input);
-    if (!key) return emptyResult('unavailable');
+  return async (identity, load, { cachedOnly = false, canStart = () => true } = {}) => {
+    const key = articleScopeKey(identity);
+    let entry, stateError;
+    try { entry = status(await store.get(key)); }
+    catch (error) { stateError = error; }
+    const localVersion = () => matcher.cachedArticle?.(key);
+    const mayHaveResult = entry?.state === 'ready' || localVersion()?.expiresAt > now();
+    const input = await load(mayHaveResult ? candidate => {
+      const version = lookupKey(candidate);
+      const local = localVersion();
+      return (entry?.state === 'ready' && entry.version === version) ||
+        (local?.version === version && local.expiresAt > now());
+    } : false);
+    const version = lookupKey(input);
+    if (!version) return emptyResult('unavailable');
+    if (stateError) throw stateError;
     const article = input.articles[0];
-    const entry = status(await store.get(key));
-    if (entry?.state === 'pending') return pendingResult;
-    if (entry?.state === 'failed') return failure(entry);
-
-    const local = matcher.cachedArticle?.(key);
-    const cached = entry?.state === 'ready' ? entry
-      : local?.expiresAt > now() ? { manifest: local.manifest, data: { matches: [local.match] } } : null;
-    if (cached) {
-      const current = await load(true);
-      if (lookupKey(current) !== key) return emptyResult('miss');
-      if (hash(current.photos) === cached.manifest) return { ...cached.data, state: 'ready' };
-      matcher.forgetCachedArticle?.(key, local);
-      if (entry) await withClaimLock(key, async () => {
+    const sameVersion = entry?.version === version;
+    const local = localVersion();
+    if (input.photos) {
+      const manifest = hash(input.photos);
+      const localValid = local?.version === version && local.expiresAt > now() && manifest === local.manifest;
+      const sharedValid = sameVersion && entry?.state === 'ready' && manifest === entry.manifest;
+      if (sharedValid && entry.data.matches.every(row => row.state === 'ready')) return { ...entry.data, state: 'ready' };
+      if (localValid && local.match.state === 'ready') return { matches: [local.match], state: 'ready' };
+      if (sharedValid) return { ...entry.data, state: 'ready' };
+      if (localValid) return { matches: [local.match], state: 'ready' };
+      if (local?.version === version && manifest !== local.manifest) matcher.forgetCachedArticle?.(key, local);
+      if (sameVersion && entry?.state === 'ready') await withClaimLock(key, async () => {
         if ((await store.get(key))?.jobId === entry.jobId) await store.delete(key);
       });
     }
+    if (sameVersion && entry?.state === 'pending') return pendingResult;
+    if (sameVersion && entry?.state === 'failed') return failure(entry);
     if (!article.archive?.imageKeys?.length) return emptyResult('unavailable');
     if (cachedOnly || !canStart()) return emptyResult('miss');
 
     let claim;
     const response = await withClaimLock(key, async () => {
       const latest = status(await store.get(key));
-      if (latest?.state === 'pending') return pendingResult;
-      if (latest?.state === 'failed') return failure(latest);
+      if (latest?.version === version && latest.state === 'pending') return pendingResult;
+      if (latest?.version === version && latest.state === 'failed') return failure(latest);
       // A different request completed while this one was validating.
       if (latest && latest.jobId !== entry?.jobId) return pendingResult;
       if (!canStart()) return emptyResult('miss');
       if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
       const deadline = now() + MAX_JOB_MS + 30_000;
-      const next = { jobId: randomUUID(), state: 'pending', deadline, expiresAt: deadline + MATCH_FAILURE_TTL };
+      const next = { jobId: randomUUID(), version, state: 'pending', deadline, expiresAt: deadline + MATCH_FAILURE_TTL };
       active++;
       try { await store.set(key, next); }
       catch (error) { active--; throw error; }

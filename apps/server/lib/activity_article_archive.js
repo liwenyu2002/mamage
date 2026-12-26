@@ -58,12 +58,13 @@ function legacySearchText(article) {
   return recoverPinnedArchiveText(article)?.original || '';
 }
 
-async function restoreLayout(db, article, current, snapshot) {
+async function restoreLayout(db, article, current, snapshot, persist) {
   const pinned = article.revisionId != null && String(snapshot?.id) === String(article.revisionId) &&
     snapshot.url === article.url ? fromRevision(article, snapshot) : null;
   const source = verifiedRecovery(current, pinned);
   if (!source) return current;
   const { blocks, layout, partial = false } = source;
+  if (!persist) return { blocks, layout, partial };
   const [result] = await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
     SET c.wechat_layout=?,c.blocks=?,c.plain_text=?,c.partial=?
     WHERE c.asset_id=? AND a.state='linked' AND c.wechat_layout IS NULL AND c.blocks=CAST(? AS JSON)`,
@@ -73,11 +74,12 @@ async function restoreLayout(db, article, current, snapshot) {
 
 // The caller has already checked every album binding and the linked state.
 // No external reads inside this transaction, including during confirmation.
-async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true, capture = false, approvedReport } = {}) {
+async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true, capture = false, approvedReport, matchVersion = false } = {}) {
   if (!articles.length) return;
   const [rows] = await db.query(`SELECT a.id,c.blocks,c.partial,${includeLayout ? 'c.wechat_layout AS layout,' : ''}
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
-      (SELECT JSON_ARRAYAGG(p.image_key) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageKeys,
+      (SELECT JSON_ARRAYAGG(${matchVersion ? 'JSON_ARRAY(p.image_key,p.content_hash)' : 'p.image_key'})
+        FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageKeys,
       ${capture ? '(SELECT SUM(OCTET_LENGTH(p.bytes)) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageBytes,' : ''}
       IF(c.asset_id IS NULL,COALESCE(i.original_text,i.plain_text),NULL) AS feedText
     FROM activity_assets a
@@ -117,11 +119,14 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     else if (row.feedText && row.feedText !== article.summary) content = { blocks: paragraphs(row.feedText), partial: true };
     if (!content?.blocks.length) continue;
     if (!row.blocks && persist) await save(db, article.id, content);
-    if (persist && !content.layout && needsLayout(article)) {
-      content = await restoreLayout(db, article, content, row.blocks ? snapshot : null);
+    if (!content.layout && needsLayout(article)) {
+      content = await restoreLayout(db, article, content, row.blocks ? snapshot : null, persist);
     }
     if (imageOnly(content.blocks)) content.partial = true;
-    article.archive = { ...content, imageKeys: parsed(row.imageKeys, []).sort() };
+    const imageKeys = parsed(row.imageKeys, []).sort();
+    article.archive = matchVersion
+      ? { ...content, imageKeys: imageKeys.map(([key]) => key), matchVersion: hash(imageKeys) }
+      : { ...content, imageKeys };
     if (capture && (row.blocks || persist) && imageOrder(content.blocks).length) {
       article.capture = { id: article.id, url: article.url, title: article.title, blocks: content.blocks,
         imageKeys: article.archive.imageKeys, imageBytes: Number(row.imageBytes) || 0,
