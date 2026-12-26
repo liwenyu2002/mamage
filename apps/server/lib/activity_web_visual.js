@@ -4,7 +4,6 @@ const { assetUrl, publicUrl, downloadWebImage } = require('./activity_web_source
 const { readThumbnail } = require('./read_thumbnail');
 const { articleBody } = require('./activity_web_policy');
 
-const PER_PAGE = 6;
 const PER_BATCH = 16;
 const READ_TIMEOUT = 8000;
 const BATCH_TIMEOUT = 45000;
@@ -37,9 +36,10 @@ function articlesFor(pages, sectionId) {
       if (urls.length) rows.set(page.url, { urls, count: 0 });
     } catch { /* An invalid publisher URL cannot supply evidence. */ }
   }
-  // Give each page a turn before spending the rest of the batch on long reports.
+  // Share the same budget fairly. A long article can use spare slots to
+  // establish a repeating publisher stamp across eight or more illustrations.
   let remaining = PER_BATCH;
-  for (let i = 0; i < PER_PAGE && remaining; i++) {
+  for (let i = 0; i < PER_BATCH && remaining; i++) {
     for (const row of rows.values()) {
       if (remaining && i < row.urls.length) { row.count++; remaining--; }
     }

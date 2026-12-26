@@ -53,13 +53,13 @@ test('deduplicates URLs, decoded copies and photo IDs, preserving each original 
   assert.deepEqual(comparisons, [{ sections: [11, 11, 11], gallery: [1, 2, 3] }]);
 });
 
-test('keeps both ends when sampling six of seven illustrations after removing decorations', async () => {
+test('a single long report gets the sixteen slots, keeping both ends after removing decorations', async () => {
   const single = fixture();
-  const article = page('single', ['header', ...range(7), 'qrcode']);
-  const job = input([article], 7);
-  job.photos = job.photos.filter(p => [1, 2, 7].includes(p.id));
-  assert.deepEqual(await visualMatches(job, single.deps), new Map([[article.url, [1, 2, 7]]]));
-  assert.deepEqual(single.downloads, [1, 2, 3, 5, 6, 7].map(id => image(id).url));
+  const article = page('single', ['header', ...range(17), 'qrcode']);
+  const job = input([article], 17);
+  job.photos = job.photos.filter(p => [1, 2, 17].includes(p.id));
+  assert.deepEqual(await visualMatches(job, single.deps), new Map([[article.url, [1, 2, 17]]]));
+  assert.deepEqual(single.downloads, range(17).filter(id => id !== 9).map(id => image(id).url));
 });
 
 test('excludes file photos, stock illustrations and recommendations outside the story', async () => {

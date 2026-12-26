@@ -42,6 +42,22 @@ test('a publisher article preserves the sequence of text, lazy images and captio
     'https://bad.example.org/1.jpg?access_token=secret']) assert.throws(() => assetUrl(src, url));
 });
 
+test('WeChat inline GIFs retain their original placement without admitting arbitrary CDN paths', () => {
+  const gif = 'https://mmecoa.qpic.cn/sz_mmecoa_gif/post/640?wx_fmt=gif';
+  const article = src => wechatContent({ title, blocks: [
+    '<p>活动背景</p><p><img data-src="' + src + '"></p><p>活动现场</p>',
+  ] });
+  const content = article(gif);
+  assert.equal(content.partial, false);
+  assert.equal(content.blocks[1].url, gif);
+  assert.equal(assetUrl(gif, url), gif);
+  for (const bad of [gif.replace('qpic.cn', 'qpic.cn.example.org'),
+    gif.replace('mmecoa.', 'other.'), gif.replace('sz_mmecoa_gif/', 'other/')]) {
+    assert.equal(article(bad).partial, true);
+    assert.throws(() => assetUrl(bad, url));
+  }
+});
+
 test('legacy WeChat blocks and opaque trusted report placeholders use only their own approved image sources', async () => {
   const article = wechatContent({ title, blocks: ['<h1>' + title + '</h1>', '<blockquote>原话</blockquote>',
     '<p><img data-src="https://mmbiz.qpic.cn/abc/640"></p><ol><li>活动一</li></ol>'] });

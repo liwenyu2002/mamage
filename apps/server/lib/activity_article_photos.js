@@ -13,6 +13,7 @@ const MAX_ILLUSTRATIONS = 60;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const BATCH = 128;
 const TIMEOUT = 45000;
+const MAX_JOB_MS = 20 * 60_000;
 const REPORT_URL = /^https:\/\/www\.sohu\.com\/a\/\d+_\d+$/;
 const REPORT_IMAGE = /^https:\/\/q\d{1,62}\.itc\.cn\/q_70\/images03\/([1-9]\d{3})(\d{2})(\d{2})\/[a-f0-9]{32}\.jpeg$/;
 
@@ -45,8 +46,14 @@ function prepareArticle({ illustrationUrls, ...article }) {
   return article;
 }
 
+// WeChat also serves inline animated artwork from an extensionless CDN path.
+function isWechatImageSource(url) {
+  return /^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)
+    || (url.hostname === 'mmecoa.qpic.cn' && /^\/sz_mmecoa_gif\/[^/]/.test(url.pathname));
+}
+
 function checkImage(url) {
-  if (url.protocol !== 'https:' || !/^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)
+  if (url.protocol !== 'https:' || !isWechatImageSource(url)
     || url.port || url.username || url.password) throw Error('UNSUPPORTED_IMAGE');
 }
 
@@ -182,7 +189,7 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
       if (!positions.has(key)) {
         if (queries.length >= MAX_ILLUSTRATIONS) continue;
         positions.set(key, queries.length);
-        queries.push({ section: sectionId, data: images.get(url) });
+        queries.push({ section: sectionId, group: i, data: images.get(url) });
       }
       indexes.push(positions.get(key));
     }
@@ -206,9 +213,11 @@ async function match({ articles, photos, enrich, readImage, scope }, deps, signa
       const gallery = batch.filter(Boolean);
       if (!gallery.length) continue;
       const matches = await deps.compare(queries, gallery, signal);
+      if (matches.length !== queries.length) throw Error('INCOMPLETE_BATCH');
       matches.forEach((ranked, n) => candidates[n].push(...ranked));
     }
   }
+  signal.throwIfAborted();
   const hits = candidates.map(best);
   return { matches: rows.map(({ id, state, indexes }, i) => {
     const section = articles[i].sectionId;
@@ -231,32 +240,44 @@ function createMatcher(overrides = {}) {
   const deps = { readThumbnail, download: downloadIllustration, compare, ...overrides };
   const cache = new Map();
   let active = 0;
-  return async input => {
+  return async (input, { background = false } = {}) => {
     const { scope, projectId, photos } = input;
     const articles = input.articles.map(prepareArticle);
     const key = hash([scope, projectId, !!input.readImage, articles.map(a =>
       [a.id, a.revisionId, a.intelId, a.version, a.reportKey, a.url, a.sectionId, a.unavailable, a.illustrationUrls,
         a.archive?.blocks.filter(b => b.type === 'image').map(b => b.url), a.archive?.partial]), photos]);
-    const previous = cache.get(key);
-    if (previous?.expires > Date.now()) return previous.result;
-    if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
-    active++;
-    const item = { expires: Infinity };
-    const signal = AbortSignal.timeout(TIMEOUT);
-    item.result = match({ ...input, articles }, deps, signal).then(result => {
-      item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
-      return result;
-    }).catch(() => {
+    let item = cache.get(key);
+    if (!item || item.expires <= Date.now()) {
+      if (active >= 2) throw Object.assign(Error('配图匹配繁忙'), { status: 429, code: 'MATCH_BUSY' });
       cache.delete(key);
-      throw Object.assign(Error('配图匹配暂不可用'), { status: 422, code: 'MATCH_UNAVAILABLE' });
-    }).finally(() => { active--; });
-    if (cache.size >= 64) cache.delete(cache.keys().next().value);
-    cache.set(key, item);
+      // Never evict an in-flight job: the next poll must join the same comparison.
+      if (cache.size >= 64) {
+        for (const [oldKey, old] of cache) {
+          if (old.expires !== Infinity) { cache.delete(oldKey); break; }
+        }
+      }
+      active++;
+      item = { expires: Infinity };
+      cache.set(key, item);
+      const extraBatches = Math.max(0, Math.ceil(photos.length / BATCH) - 1);
+      const budget = background ? Math.min(MAX_JOB_MS, TIMEOUT + extraBatches * 30_000) : TIMEOUT;
+      item.result = match({ ...input, articles }, deps, AbortSignal.timeout(budget)).then(result => {
+        item.expires = Date.now() + (result.matches.some(r => ['partial', 'unavailable'].includes(r.state)) ? 120000 : 3600000);
+        return result;
+      }).catch(() => {
+        // Keep a terminal failure long enough for polling readers to observe it.
+        if (background) item.expires = Date.now() + 30_000;
+        else cache.delete(key);
+        throw Object.assign(Error('配图匹配暂不可用'), { status: 422, code: 'MATCH_UNAVAILABLE' });
+      }).finally(() => { active--; });
+      if (background) item.result.catch(() => {}); // The initiating reader may have disconnected.
+    }
+    if (background && item.expires === Infinity) return { pending: true, matches: [] };
     return item.result;
   };
 }
 
 module.exports = {
   createMatcher, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage,
-  normalizeReportImages, downloadReportImage, downloadIllustration, downloadImage, wechatImageUrl,
+  normalizeReportImages, downloadReportImage, downloadIllustration, downloadImage, wechatImageUrl, isWechatImageSource,
 };

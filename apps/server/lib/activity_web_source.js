@@ -3,7 +3,7 @@
 const cheerio = require('cheerio');
 const { parsePublicHttpsUrl, openPublicHttps } = require('./public_remote_fetch');
 const { normalizeUrl } = require('./activity_values');
-const { downloadImage } = require('./activity_article_photos');
+const { downloadImage, isWechatImageSource } = require('./activity_article_photos');
 
 function publicUrl(input) {
   const clean = normalizeUrl(input);
@@ -25,7 +25,7 @@ function assetUrl(src, page) {
   // Dynamic image endpoints must belong to the publisher. Cross-site hosts
   // are for static images only. Check redirects against the same rule.
   if (url.origin !== new URL(page).origin && !/\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname)
-    && !/^mmbiz(?:-\w+)?\.qpic\.cn$/.test(url.hostname)) throw Error('NOT_AN_IMAGE');
+    && !isWechatImageSource(url)) throw Error('NOT_AN_IMAGE');
   if (/(^|[/.=_-])(beacon|spacer|blank|tracking|pixel|loading|transparent|placeholder|1x1)([/.?=_-]|$)/i.test(url.pathname)) return '';
   return url.href;
 }

@@ -7,6 +7,7 @@ import AlbumArticleReader from './AlbumArticleReader';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest } from './activityAssetsApi';
+import { pollWhileVisible } from './services/visiblePolling';
 import { publicArticleUrl } from './utils/activityIntelImport';
 import { getPhotoRecordId } from './utils/photoMedia';
 import './AlbumArticles.css';
@@ -81,27 +82,43 @@ function useArticles(projectId, enabled, reviewing, photos, revision) {
       return;
     }
     lastRead.current = null;
-    const controller = new AbortController();
-    const { signal } = controller;
     const root = `/albums/${projectId}/`;
-    async function load() {
-      const { articles: items, canReview, canSuggestAlbums, pendingWeb, editableEvents = [] } =
-        await activityRequest(root + 'articles', { signal });
-      if (signal.aborted) return;
-      const linked = items.filter(item => item.state == null || item.state === 'linked');
-      let next = { projectId, articles: linked, canReview, canSuggestAlbums, pendingWeb, editableEvents };
-      setList(next);
-      if (linked.length) {
-        const data = await activityRequest(root + 'article-photos', { signal });
-        if (signal.aborted) return;
+    let next;
+    let delay = 2000;
+    let until;
+    setList({});
+    return pollWhileVisible(async signal => {
+      if (!next) {
+        const { articles: items, canReview, canSuggestAlbums, pendingWeb, editableEvents = [] } =
+          await activityRequest(root + 'articles', { signal });
+        if (signal.aborted) return null;
+        const linked = items.filter(item => item.state == null || item.state === 'linked');
+        next = { projectId, articles: linked, canReview, canSuggestAlbums, pendingWeb, editableEvents };
+        setList(next);
+        until = Date.now() + 21 * 60_000; // Allow a final read after the server's 20-minute limit.
+      }
+      if (next.articles.length) {
+        const data = await activityRequest(root + 'article-photos', { signal }).catch(error => {
+          // A previous album may still be using both workers. Respect other rate limits.
+          if (error.status === 429 && error.details?.error === 'MATCH_BUSY') return { pending: true };
+          throw error;
+        });
+        if (signal.aborted) return null;
+        if (data.pending === true) {
+          if (Date.now() >= until) throw Error('MATCH_TIMEOUT');
+          const wait = delay;
+          delay = Math.min(6000, delay + 1000);
+          return wait;
+        }
         next = { ...next, matches: new Map(data.matches.map(row => [row.id, row])) };
         setList(next);
       }
       lastRead.current = { projectId, photoIds, revision, list: next, until: Date.now() + 60_000 };
-    }
-    setList({});
-    load().catch(() => { if (!signal.aborted) setList(prev => ({ ...prev, failed: true })); });
-    return () => controller.abort();
+      return null;
+    }, null, error => {
+      if ([401, 403, 404].includes(error.status)) setList({ failed: true });
+      else setList(prev => ({ ...prev, failed: true }));
+    });
   }, [projectId, enabled, reviewing, photoIds, revision]);
   return list;
 }

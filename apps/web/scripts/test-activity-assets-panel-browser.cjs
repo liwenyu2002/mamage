@@ -339,6 +339,16 @@ async function setup(page, app, scenario) {
   });
   if (scenario.articles === 'reader') await mockReader(page, data, scenario);
   if (scenario.related) await mockRelated(page, data, scenario);
+  if (scenario.articles === 'poll') {
+    await page.clock.install();
+    data.firstRead = page.waitForResponse(origin + '/api/activity-assets/albums/8/article-photos');
+    data.photoJob = { pending: true, matches: [] };
+    await page.route(origin + '/api/activity-assets/albums/8/article-photos', route => {
+      data.calls.push({ path: '/albums/8/article-photos' });
+      if (data.photoBusy) return route.fulfill({ status: 429, json: { error: 'MATCH_BUSY' } });
+      return route.fulfill({ json: data.photoJob });
+    });
+  }
   await page.goto(origin + '/?projectId=8');
   if (scenario.articles) return { ...data, errors };
   await button(page, '打开功能').click();
@@ -549,6 +559,42 @@ async function verifyRelatedPanel(page, data) {
   await card(hint).getByText('已忽略建议').waitFor();
   assert.equal(await panel.getByText('发现相关相册').count(), 0);
   assert.equal(await button(panel, '撤销确认').count(), 2);
+}
+
+async function verifyPhotoPolling(page, data) {
+  const rail = page.getByRole('region', { name: '相关文章' });
+  const toggle = button(rail, '相关文章');
+  const reads = () => data.calls.filter(item => item.path.endsWith('/article-photos')).length;
+  const url = origin + '/api/activity-assets/albums/8/article-photos';
+  const read = async response => {
+    await (await response).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
+  };
+  await read(data.firstRead);
+  await rail.getByText('正在匹配配图…').first().waitFor();
+  assert.equal(reads(), 1);
+  await toggle.click();
+  await page.clock.fastForward(10_000);
+  assert.equal(reads(), 1);
+  await Promise.all([read(page.waitForResponse(url)), toggle.click()]);
+  await rail.getByText('正在匹配配图…').first().waitFor();
+  await Promise.all([read(page.waitForResponse(url)), page.clock.fastForward(130_000)]);
+  assert.equal(reads(), 3);
+  data.photoBusy = true;
+  await Promise.all([read(page.waitForResponse(url)), page.clock.fastForward(6100)]);
+  await rail.getByText('正在匹配配图…').first().waitFor();
+  data.photoBusy = false;
+  data.photoJob.pending = false;
+  data.photoJob.matches = [{ id: 12, state: 'partial', photoIds: [101] }, { id: 13, state: 'ready', photoIds: [] }];
+  await page.clock.fastForward(6100);
+  await rail.getByText('本册匹配 1 张（部分）').waitFor();
+  await rail.getByText('本册未找到同图').waitFor();
+  await toggle.click();
+  await toggle.click();
+  await rail.getByText('本册匹配 1 张（部分）').waitFor();
+  await page.clock.fastForward(9000);
+  assert.equal(reads(), 5);
+  assert.equal(data.calls.filter(item => item.path.endsWith('/articles')).length, 2);
 }
 
 async function verifyRelatedPolling(page, data) {
@@ -1144,6 +1190,7 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, articles: 'poll' },
       { width: 1280, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail' },
       { width: 320, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail', dark: true },
       { width: 320, allowed: true, unitId: 11, visible: true, canSuggestAlbums: true, related: 'panel' },
@@ -1179,7 +1226,8 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.related === 'rail') await verifyRelatedRail(page, data, scenario);
+        if (scenario.articles === 'poll') await verifyPhotoPolling(page, data);
+        else if (scenario.related === 'rail') await verifyRelatedRail(page, data, scenario);
         else if (scenario.related === 'panel') await verifyRelatedPanel(page, data);
         else if (scenario.related === 'poll') await verifyRelatedPolling(page, data);
         else if (scenario.articles === 'edit') await verifyArticleEdits(page, data, scenario);

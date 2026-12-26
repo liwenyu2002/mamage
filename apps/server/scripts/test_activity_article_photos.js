@@ -178,6 +178,85 @@ test('coalesces identical views, invalidates after upload, keeps missing data di
   assert.deepEqual(seen, [1, 1, 2]);
 });
 
+const background = { background: true };
+
+test('background matching ranks all 31 batches together, including the last 103 photos', async t => {
+  const deadlines = t.mock.method(AbortSignal, 'timeout');
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const gallery = Array.from({ length: 3943 }, (_, i) => ({ ...photos[0], id: i + 1 }));
+  const images = Array.from({ length: 19 }, (_, i) => ({ type: 'image', url: src + '/' + i }));
+  const input = { scope: '1:2', projectId: 1, photos: gallery, readImage: async () => tiny,
+    articles: [{ ...article, archive: { blocks: images } }] };
+  const batches = [];
+  const match = createMatcher({ readThumbnail: async () => tiny, async compare(queries, batch) {
+    batches.push(batch.map(p => p.id));
+    assert.equal(queries.length, 19);
+    const ranks = queries.map(() => []);
+    if (batch[0].id === 1) ranks[0] = [[.98, true, 1]];
+    if (batch.at(-1).id === 3943) {
+      ranks[0] = [[.96, true, 3942]]; // Makes the first batch's hit ambiguous.
+      ranks[1] = [[.99, true, 3943]];
+    }
+    return ranks;
+  } });
+  assert.deepEqual(await match(input, background), { pending: true, matches: [] });
+  assert.equal((await match(input, background)).pending, true);
+  const result = await match(input);
+  assert.deepEqual(result.matches[0].photoIds, [3943]);
+  assert.deepEqual(batches.flat(), gallery.map(p => p.id));
+  assert.equal(batches.length, 31);
+  assert.deepEqual(await match(input, background), result);
+  assert.equal(deadlines.mock.callCount(), 1);
+  assert.equal(deadlines.mock.calls[0].arguments[0], 945_000);
+});
+
+test('polls share only identical visible manifests and cannot evict an active job', async () => {
+  const hold = Promise.withResolvers();
+  const match = createMatcher({ download: () => hold.promise });
+  const input = { scope: '1:2', projectId: 1, photos, articles: [article] };
+  const otherScope = { ...input, scope: '1:3' };
+  const restricted = { ...input, photos: photos.slice(1) };
+  await match(input, background);
+  for (let i = 0; i < 65; i++) await match({ ...input, projectId: i + 10, articles: [] });
+  assert.equal((await match(otherScope, background)).pending, true);
+  assert.equal((await match(input, background)).pending, true);
+  await assert.rejects(match(restricted, background), { status: 429, code: 'MATCH_BUSY' });
+  hold.reject(Error('offline'));
+  const [result] = await Promise.all([match(input), match(otherScope)]);
+  assert.deepEqual(result.matches, [{ id: 1, state: 'unavailable', photoIds: [] }]);
+  assert.deepEqual(await match(input, background), result);
+  assert.equal((await match(restricted, background)).pending, true);
+  await match(restricted);
+});
+
+test('the job deadline is capped and aborts cannot be cached as negative matches', async t => {
+  const controller = new AbortController();
+  const deadlines = t.mock.method(AbortSignal, 'timeout', () => controller.signal);
+  const match = createMatcher({ async download() { throw Error('offline'); } });
+  const input = { scope: '1:2', projectId: 1, photos: Array(6000).fill(photos[0]), articles: [article] };
+  await match(input, background);
+  assert.equal(deadlines.mock.calls[0].arguments[0], 20 * 60_000);
+  controller.abort();
+  await assert.rejects(match(input), { code: 'MATCH_UNAVAILABLE' });
+  await assert.rejects(match(input, background), { status: 422 });
+});
+
+test('a failed batch ends polling even when the initiating reader disconnected', async () => {
+  const tiny = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+  const failed = Promise.withResolvers();
+  let calls = 0;
+  const match = createMatcher({ download: async () => tiny, readThumbnail: async () => tiny,
+    async compare() { calls++; failed.resolve(); throw Error('failed'); } });
+  const input = { scope: '1:2', projectId: 1, photos, articles: [article] };
+  assert.equal((await match(input, background)).pending, true);
+  await failed.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(match(input, background), { status: 422, code: 'MATCH_UNAVAILABLE' });
+  }
+  assert.equal(calls, 1);
+});
+
 function hasOpenCV() {
   try {
     execFileSync(process.env.IMAGE_SIMILARITY_PYTHON_PATH || process.env.PYTHON_PATH || 'python3',
@@ -227,6 +306,24 @@ test('a recurring gallery corner stamp can differ, a changed subject or one-off 
   const { matches } = await match({ ...input, photos: gallery });
   assert.deepEqual(matches.map(m => m.photoIds), [[1], []]);
 
+  await t.test('a publisher stamp needs distinct evidence in one article and cannot mask a changed subject', async () => {
+    const publisher = createMatcher({
+      readThumbnail: p => render(p.id, false),
+      download: url => {
+        const id = Number(url.split('/').pop());
+        return render(id > 10 ? 1 : id, true, id === 2);
+      },
+    });
+    const issue = (id, ids) => ({ ...article, id, revisionId: id,
+      blocks: JSON.stringify(ids.map(n => '<img src="' + src + '/' + n + '">')) });
+    const run = async articles => (await publisher({ ...input, photos: gallery.slice(0, 2), articles }))
+      .matches.map(row => row.photoIds);
+    const ids = gallery.map(p => p.id);
+    assert.deepEqual(await run([issue(1, ids)]), [[1]]);
+    assert.deepEqual(await run([issue(2, ids.slice(0, 5)), issue(3, ids.slice(5))]), [[], []]);
+    assert.deepEqual(await run([issue(4, [1, 2, 3, 4, 5, 6, 7, 11, 12, 13])]), [[]]);
+  });
+
   await t.test('three reviewed JPEGs match the stamped album in report order', async t => {
     const requests = offlineHttps(t);
     const originals = new Map([[cdn, 7], [other, 1], [cdn.replace('0123', '9876'), 4]]);
@@ -266,7 +363,8 @@ test('album article endpoints respect workspace, source revision, own photos, vi
     assert.deepEqual(articles.map(a => a.id), [1]);
     assert.equal(articles[0].blocks, undefined);
     assert.equal(requests.length, 0);
-    assert.equal((await api('article-photos')).status, 200);
+    assert.equal((await (await api('article-photos')).json()).pending, true);
+    assert.equal((await api('article-photos', { 'x-test-denied': '1' })).status, 403);
     assert.deepEqual(requests[0].photos.map(p => p.id), [1, 2]);
     assert.equal(requests[0].articles[0].blocks, blocks);
     await api('article-photos', { 'x-test-own': '1' });
@@ -275,5 +373,8 @@ test('album article endpoints respect workspace, source revision, own photos, vi
     await api('article-photos');
     assert.deepEqual(requests[2].photos, []);
     assert.equal(requests[2].articles[0].unavailable, true);
-  }, new Map(), input => { requests.push(input); return { matches: [] }; });
+  }, new Map(), (input, options) => {
+    requests.push(input);
+    return { pending: options.background, matches: [] };
+  });
 });

@@ -23,7 +23,7 @@ def features(gray):
 
 
 def shared_corner_edges(samples):
-    """Find a small, fixed graphic repeated across many album thumbnails."""
+    """Find a small, fixed graphic repeated across many same-source images."""
     by_shape = {}
     for image, _, _ in samples:
         by_shape.setdefault(image.shape, []).append(image)
@@ -46,7 +46,7 @@ def shared_corner_edges(samples):
     return masks
 
 
-def verify(query, gallery, overlays):
+def verify(query, gallery, overlays, article_overlay=None):
     # Reject an accidental match on a single logo, podium, or background.
     im, pts, desc = query
     target, ref, train = gallery
@@ -93,12 +93,19 @@ def verify(query, gallery, overlays):
     local_error = float(np.percentile(local[valid], 99.5))
     # Only reconsider a local discrepancy after strong, widely spread geometric
     # agreement. Keep the original global checks, runner-up margin and scores.
-    overlay = overlays.get(target.shape)
-    if local_error >= 7 and overlay is not None and len(keep) >= 60 and hull > .25 and support > .85:
-        projected = cv.warpAffine(overlay, matrix, (w, h), flags=flags)
-        rest = valid & (projected == 0)
-        if rest.sum() >= .92 * valid.sum():
-            local_error = float(np.percentile(local[rest], 99.5))
+    if local_error >= 7 and len(keep) >= 60 and hull > .25 and support > .85:
+        # A publisher may stamp the article copies instead of the album.
+        # Test each side independently. Never stack masks to hide more error.
+        stamp = overlays.get(target.shape)
+        projected = cv.warpAffine(stamp, matrix, (w, h), flags=flags) if stamp is not None else None
+        for overlay in (projected, article_overlay):
+            if overlay is None:
+                continue
+            rest = valid & (overlay == 0)
+            if rest.sum() >= .92 * valid.sum():
+                local_error = min(local_error, float(np.percentile(local[rest], 99.5)))
+                if local_error < 7:
+                    break
     score = .36 * intensity + .44 * detail + .10 * min(len(keep)/60., 1.) + .10 * min(hull/.35, 1.)
     reliable = (intensity > .967 and detail > .86 and len(keep) >= 20 and hull > .13
                 and support > .5 and local_error < 7 and valid.mean() > .91)
@@ -112,7 +119,7 @@ class LocalIndex:
         self.owner = np.repeat(np.arange(len(samples)), [len(g[2]) for g in self.samples])
         self.search = cv.flann_Index(np.vstack([s[2] for s in self.samples]), dict(algorithm=1, trees=4))
 
-    def rank(self, sample):
+    def rank(self, sample, article_overlay=None):
         if len(sample[2]) < 8:
             return []
         indices, distances = self.search.knnSearch(sample[2], 3, params=dict(checks=40))
@@ -123,7 +130,7 @@ class LocalIndex:
             weights[int(self.owner[ids[1]])] += .25
         pool = []
         for i, _ in weights.most_common(8):
-            result = verify(sample, self.samples[i], self.overlays)
+            result = verify(sample, self.samples[i], self.overlays, article_overlay)
             if result:
                 pool.append((*result, int(i)))
         return sorted(pool, reverse=True)[:2]
@@ -145,10 +152,20 @@ def compare(batch):
         if sum(len(samples[i][2]) for i in eligible) < 4:
             continue
         index = LocalIndex([samples[i] for i in eligible])
+        # Votes must come from distinct pictures in the same article. The
+        # reverse album lookup supplies one article without a group number.
+        groups = {}
         for n, q in enumerate(queries):
             if q["section"] == section:
-                results[n] = [(score, reliable, gallery[eligible[i]]["id"])
-                              for score, reliable, i in index.rank(decode(q["data"]))]
+                groups.setdefault(q.get("group"), {}).setdefault(q["data"], []).append(n)
+        for group in groups.values():
+            images = [decode(data) for data in group]
+            overlays = shared_corner_edges(images)
+            for image, positions in zip(images, group.values()):
+                ranked = index.rank(image, overlays.get(image[0].shape))
+                for n in positions:
+                    results[n] = [(score, reliable, gallery[eligible[i]]["id"])
+                                  for score, reliable, i in ranked]
     return results
 
 
