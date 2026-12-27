@@ -12,6 +12,19 @@ const migrations = 'apps/server/scripts/migrations/';
 const commitPattern = /^[a-f0-9]{40}$/;
 const filenamePattern = /^[0-9]{8}_[0-9]{3}_[A-Za-z0-9_]+\.sql$/;
 const digestPattern = /^[a-f0-9]{64}$/;
+// These migrations need an initial maintenance handoff, but do not add
+// cross-version code markers to the ordinary release's workerContracts.
+const activityMigrations = new Set([
+  '20261226_001_activity_assets.sql',
+  '20261226_002_activity_intelligence.sql',
+  '20261226_003_activity_article_archives.sql',
+  '20261226_004_activity_web.sql',
+  '20261226_005_activity_web_photos.sql',
+  '20261226_006_activity_related_albums.sql',
+  '20261226_007_activity_article_layout.sql',
+  '20261226_008_activity_web_layout.sql',
+  '20261227_016_activity_wechat_archive_jobs.sql',
+]);
 const news009 = '20261226_009_ai_news_receipts_and_scope.sql';
 const upload010 = '20261226_010_photo_upload_receipts.sql';
 const news011 = '20261226_011_ai_news_dispatch_and_receipts.sql';
@@ -19,6 +32,7 @@ const archive012 = '20261226_012_activity_article_images.sql';
 const photoIndex013 = '20261226_013_photo_owner_pagination_index.sql';
 const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
 const migrationPolicies = new Map([
+  ...[...activityMigrations].map(name => [name, 'maintenance-window']),
   [news009, 'maintenance-window'],
   [upload010, 'upload-overlap'],
   [news011, 'maintenance-window'],
@@ -41,7 +55,7 @@ function maintenanceMigrations(names) {
 // Ordinary releases restart old API code in guards, so both versions must
 // implement every write contract. Online index changes add no write contract.
 function guardSensitiveMigrations(names) {
-  return [...names].filter(name => migrationPolicies.has(name)
+  return [...names].filter(name => migrationPolicies.has(name) && !activityMigrations.has(name)
     && !['online-index', 'additive-table'].includes(migrationPolicies.get(name)));
 }
 
@@ -119,6 +133,8 @@ function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha
   const differsFromBaseline = name => baseline.get(name) !== candidate.get(name);
   const changedApplied = ordered.filter(name => ledger.has(name) && baseline.has(name) && differsFromBaseline(name));
   const appliedNotInCandidate = applied.filter(name => !candidate.has(name)).sort();
+  const removedActivityMigrations = [...activityMigrations].filter(name =>
+    (baseline.has(name) || ledger.has(name)) && !candidate.has(name));
   const contains014 = candidate.has(activityWebProgress014);
   const baseline014 = baseline.has(activityWebProgress014);
   const activityWebRollback = !contains014 && (baseline014 || ledger.has(activityWebProgress014));
@@ -139,6 +155,14 @@ function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha
     && evidence.backup.databaseSHA256 === evidence.backup.restoredDatabaseSHA256;
   const missingEvidence = [];
   if (maintenanceWindow && !backupVerified) missingEvidence.push('same-backup-restore');
+  if (requiredMaintenance.some(name => activityMigrations.has(name))) {
+    if (!commitPattern.test(baselineSha || '') || evidence?.activity?.baseline !== baselineSha) {
+      missingEvidence.push('activity-handoff-baseline');
+    }
+    if (evidence?.activity?.writesStopped !== true) missingEvidence.push('activity-writes-stopped');
+    if (evidence?.activity?.workerHandoff !== 'drained-and-fenced') missingEvidence.push('legacy-activity-worker-handoff');
+    if (evidence?.activity?.schemaVerified !== true) missingEvidence.push('activity-schema-verified');
+  }
   const newsMaintenance = requiredMaintenance.includes(news009) || requiredMaintenance.includes(news011);
   if (newsMaintenance && evidence?.news?.writesStopped !== true) missingEvidence.push('old-news-writes-stopped');
   if (newsMaintenance && evidence?.news?.workersStopped !== true) missingEvidence.push('old-news-workers-stopped');
@@ -163,7 +187,8 @@ function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha
   }
   const retainedOnlineMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'online-index');
   const retainedAdditiveMigrations = appliedNotInCandidate.filter(name => migrationPolicies.get(name) === 'additive-table');
-  const blocked = worktree || pending.length || changedApplied.length || activityWebRollback || activityWebSqlChanged ||
+  const blocked = worktree || pending.length || changedApplied.length || removedActivityMigrations.length ||
+    activityWebRollback || activityWebSqlChanged ||
     appliedNotInCandidate.some(name => !retainedOnlineMigrations.includes(name) && !retainedAdditiveMigrations.includes(name))
     || unclassifiedMigrations.length || missingEvidence.length;
   return {
@@ -171,7 +196,7 @@ function assessRelease({ baseline, baselineSha, candidate, applied, candidateSha
     status: blocked ? 'review-required' : maintenanceWindow ? 'maintenance-evidence-consistent' : 'no-blocker-in-supplied-evidence',
     newInCandidate, pending, changedApplied, appliedNotInCandidate, retainedOnlineMigrations, retainedAdditiveMigrations, unclassifiedMigrations,
     migrationChecks, maintenanceWindow, maintenanceMigrations:requiredMaintenance, uploadOverlapReview, archiveWriteOverlapReview, missingEvidence,
-    activityWebOrdinaryReleaseBlocked, activityWebRollback, activityWebSqlChanged,
+    removedActivityMigrations, activityWebOrdinaryReleaseBlocked, activityWebRollback, activityWebSqlChanged,
   };
 }
 
@@ -180,6 +205,7 @@ function main(args) {
     ledger:{type:'string'}, evidence:{type:'string'}, help:{type:'boolean'}}});
   if (values.help) {
     console.log('node scripts/maintenance-release-preflight.cjs --baseline <SHA> (--candidate <SHA> | --worktree) --ledger <json> [--evidence <json>]');
+    console.log('001–008 and 016 require a verified same-backup restore and activity: { baseline: "<SHA>", writesStopped: true, workerHandoff: "drained-and-fenced", schemaVerified: true }.');
     console.log('014 maintenance evidence requires a verified same-backup restore and activityWeb: { baseline: "<SHA>", workerHandoff: "drained-and-fenced", mediaWritesStopped: true, schemaVerified: true, progressVerified: true }.');
     console.log('An 014 handoff remains blocked for ordinary release even when the maintenance evidence is consistent.');
     return 0;

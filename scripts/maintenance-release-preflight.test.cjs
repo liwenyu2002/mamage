@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { assessRelease, guardSensitiveMigrations, photoIndex013, activityWebProgress014 } = require('./maintenance-release-preflight.cjs');
+const { listMigrationFiles } = require('../apps/server/lib/migration_files');
 const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
 
 const older = '20261226_008_activity_web_layout.sql';
@@ -229,4 +230,72 @@ test('a future unknown SQL still blocks even alongside a compatible 014 and an u
   assert.deepEqual(report.pending,[]);
   assert.deepEqual(report.unclassifiedMigrations,[future]);
   assert.equal(report.status,'review-required');
+});
+
+const activityFiles = listMigrationFiles().filter(name => /^(20261226_00[1-8]|20261227_016)_/.test(name));
+const prior = '20261212_001_college_window_project_trigger_lock.sql';
+const beforeActivity = new Map([[prior,'prior']]);
+const afterActivity = new Map([...beforeActivity, ...activityFiles.map(name => [name,name])]);
+const activityOptions = { baseline:beforeActivity, baselineSha, candidate:afterActivity, applied:[...afterActivity.keys()] };
+const activityFacts = {
+  candidate:candidateSha, backup:approvedFacts.backup,
+  activity:{baseline:baselineSha, writesStopped:true, workerHandoff:'drained-and-fenced', schemaVerified:true},
+};
+
+test('each actual 001–008 and 016 SQL needs a maintenance handoff even after preapplication', () => {
+  assert.equal(activityFiles.length, 9);
+  for (const name of activityFiles) {
+    const options = { ...activityOptions, baseline:new Map(afterActivity) };
+    options.baseline.delete(name);
+    const report = assess(options);
+    assert.deepEqual(report.unclassifiedMigrations, []);
+    assert.deepEqual(report.migrationChecks, [{migration:name,policy:'maintenance-window'}]);
+    assert.deepEqual(report.maintenanceMigrations, [name]);
+    assert.deepEqual(report.missingEvidence, [
+      'same-backup-restore','activity-handoff-baseline','activity-writes-stopped',
+      'legacy-activity-worker-handoff','activity-schema-verified',
+    ]);
+    assert.equal(report.status, 'review-required');
+    assert.equal(assess({...options,evidence:activityFacts}).status, 'maintenance-evidence-consistent');
+  }
+  const initial = assess({...activityOptions,applied:[prior],evidence:activityFacts});
+  assert.deepEqual(initial.pending, activityFiles);
+  assert.equal(initial.status, 'review-required');
+  assert.equal(assess({...activityOptions,baseline:afterActivity}).status, 'no-blocker-in-supplied-evidence');
+});
+
+test('activity evidence is tied to the deployment and independent of 012 and 014', () => {
+  for (const [field,value] of [
+    ['baseline','f'.repeat(40)], ['writesStopped','true'], ['workerHandoff','drained'], ['schemaVerified',false],
+  ]) {
+    const evidence = {...activityFacts,activity:{...activityFacts.activity,[field]:value}};
+    assert.equal(assess({...activityOptions,evidence}).status, 'review-required',field);
+  }
+  const next = new Map([...afterActivity,[archive,'images'],[activityWebProgress014,'progress']]);
+  const options = {...activityOptions,candidate:next,applied:[...next.keys()],activityWebCompatibility:{baseline:false,candidate:true}};
+  const report = assess({...options,evidence:activityFacts});
+  assert.ok(report.missingEvidence.includes('legacy-archive-image-writes-drained'));
+  assert.ok(report.missingEvidence.includes('activity-web-schema-verified'));
+  const oldFacts = {...activityWebFacts,archiveImages:{writesDrained:true}};
+  assert.equal(assess({...options,evidence:oldFacts}).status, 'review-required');
+  const ready = assess({...options,evidence:{...oldFacts,...activityFacts}});
+  assert.equal(ready.status, 'maintenance-evidence-consistent');
+  assert.equal(ready.activityWebOrdinaryReleaseBlocked, true);
+  assert.deepEqual(guardSensitiveMigrations(listMigrationFiles()), [news,upload,dispatch,archive,activityWebProgress014]);
+});
+
+test('activity handoff cannot excuse rollback, edited SQL or a lookalike filename', () => {
+  const options = {...activityOptions,baseline:afterActivity,evidence:activityFacts};
+  const jobs = activityFiles.at(-1);
+  const rollback = assess({...options,candidate:beforeActivity,applied:[prior]});
+  assert.deepEqual(rollback.removedActivityMigrations, activityFiles);
+  assert.equal(rollback.status, 'review-required');
+  const edited = assess({...options,candidate:new Map([...afterActivity,[jobs,'edited']])});
+  assert.deepEqual(edited.changedApplied, [jobs]);
+  assert.equal(edited.status, 'review-required');
+  const unknown = '20261227_016_activity_wechat_archive_jobs_extra.sql';
+  const next = new Map([...afterActivity,[unknown,'new']]);
+  const report = assess({...options,candidate:next,applied:[...next.keys()]});
+  assert.deepEqual(report.unclassifiedMigrations, [unknown]);
+  assert.equal(report.status, 'review-required');
 });

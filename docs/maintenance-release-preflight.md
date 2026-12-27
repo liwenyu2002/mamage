@@ -29,6 +29,12 @@ node scripts/maintenance-release-preflight.cjs \
     "databaseSHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "restoredDatabaseSHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
   },
+  "activity": {
+    "baseline": "1111111111111111111111111111111111111111",
+    "writesStopped": true,
+    "workerHandoff": "drained-and-fenced",
+    "schemaVerified": true
+  },
   "news": { "writesStopped": true, "workersStopped": true, "workerHandoff": "drained-and-fenced" },
   "upload": { "overlap": "drained" },
   "archiveImages": { "writesDrained": true },
@@ -48,6 +54,60 @@ node scripts/maintenance-release-preflight.cjs \
 
 `archiveImages.writesDrained` 对应 012。暂停并排空旧版活动报道关联和跨相册复制等会创建阅读副本的入口，确认这些请求只会到新版后恢复。旧版可能写下阅读副本却缺少归档图片，旧 URL 缓存无法可靠补回该版本的图片。仅有 012 时可安排这段局部写入交接，无需暂停写稿 worker。
 
+### 活动报道首次发布（001–008、016）
+
+`20261226_001` 至 `20261226_008` 和 `20261227_016` 按完整文件名逐项归入 `maintenance-window`。其中任一项首次跨越、缺回执或与基线不同，都要核对本次切换备份和独立的 `activity` 证据。即使事先入账或只新增 016，也走维护窗口。基线与候选相同且已入账后无需重复交接。已应用 SQL 被改写，或候选丢失基线或账本中的活动迁移（`removedActivityMigrations`），均须停下核查。
+
+1. `activity.baseline` 填实际部署的完整 SHA。暂停并排空活动关联、审核、复制和归档等写入后记录 `writesStopped`。清点旧 API、guard 和独立进程，确认情报抓取、全网轮询、配图比对、关联相册扫描及公众号补图任务均已排空且不能重启，记录 `workerHandoff` 为 `drained-and-fenced`。首次安装时也要确认没有遗留实例。
+2. 验证切换备份可恢复，按文件名顺序迁移，重新导出账本。用下方 SQL 对照候选迁移核验结构，全部符合后记录 `activity.schemaVerified`。同时跨越 012 或 014 仍须分别提交 `archiveImages` 或 `activityWeb` 证据。普通发布的代码特征检查不覆盖这九项，不能代替本次维护预检。
+3. 启动新版前在隔离环境用替身验证单主调度、重启接续和失败退避。确认补图只处理仍获批准的同版文章，保留已有任务的退避和人工复核状态。按[活动报道说明](activity-assets.md)核对订阅授权与浏览器依赖后再启用相应任务。迁移本身不会启用 bot。
+
+#### 活动报道只读核验 SQL
+
+在同一目标库运行。完整候选应返回 15 份表定义。逐表对照候选 SQL 的列类型、可空性、默认值、主键、唯一键、索引和级联外键。表不存在、无权限或定义不符时保持停写。`CREATE TABLE IF NOT EXISTS` 会跳过已有表，003、007、008 也只按列名判断是否跳过。以下查询只读结构，不导出文章、图片或游标。
+
+```sql
+SHOW CREATE TABLE activity_events;
+SHOW CREATE TABLE activity_albums;
+SHOW CREATE TABLE activity_assets;
+SHOW CREATE TABLE activity_history;
+SHOW CREATE TABLE activity_intel_windows;
+SHOW CREATE TABLE activity_intel_articles;
+SHOW CREATE TABLE activity_intel_matches;
+SHOW CREATE TABLE activity_intel_reviews;
+SHOW CREATE TABLE activity_article_archives;
+SHOW CREATE TABLE activity_web_polls;
+SHOW CREATE TABLE activity_web_candidates;
+SHOW CREATE TABLE activity_web_reviews;
+SHOW CREATE TABLE activity_web_photo_evidence;
+SHOW CREATE TABLE activity_album_scans;
+SHOW CREATE TABLE activity_wechat_archive_jobs;
+```
+
+| 迁移 | 重点核验 |
+| --- | --- |
+| 001 | 场次、相册、资产、历史四表。相册主键 `(event_id, project_id)`，资产唯一键 `(event_id, url_hash)` 和 `(event_id, article_id)`。 |
+| 002 | 情报窗口主键 `(scope_key, feed_key, slot)` 及 `page_cursor, completed_day, next_run, failures`。文章唯一键 `(scope_key, feed_key, url_hash)`，匹配表主键 `(project_id, event_id)`，审核表保存 `asset_id, intel_id, version`。 |
+| 003、007、008 | 阅读副本以 `asset_id` 为主键，保存 `blocks, plain_text, partial, saved_at`。下方查询核验三处增列。 |
+| 004、005 | 轮询主键 `(scope_key, project_id, event_id)`，到期索引 `ix_web_due(scope_key, next_run)`。候选和照片证据均以 `candidate_key` 为主键，审核表关联资产和候选。已装 014 时还应有两个视觉水位列。 |
+| 006 | 扫描主键 `(asset_id, source_project_id)`，核对 `fingerprint, scan_key, next_run, matches`。 |
+| 016 | 补图表主键 `asset_id` 级联引用 `activity_assets(id)`，核对 `approval_id, attempts, state, last_code, next_run, updated_at` 和 `ix_wechat_archive_backoff(state, next_run)`。`next_run` 为无符号 BIGINT 毫秒值，`updated_at` 自动更新。 |
+
+以下查询应返回三行，均为 `mediumtext`、`YES`、`utf8mb4`。结果为 NULL 表示缺列或不可见。
+
+```sql
+WITH expected AS (
+  SELECT 'activity_intel_articles' AS tbl, 'original_text' AS col
+  UNION ALL SELECT 'activity_article_archives', 'wechat_layout'
+  UNION ALL SELECT 'activity_web_candidates', 'wechat_layout'
+)
+SELECT e.tbl, e.col, c.COLUMN_TYPE, c.IS_NULLABLE, c.CHARACTER_SET_NAME
+FROM expected e
+LEFT JOIN information_schema.COLUMNS c
+  ON c.TABLE_SCHEMA = DATABASE() AND c.TABLE_NAME = e.tbl AND c.COLUMN_NAME = e.col
+ORDER BY e.tbl;
+```
+
 ### 014 首次接管
 
 首次跨越 014 只能走维护窗口。先用实际基线和候选 SHA 运行本机预检，确认候选包含新版活动轮询逻辑。即使 014 已入账或预检返回 `maintenance-evidence-consistent`，只要 `activityWebOrdinaryReleaseBlocked` 为真，仍走维护窗口，禁止启动旧 API guard。停掉旧活动轮询 worker 并阻止其重启，排空照片与活动媒体写入，验证同一份切换备份可恢复。证据中的 `activityWeb.baseline` 填本次实际部署基线 SHA。
@@ -58,7 +118,7 @@ node scripts/maintenance-release-preflight.cjs \
 node scripts/run_migrations.js --verify-schema
 ```
 
-该命令连接数据库并持有迁移会话锁，只查 009–012 和 014 的回执与结构，以及 014 两个触发器定义者对 `photos` 的直接 `TRIGGER`、`SELECT`、`UPDATE` 授权。核验账号须能看到触发器并执行对应的 `SHOW GRANTS`。仅靠角色授权、存在部分撤权或无法查看授权时，保持停写并由 DBA 核实。命令不执行迁移和业务写入，也不验证触发器执行或轮询结果。结构及授权验收通过后记录 `schemaVerified`。用同一候选镜像和目标 MySQL 版本在隔离恢复库执行照片插入、媒体更新、纯元数据更新及轮询水位接续，结果符合预期后记录 `progressVerified`。
+该命令连接数据库并持有迁移会话锁，检查 009–012 和 014 的回执与结构、015 的安装状态，以及 014 两个触发器定义者对 `photos` 的直接 `TRIGGER`、`SELECT`、`UPDATE` 授权。核验账号须能看到触发器并执行对应的 `SHOW GRANTS`。仅靠角色授权、存在部分撤权或无法查看授权时，保持停写并由 DBA 核实。命令不执行迁移和业务写入，也不验证触发器执行或轮询结果。该命令未覆盖 001–008 和 016。014 结构及授权验收通过后记录 `activityWeb.schemaVerified`。用同一候选镜像和目标 MySQL 版本在隔离恢复库执行照片插入、媒体更新、纯元数据更新及轮询水位接续，结果符合预期后记录 `progressVerified`。
 
 重新导出账本，带 `--evidence` 复跑本机预检，再走维护切换。预检只比较本机材料，退出 0 不替代集群验收。禁止自动回退到缺失、改写或不兼容 014 的版本。失败时保持停写，优先用保留原 014 及新版轮询语义的版本修复。数据库恢复须另行审批并按切换备份演练执行。
 
