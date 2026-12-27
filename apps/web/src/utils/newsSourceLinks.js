@@ -32,6 +32,14 @@ export function editSourceMaterial(form, material, added = []) {
 
 const lineText = text => '\n' + lines(text).join('\n') + '\n';
 const includesExcerpt = (text, excerpt) => lineText(text).includes('\n' + excerpt + '\n');
+const paragraphs = excerpts => (excerpts || []).flatMap(excerpt => lines(excerpt).join('\n').split(/\n(?:[ \t]*\n)+/)).filter(Boolean);
+
+function uniqueExcerpt(text, excerpt) {
+  const value = lineText(text);
+  const needle = '\n' + excerpt + '\n';
+  const first = value.indexOf(needle);
+  return first >= 0 && value.indexOf(needle, first + 1) === -1;
+}
 
 function removeExcerpt(text, excerpt) {
   if (!includesExcerpt(text, excerpt)) return text;
@@ -66,11 +74,25 @@ export function appendActivityMaterial(form, suffix, added) {
 export function detachActivitySource(form, source) {
   const remaining = references(form).filter(ref => keyOf(ref) !== keyOf(source));
   const sharedLink = remaining.some(ref => ref.url === source.url);
+  const otherParagraphs = remaining.flatMap(ref => paragraphs(ref.excerpts));
+  const unknownSources = remaining.some(ref => !ref.excerpts?.length);
+  const removedParagraphs = new Set(paragraphs(source.excerpts));
   let sourceMaterial = form.sourceMaterial || '';
-  for (const excerpt of source.excerpts || []) {
-    const shared = remaining.some(ref => ref.excerpts?.some(other => other.includes(excerpt) || excerpt.includes(other)));
-    if (!shared) sourceMaterial = removeExcerpt(sourceMaterial, excerpt);
+  let keptUncertain = !removedParagraphs.size;
+  for (const paragraph of removedParagraphs) {
+    if (otherParagraphs.includes(paragraph)) continue;
+    // An edited, partially shared or repeated paragraph cannot be attributed safely.
+    if (unknownSources || otherParagraphs.some(other => other.includes(paragraph) || paragraph.includes(other)) ||
+        !uniqueExcerpt(sourceMaterial, paragraph)) {
+      keptUncertain = true;
+    } else sourceMaterial = removeExcerpt(sourceMaterial, paragraph);
   }
-  if (!sharedLink) sourceMaterial = removeExcerpt(sourceMaterial, source.url);
-  return { ...form, sourceMaterial, activitySources: remaining.length ? remaining : undefined };
+  if (!sharedLink && includesExcerpt(sourceMaterial, source.url)) {
+    if (uniqueExcerpt(sourceMaterial, source.url)) sourceMaterial = removeExcerpt(sourceMaterial, source.url);
+    else keptUncertain = true;
+  }
+  return {
+    form: { ...form, sourceMaterial, activitySources: remaining.length ? remaining : undefined },
+    keptUncertain: keptUncertain && Boolean(sourceMaterial.trim()),
+  };
 }

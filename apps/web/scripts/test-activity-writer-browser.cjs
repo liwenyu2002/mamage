@@ -39,9 +39,9 @@ async function bundle() {
           const props = {
             workspaceId: 11, currentUser: { id: 7, permissions: mode === 'denied' ? [] : ['ai.generate'] },
             draftStorageKey: 'fixture', initialChannelKey: 'press_release',
-            activityIntent: mode === 'photos' ? null : { eventId: 24, assetId: 123, name: '论坛',
+            activityIntent: ['photos', 'restore-tab'].includes(mode) ? null : { eventId: 24, assetId: 123, name: '论坛',
               ...(mode === 'matched-photos' ? { projectId: 71 } : {}) },
-            initialDraft: {
+            initialDraft: mode === 'restore-tab' ? null : {
               formValues: { sourceMaterial: '原材料' },
               selectedPhotos: [34, '35', 'local-file'].map(id => ({ id, url: '/test.jpg' })),
               channelContent: mode === 'photos' ? {} : { press_release: { title: '旧标题', markdownText: '已有正文' } }
@@ -60,15 +60,21 @@ async function bundle() {
 }
 
 async function verify(browser, app, width) {
-  const page = await browser.newPage({ viewport: { width, height: 720 } });
+  const context = await browser.newContext({ viewport: { width, height: 720 } });
+  const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending, revoked = false, photoMode = false, photoForbidden = false;
   const photoReads = [];
+  const sameTitle = '同名报道';
+  const focusReports = [123, 124, 125].map(id => ({ id, title: sameTitle, url: `https://news.test/report-${id}`, version: originalVersion }));
+  const focusFragments = ['甲独有要点。\n\n两版共有。\n\n待人工校订。', '乙独有全文。\n\n两版共有。', '丙也命中。']
+    .map((text, index) => `${text}\n${focusReports[index].url}`);
+  let reportSearch = false;
   const mainAlbum = { projectId: 71, title: '会务相册', sectionId: 8, sectionName: '开幕' };
   const secondAlbum = { projectId: 72, title: '融媒体相册', sectionId: null, sectionName: null };
   page.on('pageerror', error => errors.push(error.message));
-  await page.route('**/*', route => {
+  await context.route('**/*', route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin === origin && req.method() === 'POST' && p === '/api/ai/news/check') {
       reviews.push(req.postDataJSON());
@@ -104,6 +110,12 @@ async function verify(browser, app, width) {
         return route.fulfill({ json: { matches: [{ id: 123, state: 'ready', photoIds: [43, 34, 41, 43, 74, 98] }] } });
       }
       if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
+      if (p.endsWith('/search')) {
+        assert.equal(url.searchParams.get('preview'), '1');
+        reportSearch = true;
+        return route.fulfill({ json: { events: [{ id: 24, name: '同名报道联动', albums: [mainAlbum, secondAlbum],
+          reports: [focusReports[0], focusReports[2]] }] } });
+      }
       if (key === '/events?photoIds=34,35') return route.fulfill({ json: matched ? {
         events: [
           { id: 24, name: '跨册论坛', linkedCount: 2, albums: [mainAlbum, secondAlbum], matchedPhotoIds: [34, 35] },
@@ -119,6 +131,21 @@ async function verify(browser, app, width) {
         const assetId = url.searchParams.get('assetId');
         const ifVersion = url.searchParams.get('ifVersion');
         if (url.searchParams.get('versioned') !== '1') errors.push('资料请求缺少版本协商');
+        if (reportSearch) {
+          if (ifVersion === originalVersion) return route.fulfill({ json: { unchanged: true } });
+          if (url.searchParams.has('catalog')) return route.fulfill({ json: { sources: focusReports } });
+          if (url.searchParams.has('attribute')) {
+            let start = 0;
+            const sources = focusReports.map((source, index) => {
+              const range = { ...source, start, end: start + focusFragments[index].length };
+              start = range.end + 2;
+              return range;
+            });
+            return route.fulfill({ json: { text: focusFragments.join('\n\n'), sources, version: originalVersion } });
+          }
+          const index = focusReports.findIndex(source => source.id === Number(assetId));
+          if (index >= 0) return route.fulfill({ json: { ...focusReports[index], text: focusFragments[index] } });
+        }
         if (url.searchParams.get('sources') === '1') {
           const sources = [{ id: 123, title: '论坛报道'.repeat(30), channel: '官网', stale: true }, { id: 124, title: '次日报道' }];
           return route.fulfill({ json: url.searchParams.has('catalog') ? { sources } : { text: '两篇报道要点', sources } });
@@ -361,8 +388,59 @@ async function verify(browser, app, width) {
     excerpts: ['第一段原文。\n\n第三段原文。'],
   }]);
   assert.equal(saved.channelContent.press_release.markdownText, '已有正文');
+  const showHits = async () => {
+    await open.click();
+    await dialog.getByText('按报道', { exact: true }).click();
+    await dialog.getByRole('textbox', { name: '报道标题、正文、要点或链接' }).fill('检索正文里的词');
+    await button(dialog, '搜索').click();
+    await dialog.getByText('命中 2 篇报道', { exact: true }).waitFor();
+    await button(dialog, '预览资料').click();
+    await dialog.getByRole('option', { name: '命中报道要点' }).waitFor({ state: 'attached' });
+  };
+  await page.goto(origin + '/photos');
+  await showHits();
+  assert.equal(await range.inputValue(), '');
+  await button(dialog, '预览命中报道要点').click();
+  await dialog.getByText(/甲独有要点/).waitFor();
+  assert.equal(await dialog.getByText(/乙独有全文/).count(), 0);
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  const matchedMaterial = '原材料\n\n' + focusFragments[0] + '\n\n' + focusFragments[2];
+  assert.equal(await field.inputValue(), matchedMaterial);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.activitySources?.length === 2);
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.fixture).formValues.activitySources.map(ref => ref.assetId)), [123, 125]);
+  await showHits();
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await field.inputValue(), matchedMaterial);
+
+  await showHits();
+  await range.selectOption({ label: `${sameTitle} · #124` });
+  await dialog.getByText(/乙独有全文/).waitFor();
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  await field.fill((await field.inputValue()).replace('待人工校订。', '已手工校订。'));
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.sourceMaterial.includes('已手工校订'));
+  const secondTab = await context.newPage();
+  await secondTab.goto(origin + '/restore-tab');
+  const secondMaterial = secondTab.locator('#news-source-material');
+  await secondMaterial.waitFor({ state: 'attached' });
+  const olderText = await secondMaterial.inputValue();
+  assert.match(olderText, /甲独有要点/);
+  await page.getByText('引用报道（3）', { exact: true }).click();
+  await button(page, '移除引用 123').click();
+  await button(page, '确认移除').click();
+  await page.getByText(/无法确认出处的材料已保留/).waitFor();
+  assert.doesNotMatch(await field.inputValue(), /甲独有要点/);
+  assert.match(await field.inputValue(), /已手工校订/);
+  assert.match(await field.inputValue(), /两版共有/);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).formValues.activitySources.length === 2);
+  await secondMaterial.fill(olderText + '\n另一标签尚未保存');
+  await secondTab.getByText(/本机已有其他版本，未覆盖/).waitFor();
+  assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.fixture).formValues.activitySources.map(ref => ref.assetId)), [125, 124]);
+  await secondTab.close();
   assert.deepEqual(errors, []);
-  await page.close();
+  await context.close();
   console.log('写稿活动资料验证通过', width);
 }
 

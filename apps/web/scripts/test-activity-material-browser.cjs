@@ -209,9 +209,27 @@ test('identical excerpts are not appended twice, URL edits retain the pin and re
   assert.equal(add(both, { ...a, version: secondVersion }), null);
   const edited = editSourceMaterial(both, both.sourceMaterial.replaceAll(report.url, '编辑过的链接'));
   assert.deepEqual(edited.activitySources, [a, b]);
-  const detached = detachActivitySource(both, a);
+  const { form: detached, keptUncertain } = detachActivitySource(both, a);
+  assert.equal(keptUncertain, false);
   assert.deepEqual(detached.activitySources, [b]);
   assert.doesNotMatch(detached.sourceMaterial, /A 摘录/);
   assert.match(detached.sourceMaterial, /B 摘录/);
   assert.ok(detached.sourceMaterial.includes(b.url));
+});
+
+test('removing a source deletes only unique unchanged paragraphs and reports ambiguous text', () => {
+  const { appendActivityMaterial, detachActivitySource } = require('../src/utils/newsSourceLinks.js');
+  const a = { eventId: 10, assetId: 1, url: report.url, version: firstVersion,
+    excerpts: ['甲独有。\n\n共有段。\n\n原文段。\n\n重复段。'] };
+  const b = { eventId: 11, assetId: 2, url: 'https://fixture.invalid/other', version: secondVersion, excerpts: ['共有段。'] };
+  const add = (form, ref) => appendActivityMaterial(form, `${ref.excerpts[0]}\n${ref.url}`, [ref]);
+  const before = add(add({ sourceMaterial: '原有手填。\n\n重复段。' }, a), b);
+  const edited = { ...before, sourceMaterial: before.sourceMaterial.replace('原文段。', '手工改写段。') };
+  const { form, keptUncertain } = detachActivitySource(edited, a);
+  assert.equal(keptUncertain, true);
+  assert.deepEqual(form.activitySources, [b]);
+  assert.doesNotMatch(form.sourceMaterial, /甲独有|原文段/);
+  for (const text of ['原有手填。', '共有段。', '手工改写段。', b.url]) assert.ok(form.sourceMaterial.includes(text));
+  assert.equal(form.sourceMaterial.match(/重复段。/g).length, 2);
+  assert.ok(!form.sourceMaterial.includes(a.url));
 });

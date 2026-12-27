@@ -66,14 +66,15 @@ function PhotoEvidenceNote() {
 
 function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }) {
   const headingId = React.useId();
+  const count = event.linkedCount ?? event.reports?.length ?? 0;
   return <article className="activity-lookup-event" aria-labelledby={headingId}>
     <h3 id={headingId}>{event.name}</h3>
     <div className="activity-lookup-meta">
       {event.date && <time dateTime={event.date}>{event.date}</time>}
-      <span>已确认 {event.linkedCount} 篇报道</span>
+      <span>{event.linkedCount == null ? '命中' : '已确认'} {count} 篇报道</span>
     </div>
-    {event.reports?.map(({ title, url, channel }, index) =>
-      <div key={index} className="activity-lookup-report">
+    {event.reports?.map(({ id, title, url, channel }, index) =>
+      <div key={id ?? index} className="activity-lookup-report">
         <span>{channel}</span>
         <ReportLink title={title} url={url} />
       </div>)}
@@ -88,8 +89,8 @@ function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }
     })}
     {!event.albums.length && <span className="activity-lookup-meta">暂无可查看的相册</span>}
     {onPreview && <Button onDemand id={`activity-preview-${event.id}`} aria-describedby={headingId}
-      disabled={!event.linkedCount} onClick={() => onPreview(event)}>
-      {event.linkedCount ? '预览资料' : '暂无已确认资料'}
+      disabled={!count} onClick={() => onPreview(event)}>
+      {count ? '预览资料' : '暂无已确认资料'}
     </Button>}
   </article>;
 }
@@ -124,6 +125,26 @@ function excerptBody(preview) {
   const archive = /\n\n存档原文(?:（节选）)?\n/.exec(text);
   const body = archive ? text.slice(archive.index + archive[0].length) : text;
   return body.split('\n').map(line => line.trim()).filter(line => line && line !== preview.url).join('\n\n');
+}
+
+function matchedSummary(data, matchedIds) {
+  const sources = [];
+  let text = '';
+  if (typeof data.text === 'string' && Array.isArray(data.sources)) {
+    for (const source of data.sources) {
+      const { start, end } = source;
+      if (!matchedIds.has(parseRecordId(source.id)) || !source.version || !source.url ||
+          !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > data.text.length) continue;
+      const fragment = data.text.slice(start, end);
+      if (!fragment.split(/\r?\n/).some(line => line.trim() === source.url)) continue;
+      if (text) text += '\n\n';
+      const offset = text.length;
+      text += fragment;
+      sources.push({ ...source, start: offset, end: text.length });
+    }
+  }
+  return sources.length ? { ...data, text, sources }
+    : { error: '命中报道的要点暂不可用，请从「取用范围」选择单篇报道。' };
 }
 
 export default function ActivityLookup({ scope, onSearch, initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite,
@@ -188,7 +209,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     const controller = new AbortController();
     const { signal } = controller;
     const query = encodeURIComponent(search.q);
-    const path = byPhoto ? `/events?photoIds=${photos}` : `/${mode}?q=${query}${archiveResults ? '&preview=1' : ''}`;
+    const path = byPhoto ? `/events?photoIds=${photos}` : `/${mode}?q=${query}${byReport ? '&preview=1' : ''}`;
     activityRequest(path, { signal, headers }).then(data => {
       if (!signal.aborted) setResults(archiveResults
         ? { reports: collectRelatedReports(data.events, search.q) }
@@ -197,10 +218,12 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试', photoKey: photos });
     });
     return () => controller.abort();
-  }, [mode, search, byPhoto, photos, archiveResults, headers]);
+  }, [mode, search, byPhoto, byReport, photos, archiveResults, headers]);
 
   const eventId = selected?.id;
   const assetId = selected?.assetId;
+  const matchedIds = selected?.matchedIds;
+  const matchedOnly = matchedIds && !assetId;
   const path = eventId && '/events/' + eventId + '/material?versioned=1&' + (assetId ? 'assetId=' + assetId : 'sources=1&attribute=1');
   React.useEffect(() => {
     if (!eventId || direct) return;
@@ -210,12 +233,12 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       if (signal.aborted) return;
       setCatalog(data);
       // Older servers may ignore catalog=1 and return the complete preview.
-      if (typeof data.text === 'string') setPreview(data);
+      if (!matchedIds && typeof data.text === 'string') setPreview(data);
     }, error => {
       if (!signal.aborted) setCatalog({ error: error.message || '报道目录加载失败，请重试' });
     });
     return () => controller.abort();
-  }, [eventId, direct, headers]);
+  }, [eventId, direct, headers, matchedIds]);
 
   React.useEffect(() => {
     if (!direct && !assetId) return;
@@ -253,7 +276,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       const ids = chosenPhotos?.ids || [];
       const projectId = chosenPhotos?.projectId;
       const verifyPath = preview?.version ? path + '&ifVersion=' + encodeURIComponent(preview.version) : path;
-      const [latest, matching] = await Promise.all([
+      const [reply, matching] = await Promise.all([
         activityRequest(verifyPath, options),
         ids.length ? readActivityPhotoMatches(projectId, assetId, options).catch(error => ({ error })) : null,
       ]);
@@ -262,11 +285,14 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         setAppendError('当前工作空间已变化，请重新打开资料');
         return;
       }
-      const unchanged = preview?.version && latest.unchanged === true;
+      const unchanged = preview?.version && reply.unchanged === true;
+      const latest = matchedOnly && !unchanged ? matchedSummary(reply, matchedIds) : reply;
+      if (latest.error) { setPreview(latest); return; }
       if (preview && !preview.error && !unchanged && (latest.text !== preview.text || latest.title !== preview.title || latest.url !== preview.url ||
           latest.stale !== preview.stale || latest.hasOriginal !== preview.hasOriginal || latest.partial !== preview.partial ||
-          (preview.version && (latest.version || ids.length) && latest.version !== preview.version))) {
-        if (!assetId) setCatalog({ sources: latest.sources || [] });
+          (matchedOnly ? JSON.stringify(latest.sources) !== JSON.stringify(preview.sources)
+            : (preview.version && (latest.version || ids.length) && latest.version !== preview.version)))) {
+        if (!assetId && !matchedOnly) setCatalog({ sources: latest.sources || [] });
         setPreview({ ...latest, changed: true });
         return;
       }
@@ -352,7 +378,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
 
   function previewEvent(event) {
     setAppendError('');
-    setSelected({ id: event.id, name: event.name, date: event.date, albums: event.albums });
+    const matchedIds = byReport ? new Set((event.reports || []).map(report => parseRecordId(report.id)).filter(Boolean)) : null;
+    setSelected({ id: event.id, name: event.name, date: event.date, albums: event.albums, matchedIds });
     focusAfterRender(() => previewHeading.current);
   }
 
@@ -365,6 +392,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   }
 
   const sources = catalog?.sources || [];
+  const sourceLabels = sources.map(source => [source.title || source.url, source.channel, source.publishedAt?.slice(0, 10),
+    source.stale && '原文已更新'].filter(Boolean).join(' · '));
   const loading = direct || assetId ? !preview : !catalog;
   const canUseAll = !assetId && !direct && (!preview || preview.error) && sources.length > 0;
   const text = preview?.text;
@@ -415,9 +444,9 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           setPreview(null);
           setSelected({ ...selected, assetId: parseRecordId(value) });
         }}>
-        <option value="">{byPhoto ? '活动全部要点' : '全部要点'}</option>
-        {sources.map(source => <option key={source.id} value={source.id}>
-          {[source.title || source.url, source.channel, source.publishedAt?.slice(0, 10), source.stale && '原文已更新'].filter(Boolean).join(' · ')}
+        <option value="">{matchedIds ? '命中报道要点' : byPhoto ? '活动全部要点' : '全部要点'}</option>
+        {sources.map((source, index) => <option key={source.id} value={source.id}>
+          {sourceLabels[index]}{sourceLabels.indexOf(sourceLabels[index]) !== sourceLabels.lastIndexOf(sourceLabels[index]) ? ` · #${source.id}` : ''}
         </option>)}
       </Select>}
       {assetId && preview && !preview.error && <>
@@ -431,7 +460,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       {loading ? <p role="status">正在加载已确认资料…</p>
         : (preview?.error || catalog?.error) ? <p role="alert">{preview?.error || catalog?.error}</p>
         : text?.trim() ? <p className="activity-lookup-text">{text}</p>
-          : canUseAll ? <Button size="small" disabled={checking} onClick={() => confirmAppend(true)}>预览全部要点</Button>
+          : canUseAll ? <Button size="small" disabled={checking} onClick={() => confirmAppend(true)}>{matchedIds ? '预览命中报道要点' : '预览全部要点'}</Button>
             : <p role="status">暂无已确认资料可追加</p>}
       {appendError && <p role="alert">{appendError}</p>}
       {body && <div className="activity-lookup-actions">

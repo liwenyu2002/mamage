@@ -179,6 +179,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   }, [scopeHeaders, currentUser?.id, DRAFT_STORAGE_KEY]);
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
   const [activityLookup, setActivityLookup] = React.useState(() => activityIntent ? { intent: activityIntent } : null);
+  const [retainedActivityMaterial, setRetainedActivityMaterial] = React.useState(false);
   const [sourceOpen, setSourceOpen] = React.useState(false);
   const [inputError, setInputError] = React.useState('');
   const [formValues, setFormValues] = React.useState(() => newFormValues(preferredChannelKey));
@@ -966,6 +967,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     if (additions.length && selectedPhotos.length + additions.length > NEWS_PHOTO_LIMIT) return false;
     if (additions.length) setSelectedPhotos([...selectedPhotos, ...additions]);
     setFormValues(next);
+    setRetainedActivityMaterial(false);
     setInputError('');
     setSourceOpen(true);
     requestAnimationFrame(() => {
@@ -1136,6 +1138,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                 onChange={value => {
                   const next = editSourceMaterial(formValues, value);
                   setFormValues(next);
+                  setRetainedActivityMaterial(false);
                   if (sourceFailure?.sources?.length && !next.activitySources) setSourceFailure(null);
                   setInputError('');
                 }}
@@ -1148,12 +1151,14 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                 '例如：今天在报告厅举行学生实践交流，几组同学分享了项目，老师现场点评。重点写学生的实践收获。'} />
                 <ActivityReferences sources={formValues.activitySources} disabled={isGenerating}
                   onDetach={source => {
-                    const next = detachActivitySource(formValues, source);
+                    const { form: next, keptUncertain } = detachActivitySource(formValues, source);
                     setFormValues(next);
                     setInputError('');
                     setSourceFailure(prev => prev && next.activitySources ? { ...prev, sources: next.activitySources } : null);
+                    setRetainedActivityMaterial(keptUncertain);
                     requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
                   }} />
+                {retainedActivityMaterial && <p role="status">已移除报道引用。手工改过、重复或无法确认出处的材料已保留，请检查写作材料。</p>}
                 {isWechat || selectedPhotos.length > 0 ?
                   <NewsMaterialReview key={`material:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} input={materialInput} workspaceId={workspaceId} disabled={isGenerating}>{materialCount}</NewsMaterialReview> : materialCount}
                 {isWechat && <div className="news-draft-choices" role="group" aria-label="写作选项">
