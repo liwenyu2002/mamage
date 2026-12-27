@@ -11,6 +11,12 @@ const report = { title: '论坛回顾 · ' + 'A'.repeat(90), url: 'https://examp
   articleId: 7, revisionId: 32, publishedAt: '2026-10-10', summary: '迟发报道' };
 const hint = { title: '秋季论坛开幕', url: 'https://example.org/forum', channel: '官网新闻',
   publishedAt: '2026-09-24', summary: '开幕式要点', reason: '活动名称与日期吻合' };
+const noteUrl = 'https://www.xiaohongshu.com/explore/6ad78f03000000002a00da92';
+const trackedNote = noteUrl.replace('/explore/', '/discovery/item/') + '?xsec_token=PRIVATE&from=share#secret';
+const shortNote = 'https://xhslink.com/o/AbC123';
+const shareText = '论坛花絮 🍁 ... http://xhslink.com/o/AbC123?share_id=PRIVATE 复制后打开【小红书】查看笔记！';
+const webNote = { id: 12, title: '论坛回顾 #1 & 问答', channel: '小红书', url: trackedNote,
+  sourceLabel: '全网报道', fromWeb: true };
 const intelReports = [
   { ...hint, intelId: 7, version: 'a'.repeat(64) },
   { ...hint, intelId: 8, version: 'b'.repeat(64), title: '圆桌交流实录', url: 'https://example.org/talk' },
@@ -70,7 +76,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSuggestAlbums, related }) {
+function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSuggestAlbums, related, notes }) {
   const discovery = articles === 'empty';
   const calls = [];
   const first = { id: 21, name: '第一场', date: null, canEdit: true, sectionId: 9, needsReview: true,
@@ -90,6 +96,16 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
   function respond(url, method, body) {
     const route = url.pathname.slice('/api/activity-assets'.length);
     calls.push({ method, path: route + url.search, body });
+    if (notes && route === '/albums/8/articles') {
+      if (method === 'GET') return { canReview: true, editableEvents: targets.slice(0, 1),
+        articles: [webNote, ...assets] };
+      if (method === 'POST') {
+        assets.push({ ...body, id: 13, state: 'linked' });
+        return { id: 13 };
+      }
+    }
+    if (notes && route === '/albums/8/articles/12') return { blocks: [{ type: 'paragraph', text: '已存档的笔记正文' }] };
+    if (notes && route === '/events/21/candidates') return { candidates: [webNote] };
     if (articles === 'edit' && route === '/albums/8/articles') {
       if (method === 'GET') return { canReview: true, canSuggestAlbums, editableEvents: targets,
         articles: [{ ...hint, eventId: 22, id: 13 }, ...assets.filter(a => a.state === 'linked')] };
@@ -327,7 +343,7 @@ async function setup(page, app, scenario) {
   await page.route('**/*', route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin !== origin) {
-      if (scenario.articles === 'reader') errors.push('意外的外部请求 ' + url.origin);
+      if (scenario.articles === 'reader' || scenario.notes) errors.push('意外的外部请求 ' + url.origin);
       return route.abort();
     }
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
@@ -392,6 +408,7 @@ async function verifyArticles(page, data, { width, articles }) {
   const list = page.getByRole('region', { name: '相关文章' });
   await list.getByText(many ? '本册匹配 5 张' : '本册匹配 2 张').waitFor();
   const unavailable = list.getByRole('article').filter({ hasText: hint.title });
+  assert.equal(await list.getByRole('link', { name: '按标题搜索' }).count(), 0);
   const status = unavailable.getByRole('status');
   assert.equal(await status.innerText(), '配图暂无法比对，查看原文');
   const original = status.getByRole('link', { name: '查看原文' });
@@ -913,6 +930,87 @@ async function verifyReader(page, data, { width, dark }) {
   assert.equal(await viewer.count(), 0);
 }
 
+async function verifyNotes(page, data, { articles }) {
+  const rail = page.getByRole('region', { name: '相关文章' });
+  const scope = articles ? rail : page.getByRole('dialog', { name: '活动资料' });
+  const card = scope.getByRole('article').filter({ hasText: webNote.title });
+  await card.getByText('小红书', { exact: true }).waitFor();
+  assert.doesNotMatch(await card.innerText(), /全网报道/);
+  const original = card.getByRole('link', { name: /论坛回顾/ });
+  const search = card.getByRole('link', { name: '按标题搜索' });
+  assert.equal(await original.getAttribute('href'), noteUrl);
+  assert.equal(await search.getAttribute('rel'), 'noopener noreferrer');
+  assert.equal(await search.getAttribute('target'), '_blank');
+  const target = new URL(await search.getAttribute('href'));
+  assert.equal(target.origin + target.pathname, 'https://www.xiaohongshu.com/search_result');
+  assert.deepEqual([...target.searchParams], [['keyword', webNote.title]]);
+  if (articles) {
+    await button(card, webNote.title).click();
+    const reader = page.getByRole('dialog', { name: webNote.title });
+    await reader.getByText('已存档的笔记正文').waitFor();
+    assert.equal(await reader.getByRole('link', { name: '打开原文' }).getAttribute('href'), noteUrl);
+    await button(reader, '关闭').click();
+    await reader.waitFor({ state: 'hidden' });
+  }
+  // Intercept the new tab's very first navigation, including target=_blank links.
+  const visits = [];
+  await page.context().route('**/*', route => {
+    visits.push(route.request().url());
+    return route.fulfill({ contentType: 'text/html', body: 'fixture' });
+  });
+  async function openLink(link, expectedUrl) {
+    const [popup] = await Promise.all([page.waitForEvent('popup'), link.click()]);
+    await popup.waitForURL(expectedUrl);
+    await popup.close();
+  }
+  await openLink(search, target.href);
+  assert.deepEqual(visits, [target.href]);
+  await button(scope, articles ? '添加相关文章' : '补充报道').click();
+  const form = articles ? page.getByRole('dialog', { name: '添加相关文章' }) : scope;
+  const url = form.getByLabel('原文链接');
+  const title = form.getByLabel('报道标题');
+  const submit = button(form, articles ? '添加并关联' : '提交待核对');
+  await url.fill(shareText);
+  assert.equal(await url.inputValue(), shortNote);
+  assert.equal(await title.inputValue(), '论坛花絮 🍁');
+  await url.fill('https://www.xiaohongshu.com/user/profile/6ad78f03000000002a00da92');
+  assert.equal(await title.inputValue(), '');
+  assert.ok(await submit.isDisabled());
+  await url.fill('https://example.org/article');
+  if (!articles) assert.match(await form.getByRole('combobox', { name: '发布渠道' }).innerText(), /公众号/);
+  await url.evaluate((input, text) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', text);
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+  }, '现场记录\n' + trackedNote + '\n复制后打开【小红书】查看笔记！');
+  assert.equal(await url.inputValue(), noteUrl);
+  assert.equal(await title.inputValue(), '现场记录');
+  await title.fill('自填标题');
+  await url.fill(shareText);
+  assert.equal(await title.inputValue(), '自填标题');
+  if (!articles) {
+    assert.match(await form.getByRole('combobox', { name: '发布渠道' }).innerText(), /小红书/);
+    await url.fill(trackedNote);
+    await form.getByLabel(/报道要点/).fill('现场要点');
+  }
+  assert.deepEqual(data.calls.filter(item => item.method !== 'GET'), []);
+  await submit.click();
+  const saved = scope.getByRole('article').filter({ hasText: '自填标题' });
+  await saved.getByText('小红书', { exact: true }).waitFor();
+  const expected = articles ? shortNote : noteUrl;
+  const savedLink = saved.getByRole('link', { name: '自填标题' });
+  assert.equal(await savedLink.getAttribute('href'), expected);
+  if (!articles) assert.equal(await card.count(), 0, '同一笔记的带参数候选不再重复展示');
+  assert.deepEqual(data.calls.filter(item => item.method !== 'GET').map(item => item.body), [{
+    title: '自填标题', url: expected, channel: '小红书',
+    ...(articles ? { eventId: 21, version: 'v1' } : { summary: '现场要点' }),
+  }]);
+  assert.doesNotMatch(await scope.innerHTML(), /PRIVATE|xsec_token/);
+  assert.deepEqual(visits, [target.href]);
+  await openLink(savedLink, expected);
+  assert.deepEqual(visits, [target.href, expected]);
+}
+
 async function verifyArticleEdits(page, data, { width }) {
   const list = page.getByRole('region', { name: '相关文章' });
   if (width === 320) await button(list, '相关文章').tap();
@@ -1254,6 +1352,8 @@ async function main() {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
   try {
     for (const scenario of [
+      { width: 1280, allowed: true, unitId: 11, articles: true, notes: true },
+      { width: 320, allowed: true, unitId: 11, visible: true, notes: true },
       { width: 1280, allowed: true, unitId: 11, articles: 'poll' },
       { width: 1280, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail' },
       { width: 320, allowed: true, unitId: 11, articles: true, canSuggestAlbums: true, related: 'rail', dark: true },
@@ -1290,7 +1390,8 @@ async function main() {
         isMobile: width === 320, hasTouch: width === 320, reducedMotion: width === 320 ? 'reduce' : 'no-preference' });
       try {
         const data = await setup(page, app, scenario);
-        if (scenario.articles === 'poll') await verifyPhotoPolling(page, data);
+        if (scenario.notes) await verifyNotes(page, data, scenario);
+        else if (scenario.articles === 'poll') await verifyPhotoPolling(page, data);
         else if (scenario.related === 'rail') await verifyRelatedRail(page, data, scenario);
         else if (scenario.related === 'panel') await verifyRelatedPanel(page, data);
         else if (scenario.related === 'poll') await verifyRelatedPolling(page, data);

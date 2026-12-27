@@ -1,4 +1,5 @@
 const { canonicalUrl, dateTimestamp, invalid } = require('./wechat_monitor_content');
+const { isXiaohongshuHost, xiaohongshuNoteUrl } = require('./editor_shared/xiaohongshu.mjs');
 
 function id(value) {
   if (!['string', 'number'].includes(typeof value) || !/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value))) {
@@ -31,6 +32,11 @@ function normalizeUrl(raw) {
   let url;
   try { url = new URL(value); } catch { throw bad(); }
   if (!url.hostname || url.username || url.password) throw bad();
+  if (isXiaohongshuHost(url.hostname)) {
+    const note = xiaohongshuNoteUrl(value);
+    if (!note) throw bad();
+    return note;
+  }
   if (url.hostname === 'mp.weixin.qq.com') {
     url = new URL(canonicalUrl(value));
     if (url.searchParams.has('signature')) throw bad();
@@ -40,7 +46,7 @@ function normalizeUrl(raw) {
     }
     const hashParams = new URLSearchParams(url.hash.slice(1).split('?').pop());
     for (const key of [...url.searchParams.keys(), ...hashParams.keys()]) {
-      if (/^(token|accesstoken|refreshtoken|idtoken|appmsgtoken|passticket|apikey|authorization|auth|authkey|password|secret|clientsecret|cookie|session|sessionid|signature|xamzsignature|xamzcredential|xamzsecuritytoken)$/i
+      if (/^(token|xsectoken|accesstoken|refreshtoken|idtoken|appmsgtoken|passticket|apikey|authorization|auth|authkey|password|secret|clientsecret|cookie|session|sessionid|signature|xamzsignature|xamzcredential|xamzsecuritytoken)$/i
         .test(key.replace(/[-_]/g, ''))) throw bad();
     }
     if (!url.hash.startsWith('#/')) url.hash = '';
@@ -51,9 +57,11 @@ function normalizeUrl(raw) {
 function assetValues(body) {
   const url = normalizeUrl(body.url);
   if (!['公众号', '官网新闻', '小红书', '视频号', '其他'].includes(body.channel)) throw invalid('INVALID_CHANNEL', '请选择渠道');
+  const note = xiaohongshuNoteUrl(url);
+  if (!note && body.channel === '小红书') throw invalid('INVALID_ACTIVITY_URL', '请填写小红书笔记链接或分享短链');
   return {
     url, title: field(body.title, '报道标题', 255).replace(/[\r\n]+/g, ' '),
-    channel: body.channel, summary: field(body.summary, '报道要点', 1000, true), publishedAt: date(body.publishedAt),
+    channel: note ? '小红书' : body.channel, summary: field(body.summary, '报道要点', 1000, true), publishedAt: date(body.publishedAt),
   };
 }
 

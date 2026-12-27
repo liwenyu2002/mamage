@@ -8,6 +8,8 @@ const { wechatImageUrl, normalizeReportImages } = require('./activity_article_ph
 const { openPublicHttps, readLimitedText } = require('./public_remote_fetch');
 const { assetUrl, lazySrc, imageDimensions, fetchPage } = require('./activity_web_source');
 const { findArticleBody, discoverArticleBody, discoveryTitle, validDiscoveryText } = require('./activity_page');
+const { xhsContent } = require('./activity_xhs_content');
+const { isXiaohongshuHost } = require('./editor_shared/xiaohongshu.mjs');
 
 const clean = value => String(value || '').replace(/[\u200b\ufeff]/g, '').replace(/\s+/g, ' ').trim();
 const same = value => clean(value).replace(/\s/g, '');
@@ -149,7 +151,8 @@ function discoveredContent(content, title) {
 }
 
 async function fetchContent({ url, title }, open, discover) {
-  if (new URL(url).hostname === 'mp.weixin.qq.com') {
+  const host = new URL(url).hostname;
+  if (host === 'mp.weixin.qq.com') {
     const { html } = await fetchWechatArticleHtml(url, { open });
     const source = extractFullArticleFromHtml(html);
     if (discover) title = discoveryTitle(source.title);
@@ -158,6 +161,11 @@ async function fetchContent({ url, title }, open, discover) {
     return discover ? discoveredContent(content, title) : content;
   }
   const { $, url: finalUrl } = await fetchPage(url, open);
+  if (isXiaohongshuHost(host)) {
+    // Never let an unavailable note fall through to a recommended article.
+    const note = xhsContent($, { url, finalUrl, title, discover });
+    return { ...note, blocks: validateBlocks(note.blocks, null, finalUrl) };
+  }
   const found = discover ? discoverArticleBody($) : findArticleBody($, title);
   if (!found?.root?.length) throw Error('NO_VERIFIED_ARTICLE');
   if (discover) title = found.title;

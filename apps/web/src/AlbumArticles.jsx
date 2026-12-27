@@ -11,7 +11,8 @@ import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
-import { publicArticleUrl } from './utils/activityIntelImport';
+import { publicArticleUrl, xiaohongshuTitleSearch } from './utils/activityIntelImport';
+import { xiaohongshuNoteUrl } from '../../server/lib/editor_shared/xiaohongshu.mjs';
 import { getMediaKind, getPhotoRecordId } from './utils/photoMedia';
 import './AlbumArticles.css';
 
@@ -45,21 +46,31 @@ function resolveMatch(list, article, indexes) {
 }
 
 function articleDetails(article) {
-  const source = article.sourceLabel || article.channel;
+  const link = publicArticleUrl(article.url || '', article.channel);
+  const note = !!xiaohongshuNoteUrl(link);
+  const sourceLabel = note ? '小红书' : article.sourceLabel;
+  const source = sourceLabel || article.channel;
   const meta = [source, article.publishedAt, article.sectionName].filter(Boolean).join(' · ');
-  return { ...article, link: publicArticleUrl(article.url || ''), meta };
+  return {
+    ...article, link, meta, sourceLabel, url: note ? link : article.url,
+    noteSearch: note && xiaohongshuTitleSearch(article.title),
+    linkOnly: note && !article.sourceLabel && !article.edition && !article.fromWeb,
+  };
 }
 
 function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemove, relatedAlbums }) {
   const { matched } = result;
-  const { link, meta } = article;
+  const { link, meta, noteSearch } = article;
+  const external = article.linkOnly && !query && ['empty', 'unavailable'].includes(result.state);
   const metaId = React.useId();
   const source = article.sourceLabel || (query && link && new URL(link).hostname) || article.channel;
   return <article>
     <div className="album-articles__heading">
-      <h3><button type="button" aria-haspopup="dialog" aria-describedby={metaId} title={article.title} data-article-heading={article.id}
-        onClick={event => onRead(article, event.currentTarget)}>{article.title}</button></h3>
-      {link && <a href={link} title="打开原文" aria-label={`打开《${article.title}》原文`}
+      <h3>{external ? <a href={link} target="_blank" rel="noopener noreferrer" aria-describedby={metaId}>
+        {article.title} <ArrowUpRight size={14} aria-hidden="true" />
+      </a> : <button type="button" aria-haspopup="dialog" aria-describedby={metaId} title={article.title} data-article-heading={article.id}
+        onClick={event => onRead(article, event.currentTarget)}>{article.title}</button>}</h3>
+      {link && !external && <a href={link} title="打开原文" aria-label={`打开《${article.title}》原文`}
         aria-describedby={metaId} target="_blank" rel="noopener noreferrer"><ArrowUpRight size={17} aria-hidden="true" /></a>}
       {onRemove && <button type="button" className="album-articles__remove" aria-haspopup="dialog"
         title="移除关联" aria-label={`移除《${article.title}》的关联`} aria-describedby={metaId}
@@ -69,11 +80,12 @@ function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemo
       <span id={metaId} title={meta}>{source}
         {article.publishedAt && <>{source && ' · '}<time>{article.publishedAt}</time></>}
         {article.sectionName && ` · ${article.sectionName}`}</span>
-      {!query && <span role="status">{matchText(result)}
-        {link && ['unavailable', 'empty'].includes(result.state) && <>，<a href={link} target="_blank"
+      {!query && !external && <span role="status">{matchText(result)}
+        {link && !noteSearch && ['unavailable', 'empty'].includes(result.state) && <>，<a href={link} target="_blank"
           rel="noopener noreferrer">查看原文</a></>}
       </span>}
     </p>
+    {noteSearch && <p><a href={noteSearch} target="_blank" rel="noopener noreferrer">按标题搜索</a></p>}
     {query && <ReportSnippet article={article} query={query}
       onOpenPhoto={matched.length && onPreview ? () => onPreview(matched[0], matched) : undefined} />}
     {!query && matched.length > 0 && <div className="album-articles__photos">

@@ -1,4 +1,5 @@
 const { hash, parsed } = require('../wechat_monitor_content');
+const { xiaohongshuNoteUrl } = require('../editor_shared/xiaohongshu.mjs');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess, COPY_BODY_LIMIT } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
@@ -440,7 +441,10 @@ async function pendingCounts(db, ctx, events) {
 
 async function recommendations(db, ctx, options, review) {
   const rows = await listPending(db, ctx, options, review);
-  return rows.slice(0, 20).map(item => ({ ...item, fromWeb: true, channel: '其他', sourceLabel: '全网报道' }));
+  return rows.slice(0, 20).map(item => {
+    const note = xiaohongshuNoteUrl(item.url);
+    return { ...item, fromWeb: true, channel: note ? '小红书' : '其他', sourceLabel: note ? '小红书' : '全网报道' };
+  });
 }
 
 async function recordReview(db, assetId, key) {

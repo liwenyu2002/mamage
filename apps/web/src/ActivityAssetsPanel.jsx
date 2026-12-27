@@ -7,6 +7,9 @@ import { GlassTabs } from './components/liquid-glass/glass-tabs';
 import AlbumFormModal from './AlbumFormModal';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import ActivityIntelImport from './ActivityIntelImport';
+import ArticleLinkFields from './ArticleLinkFields';
+import { reportLink, xiaohongshuTitleSearch } from './utils/activityIntelImport';
+import { isXiaohongshuHost, xiaohongshuNoteUrl } from '../../server/lib/editor_shared/xiaohongshu.mjs';
 import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
 import { activityRequest } from './activityAssetsApi.js';
 import { copyText } from './utils/clipboard';
@@ -16,16 +19,6 @@ const channels = ['公众号', '官网新闻', '小红书', '视频号', '其他
 const states = { pending: '待核对', linked: '已确认', excluded: '已排除' };
 const emptyReport = { title: '', url: '', channel: '公众号', publishedAt: '', summary: '' };
 
-function reportLink(value) {
-  if (!/^https?:\/\/[^/\s]/i.test(value) || /[\r\n\t\\]/.test(value)) return null;
-  try {
-    const url = new URL(value);
-    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password ? url : null;
-  } catch {
-    return null;
-  }
-}
-
 function scopeLabel(event) {
   return event.sectionId == null ? '整册' : event.sectionName || '环节待核实';
 }
@@ -34,7 +27,7 @@ function uniqueReports(items, assets = []) {
   // Sources have independent IDs but can recommend the same URL.
   const keys = ({ articleId, intelId, reportKey, url }) => [
     articleId != null && `article-${articleId}`, intelId != null && `intel-${intelId}`,
-    reportKey && `report-${reportKey}`, url,
+    reportKey && `report-${reportKey}`, xiaohongshuNoteUrl(url) || url,
   ].filter(Boolean);
   const known = new Set(assets.flatMap(keys));
   return items.filter(item => {
@@ -51,7 +44,7 @@ function reportRowKey(item) {
   if (item.reportKey) return `report-${item.reportKey}`;
   if (item.intelId != null) return `intel-${item.intelId}-${item.version}`;
   if (item.articleId != null) return `article-${item.articleId}-${item.revisionId}`;
-  return item.url;
+  return xiaohongshuNoteUrl(item.url) || item.url;
 }
 
 function reportOrigin(item, previewSource) {
@@ -189,11 +182,14 @@ function ManualReport({ busy, formActions, onSubmit, onCancel }) {
     if (Object.keys(emptyReport).some(key => draft[key] !== emptyReport[key])) setReplacement(next);
     else setDraft(next);
   }
-  const { title, url, channel, summary, publishedAt } = draft;
+  const { title, url, summary, publishedAt } = draft;
   const trimmedUrl = url.trim();
+  const link = reportLink(trimmedUrl, draft.channel);
+  const note = link && isXiaohongshuHost(link.hostname);
+  const channel = note ? '小红书' : draft.channel;
   const invalid = title.length > 255 ? '报道标题最多 255 字'
     : summary.length > 1000 ? '报道要点最多 1000 字'
-      : trimmedUrl && !reportLink(trimmedUrl) ? '请输入完整的 http 或 https 网址，请使用公开原文链接' : '';
+      : trimmedUrl && !link ? '请填写公开原文链接或小红书笔记链接' : '';
   const disabled = busy || !!replacement;
   const canSubmit = !disabled && !invalid && title.trim() && trimmedUrl;
   return <>
@@ -211,21 +207,13 @@ function ManualReport({ busy, formActions, onSubmit, onCancel }) {
     </div>}
     <form id={fieldId} className="activity-flow" onSubmit={event => {
       event.preventDefault();
-      if (canSubmit) onSubmit({ title: title.trim(), url: trimmedUrl, channel,
+      if (canSubmit) onSubmit({ title: title.trim(), url: note ? link.href : trimmedUrl, channel,
         ...(publishedAt && { publishedAt }), ...(summary.trim() && { summary: summary.trim() }) });
     }}>
-      <div className="album-field">
-        <label className="album-field-label" htmlFor={fieldId + '-title'}>报道标题</label>
-        <Input id={fieldId + '-title'} required value={title} maxLength={255} onChange={update('title')} disabled={disabled} />
-      </div>
-      <div className="album-field">
-        <label className="album-field-label" htmlFor={fieldId + '-url'}>原文链接</label>
-        <Input id={fieldId + '-url'} required type="url" inputMode="url" placeholder="https://"
-          value={url} onChange={update('url')} disabled={disabled} />
-      </div>
+      <ArticleLinkFields fieldId={fieldId} draft={draft} onChange={setDraft} disabled={disabled} />
       <div className="activity-fields">
         <GlassSelect label="发布渠道" value={channel} options={channels.map(value => ({ value, label: value }))}
-          onChange={update('channel')} disabled={disabled} />
+          onChange={update('channel')} disabled={disabled || !!note} />
         <OptionalDate label="发布日期" value={publishedAt} onChange={update('publishedAt')} disabled={disabled} />
       </div>
       <div className="album-field">
@@ -242,19 +230,23 @@ function ManualReport({ busy, formActions, onSubmit, onCancel }) {
 }
 
 function Report({ item, previewSource, canEdit, busy, onReview, relatedAlbums }) {
-  const link = reportLink(item.url);
+  const link = reportLink(item.url, item.channel);
+  const note = link && isXiaohongshuHost(link.hostname);
+  const search = note && xiaohongshuTitleSearch(item.title);
   const review = item.state || 'pending';
   const source = reportOrigin(item, previewSource);
   return <article className="activity-report">
     <div className="activity-meta">
-      <span>{item.sourceLabel || item.channel}</span>
+      <span>{note ? '小红书' : item.sourceLabel || item.channel}</span>
       {item.publishedAt && <span>{item.publishedAt} 发布</span>}
       {source && <span>{source}</span>}
     </div>
     <h3>{link ? <a href={link.href} target="_blank" rel="noopener noreferrer">
       {item.title} <ExternalLink size={14} aria-hidden="true" />
     </a> : item.title}</h3>
-    {link && <p className="activity-muted">{link.hostname}</p>}
+    {link && <p className="activity-muted">{link.hostname}
+      {search && <> · <a href={search} target="_blank" rel="noopener noreferrer">按标题搜索</a></>}
+    </p>}
     {item.summary && <p className="activity-summary">{item.summary}</p>}
     {item.reason && <p className="activity-muted">推荐依据 · {item.reason}</p>}
     {item.stale && <p className="activity-note">原文已更新，写稿使用确认时的版本。</p>}

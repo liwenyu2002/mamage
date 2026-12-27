@@ -1,3 +1,5 @@
+import { isXiaohongshuHost, xiaohongshuNoteUrl } from '../../../server/lib/editor_shared/xiaohongshu.mjs';
+
 const MAX_FILE_BYTES = 1024 * 1024;
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', {
   timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -37,34 +39,67 @@ const privateParams = new Set([
   'authorization', 'auth', 'authkey', 'password', 'secret', 'clientsecret', 'cookie', 'session',
   'sessionid', 'signature', 'xamzsignature', 'xamzcredential', 'xamzsecuritytoken',
 ]);
-const credentialText = /\bbearer\s+[\w.-]{8,}|\b(?:token|access[_-]?token|api[_-]?key|password|client[_-]?secret|authorization|cookie)["']?\s*[:=]\s*["']?[^\s"']{8,}/i;
+const credentialText = /\bbearer\s+[\w.-]{8,}|\b(?:token|access[_-]?token|api[_-]?key|password|client[_-]?secret|authorization|cookie)["']?\s*[:=]\s*["']?[^\s"']{8,}|xsec[_-]?token["']?\s*[:=]/i;
 
-export function publicArticleUrl(url) {
-  if (url.length > 8192 || !/^https?:\/\/[^/?#]/i.test(url) || /[\s\\\p{Cc}]/u.test(url)) return '';
+export function parseXiaohongshuShare(value) {
+  const input = value.trim();
+  const match = /https?:\/\/\S+/i.exec(input);
+  if (!match || (match.index && !/[\s：，。！？【（「]/.test(input[match.index - 1]))) return null;
+  const address = match[0].replace(/复制后打开【小红书】.*$/, '').replace(/[，。！、）】」,.!)]+$/, '');
+  const url = xiaohongshuNoteUrl(address);
+  if (!url || /https?:\/\//i.test(input.slice(match.index + match[0].length))) return null;
+  const prefix = input.slice(0, match.index).trim().replace(/(?:\.{3}|…+)$/, '').replace(/\s+/g, ' ');
+  return { url, title: credentialText.test(prefix) ? '' : text(prefix, 255) };
+}
+
+export function xiaohongshuTitleSearch(title) {
+  const keyword = title?.trim();
+  if (!keyword || credentialText.test(keyword) || /https?:\/\//i.test(keyword)) return '';
+  return 'https://www.xiaohongshu.com/search_result?' + new URLSearchParams({ keyword });
+}
+
+function parameterKeys(link) {
+  const fragment = new URLSearchParams(link.hash.slice(1).split('?').pop());
+  return [...link.searchParams.keys(), ...fragment.keys()].map(key => key.toLowerCase().replace(/[-_]/g, ''));
+}
+
+// Activity forms also accept long tracked links that the server normalizes on save.
+export function reportLink(value, channel) {
+  if (!/^https?:\/\/[^/?#\s]/i.test(value) || /[\r\n\t\\]/.test(value)) return null;
   try {
-    const link = new URL(url);
-    if (link.username || link.password) return '';
-    // Strip session and tracking parameters locally before even prefilling a WeChat post.
-    if (link.hostname === 'mp.weixin.qq.com') {
-      if (link.port) return '';
-      link.protocol = 'https:';
-      link.hash = '';
-      if (link.pathname === '/s') {
-        const keys = ['__biz', 'mid', 'idx', 'sn'];
-        if (!keys.every(key => link.searchParams.get(key))) return '';
-        link.search = new URLSearchParams(keys.map(key => [key, link.searchParams.get(key)])).toString();
-      } else if (/^\/s\/[^/]+\/?$/.test(link.pathname)) link.search = '';
-      else return '';
-      return link.href.length <= 2048 ? link.href : '';
+    const url = new URL(value);
+    if (url.username || url.password) return null;
+    if (channel === '小红书' || isXiaohongshuHost(url.hostname)) {
+      const note = xiaohongshuNoteUrl(value);
+      return note ? new URL(note) : null;
     }
-    const fragment = new URLSearchParams(link.hash.slice(1).split('?').pop());
-    for (const key of [...link.searchParams.keys(), ...fragment.keys()]) {
-      if (privateParams.has(key.toLowerCase().replace(/[-_]/g, ''))) return '';
-    }
-    return link.href.length <= 2048 ? url : '';
+    if (parameterKeys(url).includes('xsectoken')) return null;
+    return url;
   } catch {
-    return '';
+    return null;
   }
+}
+
+export function publicArticleUrl(url, channel) {
+  if (url.length > 8192 || /[\s\\\p{Cc}]/u.test(url)) return '';
+  const link = reportLink(url, channel);
+  if (!link) return '';
+  if (isXiaohongshuHost(link.hostname)) return link.href;
+  // Strip session and tracking parameters locally before even prefilling a WeChat post.
+  if (link.hostname === 'mp.weixin.qq.com') {
+    if (link.port) return '';
+    link.protocol = 'https:';
+    link.hash = '';
+    if (link.pathname === '/s') {
+      const keys = ['__biz', 'mid', 'idx', 'sn'];
+      if (!keys.every(key => link.searchParams.get(key))) return '';
+      link.search = new URLSearchParams(keys.map(key => [key, link.searchParams.get(key)])).toString();
+    } else if (/^\/s\/[^/]+\/?$/.test(link.pathname)) link.search = '';
+    else return '';
+    return link.href.length <= 2048 ? link.href : '';
+  }
+  if (parameterKeys(link).some(key => privateParams.has(key))) return '';
+  return link.href.length <= 2048 ? url : '';
 }
 
 function candidate(item, group) {
@@ -82,7 +117,7 @@ function candidate(item, group) {
   return {
     source: text(item.source_name, 120) || sourceId || host,
     article: {
-      title, url, channel: kind === 'wechat' ? '公众号' : '官网新闻',
+      title, url, channel: xiaohongshuNoteUrl(url) ? '小红书' : kind === 'wechat' ? '公众号' : '官网新闻',
       summary, publishedAt: publicationDay(item.published_at),
     },
   };

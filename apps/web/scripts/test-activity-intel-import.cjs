@@ -1,9 +1,70 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { intelFileError, parseActivityIntel } = require('../src/utils/activityIntelImport.js');
+const { intelFileError, parseActivityIntel, parseXiaohongshuShare, publicArticleUrl, reportLink,
+  xiaohongshuTitleSearch } = require('../src/utils/activityIntelImport.js');
 
 const story = { title: ' 校园开放日 ', url: 'https://news.example.test/open-day' };
 const parse = data => parseActivityIntel(JSON.stringify(data));
+
+const noteId = '6ad78f03000000002a00da92';
+const noteUrl = 'https://www.xiaohongshu.com/explore/' + noteId;
+const tracking = '?xsec_token=PRIVATE&xsec_source=share&access_token=PRIVATE&user_id=PRIVATE#token=PRIVATE';
+
+test('小红书分享保留笔记 ID 或原始短码，不带分享凭据', () => {
+  for (const [link, url] of [
+    [noteUrl, noteUrl], ['http://xiaohongshu.com/discovery/item/' + noteId.toUpperCase() + '/', noteUrl],
+    ['https://www.xiaohongshu.com/user/profile/0123456789abcdef01234567/' + noteId, noteUrl],
+    ['https://www.xiaohongshu.com/search_result/' + noteId, noteUrl],
+    ['http://xhslink.com/o/xxx', 'https://xhslink.com/o/xxx'],
+    ['http://xhslink.com/a/AbC123', 'https://xhslink.com/a/AbC123'],
+    ['https://xhslink.com/Foo123', 'https://xhslink.com/Foo123'],
+  ]) {
+    const tracked = link + tracking;
+    assert.deepEqual(parseXiaohongshuShare(tracked), { url, title: '' });
+    assert.deepEqual(parseXiaohongshuShare('秋季论坛 🍁 ... \n' + tracked + '\n复制后打开【小红书】查看笔记！'),
+      { url, title: '秋季论坛 🍁' });
+    assert.equal(publicArticleUrl(tracked), url);
+    assert.equal(reportLink(tracked, '小红书').href, url);
+    const { article } = parse([{ ...story, url: tracked }]).articles[0];
+    assert.equal(article.url, url);
+    assert.equal(article.channel, '小红书');
+  }
+});
+
+test('非笔记、伪域名、嵌套地址、含凭据或多个链接的文案不能当作笔记', () => {
+  for (const link of [
+    noteUrl.slice(0, -1), noteUrl + '0', noteUrl.slice(0, -1) + 'g', noteUrl + '/more',
+    noteUrl.replace('explore', 'user/profile'), noteUrl.replace('explore', 'user/../explore'),
+    noteUrl.replace('www.', 'evil.'), noteUrl.replace('.com/', '.com:8080/'),
+    noteUrl.replace('www.', 'name:pass@www.'), 'https://www.xiaohongshu.com/search_result?keyword=test',
+    'https://xhslink.com/', 'https://xhslink.com/m/ABC123', 'https://xhslink.com/user', 'https://xhslink.com/o/abc/more',
+    'https://bad.xhslink.com/o/abc', 'https://xhslink.com@www.example.org/o/abc',
+  ]) {
+    assert.equal(parseXiaohongshuShare('论坛 ' + link), null, link);
+    assert.equal(publicArticleUrl(link), '', link);
+    assert.equal(reportLink(link), null, link);
+  }
+  for (const link of [
+    'https://xhslink.com.example.org/o/abc', noteUrl.replace('.com/', '.com.evil.test/'),
+    'https://example.org/?redirect=' + noteUrl, 'javascript:' + noteUrl, noteUrl + ' ' + noteUrl, story.url,
+  ]) {
+    assert.equal(parseXiaohongshuShare(link), null);
+    assert.equal(reportLink(link, '小红书'), null);
+  }
+  assert.equal(publicArticleUrl(story.url), story.url);
+  assert.equal(publicArticleUrl(story.url + '?Xsec%5FToken=PRIVATE'), '');
+  assert.equal(reportLink(story.url + '#/login?xsec_token=PRIVATE'), null);
+});
+
+test('分享中的敏感内容不进标题和搜索，搜索词按一个参数编码', () => {
+  assert.equal(parseXiaohongshuShare('xsec_token=PRIVATE ' + noteUrl).title, '');
+  assert.equal(parseXiaohongshuShare('标'.repeat(254) + '🍁 ' + noteUrl).title, '标'.repeat(254));
+  assert.equal(xiaohongshuTitleSearch('xsec_token=PRIVATE'), '');
+  assert.equal(xiaohongshuTitleSearch(noteUrl + tracking), '');
+  const search = new URL(xiaohongshuTitleSearch(' 秋季论坛 #01 & Q+A '));
+  assert.equal(search.origin + search.pathname, 'https://www.xiaohongshu.com/search_result');
+  assert.deepEqual([...search.searchParams], [['keyword', '秋季论坛 #01 & Q+A']]);
+});
 
 test('search-external wechat maps only the five form fields and keeps the source separate', () => {
   const post = {

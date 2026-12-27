@@ -3,6 +3,7 @@
 const cheerio = require('cheerio');
 const { parsePublicHttpsUrl, openPublicHttps } = require('./public_remote_fetch');
 const { normalizeUrl } = require('./activity_values');
+const { xiaohongshuNoteUrl } = require('./editor_shared/xiaohongshu.mjs');
 const { downloadImage, isWechatImageSource } = require('./activity_article_photos');
 const placeholder = /(^|[/.=_-])(beacon|spacer|blank|tracking|pixel|loading|transparent|placeholder|1x1)([/.?=_-]|$)/i;
 
@@ -25,7 +26,10 @@ function assetUrl(src, page) {
   const url = publicUrl(resolved.href);
   // Dynamic image endpoints must belong to the publisher. Cross-site hosts
   // are for static images only. Check redirects against the same rule.
-  if (url.origin !== new URL(page).origin && !/\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname)
+  // Note galleries commonly use extensionless static objects with an image style suffix.
+  const noteImage = xiaohongshuNoteUrl(page) && /^sns-(?:webpic|img|iup)(?:-[a-z0-9]+)*\.xhscdn\.com$/.test(url.hostname)
+    && !resolved.search && !resolved.hash && /^\/[a-z0-9_!./~-]{12,}$/i.test(url.pathname);
+  if (!noteImage && url.origin !== new URL(page).origin && !/\.(jpe?g|png|gif|webp|avif)$/i.test(url.pathname)
     && !isWechatImageSource(url)) throw Error('NOT_AN_IMAGE');
   if (placeholder.test(url.pathname)) return '';
   return url.href;
@@ -93,7 +97,22 @@ function imageDimensions(attrs) {
 
 async function fetchPage(url, open = openPublicHttps) {
   const original = publicUrl(url);
+  const note = xiaohongshuNoteUrl(original.href);
+  let destination = note && original.hostname !== 'xhslink.com' ? note : '';
   const validateUrl = next => {
+    if (note) {
+      // Permit a share link to resolve to a single public note, never to a
+      // profile, sign-in page, second short link, unrelated site or other ID.
+      if (!destination && next.href === original.href) return;
+      const target = xiaohongshuNoteUrl(next.href);
+      if (next.hostname === 'www.xiaohongshu.com' && /^\/(?:404|login|captcha|verify)(?:\/|$)/.test(next.pathname)) {
+        throw Object.assign(Error('NOTE_UNAVAILABLE'), { code: 'SOURCE_RESTRICTED' });
+      }
+      if (next.protocol !== 'https:' || !target.startsWith('https://www.xiaohongshu.com/explore/') ||
+          (destination && target !== destination)) throw Error('UNRELATED_REDIRECT');
+      destination = target;
+      return;
+    }
     if (publicUrl(next.href).origin !== original.origin) throw Error('UNRELATED_REDIRECT');
   };
   const { response, url: finalUrl } = await open(original.href, {
@@ -116,7 +135,8 @@ async function fetchPage(url, open = openPublicHttps) {
       chunks.push(chunk);
     }
     const encoding = { defaultEncoding: 'utf-8', transportLayerEncodingLabel: /charset\s*=\s*['"]?([\w.-]+)/i.exec(mime)?.[1] };
-    return { $: cheerio.loadBuffer(Buffer.concat(chunks), { encoding }), url: finalUrl || original.href };
+    const resolved = finalUrl || original.href;
+    return { $: cheerio.loadBuffer(Buffer.concat(chunks), { encoding }), url: note ? xiaohongshuNoteUrl(resolved) : resolved };
   } finally {
     clearTimeout(timer);
     response.destroy();

@@ -1,6 +1,8 @@
 import React from 'react';
 import AlbumFormModal from './AlbumFormModal';
-import { Button, Input } from './ui';
+import { Button } from './ui';
+import { isXiaohongshuHost } from '../../server/lib/editor_shared/xiaohongshu.mjs';
+import ArticleLinkFields from './ArticleLinkFields';
 import GlassSelect from './ui/GlassSelect';
 import { activityRequest } from './activityAssetsApi';
 import ArticleArchiveRetry, { archiveImageMessage } from './ArticleArchiveRetry';
@@ -14,15 +16,15 @@ function eventLabel(event) {
 function channelFor(url) {
   const host = new URL(url).hostname;
   if (host === 'mp.weixin.qq.com') return '公众号';
-  if (/(^|\.)(xiaohongshu\.com|xhslink\.com)$/.test(host)) return '小红书';
+  if (isXiaohongshuHost(host)) return '小红书';
   return '其他';
 }
 
 export default function AlbumArticleEdit({ projectId, events, article, onClose, onSaved }) {
   const formId = React.useId();
   const [eventId, setEventId] = React.useState(article?.eventId ?? (events.length === 1 ? events[0].id : null));
-  const [title, setTitle] = React.useState('');
-  const [link, setLink] = React.useState('');
+  const [draft, setDraft] = React.useState({ title: '', url: '' });
+  const { title, url: link } = draft;
   const [notice, setNotice] = React.useState(null);
   const [archive, setArchive] = React.useState(null);
   const [busy, setBusy] = React.useState(false);
@@ -31,7 +33,7 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
 
   const target = events.find(item => item.id === eventId);
   const url = publicArticleUrl(link.trim());
-  const original = publicArticleUrl(article?.url || '');
+  const original = publicArticleUrl(article?.url || '', article?.channel);
   const invalid = link.trim() && !url ? '请填写不含登录凭据的公开原文链接' : '';
   const ready = (!events.length || target) && (article || (url && title.trim()));
   const previousState = notice?.previousState;
@@ -91,16 +93,8 @@ export default function AlbumArticleEdit({ projectId, events, article, onClose, 
           options={events.map(item => ({ value: item.id, label: eventLabel(item) }))}
           onChange={value => { setEventId(value); setNotice(null); }} disabled={busy} />
           : <p className="activity-muted">{target ? `关联到「${eventLabel(target)}」` : '按相册名称创建场次，关联整本相册。'}</p>}
-        <div className="album-field">
-          <label className="album-field-label" htmlFor={formId + '-url'}>原文链接</label>
-          <Input id={formId + '-url'} type="url" inputMode="url" placeholder="https://" required maxLength={8192}
-            value={link} disabled={busy} onChange={value => { setLink(value); setNotice(null); }} />
-        </div>
-        <div className="album-field">
-          <label className="album-field-label" htmlFor={formId + '-title'}>报道标题</label>
-          <Input id={formId + '-title'} required maxLength={255} value={title} disabled={busy}
-            onChange={value => { setTitle(value); setNotice(null); }} />
-        </div>
+        <ArticleLinkFields fieldId={formId} draft={draft} maxUrlLength={8192} disabled={busy}
+          onChange={next => { setDraft(next); setNotice(null); }} />
       </>}
       {target?.albumCount > 1 && <p className="activity-note">此场次的 {target.albumCount} 本相册将同步{article ? '移除' : '添加'}这篇文章。</p>}
       {article && <p className="activity-muted">保留照片和原文，该链接不再向本场推荐。</p>}

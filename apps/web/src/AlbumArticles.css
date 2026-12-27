@@ -82,7 +82,7 @@
   align-items: flex-start;
   gap: 6px;
 }
-.album-articles__heading :is(a, .album-articles__remove) {
+.album-articles__heading > :is(a, .album-articles__remove) {
   display: grid;
   place-items: center;
   flex: none;
@@ -96,7 +96,7 @@
   border-radius: 10px;
   color: var(--glass-control-muted);
 }
-.album-articles__heading a:hover { background: var(--glass-control-hover); color: inherit; }
+.album-articles__heading > a:hover { background: var(--glass-control-hover); color: inherit; }
 .album-articles__remove:hover { background: var(--glass-control-hover); color: var(--glass-danger-ink); }
 .album-articles__heading h3 {
   flex: 1;
@@ -104,7 +104,7 @@
   margin: 0;
   font: inherit;
 }
-.album-articles__heading h3 button {
+.album-articles__heading h3 :is(button, a) {
   width: 100%;
   padding: 0;
   background: transparent;
@@ -113,6 +113,7 @@
   cursor: pointer;
   color: inherit;
   text-align: left;
+  text-decoration: none;
   font: inherit;
   font-size: 14px;
   font-weight: 600;
@@ -123,8 +124,9 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
-.album-articles__heading h3 button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.album-articles__heading:has(.album-articles__remove) h3 button { -webkit-line-clamp: 3; }
+.album-articles__heading h3 a svg { display: inline; vertical-align: middle; }
+.album-articles__heading h3 :is(button, a):hover { text-decoration: underline; text-underline-offset: 3px; }
+.album-articles__heading:has(.album-articles__remove) h3 :is(button, a) { -webkit-line-clamp: 3; }
 .album-articles p {
   display: flex;
   align-items: center;
@@ -153,6 +155,7 @@
 .album-articles article time { white-space: nowrap; }
 .album-articles article [role="status"] { flex: none; }
 .album-articles article [role="status"] a { color: var(--glass-ink); text-underline-offset: 2px; }
+.album-articles article p > a { color: inherit; text-underline-offset: 2px; }
 .album-articles__photos {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -262,9 +265,9 @@ body:has(.detail-gallery-layout > .album-articles[data-open="true"][data-compact
   font-size: 12px;
 }
 .album-articles[data-compact="true"] .album-articles__toggle[aria-expanded="true"] { min-height: 44px; }
-.album-articles[data-compact="true"] .album-articles__heading h3 button { min-height: 34px; }
+.album-articles[data-compact="true"] .album-articles__heading h3 :is(button, a) { min-height: 34px; }
 .album-articles[data-compact="true"] .album-articles__add { width: 40px; height: 40px; }
-.album-articles[data-compact="true"] .album-articles__heading :is(a, .album-articles__remove) {
+.album-articles[data-compact="true"] .album-articles__heading > :is(a, .album-articles__remove) {
   width: 40px;
   height: 40px;
   margin-top: -3px;
