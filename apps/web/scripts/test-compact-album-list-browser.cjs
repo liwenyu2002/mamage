@@ -16,7 +16,7 @@ const previews = Array.from({ length: 10 }, (_, i) => ({
   id: i + 120, thumbUrl: '/api/image/own-' + i + '.svg',
 }));
 
-test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分拒权和旧服务', async t => {
+async function fixture(t) {
   assert.ok(dist, 'MAMAGE_COMPACT_LIST_DIST must point to an isolated build');
   const browser = await chromium.launch({ args: [
     '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND',
@@ -33,7 +33,7 @@ test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分�
     if (url.origin !== origin) return route.abort();
     const endpoint = url.pathname;
     if (!endpoint.startsWith('/api/')) {
-      const file = endpoint === '/' ? 'index.html' : endpoint.slice(1);
+      const file = ['/', '/demo'].includes(endpoint) ? 'index.html' : endpoint.slice(1);
       const type = contentType[path.extname(file)];
       if (!type) return route.abort();
       return route.fulfill({ contentType: type, body: await fs.readFile(path.join(dist, file)) });
@@ -44,6 +44,15 @@ test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分�
     if (endpoint === '/api/workspaces') return route.fulfill({ json: { enabled: true, activeUnitId: 3,
       units: [{ id: 3, name: '夹具工作组', role: 'editor' }] } });
     if (endpoint === '/api/photos/search') return route.fulfill({ json: { list: [], total: 0 } });
+    if (endpoint === '/api/projects/search') {
+      const q = url.searchParams.get('q');
+      if (q === 'forbidden') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+      const albums = q === 'legacy' ? [{ id: 30, name: '旧相册', photoCount: 9 }] : [
+        { id: album.id, name: album.name, coverUrl: album.coverThumbUrl, photoCount: 120 },
+        { id: 25, name: '空相册', photoCount: 0 },
+      ];
+      return route.fulfill({ json: { albums, hasMore: false } });
+    }
     if (endpoint === '/api/projects/list') {
       const keyword = url.searchParams.get('keyword');
       const listPage = Number(url.searchParams.get('page'));
@@ -68,7 +77,13 @@ test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分�
 
   const requests = endpoint => hits.filter(hit => hit.endpoint === endpoint);
   const card = title => page.locator('.app-search-project-results').getByRole('article', { name: title, exact: true });
-  await page.goto(origin + '/?q=modern', { waitUntil: 'domcontentloaded' });
+  const search = page.locator('.mamage-nav-search-input');
+  return { page, hits, errors, requests, card, search };
+}
+
+test('/demo 紧凑相册使用授权作品数和封面，翻页刷新预览，区分拒权和旧服务', async t => {
+  const { page, hits, errors, requests, card, search } = await fixture(t);
+  await page.goto(origin + '/demo?q=modern', { waitUntil: 'domcontentloaded' });
   const own = card('仅看本人');
   const seed = own.locator('.project-card__thumb').first();
   await own.locator('.project-card__cover-image img.is-ready.is-active[src$="/own-cover.svg"]').waitFor();
@@ -88,7 +103,6 @@ test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分�
   assert.equal(requests('/api/photos').length, 0);
   assert.deepEqual(requests('/api/projects/list').map(hit => hit.query.get('page')), ['1', '2']);
 
-  const search = page.locator('.mamage-nav-search-input');
   await search.fill('forbidden');
   await search.press('Enter');
   await page.getByRole('alert').filter({ hasText: /没有操作权限|forbidden/i }).waitFor();
@@ -96,12 +110,44 @@ test('紧凑相册使用授权作品数和封面，翻页刷新预览，区分�
   assert.equal(requests('/api/projects/list').filter(hit => hit.query.get('keyword') === 'forbidden').length, 1);
   assert.equal(requests('/api/photos').length, 0);
 
-  await page.goto(origin + '/?q=legacy', { waitUntil: 'domcontentloaded' });
+  await page.goto(origin + '/demo?q=legacy', { waitUntil: 'domcontentloaded' });
   const legacy = card('旧相册');
   await legacy.locator('.project-card__cover-image img.is-ready[src$="/legacy-cover.svg"]').waitFor();
   assert.equal(await legacy.locator('.project-card__count').innerText(), '9 作品');
+  assert.deepEqual(requests('/api/photos').map(hit => [hit.query.get('projectId'), hit.query.get('random'), hit.unit]), [['30', '1', undefined]]);
+  assert.equal(requests('/api/projects/search').length, 0);
+  assert.deepEqual(requests('/api/projects/list').map(hit => hit.query.get('keyword')), ['modern', 'modern', 'forbidden', 'legacy']);
+  assert.ok(requests('/api/projects/list').every(hit => hit.query.get('view') === 'compact' && hit.query.get('demo') === '1' && !hit.unit));
+  assert.ok(hits.every(hit => hit.method === 'GET'));
+  assert.deepEqual(errors, []);
+});
+
+test('相关相册按工作组展示授权作品数和封面，拒权清空，仅预览旧服务时回退', async t => {
+  const { page, hits, errors, requests, card, search } = await fixture(t);
+  await page.goto(origin + '/?q=modern', { waitUntil: 'domcontentloaded' });
+  const related = page.getByRole('region', { name: '相关相册' });
+  const compact = related.getByRole('button', { name: album.name, exact: true });
+  await compact.locator('img[src$="/own-cover.svg"]').waitFor();
+  assert.match(await compact.innerText(), /共 120 张/);
+  assert.match(await related.getByRole('button', { name: '空相册' }).innerText(), /共 0 张/);
+  assert.equal(requests('/api/projects/24/previews').length, 0);
+  const denied = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/search' && response.status() === 403);
+  await search.fill('forbidden');
+  await search.press('Enter');
+  await denied;
+  await related.waitFor({ state: 'detached' });
+  assert.equal(requests('/api/photos').length, 0);
+
+  await page.goto(origin + '/?q=legacy', { waitUntil: 'domcontentloaded' });
+  await related.getByRole('button', { name: '预览相册' }).click();
+  const legacy = card('旧相册');
+  await legacy.locator('.project-card__cover-image img.is-ready[src$="/legacy-cover.svg"]').waitFor();
+  assert.equal(await legacy.locator('.project-card__count').innerText(), '9 作品');
+  assert.deepEqual(requests('/api/projects/30/previews').map(hit => hit.unit), ['3']);
   assert.deepEqual(requests('/api/photos').map(hit => [hit.query.get('projectId'), hit.query.get('random'), hit.unit]), [['30', '1', '3']]);
-  assert.ok(requests('/api/projects/list').every(hit => hit.query.get('view') === 'compact' && hit.unit === '3'));
+  assert.deepEqual(requests('/api/projects/search').map(hit => [hit.query.get('q'), hit.unit]),
+    [['modern', '3'], ['forbidden', '3'], ['legacy', '3']]);
+  assert.equal(requests('/api/projects/list').length, 0);
   assert.ok(hits.every(hit => hit.method === 'GET'));
   assert.deepEqual(errors, []);
 });

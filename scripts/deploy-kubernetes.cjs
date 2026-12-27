@@ -66,7 +66,7 @@ function targetOptions(env = process.env) {
   if (!/^[a-zA-Z0-9_.@-]+$/.test(host) || ![namespace, release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid deployment target');
   const school = isSchoolTarget({profile});
   const base = env.MAMAGE_COMPAT_BASE_IMAGE || (school && env.MAMAGE_COMPAT_BUILD !== '0'
-    ? 'sha256:4c64656c06931319333d604dc08640d01121a38ba5be66b045c7ec5fbca9bfca' : '');
+    ? 'sha256:a7012ccef69858d6673ac4aea60dc9875a9977feb19fb1f266708d4552520961' : '');
   const webBase = env.MAMAGE_WEB_BASE_IMAGE || (school
     ? 'sha256:8540b614e2762c815863424829d8b1953e19f5ad68647e946ed3cf7c2150752f' : '');
   if ([base, webBase].some(value => value && !pinnedImage.test(value))) throw Error('Build base must be digest-pinned');

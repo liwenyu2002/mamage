@@ -51,12 +51,29 @@ async function main() {
               const title = page.locator('.mamage-brand-button.is-project-title'), before = await page.locator('.mamage-nav-brand-group').boundingBox();
               const contentTop = await page.locator('.mamage-content').evaluate(el => el.getBoundingClientRect().top);
               const frames = await page.locator('.mamage-nav-search-group').evaluate(async el => {
-                const values = [], start = performance.now();
+                const values = [], surface = document.querySelector('.mamage-nav-brand-group');
+                const sample = () => {
+                  const r = surface.getBoundingClientRect(), css = getComputedStyle(surface);
+                  values.push({ width: Math.round(el.getBoundingClientRect().width), height: Math.round(r.height), x: r.x, y: r.y, blur: css.backdropFilter, opacity: css.opacity });
+                };
                 document.querySelector('.mamage-brand-button.is-project-title').click();
+                await Promise.resolve(); // Let React commit the open state before querying CSS transitions.
+                // Slow CI can skip most of the 190ms grid transition. Sample real layout at
+                // 60 Hz on the transition timeline, then replay and observe the live opening.
+                const transitions = [
+                  el.closest('.mamage-topbar').getAnimations().find(a => a.transitionProperty === 'grid-template-columns'),
+                  surface.getAnimations().find(a => a.transitionProperty === 'height'),
+                ];
+                if (transitions.some(t => !t)) throw Error('Expected search grid and album height transitions on open');
+                for (let i = 0; i < 10; i++) {
+                  for (const t of transitions) t.currentTime = i * 1000 / 60;
+                  sample();
+                }
+                for (const t of transitions) t.currentTime = 0;
+                const start = performance.now();
                 do {
                   await new Promise(requestAnimationFrame);
-                  const surface = document.querySelector('.mamage-nav-brand-group'), r = surface.getBoundingClientRect(), css = getComputedStyle(surface);
-                  values.push({ width: Math.round(el.getBoundingClientRect().width), height: Math.round(r.height), x: r.x, y: r.y, blur: css.backdropFilter, opacity: css.opacity });
+                  sample();
                 } while (performance.now() - start < 1000);
                 return values;
               });

@@ -53,7 +53,8 @@ before(async () => {
   const sheets = output.filter(asset => asset.fileName.endsWith('.css'))
     .map(asset => '<link rel="stylesheet" href="/' + asset.fileName + '">').join('');
   // Exercise selection with the app's CSS fallback so headless WebGL cannot stall clicks.
-  html = '<!doctype html><html data-glass-fallback="true"><meta charset="utf-8">' + sheets +
+  html = '<!doctype html><html data-glass-fallback="true"><meta charset="utf-8">' +
+    '<meta name="viewport" content="width=device-width, initial-scale=1">' + sheets +
     '<div id="root"></div><script type="module" src="/' + entry.fileName + '"></script>';
   assets = new Map(output.map(asset => ['/' + asset.fileName, asset]));
   browser = await chromium.launch();
@@ -313,8 +314,11 @@ test('touch drag and tap controls reorder without losing selected photos', async
   await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
   await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [to] });
   await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+  // Touch dispatch can finish before the browser delivers the click and React updates the list.
+  await selected.locator('[data-photo-id="89"]:first-child').waitFor();
   assert.deepEqual(await order(), [89, 90]);
   await selected.getByRole('button', { name: '将照片 90 前移', exact: true }).tap();
+  await selected.locator('[data-photo-id="90"]:first-child').waitFor();
   assert.deepEqual(await order(), [90, 89]);
 });
 

@@ -9,18 +9,18 @@ const sharedDist = names => Object.fromEntries(names.map(name => [name, 'MAMAGE_
 const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
   'report-search': { files: ['related-albums-browser', 'related-reports-browser', 'search-video-cover-browser'] },
-  'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-submission', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs'], node: true },
+  'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs'], node: true },
   'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'glass-color-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
   'activity': { files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },
   'article': { files: ['news-gallery-export-browser', 'news-export-browser', 'news-fact-location', 'news-intake-browser', 'news-photo-picker-browser', 'read-manuscript', 'social-editor-browser', 'news-article-typing-performance', 'word-photo-matches'] },
-  'drafts': { files: ['wechat-cover-editor-browser', 'news-writer-switch-browser', 'wechat-clipboard-export', 'wechat-delivery-check-browser', 'wechat-draft-persistence-browser', 'wechat-content-conflicts-browser', 'wechat-long-editor-performance', 'wechat-workspace-persistence-browser'], repoConfig: true },
+  'drafts': { files: ['news-submission', 'wechat-cover-editor-browser', 'news-writer-switch-browser', 'wechat-clipboard-export', 'wechat-delivery-check-browser', 'wechat-draft-persistence-browser', 'wechat-content-conflicts-browser', 'wechat-long-editor-performance', 'wechat-workspace-persistence-browser'], repoConfig: true },
   'wechat-recovery': { files: ['wechat-photo-permissions-browser', 'wechat-handoff-safety-browser', 'wechat-recovery-photos-browser', 'wechat-layout-transfer-browser', 'wechat-layout-cover-handoff-browser'] },
-  'media-fixtures': { files: ['media-transfer-browser', 'transfer-zip-recovery-browser', 'video-editor-framing-browser', 'video-editor-mobile-browser', 'video-delivery-version-browser', 'video-publication-sync-browser'], ffmpeg: true },
+  'media-fixtures': { cssGlass: true, files: ['media-transfer-browser', 'transfer-zip-recovery-browser', 'video-editor-framing-browser', 'video-editor-mobile-browser', 'video-delivery-version-browser', 'video-publication-sync-browser'], ffmpeg: true },
   'news-desk': { files: ['editor-keyboard-viewport-browser', 'studio-deferred-loading-browser', 'news-plain-text-browser', 'editor-job-polling-browser', 'news-rejected-submission-browser', 'news-usability-browser', 'news-task-recovery-hooks-browser'] },
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
   'studio-budget': { dist: { 'studio-entry-budget': 'MAMAGE_STUDIO_DIST', 'studio-navigation-browser': 'MAMAGE_STUDIO_DIST', 'studio-interactions-browser': 'MAMAGE_STUDIO_DIST' } },
-  'navigation': { dist: { 'navigation-browser': 'NAV_DIST' } },
+  'navigation': { cssGlass: true, dist: { 'navigation-browser': 'NAV_DIST' } },
   'people': { dist: sharedDist(['user-name-browser', 'account-password', 'personal-documents-browser', 'personal-workspace-browser']),
     outputs: ['MAMAGE_PERSONAL_DOCUMENTS_QA_DIR', 'MAMAGE_PERSONAL_WORKSPACE_QA_DIR'] },
   'folders': { dist: {
@@ -55,8 +55,9 @@ const suites = {
     'album-first-screen-browser': 'MAMAGE_FIRST_SCREEN_DIST', 'desktop-catalog-browser': 'MAMAGE_CATALOG_QA_DIST',
     'viewer-deferred-tools-browser': 'MAMAGE_TONE_QA_DIST',
     'project-detail-work-browser': 'MAMAGE_DETAIL_QA_DIST', 'project-gallery-handoff-browser': 'MAMAGE_DETAIL_QA_DIST',
-    'project-detail-integration-browser': 'MAMAGE_DETAIL_QA_DIST', 'project-gallery-visibility-browser': 'MAMAGE_DETAIL_QA_DIST',
+    'project-gallery-visibility-browser': 'MAMAGE_DETAIL_QA_DIST',
   } },
+  'album-detail': { cssGlass: true, dist: { 'project-detail-integration-browser': 'MAMAGE_DETAIL_QA_DIST' }, outputs: ['MAMAGE_DETAIL_QA_DIR'] },
   'album-tools': { dist: {
     'group-rescue-browser': 'MAMAGE_GROUP_RESCUE_DIST', 'album-recommendation-browser': 'ALBUM_REVIEW_DIST',
     'album-transfer-browser': 'ALBUM_TRANSFER_DIST', 'similarity-locate-browser': 'MAMAGE_SIMILARITY_QA_DIST',
@@ -168,7 +169,10 @@ function run(suite) {
         cwd: web, stdio: 'inherit',
         timeout: (suite === 'navigation' ? 12 : 7) * 60_000, killSignal: 'SIGKILL',
         env: {
-          ...env, ...(distVariable ? { [distVariable]: dist } : {}),
+          // Input and workflow tests use the CSS fallback on software-only runners.
+          // Appearance, gesture and geometry suites retain the WebGL renderer.
+          ...env, ...(spec.cssGlass ? { MAMAGE_UI_TEST_CSS_GLASS: '1' } : {}),
+          ...(distVariable ? { [distVariable]: dist } : {}),
           ...(output ? Object.fromEntries(spec.outputs.map(name => [name, output])) : {}),
         },
       });
@@ -200,6 +204,7 @@ function restrictTestNetwork() {
   const launch = chromium.launch.bind(chromium);
   chromium.launch = options => launch({ ...options, args: [
     ...(options?.args || []),
+    ...(process.env.MAMAGE_UI_TEST_CSS_GLASS === '1' ? ['--disable-webgl'] : []),
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1, EXCLUDE [::1]',
     '--proxy-server=http://127.0.0.1:9',
     '--proxy-bypass-list=localhost;127.0.0.1;[::1]',

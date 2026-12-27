@@ -19,15 +19,27 @@ const html = '<html><head><title>502 Bad Gateway</title></head><body>nginx/1.28.
       try {
         await context.addInitScript(() => {
           localStorage.setItem('mamage_jwt_token', 'isolated-import-recovery-fixture');
+          // pollWhileVisible registers its refresh callback for visibility changes.
+          // Only speed up those callbacks: requests also have a 15s deadline.
+          const refreshes = new WeakSet();
+          const listen = document.addEventListener.bind(document);
+          document.addEventListener = (type, listener, options) => {
+            if (type === 'visibilitychange' && typeof listener === 'function') refreshes.add(listener);
+            return listen(type, listener, options);
+          };
           const timeout = window.setTimeout.bind(window);
-          window.setTimeout = (fn, ms, ...args) => timeout(fn, [2500, 6000, 10000, 15000].includes(ms) ? 150 : ms, ...args);
+          window.setTimeout = (fn, ms, ...args) => timeout(fn, refreshes.has(fn) ? 150 : ms, ...args);
         });
         await context.route('**/api/**', async route => {
           const req = route.request(), p = new URL(req.url()).pathname;
           if (p.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: image });
           if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method())) {
             state.writes.push(p);
-            if (p === '/api/external-imports/jobs/100/resume') return route.fulfill({ status: 403, json: { error: '没有继续转存权限' } });
+            if (p === '/api/external-imports/jobs/100/resume') {
+              // A response slower than one accelerated poll must still reach the UI.
+              await new Promise(resolve => setTimeout(resolve, 250));
+              return route.fulfill({ status: 403, json: { error: '没有继续转存权限' } });
+            }
             // Existing rendered analytics are unrelated to the test.
             if (/\/rendered$/.test(p)) return route.fulfill({ json: { ok: true } });
             return route.abort();

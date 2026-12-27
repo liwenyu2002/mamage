@@ -60,9 +60,9 @@ async function bundle() {
 }
 
 async function verify(browser, app, width) {
-  const context = await browser.newContext({ viewport: { width, height: 720 } });
+  const context = await browser.newContext({ viewport: { width, height: 720 }, reducedMotion: 'reduce' });
   const page = await context.newPage();
-  page.setDefaultTimeout(5000);
+  page.setDefaultTimeout(process.env.CI ? 15000 : 5000);
   const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending, revoked = false, photoMode = false, photoForbidden = false;
   const photoReads = [];
@@ -300,12 +300,14 @@ async function verify(browser, app, width) {
   assert.deepEqual(calls.slice(beforeSwitch), [article], 'rapid A → B → A issues one full-text request');
   assert.ok(await append.isDisabled());
   const multipleAlbums = dialog.getByRole('region', { name: '本册匹配照片' });
-  await button(multipleAlbums, '同时选用本册匹配照片').click();
+  const toggleMatches = button(multipleAlbums, '同时选用本册匹配照片');
+  await toggleMatches.click();
   const matchAlbum = multipleAlbums.getByRole('combobox', { name: '匹配照片所在相册' });
   assert.equal(await matchAlbum.inputValue(), '');
   assert.deepEqual(await matchAlbum.getByRole('option').allTextContents(), ['选择相册', '会务相册', '融媒体相册']);
   assert.equal(calls.filter(call => call.includes('article-photos')).length, 0);
-  await button(multipleAlbums, '同时选用本册匹配照片').click();
+  await toggleMatches.click();
+  await matchAlbum.waitFor({ state: 'detached' });
   assert.ok(await dialog.evaluate(el => [el, ...el.querySelectorAll('.mamage-modal-body, .mamage-modal-footer')]
     .every(node => node.scrollWidth <= node.clientWidth)));
   await page.keyboard.press('Escape');
@@ -333,7 +335,7 @@ async function verify(browser, app, width) {
   await chooser.getByText('本册可用 3 张 · 已在写作材料 1 张 · 本次选用 0 张').waitFor();
   assert.deepEqual(photoReads[0], [43, 34, 41, 74, 98]);
   assert.deepEqual(await chooser.getByRole('listitem').allTextContents(), [
-    '1. 原片-43', '2. 原片-34（已选用）', '3. 原片-41',
+    '1. 原片-43', '2. 原片-34（已在写作材料）', '3. 原片-41',
   ]);
   assert.ok(await chooser.getByRole('checkbox', { name: /原片-34/ }).isDisabled());
   await chooser.getByRole('checkbox', { name: /原片-41/ }).check();

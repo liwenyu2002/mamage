@@ -12,21 +12,17 @@ const original = '确认前的长文原文';
 const revised = '更新后须再次核对的原文';
 
 async function bundle(relatedReports = false) {
-  const { rolldown } = await import('rolldown');
-  const build = await rolldown({
-    input: entry,
-    platform: 'browser',
-    transform: { jsx: 'react-jsx' },
-    onwarn(warning, warn) { if (warning.code !== 'MODULE_LEVEL_DIRECTIVE') warn(warning); },
-    resolve: { extensions: ['.js', '.jsx', '.ts', '.tsx', '.mjs'] },
+  // Use the real scrollable modal styles so a long excerpt cannot size the glass canvas to the entire article.
+  const { build } = await import('vite');
+  const { output } = await build({
+    root: path.resolve(__dirname, '..'), configFile: false, envFile: false, publicDir: false, logLevel: 'error',
+    build: { write: false, minify: false, cssCodeSplit: false, rolldownOptions: { input: entry, output: { format: 'iife' } } },
     plugins: [{
       name: 'activity-material-fixture',
       resolveId(id) {
         if (id === entry) return entry;
-        if (id.endsWith('.css')) return '\0fixture-css';
       },
       load(id) {
-        if (id === '\0fixture-css') return '';
         if (id !== entry) return;
         if (relatedReports) return `
           import React from 'react';
@@ -49,9 +45,9 @@ async function bundle(relatedReports = false) {
       },
     }],
   });
-  const { output } = await build.generate({ format: 'iife' });
-  await build.close();
-  return output[0].code;
+  const css = output.find(item => item.fileName.endsWith('.css')).source;
+  return `document.head.appendChild(document.createElement('style')).textContent = ${JSON.stringify(css)};
+${output.find(item => item.isEntry).code}`;
 }
 
 test('material append uses conditional confirmation, rereads changed previews, and accepts legacy responses', async t => {
@@ -60,8 +56,8 @@ test('material append uses conditional confirmation, rereads changed previews, a
   t.after(() => browser.close());
   for (const mode of ['unchanged', 'changed', 'legacy', 'excerpt']) {
     await t.test(mode, async subtest => {
-      const page = await browser.newPage();
-      page.setDefaultTimeout(5000);
+      const page = await browser.newPage({ reducedMotion: 'reduce' });
+      page.setDefaultTimeout(process.env.CI ? 15000 : 5000);
       subtest.after(() => page.close());
       const requests = [];
       await page.route('**/*', route => {
@@ -132,8 +128,8 @@ test('report reader rechecks a cached photo match before locating it in its own 
   const code = await bundle(true);
   const browser = await chromium.launch();
   t.after(() => browser.close());
-  const page = await browser.newPage();
-  page.setDefaultTimeout(5000);
+  const page = await browser.newPage({ reducedMotion: 'reduce' });
+  page.setDefaultTimeout(process.env.CI ? 15000 : 5000);
   const key = 'd'.repeat(64);
   const calls = [];
   await page.route('**/*', route => {

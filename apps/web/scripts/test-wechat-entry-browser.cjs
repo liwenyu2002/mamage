@@ -8,6 +8,12 @@ const old = { id: 401, name: '原有推文', title: '原有推文标题', draftK
 
 const backupsKey = 'news-usability-fixture:900003:900003:backups';
 
+async function moveToFieldEnd(page) {
+  // Collapse the full selection since Ctrl+Right on Linux only moves one word.
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.press('ArrowRight');
+}
+
 async function verifyFocusedSave({ base, newContext }) {
   const context = await newContext({ viewport: { width: 1440, height: 900 } });
   const page = await context.newPage();
@@ -29,7 +35,7 @@ async function verifyFocusedSave({ base, newContext }) {
     for (const [key, index, spelling, text] of [['content', 0, 'riji', '日记'], ['caption', 1, 'ceshuiwen', '测水温']]) {
       const field = slot(page, key);
       await field.click();
-      await page.keyboard.press('ControlOrMeta+ArrowRight');
+      await moveToFieldEnd(page);
       await composePinyin(page, spelling, text);
       const expected = file.doc[index][key] + text;
       assert.equal(await field.innerText(), expected);
@@ -220,7 +226,7 @@ async function main() {
         const field = page.locator('.cve-block [contenteditable=true]:visible').first();
         const box = await first.boundingBox();
         await field.click();
-        await page.keyboard.press('ControlOrMeta+ArrowRight');
+        await moveToFieldEnd(page);
         await composePinyin(page, 'jiaodui', '校对');
         await first.click();
         await page.getByRole('button', { name: '同步回内容稿', exact: true }).waitFor();

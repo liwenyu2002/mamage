@@ -317,12 +317,15 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   assert.ok(await page.evaluate(() => window.previewDisconnected > 0), 'finished audio elements disconnect from Web Audio');
   await page.getByRole('button', { name: '播放', exact: true }).waitFor();
   assert.deepEqual(regular.errors, []);
+  // Release each preview's decoders and audio graph before timing the next one.
+  await page.close();
 
   const slow = await setup({ slow: true });
   await slow.seek(1.85);
   await slow.page.getByText('转场预览暂受限，导出保留转场').waitFor();
   assert.equal(await slow.page.locator('.ve-preview video').count(), 1);
   assert.deepEqual(slow.errors, []);
+  await slow.page.close();
 
   const opaque = await setup({ cors: true });
   await opaque.page.getByRole('button', { name: '播放', exact: true }).click();
@@ -333,6 +336,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
       && !window.previewGraphs.has(audio);
   });
   assert.deepEqual(opaque.errors, []);
+  await opaque.page.close();
 
   const stalled = await setup({ mode: 'stall' });
   await stalled.seek(1.6);
@@ -369,6 +373,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   await stalled.page.waitForFunction(old => !old.isConnected && !old.hasAttribute('src'), before);
   await before.dispose();
   assert.deepEqual(stalled.errors, []);
+  await stalled.page.close();
 
   const broken = await setup({ mode: 'failed' });
   await broken.seek(1.4);
@@ -387,6 +392,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   await broken.page.getByRole('button', { name: '播放', exact: true }).click();
   await broken.page.waitForFunction(() => document.querySelector('.ve-preview video[src="/blue.webm"]')?.currentTime > 0.6);
   assert.deepEqual(broken.errors, []);
+  await broken.page.close();
 
   const same = await setup({ mode: 'same' });
   await same.page.getByRole('button', { name: '播放', exact: true }).click();
@@ -396,6 +402,8 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   });
   assert.equal(await same.page.locator('audio[data-preview-audio]').count(), 0);
   assert.ok(!same.requests.some(request => request.kind === 'audio'));
+  assert.deepEqual(same.errors, []);
+  await same.page.close();
 
   const onset = await setup({ mode: 'onset' });
   const upcoming = onset.page.locator('audio[data-preview-audio]');
@@ -416,6 +424,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   const [, videoEnd] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'pause'));
   assert.ok(videoEnd >= 1.11 && videoEnd <= 1.16, `A1 stops at master time ${videoEnd}`);
   assert.deepEqual(onset.errors, []);
+  await onset.page.close();
 
   for (const transition of ['fade', 'flash']) {
     const fixture = await setup({ mode: transition });

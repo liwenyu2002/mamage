@@ -44,9 +44,10 @@ async function main() {
           await page.goto(base + route);
           const mobile = width <= 1024;
           const chip = page.locator('.mamage-user-chip'); await chip.waitFor();
-          const label = mobile ? chip : page.locator('.mamage-user-name');
+          // The glass canvas extends beyond the button for its shadow. Measure the text wrapper only.
+          const label = mobile ? chip.locator(':scope > span') : chip.locator('.mamage-user-name');
           await page.waitForTimeout(100);
-          assert.equal(await label.innerText(), mobile ? Array.from(name)[0] : name);
+          assert.equal(await (mobile ? chip : label).innerText(), mobile ? Array.from(name)[0] : name);
           assert.equal(await page.locator('.mamage-avatar').count(), 0);
           const geometry = await label.evaluate(el => {
             const rect = el.getBoundingClientRect(), chip = el.closest('.mamage-user-chip').getBoundingClientRect();
@@ -54,7 +55,8 @@ async function main() {
             const textStyle = getComputedStyle(el);
             const canEllipsize = textStyle.textOverflow === 'ellipsis' && textStyle.overflowX === 'hidden';
             return { textFits: (el.scrollWidth <= el.clientWidth + 1 || canEllipsize) && el.scrollHeight <= el.clientHeight + 1,
-              withinChip: rect.left >= chip.left && rect.right <= chip.right + 1,
+              withinChip: rect.left >= chip.left && rect.right <= chip.right + 1 &&
+                rect.top >= chip.top && rect.bottom <= chip.bottom + 1,
               separated: input.right <= chip.left + 1 || input.bottom <= chip.top + 1 || chip.bottom <= input.top + 1,
               viewportFits: document.documentElement.scrollWidth <= innerWidth + 1 };
           });

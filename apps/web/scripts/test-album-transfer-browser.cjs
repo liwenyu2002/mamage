@@ -142,10 +142,7 @@ async function fixture(browser, base, viewport, images, { station = false, canMo
           photos, photoIds: photos.map(photo => photo.id), count: photos.length };
       }
     }
-    else if (endpoint === '/api/projects/list') {
-      const list = [album, ...(state.cachedAlbum ? [state.cachedAlbum] : [])];
-      data = { list, total: list.length, hasMore: false };
-    }
+    else if (endpoint === '/api/projects/search') data = { albums: state.searchAlbums || [], hasMore: false };
     else if (endpoint === '/api/album-desktop') data = { albums: [album], groups: [], sharedAlbums: [],
       preferences: { pins: [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 }, workspaceRevision: 1, userRevision: 1 };
     else if (endpoint === '/api/projects/import-status') data = { statuses: {} };
@@ -557,7 +554,12 @@ async function revokedBetweenReads(browser, base, images, viewport, status) {
   const { context, page, state } = await fixture(browser, base, viewport, images);
   const staleTitle = '撤权前缓存的共享相册';
   const staleMedia = '/api/image/cached-shared-photo.jpg';
-  state.cachedAlbum = { id: 10, name: staleTitle, unitId: 2, images: [staleMedia] };
+  state.searchAlbums = [
+    { id: 10, name: staleTitle, photoCount: 1 },
+    { id: 1, name: sourceName, photoCount: state.photos.length, coverUrl: '/api/image/0.jpg' },
+  ];
+  await page.route(base + '/api/projects/10/previews', route =>
+    route.fulfill({ json: { list: [{ id: 2099, thumbUrl: staleMedia }] } }));
   await context.addInitScript(() => {
     const fetch = window.fetch.bind(window);
     window.fetch = (url, options) => {
@@ -569,12 +571,13 @@ async function revokedBetweenReads(browser, base, images, viewport, status) {
   });
   let releaseDetail;
   try {
-    // Search populates the project-list cache; the ordinary library opens the desktop catalog.
+    // Populate the preview cache before access is revoked.
     await Promise.all([
-      page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list' && response.ok()),
+      page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/search' && response.ok()),
       page.goto(base + '/?q=' + encodeURIComponent('共享相册')),
     ]);
-    await exact(page, `打开相册 ${staleTitle}`).waitFor();
+    await exact(page, '预览相册').click();
+    await exact(page, `打开相册 ${staleTitle}`).locator(`img[src*="${staleMedia}"]`).waitFor();
     await exact(page, `打开相册 ${sourceName}`).first().click();
     const { dialog } = await openAlbum(page);
     await sharedRow(dialog).getByRole('radio').check();

@@ -4,8 +4,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { setTimeout: delay } = require('node:timers/promises');
-const { gzipSync } = require('node:zlib');
 const JSZip = require('jszip');
+// Node builds ship different zlib variants, so identical chunks can cross a budget.
+// Use JSZip's lockfile-pinned pako for reproducible gzip-5 sizes on every runner.
+const { gzip } = createRequire(require.resolve('jszip'))('pako');
 const { fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
 const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
 
@@ -103,7 +105,7 @@ async function measure({ browser, base }, { name, route, seed, run }) {
         assert.ok(response.ok(), response.status() + ' ' + url);
         const body = await response.body(), code = /\.(js|css)$/.test(url);
         const bytes = code || /\.(html|svg)$/.test(url) || response.request().isNavigationRequest()
-          ? gzipSync(body, { level: 5 }).length : body.length;
+          ? gzip(body, { level: 5 }).length : body.length;
         const css = url.endsWith('.css') && body.toString();
         if (css && rows.some(row => row.css === css)) errors.push('Duplicate stylesheet ' + url);
         rows.push({ url, bytes, code, css, tags: features(url, url.endsWith('.js') ? body.toString() : '') });

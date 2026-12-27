@@ -34,7 +34,9 @@ async function setup(page, app, allowed, { video = false } = {}) {
   const errors = [], writes = [], deliveryReads = [], photoChecks = [];
   const deliveredPhoto = await sharp({ create: { width: 42, height: 26, channels: 3, background: '#6b625a' } }).jpeg().toBuffer();
   page.on('pageerror', error => errors.push(error.message));
-  page.setDefaultTimeout(6000);
+  // Keep WebGL active without animating the glass on every pointer move in software Chromium.
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  page.setDefaultTimeout(process.env.CI ? 15000 : 6000);
   // Simulate the presence of a session without reading or persisting one.
   await page.addInitScript(() => {
     const read = Storage.prototype.getItem;
@@ -539,7 +541,9 @@ async function verifyMaterialBoundary(page) {
     await field.fill(prefix);
     await page.getByText(`${prefix.length} 字 / ${limit}`, { exact: true }).waitFor();
     await button(page, '取用活动资料').click();
-    await page.getByRole('article', { name: '春季论坛', exact: true }).getByRole('button', { name: '预览资料' }).click();
+    const event = page.getByRole('dialog', { name: '取用活动资料', exact: true })
+      .getByRole('article', { name: '春季论坛', exact: true });
+    await button(event, '预览资料').click();
     // The one-click action itself must enforce the limit when no preview was loaded.
     if (excess) await button(dialog, '追加到写作材料').click();
     else await button(dialog, '预览全部要点').click();

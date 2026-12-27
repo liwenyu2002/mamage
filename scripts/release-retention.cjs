@@ -42,9 +42,9 @@ function containerdTargets(listing) {
 }
 
 function dockerConfig(run, ref) {
-  const { Id, Os, Architecture, Variant, Config } = JSON.parse(run('docker','image','inspect','--format','{{json .}}',ref));
+  const { Id, Os, Architecture, Variant, Config, Descriptor } = JSON.parse(run('docker','image','inspect','--format','{{json .}}',ref));
   assert.match(Id, sha256, 'Invalid Docker config ID: ' + ref);
-  return { id:Id, os:Os, architecture:Architecture, variant:Variant,
+  return { id:Id, descriptorDigest:Descriptor?.digest, os:Os, architecture:Architecture, variant:Variant,
     revision:Config?.Labels?.['org.opencontainers.image.revision'] };
 }
 
@@ -63,6 +63,11 @@ function verifyContainerdConfig(run, target, config, contentDigests = () => cont
   const indexTypes = ['application/vnd.oci.image.index.v1+json', 'application/vnd.docker.distribution.manifest.list.v2+json'];
   let descriptor = target;
   assert.ok(descriptor, 'Missing containerd image target');
+  // Docker's containerd store can identify the top-level index or manifest by its digest.
+  const descriptorId = config.descriptorDigest !== undefined && config.id === config.descriptorDigest;
+  if (descriptorId) {
+    assert.equal(target.digest, config.descriptorDigest, 'Containerd target does not match the Docker descriptor digest');
+  }
   if (indexTypes.includes(descriptor.mediaType)) {
     assert.ok(config.os && config.architecture, 'Missing Docker image platform');
     const defaultVariant = {amd64:'v1', arm64:'v8'}[config.architecture];
@@ -74,7 +79,10 @@ function verifyContainerdConfig(run, target, config, contentDigests = () => cont
   }
   assert.ok(manifestTypes.includes(descriptor.mediaType), 'Unsupported containerd image manifest type');
   const manifest = readContent(descriptor);
-  assert.equal(manifest.config?.digest, config.id, 'Containerd manifest does not reference the Docker config ID');
+  if (!descriptorId) {
+    assert.equal(manifest.config?.digest, config.id, 'Containerd manifest does not reference the Docker config ID');
+  }
+  assert.ok(manifest.config, 'Missing containerd manifest config');
   assert.ok(Array.isArray(manifest.layers), 'Invalid containerd manifest layers');
   // Only read the manifest bytes. Query containerd metadata for the referenced blobs.
   const stored = contentDigests();

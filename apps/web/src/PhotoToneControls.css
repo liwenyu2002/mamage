@@ -88,6 +88,8 @@
   .tone-head-chart .tone-histogram-svg polyline { stroke: currentColor; opacity: .7; }
   .tone-chart { display: none; }
   .tone-editor-body { padding: 4px 12px 12px; }
+  /* The small glass slider paints 20px past each end, 8px beyond the panel padding. */
+  .tone-control .editor-range [data-slot='slider-track'] { margin-inline: 8px; }
   .tone-editor-tools { padding: 0 0 6px; }
   .tone-comparison-actions { margin-bottom: 7px; }
   .tone-editor .tone-hold-original { min-height: 28px; }

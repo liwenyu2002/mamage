@@ -4,7 +4,7 @@ const {createHash} = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const {plan,inspect,retireDumps} = require('./release-retention.cjs');
+const {plan,inspect,retireDumps,dockerConfig,verifyContainerdConfig} = require('./release-retention.cjs');
 const digestOf = content => 'sha256:'+createHash('sha256').update(content).digest('hex');
 const layerOf = id => digestOf('layer:'+id);
 const manifest = id => JSON.stringify({config:{digest:id},layers:[{digest:layerOf(id)}]})+'\n';
@@ -330,6 +330,40 @@ test('retention checks rollback tags by Docker config, ties them to containerd m
   targets.set(alias, previous.digest);
   blobs.set(previous.digest,manifest(records[1].images.web.dockerConfigId));
   assert.throws(result,/Containerd content digest mismatch/);
+});
+
+test('Docker descriptor IDs pin the imported manifest or index and still require all platform blobs', () => {
+  const configId = digestOf('config');
+  const body = manifest(configId);
+  const image = {mediaType:'application/vnd.oci.image.manifest.v1+json',digest:digestOf(body)};
+  const indexBody = JSON.stringify({manifests:[{...image,platform:{os:'linux',architecture:'amd64'}}]});
+  const index = {mediaType:'application/vnd.oci.image.index.v1+json',digest:digestOf(indexBody)};
+  const contents = new Map([[image.digest,body],[index.digest,indexBody]]);
+  const stored = new Set([configId,layerOf(configId)]);
+  const verify = (target, Id, Descriptor) => {
+    const run = (...args) => {
+      if (args[0] === 'docker') return JSON.stringify({Id,Descriptor,Os:'linux',Architecture:'amd64'});
+      assert.deepEqual(args.slice(0,4), ['k3s','ctr','content','get']);
+      return contents.get(args[4]);
+    };
+    verifyContainerdConfig(run, target, dockerConfig(run,'mamage-web:test'), () => stored);
+  };
+  for (const target of [image,index]) {
+    verify(target,target.digest,target);
+    verify(target,configId);
+    assert.throws(() => verify(target,target.digest), /does not reference the Docker config ID/);
+    assert.throws(() => verify(target,digestOf('unrelated'),target), /does not reference the Docker config ID/);
+    for (const digest of [configId,layerOf(configId)]) {
+      stored.delete(digest);
+      assert.throws(() => verify(target,target.digest,target), /Missing containerd blob/);
+      stored.add(digest);
+    }
+  }
+  assert.throws(() => verify(index,index.digest,image), /does not reference the Docker config ID/);
+  assert.throws(() => verify(index,image.digest,image), /Docker descriptor digest/);
+  assert.throws(() => verify(image,index.digest,index), /Docker descriptor digest/);
+  contents.set(image.digest,manifest(digestOf('tampered')));
+  assert.throws(() => verify(index,index.digest,index), /Containerd content digest mismatch/);
 });
 
 test('rollback verification fails when containerd lacks the config or a layer', t=>{

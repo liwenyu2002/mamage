@@ -1443,7 +1443,8 @@ test('Web handoff checks every candidate bundle through the old guard and on its
   const kube = (...args) => {
     assert.deepEqual(args.slice(0,7), ['exec','pod/'+webGuard,'-c','web','--','sh','-ec']);
     const script = args[7].replace('/var/cache/mamage-assets',shared);
-    return execFileSync('sh',['-ec',script,...args.slice(8)], {
+    // The nginx image uses ash with pipefail, while Ubuntu's /bin/sh is dash.
+    return execFileSync('bash',['-ec',script,...args.slice(8)], {
       env:{...process.env,PATH:dir+':'+process.env.PATH,HANDOFF_SERVED:served}, stdio:'pipe'
     });
   };

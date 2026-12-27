@@ -538,14 +538,18 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           return new URL(request.url()).pathname === '/api/folder-shares' && request.method() === 'POST'
             && request.postDataJSON().mode === 'public';
         });
-        await publicAction.click();
-        assert.ok((await publicResponse).ok(), 'Creating a public folder link must succeed');
+        // The refresh warning can expire while the manual copy dialog is still open.
+        const [createdPublic] = await Promise.all([
+          publicResponse,
+          exerciseCopyFallback && page.getByText('分享已保存，记录列表未能刷新', { exact: true }).waitFor(),
+          publicAction.click(),
+        ]);
+        assert.ok(createdPublic.ok(), 'Creating a public folder link must succeed');
         if (exerciseCopyFallback) {
           const link = page.getByRole('textbox', { name: '分享链接', exact: true });
           await link.waitFor();
           assert.equal(await link.inputValue(), base + '/share/folder-public');
           await page.getByRole('button', { name: '完成', exact: true }).click();
-          await page.getByText('分享已保存，记录列表未能刷新', { exact: true }).waitFor();
           const failedPublic = dialog.getByRole('alert').filter({hasText:'公开链接记录加载失败'});
           await failedPublic.getByRole('button', {name:'重试'}).click();
           await failedPublic.waitFor({state:'detached'});

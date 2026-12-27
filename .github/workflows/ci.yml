@@ -126,6 +126,8 @@ jobs:
       - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       - if: matrix.ffmpeg
         run: sudo apt-get install -y --no-install-recommends ffmpeg
+      - if: matrix.suite == 'people'
+        run: sudo apt-get install -y --no-install-recommends poppler-utils
       - uses: actions/download-artifact@v4
         with:
           name: web-${{ github.sha }}
@@ -224,6 +226,8 @@ jobs:
           cache: npm
           cache-dependency-path: apps/server/package-lock.json
       - run: npm ci --no-audit --no-fund
+        working-directory: apps/server
+      - run: npx playwright install --with-deps chromium --only-shell
         working-directory: apps/server
       - name: Install the video renderer, subtitle fonts and photo matcher
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk fonts-liberation python3-opencv

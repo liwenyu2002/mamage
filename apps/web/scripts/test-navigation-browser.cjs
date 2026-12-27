@@ -1436,7 +1436,8 @@ async function main() {
         if (await galleryMore.count()) await galleryMore.evaluate(button => button.click());
       }
       await more.click();
-      await page.getByText(/已显示 301 张/).waitFor();
+      const searchCount = page.locator('.album-search-count');
+      await searchCount.filter({hasText: /^301 张$/}).waitFor();
       await page.getByRole('button',{name:'选择',exact:true}).click();
       await page.getByRole('button',{name:'全选',exact:true}).click();
       await open.click();
@@ -1444,7 +1445,7 @@ async function main() {
       await dialog.getByRole('button',{name:'移动',exact:true}).click();
       await dialog.getByRole('button',{name:'移动 100 张照片',exact:true}).click();
       await dialog.waitFor({state:'detached'});
-      await page.getByText(/已显示 201 张/).waitFor({timeout:5000});
+      await searchCount.filter({hasText: /^201 张$/}).waitFor({timeout:5000});
       assert.deepEqual(searchReads,[1,2,1,2], 'The existing two result pages were revalidated');
       await open.click();
       await batch.selectOption('200');

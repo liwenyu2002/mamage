@@ -61,6 +61,11 @@ async function fixture(t, { width = 1440, album = catalog, previewStatus = 200, 
         workspaceRevision: 1, userRevision: 1,
       } });
     }
+    if (pathname === '/api/projects/search') {
+      const offset = Number(url.searchParams.get('offset'));
+      return route.fulfill({ json: { albums: [{ id: offset + 1, name: `校园相册${offset + 1}`, photoCount: 0 }],
+        hasMore: offset === 0 } });
+    }
     if (pathname === '/api/projects/list') {
       const page = Number(url.searchParams.get('page'));
       return route.fulfill({ json: { list: [{ id: page, name: `相册列表第${page}页`, photoCount: 0 }],
@@ -148,27 +153,44 @@ test('新版桌面展开预览返回 404 时不再探测旧照片接口', async 
   assert.ok(calls.every(url => url.searchParams.get('random') !== '1'));
 });
 
-for (const route of ['/?q=校园', '/demo']) test(`${route} 保留项目列表分页`, async t => {
-  const demo = route === '/demo';
+test('/?q=校园 相关相册按偏移量追加预览，不读取桌面或公开列表', async t => {
+  const { page, calls } = await fixture(t);
+  await page.goto(origin + '/?q=校园');
+  const related = page.getByRole('region', { name: '相关相册' });
+  await related.getByRole('button', { name: '校园相册1', exact: true }).waitFor();
+  assert.equal(await related.getByRole('article').count(), 0);
+  await related.getByRole('button', { name: '预览相册' }).click();
+  await related.getByRole('article', { name: '校园相册1' }).waitFor();
+  const more = related.getByRole('button', { name: '加载更多相册', exact: true });
+  await more.click();
+  await related.getByRole('article', { name: '校园相册2' }).waitFor();
+  assert.equal(await related.getByRole('article', { name: '校园相册1' }).count(), 1);
+  assert.equal(await more.count(), 0);
+  const requests = calls.filter(url => url.pathname === '/api/projects/search');
+  assert.deepEqual(requests.map(url => Object.fromEntries(url.searchParams)), [
+    { q: '校园', limit: '6' }, { q: '校园', limit: '6', offset: '1' },
+  ]);
+  assert.ok(calls.every(url => !['/api/album-desktop', '/api/projects/list'].includes(url.pathname)));
+});
+
+test('/demo 保留项目列表分页', async t => {
   const account = Promise.withResolvers();
   t.after(account.resolve);
-  const { page, calls } = await fixture(t, { waitForUser: demo ? account.promise : undefined });
-  const firstPage = demo && page.waitForResponse(response => {
+  const { page, calls } = await fixture(t, { waitForUser: account.promise });
+  const firstPage = page.waitForResponse(response => {
     const url = new URL(response.url());
     return url.pathname === '/api/projects/list' && url.searchParams.get('page') === '1';
   });
-  await page.goto(origin + route);
-  if (demo) {
-    // The public list can complete before the signed-in account is known.
-    await firstPage;
-    await page.getByText('正在检查登录状态', { exact: true }).waitFor();
-    account.resolve();
-  }
+  await page.goto(origin + '/demo');
+  // The public list can complete before the signed-in account is known.
+  await firstPage;
+  await page.getByText('正在检查登录状态', { exact: true }).waitFor();
+  account.resolve();
   await page.getByRole('article', { name: '相册列表第1页' }).waitFor();
   await page.getByRole('button', { name: '下一页', exact: true }).click();
   await page.getByRole('article', { name: '相册列表第2页' }).waitFor();
   const requests = calls.filter(url => url.pathname === '/api/projects/list');
   assert.deepEqual(requests.map(url => url.searchParams.get('page')), ['1', '2']);
-  assert.ok(requests.every(url => demo ? url.searchParams.get('demo') === '1' : url.searchParams.get('keyword') === '校园'));
-  assert.ok(calls.every(url => url.pathname !== '/api/album-desktop'));
+  assert.ok(requests.every(url => url.searchParams.get('demo') === '1'));
+  assert.ok(calls.every(url => !['/api/album-desktop', '/api/projects/search'].includes(url.pathname)));
 });

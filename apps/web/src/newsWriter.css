@@ -320,6 +320,9 @@
 .news-event-context time { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .news-primary-submit { margin: 18px 0; }
 .news-writer .news-generate-button { min-height: 44px; }
+/* Keep an opaque base behind the white label and icon when the glass canvas clears the host fill. */
+.news-writer .news-generate-button[data-glass-ready] { background-color: var(--button-fill) !important; }
+.news-writer .news-generate-button[data-glass-ready]:enabled:hover { background-color: var(--button-hover) !important; }
 .news-input-error { margin: 8px 0; color: var(--glass-danger-ink); font-size: 12px; line-height: 1.6; }
 .news-more-options { margin-top: 16px; border-top: 1px solid var(--glass-line); }
 .news-more-options > summary { display: flex; align-items: center; gap: 6px; padding: 16px 0 0; list-style: none; font-size: 12px; color: var(--glass-ink); cursor: pointer; }

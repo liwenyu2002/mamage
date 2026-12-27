@@ -144,6 +144,8 @@ async function verify(page, base) {
   await expectTitle('编辑核实后的新闻标题');
   const pressKey = legacyKey + ':' + news;
   await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').pendingResults?.press_release?.jobId === 101, pressKey);
+  // 切回新闻稿后，先等编辑器的懒加载配图完成（本用例返回 404），再记录对照操作的请求。
+  await page.waitForFunction(() => document.querySelector('.news-edit-photo img[src="/api/image/current.jpg"]')?.complete);
   const beforePreview = await page.evaluate(key => localStorage.getItem(key), pressKey);
   comparing = true;
   await click('查看生成稿');

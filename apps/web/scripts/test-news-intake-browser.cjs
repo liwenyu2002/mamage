@@ -71,7 +71,8 @@ before(async () => {
   server = createServer({ distDirectory: dist });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${server.address().port}`;
-  browser = await chromium.launch();
+  // Use the CSS glass fallback so software WebGL cannot stall dialog clicks in headless CI.
+  browser = await chromium.launch({ args: ['--disable-webgl'] });
 });
 
 after(async () => {
@@ -521,9 +522,10 @@ test('导出长图保留 Word 标题，拒绝无权导出，截图服务不可�
   assert.equal(calls[0].unit, '82');
   assert.match(calls[0].body.html, new RegExp('<h1>' + title + '</h1>'));
   assert.ok(calls[0].body.html.includes(body));
-  const pending = page.waitForEvent('download');
-  await button(preview, '下载图片').click();
-  const file = await pending;
+  const [file] = await Promise.all([
+    page.waitForEvent('download'),
+    button(preview, '下载图片').click(),
+  ]);
   assert.equal(file.suggestedFilename(), title + '.png');
   assert.deepEqual(await fs.readFile(await file.path()), pixel);
   await page.keyboard.press('Escape');

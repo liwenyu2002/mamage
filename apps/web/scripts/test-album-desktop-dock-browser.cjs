@@ -91,16 +91,32 @@ async function main() {
         const go = async folder => { await page.goto(base + (folder ? `/?folder=${folder}` : '')); await dock().waitFor(); };
         const openCreate = async () => {
           await dock().evaluate(node => Promise.all(node.getAnimations({ subtree: true }).map(animation => animation.finished.catch(() => {}))));
-          const origin = await dock().getByRole('button', { name: '新建相册或文件夹' }).boundingBox();
-          await dock().getByRole('button', { name: '新建相册或文件夹' }).click();
+          const primary = dock().getByRole('button', { name: '新建相册或文件夹' });
+          // The glass toolbar scales on hover and press. Sample the button in the same
+          // frame as each inset write, including the modal's initial ResizeObserver pass.
+          const measurement = await primary.evaluateHandle(button => {
+            const widths = new WeakMap();
+            const observer = new MutationObserver(records => {
+              for (const { target } of records) {
+                if (target.matches('.album-form-modal') && target.style.getPropertyValue('--album-dock-inset')) {
+                  widths.set(target, button.getBoundingClientRect().width);
+                }
+              }
+            });
+            observer.observe(document.body, { subtree: true, attributes: true, attributeFilter: ['style'] });
+            return { widths, observer };
+          });
+          await primary.click();
           const modal = page.getByRole('dialog', { name: '新建', exact: true }); await modal.waitFor();
           assert.equal(await dock().getAttribute('inert'), ''); assert.equal(await dock().isVisible(), false);
-          const originWidth = await modal.evaluate(node => {
+          const { originWidth, buttonWidth } = await modal.evaluate((node, { widths, observer }) => {
+            observer.disconnect();
             const [, right, , left] = node.style.getPropertyValue('--album-dock-inset').trim().split(/\s+/).map(Number.parseFloat);
             const renderedWidth = node.getBoundingClientRect().width;
-            return renderedWidth - (left + right) * renderedWidth / node.offsetWidth;
-          });
-          assert.ok(Math.abs(originWidth - origin.width) < 1, `form animation uses the actual primary button ref: ${JSON.stringify({ originWidth, origin })}`);
+            return { originWidth: renderedWidth - (left + right) * renderedWidth / node.offsetWidth, buttonWidth: widths.get(node) };
+          }, measurement);
+          await measurement.dispose();
+          assert.ok(Math.abs(originWidth - buttonWidth) < 1, `form animation uses the actual primary button ref: ${JSON.stringify({ originWidth, buttonWidth })}`);
           return modal;
         };
         const closeCreate = async modal => {
@@ -171,8 +187,10 @@ async function main() {
         await modal.getByRole('textbox', { name: /相册名称/ }).fill('Nested Album');
         const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
         await modal.locator('input[type=file]').setInputFiles({ name: 'nested-upload.png', mimeType: 'image/png', buffer: png });
-        await modal.getByRole('button', { name: '创建', exact: true }).click();
-        await page.waitForResponse(response => response.url().includes('/api/album-desktop/state') && response.request().method() === 'PUT');
+        await Promise.all([
+          page.waitForResponse(response => response.url().includes('/api/album-desktop/state') && response.request().method() === 'PUT'),
+          modal.getByRole('button', { name: '创建', exact: true }).click(),
+        ]);
         for (let i = 0; i < 100 && !releaseUpload; i++) await page.waitForTimeout(50);
         assert.ok(releaseUpload, 'staged media must reach the upload endpoint after album creation');
         assert.ok(await modal.isVisible(), 'creation updates must not unmount the selected upload');
