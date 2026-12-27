@@ -15,17 +15,40 @@
 
 | 要验证的行为 | 命令或入口 |
 | --- | --- |
-| 统一离线验证：lint、类型检查、工程门禁、DAO 和调色契约、默认回归与 Web 构建 | `bash scripts/ci.sh`，GitHub Actions 使用同一命令 |
-| 数据库集成：7 套工作空间、共享、视频、桌面及多副本任务测试 | `npm run test:workspace:isolated`；也可以追加 `-- test_workspace_internal_share_route` 单独运行 |
-| CI 上的真实 MySQL | `npm run test:workspace:isolated -- --docker`，使用部署配置里的固定 MySQL 镜像，不共享服务器或生产凭证 |
-| 候选版本的共享文件夹、权限和界面流程 | 先构建，再运行 `node apps/web/scripts/test-folder-sharing-browser.cjs` 等浏览器套件 |
+| 开发机的 lint、类型、SQL、路由、离线回归和 Web 构建 | `bash scripts/ci.sh`。指定 `--skip-build` 时仍需另跑构建 |
+| 服务端补充回归 | `bash scripts/ci.sh --server-regressions` |
+| 数据库集成，含工作空间、共享、活动资料、授权、稿件队列与视频 | `npm run test:workspace:isolated -- --strict-opencv`。也可追加 `-- test_workspace_internal_share_route` 单独运行该组 |
+| 兼容性验证 | CI 用 `node scripts/verify-workspace-db.cjs --docker --strict-opencv --mysql-version=8.4` 和 `9.6` 分别验证，使用独立账号 |
+| 前端构建和体积上限 | `MAMAGE_CHECK_WEB_BUDGETS=1 npm run build`，只构建一次。浏览器矩阵下载并校验相同提交的产物 |
+| 查看分组和检查遗漏 | `node apps/web/scripts/run-regression.cjs --list` 和 `--check`。加脚本时明确归入必跑组、线下检查或外部联调 |
+| 浏览器验证 | `npm --prefix apps/web run test:regression -- navigation` 等。分组见下文，CI 跑全部必跑组 |
 | 线上发布 | [部署与回退](deployment.md)中的 `npm run deploy`，从已提交 SHA 构建，验证镜像及在线服务并留回执 |
 
 隔离数据库命令创建临时 MySQL 和随机测试账号，不使用环境中的数据库连接参数。它拒绝读取 `apps/server/.env`，有这个文件时在不含运行配置的检出目录执行。集成测试失败直接返回非零；默认离线测试与显式选择的外部模型或平台测试不能混报为“全量通过”。
 
 SQL 检查统计路由中的直接查询及能静态识别的语句和片段，包含通过其他函数转发的字符串。用 `node scripts/audit-inline-sql.mjs --details` 查位置；[存量上限](../scripts/route-sql-baseline.json)按文件记录，只可随着清理下调。它不是 SQL 解析器，也不能代替权限或业务行为测试。
 
-## 本轮收尾
+## 在本地复现浏览器回归
+
+在仓库根目录安装依赖和项目指定的 Chromium。运行时与 CI 使用同一 Node 主版本和字体配置。默认从 `apps/web/dist` 读取产物。重放一个旧版本时，用该版本的脚本和构建产物一起验证，避免拿新版断言检查旧接口。
+
+```sh
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/.local/playwright"
+(cd apps/server && npx playwright install chromium)
+MAMAGE_CHECK_WEB_BUDGETS=1 npm run build
+node apps/web/scripts/run-regression.cjs --check
+node apps/web/scripts/run-regression.cjs --matrix fixtures
+node apps/web/scripts/run-regression.cjs --matrix dist
+npm --prefix apps/web run test:regression -- article
+npm --prefix apps/web run test:regression -- navigation
+```
+
+- `fixtures` 包括 Node 单测、隔离预览服务及组件交互测试。`dist` 直接验证编译后的界面，支持把 `MAMAGE_WEB_DIST` 设为另一个构建目录的绝对路径。
+- 分组的 `chromium` 和 `ffmpeg` 标记描述额外依赖。运行会加载项目配置的夹具时，用没有 Web 环境文件的干净检出目录。不要把生产配置带入本地回归。
+- 脚本超时、测试进程被终止、断言失败均返回非零。GitHub Actions 的 `verify` 汇总静态检查、制品、分组计划、两个前端矩阵和数据库矩阵，要求全部成功。先装依赖并取回制品，再在仅开回环网络的 Linux 命名空间中运行前端矩阵。
+- 集成命令和浏览器用例的外部平台调用均使用本地替身。真实公众号、小红书、模型服务的联调需要另行记录。迁移、媒体处理和发布以[维护窗口流程](maintenance-release-preflight.md)及[发布说明](deployment.md)为准。
+
+## 已验证的工程调整
 
 - 真实 MySQL 发现共享详情 DAO 的入参与调用方不一致。改为在学院范围内读取记录，再按发送者、接收者及管理员权限授权。列表和分页依赖具名 DAO，不再从路由透传 SQL；计数与取照片使用同一可见范围。
 - 学院列表须有查看权限，只查当前学院。注册仍核验用户输入的组织代码。
@@ -33,4 +56,4 @@ SQL 检查统计路由中的直接查询及能静态识别的语句和片段，�
 - 账户页改密码保持原有的 `PUT` 契约，浏览器验收覆盖错误旧密码和一次成功更新。
 - 移除平行的镜像发布脚本：它继承可变的 `:current`，且不走验证和回执。旧的 `test-all.sh` 只委托维护中的 API 离线套件并保留退出码，不再把带环境前置的脚本扫描伪装成完整验收。
 
-尚有照片、相册、人脸等路由的 SQL 存量及大组件。改动这些功能时，先补能复现问题的测试，再逐个收敛接口。索引、其他错误出口和大组件拆分作为独立工作评估，不计入这次验证。
+路由层直接 SQL 的文件额度已归零。继续新增查询时在 DAO 里定义用途、授权范围、上限和稳定排序。大组件按状态归属拆分，保留相册浏览、任务重连、编辑中断和交付的行为回归。详见[工程与工作台复核](audits/2026-12-26-engineering.md)。
