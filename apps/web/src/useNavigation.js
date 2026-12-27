@@ -1,5 +1,6 @@
 import React from 'react';
 import { getNavigation } from './utils/navigation';
+import { readPhotoFocusIntent } from './utils/photoFocus';
 
 export default function useNavigation() {
   const navigation = getNavigation();
@@ -21,6 +22,9 @@ export function useNavigationState(name, initialValue) {
 export function useNavigationScroll(contentRef) {
   const route = useNavigation();
   React.useEffect(() => {
+    // The album owns the scroll position until it has loaded and centered
+    // the requested photo. A late history restore can otherwise undo that.
+    if (readPhotoFocusIntent(route.url)) return undefined;
     if (route.kind === 'initial' && !route.entry.scroll) return undefined;
     const { x = 0, y = 0 } = route.entry.scroll || {};
     let frame, observer, stopped = false;
