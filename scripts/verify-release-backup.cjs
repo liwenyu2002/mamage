@@ -82,11 +82,11 @@ function restoreContainer(source, { snapshotStdin = false } = {}) {
     mkfifo /tmp/snapshot-hash
     sha256sum </tmp/snapshot-hash >/tmp/snapshot-digest &
     hasher=$!
-    tee /tmp/snapshot-hash | gzip -dc | "\${cli[@]}" --binary-mode --local-infile=0 drill >/dev/null 2>/tmp/import-error
+    tee /tmp/snapshot-hash | gzip -dc | capture_publications | "\${cli[@]}" --binary-mode --local-infile=0 drill >/dev/null 2>/tmp/import-error
     wait "$hasher"
     read -r importedDigest _ </tmp/snapshot-digest
     printf 'snapshot-sha256\\t%s\\n' "$importedDigest"`
-    : 'gzip -dc /work/check/database.sql.gz | "${cli[@]}" --binary-mode drill 2>/tmp/import-error';
+    : 'gzip -dc /work/check/database.sql.gz | capture_publications | "${cli[@]}" --binary-mode --local-infile=0 drill >/dev/null 2>/tmp/import-error';
   const script = `
     umask 077
     mkdir /drill/data
@@ -101,10 +101,25 @@ function restoreContainer(source, { snapshotStdin = false } = {}) {
     cli=(mysql --no-defaults --protocol=socket --socket=/tmp/check.sock -uroot --batch --skip-column-names)
     for i in {1..120}; do "\${cli[@]}" -e 'SELECT 1' >/dev/null 2>&1 && break; sleep 1; done
     "\${cli[@]}" -e 'CREATE DATABASE drill CHARACTER SET utf8mb4'
+    # MySQL interprets both copies of each mysqldump INSERT, including SQL string
+    # escapes and extended tuples. The copy is independent of restored/live rows.
+    capture_publications() {
+      LC_ALL=C sed -E '
+        /^LOCK TABLES \`?video_publications\`?[[:space:]]+WRITE;$/d
+        /^INSERT INTO \`?video_publications\`?[[:space:]]/ {
+          h
+          i\\
+CREATE TABLE IF NOT EXISTS mamage_restore_expected_015 LIKE video_publications;
+          s/^INSERT INTO \`?video_publications\`?/INSERT INTO mamage_restore_expected_015/
+          p
+          g
+        }'
+    }
     echo import
     ${importDump}
     echo checks
-    if ! counts=$("\${cli[@]}" drill -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='drill';
+    if ! counts=$("\${cli[@]}" drill -e "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='drill'
+      AND table_name<>'mamage_restore_expected_015';
       SELECT COUNT(*) FROM projects; SELECT COUNT(*) FROM photos;
       SELECT COUNT(*) FROM album_desktop_workspaces; SELECT COUNT(*) FROM face_search_grants;
       SELECT COUNT(*) FROM schema_migrations;" 2>/tmp/check-error); then exit 1; fi
@@ -132,7 +147,39 @@ PROBE
     echo video-015-structure
     if ! publications=$("\${cli[@]}" drill -e "${videoPublicationsState}" 2>/tmp/check-error); then exit 1; fi
     case "$publications" in
-      not-installed|verified) ;;
+      not-installed)
+        [[ $("\${cli[@]}" drill -e "SELECT COUNT(*) FROM information_schema.tables
+          WHERE table_schema='drill' AND table_name='mamage_restore_expected_015'" 2>/tmp/check-error) == 0 ]] || exit 1
+        ;;
+      verified)
+        echo video-015-content
+        "\${cli[@]}" drill -e 'CREATE TABLE IF NOT EXISTS mamage_restore_expected_015 LIKE video_publications' 2>/tmp/check-error || exit 1
+        publication_summary() {
+          "\${cli[@]}" drill -e "SELECT COUNT(*), COUNT(CASE WHEN render_job_id=0 THEN 1 END),
+            COUNT(CASE WHEN render_job_id<>0 THEN 1 END) FROM $1" 2>/tmp/check-error
+        }
+        publication_digest() {
+          "\${cli[@]}" drill -e "SELECT SHA2(CONCAT_WS(':',project_id,render_job_id,HEX(platform),revision,
+            SHA2(CAST(draft_json AS BINARY),256),CAST(updated_at AS CHAR)),256)
+            FROM $1 ORDER BY project_id,render_job_id,platform" 2>/tmp/check-error | sha256sum
+        }
+        expected_summary=$(publication_summary mamage_restore_expected_015) || exit 1
+        actual_summary=$(publication_summary video_publications) || exit 1
+        expected_digest=$(publication_digest mamage_restore_expected_015) || exit 1
+        actual_digest=$(publication_digest video_publications) || exit 1
+        [[ "$expected_summary" == "$actual_summary" && "$expected_digest" == "$actual_digest" ]] || exit 1
+        echo video-015-orphans
+        [[ $("\${cli[@]}" drill -e "SELECT COUNT(*) FROM video_publications d
+          LEFT JOIN video_projects p ON p.id=d.project_id WHERE p.id IS NULL" 2>/tmp/check-error) == 0 ]] || exit 1
+        IFS=$'\\t' read -r rows drafts snapshots <<< "$actual_summary" || exit 1
+        if [[ "$snapshots" != 0 ]]; then
+          [[ $("\${cli[@]}" drill -e "SELECT COUNT(*) FROM video_publications d
+            LEFT JOIN video_render_jobs j ON j.id=d.render_job_id AND j.project_id=d.project_id
+            WHERE d.render_job_id<>0 AND j.id IS NULL" 2>/tmp/check-error) == 0 ]] || exit 1
+        fi
+        "\${cli[@]}" drill -e 'DROP TABLE mamage_restore_expected_015' 2>/tmp/check-error || exit 1
+        printf 'video-015-data\\t%s\\t%s\\t%s\\t%s\\n' "$rows" "$drafts" "$snapshots" "\${actual_digest%% *}"
+        ;;
       *) exit 1 ;;
     esac
     printf 'restore-result\t%s\t%s\t%s\n' "$("\${cli[@]}" -e 'SELECT VERSION()')" "$activity" "$publications"
@@ -147,14 +194,26 @@ PROBE
 }
 
 function restoreResult(log) {
-  const [marker, ...counts] = log.split('\n').slice(-7);
+  const lines = log.split('\n');
+  const [marker, ...counts] = lines.slice(-7);
   const match = /^restore-result\t(\d+\.\d+\.\d+[^\s]*)\t(verified|not-installed)\t(verified|not-installed)$/.exec(marker);
   const values = counts.map(Number);
   assert.ok(match && counts.length === 6 && counts.every(value => /^\d+$/.test(value))
     && values.every(Number.isSafeInteger) && values[0]>0 && values[5]>0, 'Incomplete database restore verification');
+  const data = lines.filter(line => line.startsWith('video-015-data\t'));
+  let videoPublicationsData;
+  if (match[3] === 'verified') {
+    const recorded = /^video-015-data\t(\d+)\t(\d+)\t(\d+)\t([a-f0-9]{64})$/.exec(data[0] || '');
+    assert.ok(data.length === 1 && recorded, 'Missing 015 content verification');
+    const [rows,drafts,snapshots] = recorded.slice(1,4).map(Number);
+    assert.ok([rows,drafts,snapshots].every(Number.isSafeInteger) && rows === drafts + snapshots,
+      'Invalid 015 content counts');
+    videoPublicationsData = {rows,drafts,snapshots,sha256:recorded[4]};
+  } else assert.equal(data.length,0,'Unexpected 015 content verification');
   return {
     ...Object.fromEntries(['tables','projects','photos','folders','grants','migrations'].map((key,i)=>[key,values[i]])),
     mysqlVersion: match[1], activity014: match[2], videoPublications015: match[3],
+    ...(videoPublicationsData ? {videoPublicationsData} : {}),
   };
 }
 
@@ -207,7 +266,7 @@ function verify({ namespace, release }, drill = false, {
         };
         const stages = logs(worker.name).filter(s => /^(receipt|download|extract|manifest|failure [A-Za-z0-9_]+)$/.test(s));
         if (drill) {
-          const steps = logs('restore').filter(s => /^(initialize|import|checks|activity-014-structure|activity-014-write|activity-014-mysql-error [0-9]+|video-015-structure)$/.test(s));
+          const steps = logs('restore').filter(s => /^(initialize|import|checks|activity-014-structure|activity-014-write|activity-014-mysql-error [0-9]+|video-015-(?:structure|content|orphans))$/.test(s));
           stages.push(...steps);
         }
         throw Error('Bundle check failed' + (stages.length ? ' at ' + stages.join(' ') : ' (' + (done.reason || 'no logs') + ')'));
