@@ -1,15 +1,16 @@
 import React from 'react';
 import { clamp, clipFraming, clipSourceTime, normalizeTransition, previewTransitionOpacity, timelineItemIndex, videoGain } from '../../server/lib/editor_shared/videoTimeline.mjs';
-import { sharesPreviewClock } from './utils/videoPreviewAudio.mjs';
+import { previewAudioWindow, sharesPreviewClock } from './utils/videoPreviewAudio.mjs';
 import VideoPreviewCaption from './VideoPreviewCaption';
 
 const blank = item => item?.clip.kind === 'blank';
 const failed = media => media?.error && !media.crossOrigin;
 
-function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, gain, playing, primary, style, onChange, onLimited, onPlaybackEvent, preload = 'auto' }) {
+function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, gain, playing, primary, style, onChange, onLimited, onPlaybackEvent, audioTrack, readAudioClock, registerAudio }) {
   const element = React.useRef(null);
   const aligned = React.useRef(null);
   const wasPlaying = React.useRef(false);
+  const blockedAudioPlay = React.useRef(null);
   const graph = React.useRef(null);
   const [native, setNative] = React.useState(false);
   const bind = React.useCallback(node => {
@@ -59,40 +60,61 @@ function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, g
   const sync = React.useCallback(() => {
     const media = element.current;
     if (!media || media.error) return;
+    const clock = audio ? readAudioClock() : null;
+    const live = audio
+      ? clock.running && !clock.sharedKeys.has(audioTrack.key) && clock.time >= audioTrack.start && clock.time < audioTrack.end
+      : playing;
+    const desired = audio ? audioTrack.inPoint + clamp(clock.time - audioTrack.start, 0, audioTrack.end - audioTrack.start) : time;
     const level = !native && graph.current?.media === media ? graph.current.level : null;
-    if (level) level.gain.value = gain;
-    if (native && playing && gain > 1) onLimited('gain');
-    media.volume = level ? 1 : Math.min(gain, 1);
-    media.muted = gain === 0;
-    if (!playing) media.pause();
-    if (!media.readyState) return;
-    media.playbackRate = speed;
-    if (aligned.current !== media || (playing && !wasPlaying.current) ||
-        Math.abs(media.currentTime - time) > (playing ? (primary ? 0.22 : 0.12) : 0.025)) {
-      aligned.current = media;
-      const position = Math.min(time, media.duration || time);
-      if (Math.abs(media.currentTime - position) > 0.001) media.currentTime = position;
+    if (level && Math.abs(level.gain.value - gain) > 0.0001) level.gain.value = gain;
+    if (native && live && gain > 1 && (!audio || !wasPlaying.current)) onLimited('gain');
+    const volume = level ? 1 : Math.min(gain, 1);
+    if (media.volume !== volume) media.volume = volume;
+    if (media.muted !== (gain === 0)) media.muted = gain === 0;
+    if (!live) {
+      if (audio) blockedAudioPlay.current = null;
+      if (!media.paused) media.pause();
     }
-    wasPlaying.current = playing;
-    if (playing && media.paused) media.play().catch(error => {
-      if (error.name !== 'AbortError' && media === element.current) onLimited(primary ? 'master' : 'playback');
+    if (!media.readyState) return;
+    if (media.playbackRate !== speed) media.playbackRate = speed;
+    const position = Math.min(desired, media.duration || desired);
+    const distance = Math.abs(media.currentTime - position);
+    if (audio) {
+      // Leave a primed player at its in-point until the master reaches the cut.
+      // On late loading or a seek, align against the latest master position.
+      const tolerance = live && wasPlaying.current ? 0.065 : live ? 0.025 : 0.015;
+      if (!media.seeking && distance > tolerance) media.currentTime = position;
+    } else if (aligned.current !== media || (live && !wasPlaying.current) || distance > (live ? (primary ? 0.22 : 0.12) : 0.025)) {
+      aligned.current = media;
+      if (distance > 0.001) media.currentTime = position;
+    }
+    wasPlaying.current = live;
+    if (live && media.paused && (!audio || blockedAudioPlay.current !== media)) media.play().catch(error => {
+      if (error.name === 'AbortError' || media !== element.current) return;
+      if (audio) blockedAudioPlay.current = media;
+      onLimited(primary ? 'master' : 'playback');
     });
-  }, [gain, native, onLimited, playing, primary, speed, time]);
+  }, [audio, audioTrack, readAudioClock, gain, native, onLimited, playing, primary, speed, time]);
   React.useLayoutEffect(sync, [sync, context]);
+  React.useLayoutEffect(() => {
+    if (audio) return registerAudio(audioTrack.key, sync);
+    return undefined;
+  }, [audio, audioTrack, registerAudio, sync]);
 
   const notify = () => {
     sync();
-    onChange();
+    onChange?.();
   };
   const mediaProps = {
     ref: bind, crossOrigin: native ? undefined : 'anonymous',
-    src: url, preload, onLoadedMetadata: notify, onLoadedData: onChange,
-    onCanPlay: onChange, onSeeked: onChange, onWaiting: onPlaybackEvent, onPlaying: onPlaybackEvent, onSeeking: onChange,
+    src: url, preload: 'auto', onLoadedMetadata: notify, onLoadedData: onChange,
+    onCanPlay: audio ? sync : onChange, onSeeked: audio ? sync : onChange,
+    onWaiting: onPlaybackEvent, onPlaying: onPlaybackEvent, onSeeking: onChange,
     onEnded: onChange,
     onError: () => {
       if (!native) setNative(true);
       else if (audio) onLimited('playback');
-      onChange();
+      onChange?.();
     },
   };
   // A failed CORS load retries on a fresh native element. Never bind an opaque
@@ -102,6 +124,8 @@ function PreviewMedia({ audio, url, index, mediaRef, context, time, speed = 1, g
     ? <audio key={key} {...mediaProps} data-preview-audio="" />
     : <video key={key} {...mediaProps} playsInline style={style} data-preview-video="" />;
 }
+
+const AudioPreviewMedia = React.memo(PreviewMedia);
 
 function getPreviewFrame(offsets, sources, time, limited, playing) {
   const index = Math.max(0, timelineItemIndex(offsets, time));
@@ -133,7 +157,6 @@ export default React.forwardRef(function VideoPreview({
   const [canMix, setCanMix] = React.useState(false);
   const [reload, setReload] = React.useState(null);
   const waiting = React.useRef(new WeakSet());
-  const retainedAudio = React.useRef(new Set());
   const [, refresh] = React.useReducer(count => count + 1, 0);
   const reduced = navigator.connection?.saveData === true || navigator.hardwareConcurrency === 1 || navigator.hardwareConcurrency === 2;
   const byId = React.useMemo(() => new Map(sources.map(source => [source.id, source])), [sources]);
@@ -167,6 +190,57 @@ export default React.forwardRef(function VideoPreview({
   }, []);
   const active = React.useRef(null);
   active.current = { master, playhead, overlap };
+  const audioPlayers = React.useRef(new Map());
+  const audioClock = React.useRef({ time: playhead, running: false, sharedKeys: new Set() });
+  const audioPlan = React.useRef(null);
+  const appliedAudioWindow = React.useRef(null);
+  const previousUiTime = React.useRef(playhead);
+  const publishedUiTime = React.useRef(null);
+  const readAudioClock = React.useCallback(() => audioClock.current, []);
+  const registerAudio = React.useCallback((key, sync) => {
+    audioPlayers.current.set(key, sync);
+    return () => audioPlayers.current.delete(key);
+  }, []);
+
+  const audioTracks = React.useMemo(() => audioClips.flatMap((clip, index) => {
+    const url = byId.get(clip.sourceId)?.url;
+    const start = Number(clip.timelineStart) || 0;
+    const inPoint = Number(clip.inPoint) || 0;
+    const end = Math.min(duration, start + Number(clip.outPoint) - inPoint);
+    const gain = videoGain(clip, 0.35);
+    return url && gain && end > start ? [{ key: `${clip.id || index}:${url}`, clip, url, start, inPoint, end, gain }] : [];
+  }).sort((left, right) => left.start - right.start), [audioClips, byId, duration]);
+  const mayShare = master?.url && (canMix ? masterVideo?.crossOrigin === 'anonymous'
+    : !playing && masterVideo?.crossOrigin !== null);
+  const sharedKeys = new Set(mayShare ? audioTracks.filter(track => track.url === master.url &&
+    sharesPreviewClock(track.clip, master.part, offsets[master.slot + 1], duration)).map(track => track.key) : []);
+  // A seek can move the UI playhead independently of the media clock.
+  const externalSeek = previousUiTime.current !== playhead && publishedUiTime.current !== playhead;
+  const audioTime = playing && !externalSeek ? audioClock.current.time : playhead;
+  const audioWindow = previewAudioWindow(audioTracks, audioTime, sharedKeys);
+
+  const syncPreviewAudio = React.useCallback((time, ready) => {
+    const { playing, sharedKeys, tracks } = audioPlan.current;
+    audioClock.current = { time, running: playing && ready, sharedKeys };
+    // Most ticks only touch mounted media. React is needed when a player enters
+    // or leaves the preload window, or when a shared V1/A1 gain changes.
+    const next = previewAudioWindow(tracks, time, sharedKeys);
+    const applied = appliedAudioWindow.current;
+    if (!applied || next.sharedGain !== applied.sharedGain || next.items.length !== applied.items.length ||
+        next.items.some((track, index) => track !== applied.items[index])) {
+      appliedAudioWindow.current = next;
+      refresh();
+    }
+    for (const sync of audioPlayers.current.values()) sync();
+  }, []);
+
+  React.useLayoutEffect(() => {
+    previousUiTime.current = playhead;
+    audioPlan.current = { playing, sharedKeys, tracks: audioTracks };
+    appliedAudioWindow.current = audioWindow;
+    syncPreviewAudio(audioTime, Boolean(clockReady && !masterFailed));
+  });
+
 
   React.useImperativeHandle(ref, () => ({
     activateAudio() {
@@ -222,16 +296,21 @@ export default React.forwardRef(function VideoPreview({
         time = part.start + (video.currentTime - Number(part.clip.inPoint ?? part.clip.start ?? 0)) / speed;
       }
       const end = time >= part.end - 0.001;
+      const nextTime = end ? part.end : time;
+      const ready = blank(part) || Boolean(video && video.readyState >= 3 && !video.paused &&
+        !video.seeking && !waiting.current.has(video));
+      syncPreviewAudio(ready || end ? nextTime : audioClock.current.time, ready && nextTime < duration);
       if (end || (now - published >= (state.overlap ? 32 : 66) && time > playhead + 0.001)) {
         published = now;
-        onTime(end ? part.end : time);
+        publishedUiTime.current = nextTime;
+        onTime(nextTime);
       }
       if (end && part.end >= duration - 0.001) { onStop(false); return; }
       frame = window.requestAnimationFrame(tick);
     };
     frame = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(frame);
-  }, [clockReady, duration, masterFailed, masterMissing, masterKey, masterVideo?.ended, onStop, onTime, playing]);
+  }, [clockReady, duration, masterFailed, masterMissing, masterKey, masterVideo?.ended, onStop, onTime, playing, syncPreviewAudio]);
 
   const onLimited = React.useCallback(reason => {
     if (reason === 'gain') setAudioLimited(true);
@@ -242,27 +321,8 @@ export default React.forwardRef(function VideoPreview({
   }, [onStop]);
   const safeAudio = (gain, url) => playing && gain > 1 && !!url;
   const highGain = layers.some(layer => layer === master && safeAudio(videoGain(layer.part.clip), layer.url));
-  let sharedGain = 0;
-  const previewAudio = audioClips.flatMap((clip, index) => {
-    const url = byId.get(clip.sourceId)?.url;
-    const start = Number(clip.timelineStart) || 0;
-    const end = start + Number(clip.outPoint) - Number(clip.inPoint ?? 0);
-    const gain = videoGain(clip, 0.35);
-    if (!url || !gain || playhead < start || playhead >= Math.min(end, duration)) return [];
-    const key = `${clip.id || index}:${url}`;
-    // Reuse the original media request only when the entire A1 section has
-    // the same source clock. Independent cuts, delays and transitions keep their own player.
-    if (canMix && master?.url === url && masterVideo?.crossOrigin === 'anonymous' &&
-        sharesPreviewClock(clip, master.part, offsets[master.slot + 1], duration)) {
-      sharedGain += gain;
-      return [];
-    }
-    return playing || retainedAudio.current.has(key) ? [{ key, url, gain, time: (Number(clip.inPoint) || 0) + playhead - start }] : [];
-  });
-  React.useLayoutEffect(() => {
-    retainedAudio.current = new Set(previewAudio.map(({ key }) => key));
-  }, [previewAudio]);
-  const needsGain = highGain || previewAudio.some(track => safeAudio(track.gain, track.url));
+  const sharedGain = canMix ? audioWindow.sharedGain : 0;
+  const needsGain = highGain || audioWindow.items.some(track => track.start <= audioTime && safeAudio(track.gain, track.url));
 
   const limits = [
     overlap && !blend && '转场预览暂受限，导出保留转场',
@@ -295,8 +355,8 @@ export default React.forwardRef(function VideoPreview({
               visibility: visible ? 'visible' : 'hidden', opacity }} />}
       </React.Fragment>;
     })}
-    {previewAudio.map(({ key, ...track }) => <PreviewMedia key={key} audio {...track} {...{ context, onLimited }}
-      playing={Boolean(playing && clockReady && !masterFailed)} preload={playing ? 'auto' : 'none'} onChange={refresh} />)}
+    {audioWindow.items.map(track => <AudioPreviewMedia key={track.key} audio audioTrack={track} url={track.url}
+      gain={track.gain} {...{ context, onLimited, readAudioClock, registerAudio }} />)}
     {caption && <VideoPreviewCaption text={caption.text} />}
     {!blank(current?.part) && <div className="ve-preview-safe" />}
     {limits.length > 0 && <small className="ve-preview-limits" role="status">{limits.join('；')}</small>}

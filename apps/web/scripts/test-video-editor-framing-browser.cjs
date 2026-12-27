@@ -191,6 +191,10 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
       if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/editor.js"></script>' });
       if (url.pathname.endsWith('.webm')) {
         requests.push({ path: url.pathname, kind: (await route.request().allHeaders())['sec-fetch-dest'] });
+        if (url.pathname === '/a1.webm') {
+          await new Promise(resolve => setTimeout(resolve, 45));
+          return serveMedia(route, 'red.webm');
+        }
         if (url.pathname === '/blue.webm') {
           if (fail) return route.fulfill({ status: 503 });
           if (slowRequest) {
@@ -224,6 +228,25 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
           window.previewEvents.push([name, media.tagName, media.currentTime]);
         }, true);
       }
+      if (mode === 'onset') {
+        window.a1Boundaries = [];
+        const record = (name, media) => {
+          if (!media.matches?.('[data-preview-audio]')) return;
+          const master = document.querySelector('[data-preview-video]');
+          if (master) window.a1Boundaries.push([name, master.currentTime, media.currentTime]);
+        };
+        document.addEventListener('playing', event => record('playing', event.target), true);
+        const play = HTMLMediaElement.prototype.play;
+        const pause = HTMLMediaElement.prototype.pause;
+        HTMLMediaElement.prototype.play = function () {
+          record('play', this);
+          return play.call(this);
+        };
+        HTMLMediaElement.prototype.pause = function () {
+          if (!this.paused) record('pause', this);
+          return pause.call(this);
+        };
+      }
       const attach = AudioContext.prototype.createMediaElementSource;
       AudioContext.prototype.createMediaElementSource = function(element) {
         const input = attach.call(this, element);
@@ -233,7 +256,7 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
         input.disconnect = () => { window.previewDisconnected++; return disconnect(); };
         return input;
       };
-      const transition = { stall: 'cut', same: 'cut', fade: 'fade', flash: 'flash' }[mode] || 'dissolve';
+      const transition = { stall: 'cut', same: 'cut', onset: 'cut', fade: 'fade', flash: 'flash' }[mode] || 'dissolve';
       localStorage.setItem('mamage_video_editor_project_v2:7:11', JSON.stringify({
         name: '试听验收', aspectRatio: '9:16',
         sources: [
@@ -245,11 +268,12 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
           { id: 'r', sourceId: 'red', inPoint: 0, outPoint: 2, volume: 2 },
           { id: 'b', sourceId: 'blue', inPoint: 0, outPoint: 2, volume: 0, transition },
         ],
-        audioClips: [{ id: 'audio', sourceId: 'sound', inPoint: 0,
-          outPoint: mode === 'same' ? 1.5 : 2, timelineStart: mode === 'stall' ? 1 : 0, volume: 4 }],
+        audioClips: [{ id: 'audio', sourceId: 'sound', inPoint: mode === 'onset' ? 0.15 : 0,
+          outPoint: mode === 'same' ? 1.5 : mode === 'onset' ? 0.65 : 2,
+          timelineStart: mode === 'stall' ? 1 : mode === 'onset' ? 0.62 : 0, volume: 4 }],
         captions: [{ id: 'a', start: 0.2, end: 1.5, text: '第一段' }, { id: 'b', start: 0.8, end: 1.2, text: '第二段' }],
       }));
-    }, { slow, mode, audioUrl: cors ? crossOrigin + '/red.webm' : '/red.webm' });
+    }, { slow, mode, audioUrl: cors ? crossOrigin + '/red.webm' : mode === 'onset' ? '/a1.webm' : '/red.webm' });
     await page.goto(origin + '/?workspace=11');
     const seek = async seconds => {
       const track = await page.locator('.ve-video-track').boundingBox();
@@ -372,6 +396,26 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   });
   assert.equal(await same.page.locator('audio[data-preview-audio]').count(), 0);
   assert.ok(!same.requests.some(request => request.kind === 'audio'));
+
+  const onset = await setup({ mode: 'onset' });
+  const upcoming = onset.page.locator('audio[data-preview-audio]');
+  await upcoming.waitFor({ state: 'attached' });
+  await onset.page.waitForFunction(() => {
+    const media = document.querySelector('audio[data-preview-audio]');
+    return media?.readyState >= 2 && !media.seeking && Math.abs(media.currentTime - 0.15) < 0.025;
+  });
+  assert.equal(await upcoming.evaluate(media => media.paused), true, 'A1 preloads and seeks before playback');
+  await onset.page.getByRole('button', { name: '播放', exact: true }).click();
+  await onset.page.waitForFunction(() => window.a1Boundaries.some(([name]) => name === 'playing'));
+  const [, playRequest] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'play'));
+  assert.ok(playRequest >= 0.619 && playRequest <= 0.655, `A1 play requested at master time ${playRequest}`);
+  const [, videoStart, audioStart] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'playing'));
+  assert.ok(videoStart >= 0.619 && videoStart <= 0.675, `A1 starts at master time ${videoStart}`);
+  assert.ok(Math.abs((videoStart - 0.62) - (audioStart - 0.15)) <= 0.035, 'A1 stays aligned to the source in-point');
+  await onset.page.waitForFunction(() => window.a1Boundaries.some(([name]) => name === 'pause'));
+  const [, videoEnd] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'pause'));
+  assert.ok(videoEnd >= 1.11 && videoEnd <= 1.16, `A1 stops at master time ${videoEnd}`);
+  assert.deepEqual(onset.errors, []);
 
   for (const transition of ['fade', 'flash']) {
     const fixture = await setup({ mode: transition });
