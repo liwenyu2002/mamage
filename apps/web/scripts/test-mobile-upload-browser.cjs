@@ -691,8 +691,58 @@ async function refreshRecovery() {
       await modal.getByRole('button', { name, exact: true }).click();
       await (await chooser).setFiles(files);
     };
+    const verifyCancelledStaging = async () => {
+      await open();
+      await modal.getByRole('radio', { name: 'Closing', exact: true }).click();
+      await page.locator('#project-file-input').evaluate(input => {
+        const { promise, resolve } = Promise.withResolvers();
+        const slice = File.prototype.slice;
+        const reads = [];
+        File.prototype.slice = function (...range) {
+          const chunk = slice.apply(this, range);
+          if (this.name !== 'cancel-staging.png') return chunk;
+          const read = chunk.arrayBuffer.bind(chunk);
+          chunk.arrayBuffer = () => {
+            const delayed = promise.then(read);
+            reads.push(delayed);
+            return delayed;
+          };
+          return chunk;
+        };
+        window.stagingReads = () => reads.length;
+        window.finishStagingReads = async () => {
+          File.prototype.slice = slice;
+          resolve();
+          await Promise.all(reads);
+          await new Promise(next => requestAnimationFrame(() => requestAnimationFrame(next)));
+        };
+        const transfer = new DataTransfer();
+        for (const byte of [0, 1]) {
+          transfer.items.add(new File([new Uint8Array(512 * 1024), Uint8Array.of(byte)], 'cancel-staging.png',
+            { type: 'image/png', lastModified: 1 }));
+        }
+        input.files = transfer.files;
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await page.waitForFunction(() => window.stagingReads?.() === 2);
+      await modal.getByRole('button', { name: '取消', exact: true }).click();
+      await modal.waitFor({ state: 'hidden' });
+      await page.evaluate(() => window.finishStagingReads());
+      assert.equal(await modal.isVisible(), false, 'Finishing a cancelled comparison must not reopen the upload dialog');
+      assert.deepEqual(posts, []);
+      await open();
+      await choose('添加照片或视频', [acknowledged]);
+      await modal.getByRole('group', { name: acknowledged.name, exact: true }).waitFor();
+      assert.equal(await modal.locator('.detail-upload-preview-item').count(), 1);
+      await modal.getByRole('button', { name: '取消', exact: true }).click();
+      await modal.waitFor({ state: 'hidden' });
+      assert.deepEqual(errors, []);
+      console.log('PASS: cancelling a pending comparison keeps the dialog closed and discards that selection');
+    };
     try {
       await page.goto(base + '/?projectId=9001');
+      await verifyCancelledStaging();
+      if (process.argv.includes('--cancel-staging-only')) return;
       await open();
       await modal.getByRole('radio', { name: 'Closing', exact: true }).click();
       await choose('添加照片或视频', [acknowledged, pending]);
@@ -820,8 +870,10 @@ async function digestBundleFixture() {
   const entry = path.join(work, 'fixture.mjs');
   fs.writeFileSync(entry, `
     import { photoUploadRecoveryScope } from ${JSON.stringify(path.join(root, 'src/services/photoUploadRecovery.js'))};
+    import { isDuplicateStagedFile } from ${JSON.stringify(path.join(root, 'src/utils/stagedFileDedup.js'))};
     const scope = photoUploadRecoveryScope(7, 2, 1, 9001, 'fixture');
     globalThis.fixtureDigest = files => Promise.all(files.map(file => scope.fingerprint(file)));
+    globalThis.fixtureDuplicate = (file, previous) => isDuplicateStagedFile(file, previous, () => true);
     globalThis.reservePhoto = id => scope.reserve(id, '');
     globalThis.finishPhoto = id => scope.finish(id);
     globalThis.pendingPhotos = async () => { await scope.refresh(); return scope.read(); };
@@ -917,6 +969,32 @@ async function digestBundleFixture() {
         assert.equal(workerStarts.length, 1, name + ' reuses one worker for the entire selection');
         assert.ok(workerStarts[0].startsWith(origin + '/'));
         assert.ok(!secureRequests.includes(new URL(workerStarts[0]).pathname), name + ' keeps the worker off the initial route');
+
+        const shared = await page.evaluate(async () => {
+          const post = Worker.prototype.postMessage;
+          const read = Blob.prototype.arrayBuffer;
+          let jobs = 0, directReads = 0;
+          Worker.prototype.postMessage = function (payload) { jobs++; return post.call(this, payload); };
+          Blob.prototype.arrayBuffer = function () { directReads += this.size; return read.call(this); };
+          const file = byte => new File([new Uint8Array(512 * 1024), Uint8Array.of(byte)], '相册📷.jpg');
+          const files = [file(1), file(2), file(3)];
+          try {
+            const distinct = await fixtureDuplicate(files[2], files.slice(0, 2));
+            const beforeRecovery = jobs;
+            const [,, digest] = await fixtureDigest(files);
+            const afterRecovery = jobs;
+            const duplicate = await fixtureDuplicate(file(2), files);
+            return { distinct, duplicate, digest, beforeRecovery, afterRecovery, jobs, directReads };
+          } finally {
+            Worker.prototype.postMessage = post;
+            Blob.prototype.arrayBuffer = read;
+          }
+        });
+        const sharedDigest = createHash('sha256').update(JSON.stringify(['相册📷.jpg', 512 * 1024 + 1]) + '\n')
+          .update(Buffer.alloc(512 * 1024)).update(Buffer.from([3])).digest('hex');
+        assert.deepEqual(shared, { distinct: false, duplicate: true, digest: sharedDigest, beforeRecovery: 3,
+          afterRecovery: 3, jobs: 4, directReads: 2 * (512 * 1024 + 1) });
+        assert.equal(workerStarts.length, 1, 'the picker shares the live recovery worker');
         const peer = await context.newPage();
         await peer.goto(origin);
         for (const tab of [page, peer]) {
@@ -939,6 +1017,12 @@ async function digestBundleFixture() {
         await page.goto(origin + '/?blockWorker');
         await page.waitForFunction(() => typeof window.fixtureDigest === 'function');
         assert.deepEqual(await page.evaluate(() => fixtureDigest([new File(['abc'], 'sample.jpg')])), ['']);
+        assert.deepEqual(await page.evaluate(async () => {
+          Blob.prototype.arrayBuffer = undefined;
+          const file = byte => new File([new Uint8Array(256 * 1024), Uint8Array.of(byte)], 'same.jpg');
+          const originals = [file(1), file(2)];
+          return [await fixtureDuplicate(file(3), originals), await fixtureDuplicate(file(2), originals)];
+        }), [false, true], 'old HTTP browsers with a blocked worker compare exact slices through FileReader');
         assert.deepEqual(errors, []);
         console.log(`PASS ${name}: HTTP SHA-256 in one worker, 54 x 2 MiB, ${fallback.heartbeats} UI ticks in ${fallback.ms} ms`);
       } finally { await context.close(); }
@@ -947,5 +1031,5 @@ async function digestBundleFixture() {
 }
 
 const run = process.argv.includes('--digest-only') ? digestBundleFixture
-  : process.argv.includes('--refresh-only') ? refreshRecovery : main;
+  : process.argv.includes('--refresh-only') || process.argv.includes('--cancel-staging-only') ? refreshRecovery : main;
 run().catch(error => { console.error(error); process.exitCode = 1; });

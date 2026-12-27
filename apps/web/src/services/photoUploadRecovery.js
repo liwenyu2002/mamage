@@ -36,7 +36,7 @@ export function photoUploadRecoveryScope(userId, organizationId, unitId, project
   return {
     ...scope,
     canFingerprint,
-    fingerprint: photoRecoveryFingerprint,
+    fingerprint: file => photoRecoveryFingerprint(file),
     completeFingerprint: (id, fingerprint) => completeFingerprint(scope, id, fingerprint),
     read: () => readPhotoUploadRecovery(scope),
     watch: onChange => watchPhotoUploadRecovery(scope, onChange),
@@ -501,25 +501,34 @@ function digestWithWorker(payload) {
   });
 }
 
-function photoRecoveryFingerprint(file) {
-  if (!canFingerprint(file)) return Promise.resolve('');
-  if (!fingerprints.has(file)) {
-    // Serialize hashing across upload and reselection in this tab. The Worker reads
-    // bounded slices, and the native path uses at most one ordinary-photo buffer.
-    const job = digestQueue.then(async () => {
-      const payload = new Blob([JSON.stringify([file.name, file.size]) + '\n', file]);
-      const subtle = globalThis.crypto?.subtle;
-      if (typeof subtle?.digest !== 'function') return digestWithWorker(payload);
-      const digest = await subtle.digest('SHA-256', await payload.arrayBuffer());
-      return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-    }).catch(() => '').then(digest => {
-      if (!digest) fingerprints.delete(file);
-      return digest;
-    });
-    fingerprints.set(file, job);
-    digestQueue = job.then(() => {});
+export function photoRecoveryFingerprint(file, isCurrent) {
+  if (!canFingerprint(file) || (isCurrent && !isCurrent())) return Promise.resolve('');
+  const existing = fingerprints.get(file);
+  if (existing) {
+    if (isCurrent) existing.waiters?.add(isCurrent);
+    else existing.waiters = null; // A receipt lookup or upload still needs this result.
+    return existing.result;
   }
-  return fingerprints.get(file);
+
+  // A picker can abandon queued work. Once a digest starts, let it finish:
+  // receipt recovery can join that same job and the Worker stays serialized.
+  const entry = { waiters: isCurrent ? new Set([isCurrent]) : null };
+  entry.result = digestQueue.then(async () => {
+    const waiting = entry.waiters;
+    entry.waiters = null;
+    if (waiting && !Array.from(waiting).some(check => check())) return '';
+    const payload = new Blob([JSON.stringify([file.name, file.size]) + '\n', file]);
+    const subtle = globalThis.crypto?.subtle;
+    if (typeof subtle?.digest !== 'function') return digestWithWorker(payload);
+    const digest = await subtle.digest('SHA-256', await payload.arrayBuffer());
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  }).catch(() => '').then(digest => {
+    if (!digest) fingerprints.delete(file);
+    return digest;
+  });
+  fingerprints.set(file, entry);
+  digestQueue = entry.result.then(() => {});
+  return entry.result;
 }
 
 export async function matchPhotoUploadFiles(files, records, usedIds = new Set()) {

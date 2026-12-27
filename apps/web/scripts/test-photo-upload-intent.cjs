@@ -10,6 +10,7 @@ const { createClientRequestId } = require('../src/utils/clientRequestId.js');
 const { readErrorBody } = require('../src/services/httpError.mjs');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
 const { isDuplicateStagedFile } = require('../src/utils/stagedFileDedup.js');
+const { parseRecordId } = require('../src/utils/recordId.js');
 const { createInitialUploadProgress, reduceUploadProgress, getUploadFileKey, getUploadFileMetadataKey } = require('../src/utils/uploadProgress.js');
 
 // The browser fixture also exercises real IndexedDB. This mock makes the
@@ -102,9 +103,9 @@ function harness({ manualClock = false } = {}) {
       return id;
     },
     clearTimeout: id => timers.delete(id),
-    React: { useState: initial => [initial, value => { rows = value; }], useRef: current => ({ current }),
+    React: { useState: initial => [initial, value => { if (Array.isArray(initial)) rows = value; }], useRef: current => ({ current }),
       useMemo: compute => compute(), useEffect() {} },
-    getUploadFileKey, getUploadFileMetadataKey, isDuplicateStagedFile, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
+    getUploadFileKey, getUploadFileMetadataKey, isDuplicateStagedFile, parseRecordId, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
     DEFAULT_UPLOAD_CONCURRENCY: 1,
     MAX_VIDEO_API_FALLBACK_BYTES: 5 * 1024 ** 3,
     mapConcurrent: require('../../server/lib/editor_shared/mapConcurrent.mjs').mapConcurrent,
@@ -446,17 +447,23 @@ test('same name, size and modification time do not merge files with different by
   assert.equal(rows()[0].file, different);
 });
 
-test('picker collisions read each distinct file once and verify a true duplicate by bytes', async () => {
+test('picker collision groups share one digest per file with recovery and still verify equal digests by bytes', async t => {
   const { ctx, rows } = harness();
   const staging = ctx.useUploadStaging();
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
   const size = 512 * 1024;
-  let read = 0;
+  let compared = 0;
+  const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+  const sizes = [];
+  t.mock.method(globalThis.crypto.subtle, 'digest', (algorithm, bytes) => {
+    sizes.push(bytes.byteLength);
+    return digest(algorithm, bytes);
+  });
   class MeasuredFile extends File {
-    arrayBuffer() { read += this.size; return super.arrayBuffer(); }
     slice(...range) {
       const slice = super.slice(...range);
       const arrayBuffer = slice.arrayBuffer.bind(slice);
-      slice.arrayBuffer = () => { read += slice.size; return arrayBuffer(); };
+      slice.arrayBuffer = () => { compared += slice.size; return arrayBuffer(); };
       return slice;
     }
   }
@@ -464,9 +471,16 @@ test('picker collisions read each distinct file once and verify a true duplicate
     { type: 'image/jpeg', lastModified: 1 });
   const files = Array.from({ length: 12 }, (_, index) => makeFile(index));
   assert.equal(await staging.add(files, '3'), 12);
-  assert.equal(read, 12 * size, 'tail-only differences must avoid pairwise file reads');
+  const prefix = JSON.stringify(['same.jpg', size]) + '\n';
+  assert.deepEqual(sizes, new Array(12).fill(size + prefix.length));
+  assert.equal(compared, 2 * size, 'only the first pair compares directly');
+  const hashes = await Promise.all(files.map(scope.fingerprint));
+  assert.equal(sizes.length, 12, 'recovery does not read the staged files again');
+  assert.equal(hashes[11], createHash('sha256').update(prefix)
+    .update(Buffer.alloc(size - 1)).update(Buffer.from([11])).digest('hex'));
   assert.equal(await staging.add([makeFile(11)], '3'), 0);
-  assert.equal(read, 15 * size, 'read the new duplicate once, then compare it with its one matching candidate');
+  assert.equal(sizes.length, 13);
+  assert.equal(compared, 4 * size, 'only the matching candidate is compared with the new duplicate');
   assert.deepEqual(Array.from(rows(), row => row.file), files);
 });
 
@@ -474,9 +488,16 @@ test('clearing while a collision is being read cannot stage photos into the next
   const { ctx, rows } = harness();
   const staging = ctx.useUploadStaging();
   const started = Promise.withResolvers(), resume = Promise.withResolvers();
-  const first = newPhoto(), delayed = newPhoto();
-  const read = delayed.arrayBuffer.bind(delayed);
-  delayed.arrayBuffer = async () => { started.resolve(); await resume.promise; return read(); };
+  const makeFile = () => new File([new Uint8Array(512 * 1024)], 'same.jpg', { lastModified:1 });
+  const first = makeFile(), delayed = makeFile();
+  let reads = 0;
+  const slice = delayed.slice.bind(delayed);
+  delayed.slice = (...range) => {
+    const chunk = slice(...range);
+    const read = chunk.arrayBuffer.bind(chunk);
+    chunk.arrayBuffer = async () => { reads++; started.resolve(); await resume.promise; return read(); };
+    return chunk;
+  };
   await staging.add([first], '3');
   const pending = staging.add([delayed], '3');
   await started.promise;
@@ -485,8 +506,20 @@ test('clearing while a collision is being read cannot stage photos into the next
   await staging.add([next], '4');
   resume.resolve();
   assert.equal(await pending, 0);
+  assert.equal(reads, 1, 'clearing stops further chunk reads');
   assert.equal(rows()[0].file, next);
   assert.equal(rows()[0].sectionId, '4');
+});
+
+test('cancelling a pending comparison skips the returned bytes', async () => {
+  const release = Promise.withResolvers();
+  let active = true, inspected = 0;
+  const file = () => ({ size: 1, slice: () => ({ arrayBuffer: () => release.promise }) });
+  const pending = isDuplicateStagedFile(file(), [file()], () => active);
+  active = false;
+  release.resolve({ get byteLength() { inspected++; return 0; } });
+  assert.equal(await pending, false);
+  assert.equal(inspected, 0);
 });
 
 test('without Web Crypto, staged files still compare complete bytes', async t => {
@@ -495,9 +528,69 @@ test('without Web Crypto, staged files still compare complete bytes', async t =>
   const staging = ctx.useUploadStaging();
   const tail = value => new File([new Uint8Array(512 * 1024), Uint8Array.of(value)], 'same.jpg',
     { type:'image/jpeg', lastModified:1 });
-  const original = tail(1), different = tail(2);
-  assert.equal(await staging.add([original, different, tail(1)], '3'), 2);
-  assert.deepEqual(Array.from(rows(), row => row.file), [original, different]);
+  const originals = [tail(1), tail(2), tail(3)];
+  assert.equal(await staging.add([...originals, tail(1)], '3'), 3);
+  assert.deepEqual(Array.from(rows(), row => row.file), originals);
+});
+
+test('even equal fingerprints require every byte to match', async t => {
+  t.mock.method(globalThis.crypto.subtle, 'digest', async () => new Uint8Array(32).buffer);
+  const file = value => new File([new Uint8Array(256 * 1024), Uint8Array.of(value)], 'same.jpg');
+  const candidates = [file(1), file(2)];
+  assert.equal(await isDuplicateStagedFile(file(3), candidates, () => true), false);
+  assert.equal(await isDuplicateStagedFile(file(2), candidates, () => true), true);
+});
+
+test('pairs, video groups and large photos reject early differences without starting a digest', async t => {
+  const digest = t.mock.method(globalThis.crypto.subtle, 'digest', () => assert.fail('unexpected digest'));
+  const size = 3 * 256 * 1024;
+  let reads = [];
+  function candidate(name, index, fileSize = size) {
+    return { name, type: '', size: fileSize, slice(start, end) {
+      reads.push([start, end]);
+      const bytes = new Uint8Array(end - start);
+      if (start === fileSize - 256 * 1024) bytes[0] = index;
+      return new Blob([bytes]);
+    } };
+  }
+  assert.equal(await isDuplicateStagedFile(candidate('pair.jpg', 1), [candidate('pair.jpg', 0)], () => true), false);
+  assert.deepEqual(reads.map(([start]) => start), [0, 0, 2 * 256 * 1024, 2 * 256 * 1024]);
+  for (const [name, fileSize] of [['video.mov', size], ['large.jpg', 300 * 1024 * 1024]]) {
+    reads = [];
+    assert.equal(await isDuplicateStagedFile(candidate(name, 2, fileSize),
+      [candidate(name, 0, fileSize), candidate(name, 1, fileSize)], () => true), false);
+    assert.equal(reads.length, 8);
+  }
+  assert.equal(digest.mock.callCount(), 0);
+});
+
+test('a queued staging digest can be skipped, or kept when recovery joins it', async t => {
+  const scope = recovery.photoUploadRecoveryScope(7, 2, 1, 7, 'fixture');
+  const entered = Promise.withResolvers(), unblock = Promise.withResolvers();
+  const digest = globalThis.crypto.subtle.digest.bind(globalThis.crypto.subtle);
+  const calls = t.mock.method(globalThis.crypto.subtle, 'digest', async (algorithm, bytes) => {
+    entered.resolve();
+    await unblock.promise;
+    return digest(algorithm, bytes);
+  });
+  const blocker = scope.fingerprint(newPhoto());
+  try {
+    await entered.promise;
+    let active = true;
+    const skipped = newPhoto(), kept = newPhoto();
+    const cancelled = recovery.photoRecoveryFingerprint(skipped, () => active);
+    const staging = recovery.photoRecoveryFingerprint(kept, () => active);
+    active = false;
+    const dedicatedRecovery = scope.fingerprint(kept);
+    unblock.resolve();
+    assert.equal(await cancelled, '');
+    assert.match(await dedicatedRecovery, /^[\da-f]{64}$/);
+    assert.equal(await staging, await dedicatedRecovery);
+    assert.equal(calls.mock.callCount(), 2);
+  } finally {
+    unblock.resolve();
+    await blocker;
+  }
 });
 
 test('a confirmed decode rejection unlocks a pending file, while a permission rejection does not', async () => {
