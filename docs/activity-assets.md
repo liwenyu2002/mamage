@@ -222,3 +222,11 @@ ACTIVITY_INTEL_TOKEN_FILE=/run/mamage-intel/token
 - [接口](../apps/server/routes/activity_assets.js)与[匹配规则](../apps/server/lib/activity_candidates.js)在服务端统一处理权限、版本、去重与状态。手工条目可在提交前修改，已提交的条目支持核对状态变更。并发覆盖会提示刷新。
 - `npm --prefix apps/server run test:activity-assets` 运行匹配测试。指定独立测试实例的本地 Unix 套接字 `MAMAGE_ACTIVITY_TEST_SOCKET` 时还会创建随机临时库测试迁移及接口，结束后只清理该临时库。
 - `npm --prefix apps/web run test:activity-assets` 运行导入与浏览器回归，需项目 Playwright 的 Chromium。验收时应检查跨期隔离、异组访问、撤销、反查定位和追加时保留原有文字。
+
+### 私有文章存档
+
+生产环境设置 `ACTIVITY_ARCHIVE_STORAGE=cos`，复用图库对象存储。授权查询通过后才读取对象，客户端只访问站内阅读和配图接口。对象名按工作空间、文件类型和内容摘要生成。同一空间内的相同内容共用对象，原链接替换图片不会改写旧版。不要公开 `private/activity-articles/`。
+
+- 新配图直接写入私有存储，回读校验通过才登记。数据库中的 `bytes` 以 `cos:v1:` 加文件字节数表示引用，配额始终按原始字节数计算。旧的内联图片继续验证摘要后读取。
+- 已关联文章的图文顺序和排版作为 JSON 保存。主实例每轮最多处理 8 份，回读一致且批准版本未变化时才将 `wechat_layout` 替换为 `cos:v1:` 加摘要。数据库保留用于检索、图注定位、配图校验和降级阅读的文本与内容块索引。排版对象不可用时仍可读正文。
+- 备份和恢复必须覆盖数据库与该私有前缀。取消关联即时阻止通过该关联读取，不会删除仍可能被其他相册使用的对象。关闭新写入可设回 `database`，应保留对象读取权限。切勿将程序回退到无法读取引用的版本。

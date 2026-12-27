@@ -1,3 +1,4 @@
+const archiveStorage = require('./activity_archive_storage');
 const { withTransaction } = require('./db_transaction');
 const { hash } = require('./wechat_monitor_content');
 const { configuredReports } = require('./activity_reports');
@@ -28,7 +29,7 @@ async function targets(db, after) {
 function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, matchRelatedPhotos, reports = configuredReports(), replenish }) {
   const prepared = preparedStore(db);
   const lookup = createArticlePhotoLookup({ db, matcher, prepared });
-  const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  const readArchived = (scope, url, signal, assetId) => archivedImage(db, scope, assetId, hash(url), signal);
   const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: matchRelatedPhotos });
   let after = START;
   let timer, running, stopped = false;
@@ -36,6 +37,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
   const warn = error => console.warn('[activity-photo-worker]', error.code || error.name);
 
   async function sweep() {
+    if (active() && archiveStorage.enabled()) await archiveStorage.offloadEditions(db, active).catch(warn);
     if (active() && replenish) await replenish(active).catch(warn);
     // Keep only IDs from the existing pass. A hot album or a failing article
     // must not monopolize the one comparison batch allowed per sweep.

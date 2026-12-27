@@ -5,6 +5,7 @@ const { requirePermission } = require('../lib/permissions');
 const { resolveWorkspace, sendWorkspaceError } = require('../lib/workspace_access');
 const { scopeFor } = require('../lib/wechat_monitor_store');
 const { id } = require('../lib/activity_values');
+const { resolveEdition } = require('../lib/activity_archive_storage');
 const activities = require('../lib/activity_assets');
 const writing = require('../lib/activity_writing');
 const { forPerson } = require('../lib/activity_person');
@@ -31,7 +32,7 @@ function createRouter(dependencies = {}) {
   const capture = dependencies.captureArchiveImages || captureArchiveImages;
   const resolveActivityWorkspace = dependencies.resolveWorkspace || resolveWorkspace;
   const readMatchingUser = dependencies.currentMediaUser || currentMediaUser;
-  const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  const readArchived = (scope, url, signal, assetId) => archivedImage(db, scope, assetId, hash(url), signal);
   const matcher = dependencies.matchArticlePhotos || matchArticlePhotos;
   const lookupArticlePhotos = createArticlePhotoLookup({ db, matcher, prepared: preparedStore(db) });
   const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: dependencies.matchRelatedPhotos });
@@ -49,10 +50,10 @@ function createRouter(dependencies = {}) {
   });
 
   // Keep the access checks and the data they authorize in the same snapshot.
-  const run = (fn, status = 200, captureImages = false) => async (req, res, next) => {
+  const run = (fn, status = 200, captureImages = false, finish = null) => async (req, res, next) => {
     try {
       const result = await withTransaction(db, conn => fn(conn, req.activity, req.params, req.body || {}, req.query));
-      if (!captureImages) return res.status(status).json(result);
+      if (!captureImages) return res.status(status).json(finish ? await finish(req.activity.scope, result) : result);
       const { archiveCapture, ...response } = result;
       if (archiveCapture) {
         response.eventId = archiveCapture.eventId;
@@ -99,11 +100,12 @@ function createRouter(dependencies = {}) {
       data.archiveRetry = { eventId: article.eventId };
     }
     return data;
-  }));
+  }, 200, false, resolveEdition));
   router.get('/albums/:projectId/articles/:assetId/images/:key', async (req, res, next) => {
     try {
-      const bytes = await withTransaction(db, conn => activities.articleImage(conn, req.activity,
-        id(req.params.projectId), id(req.params.assetId), req.params.key));
+      // One SQL statement authorizes the exact revision. Release the connection before object I/O.
+      const bytes = await activities.articleImage(db, req.activity,
+        id(req.params.projectId), id(req.params.assetId), req.params.key);
       if (res.destroyed) return;
       res.set('X-Content-Type-Options', 'nosniff').type('image/webp').send(bytes);
     } catch (error) { next(error); }

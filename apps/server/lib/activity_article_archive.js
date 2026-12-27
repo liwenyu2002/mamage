@@ -1,6 +1,7 @@
 const { parsed, hash } = require('./wechat_monitor_content');
 const { assertAllowedWechatUrl } = require('./wechat_article_source');
 const { wechatContent } = require('./activity_article_content');
+const { sizeSQL } = require('./activity_archive_storage');
 const dao = require('./queries/activity_assets');
 
 const paragraphs = text => (text || '').split(/\n+/).map(line => line.trim()).filter(Boolean)
@@ -97,7 +98,7 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
       (SELECT JSON_ARRAYAGG(${matchVersion ? 'JSON_ARRAY(p.image_key,p.content_hash)' : 'p.image_key'})
         FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageKeys,
-      ${capture ? '(SELECT SUM(OCTET_LENGTH(p.bytes)) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageBytes,' : ''}
+      ${capture ? `(SELECT SUM(${sizeSQL('p.bytes')}) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageBytes,` : ''}
       IF(c.asset_id IS NULL,COALESCE(i.original_text,i.plain_text),NULL) AS feedText
     FROM activity_assets a
     LEFT JOIN activity_article_archives c ON c.asset_id=a.id

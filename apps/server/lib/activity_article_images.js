@@ -1,3 +1,4 @@
+const archiveStorage = require('./activity_archive_storage');
 const sharp = require('sharp');
 const { createHash } = require('node:crypto');
 const { withTransaction } = require('./db_transaction');
@@ -120,6 +121,7 @@ function createArchiveCapture({
     },
   })),
   download = downloadSource,
+  external = archiveStorage.enabled, storage,
 } = {}) {
   const active = new Set();
   return async (pool, scope, article, authorize) => {
@@ -142,7 +144,10 @@ function createArchiveCapture({
           signal.throwIfAborted();
           const bytes = await encode(source, bytesPerImage, signal);
           signal.throwIfAborted();
-          return [article.id, hash(url), createHash('sha256').update(bytes).digest('hex'), bytes];
+          const { sha, reference } = external()
+            ? await archiveStorage.saveImage(scope, bytes, signal, storage)
+            : { sha: createHash('sha256').update(bytes).digest('hex'), reference: bytes };
+          return { key: hash(url), sha, reference, size: bytes.length };
         } catch { return null; }
       });
       const images = captured.filter(Boolean);
@@ -157,10 +162,10 @@ function createArchiveCapture({
         let imageBytes = stored.reduce((sum, row) => sum + Number(row.imageBytes), 0);
         const inserts = [];
         for (const row of images) {
-          if (keys.has(row[1]) || keys.size >= maxArchiveImages || imageBytes + row[3].length > archiveBytes) continue;
-          keys.add(row[1]);
-          imageBytes += row[3].length;
-          inserts.push(row);
+          if (keys.has(row.key) || keys.size >= maxArchiveImages || imageBytes + row.size > archiveBytes) continue;
+          keys.add(row.key);
+          imageBytes += row.size;
+          inserts.push([article.id, row.key, row.sha, row.reference]);
         }
         if (inserts.length) await insertArchivedImages(db, inserts);
         return { imageKeys: [...keys], imageBytes };

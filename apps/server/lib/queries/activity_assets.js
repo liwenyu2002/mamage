@@ -1,4 +1,4 @@
-const { createHash } = require('node:crypto');
+const archiveStorage = require('../activity_archive_storage');
 // Event ids are only resolved through this workspace's visible project bindings.
 // A detached last binding keeps a recovery path for the editor who removed it.
 const { projectListScope } = require('../workspace_access');
@@ -449,7 +449,7 @@ async function archiveApprovalId(db, eventId, assetId, lock = false) {
 }
 
 async function archivedImageInventory(db, assetId) {
-  const [rows] = await db.query(`SELECT image_key AS imageKey,OCTET_LENGTH(bytes) AS imageBytes
+  const [rows] = await db.query(`SELECT image_key AS imageKey,${archiveStorage.sizeSQL('bytes')} AS imageBytes
     FROM activity_article_archive_images WHERE asset_id=? FOR UPDATE`, [assetId]);
   return rows;
 }
@@ -464,19 +464,13 @@ const archiveImageBlocks = `JSON_TABLE(c.blocks, '$[*]' COLUMNS (
 )) AS image`;
 const archiveImageKey = "CAST(image.kind AS BINARY)=CAST('image' AS BINARY) AND SHA2(image.url,256)=p.image_key";
 
-function verifiedImageBytes(image) {
-  if (Buffer.isBuffer(image?.bytes) && createHash('sha256').update(image.bytes).digest('hex') === image.digest) {
-    return image.bytes;
-  }
-}
-
-async function archivedImage(db, scope, assetId, key) {
+async function archivedImage(db, scope, assetId, key, signal) {
   const [rows] = await db.query(`SELECT p.bytes,p.content_hash AS digest FROM activity_article_archives c
     JOIN activity_assets a ON a.id=c.asset_id JOIN activity_events e ON e.id=a.event_id
     JOIN activity_article_archive_images p ON p.asset_id=c.asset_id AND p.image_key=?
     JOIN ${archiveImageBlocks} ON ${archiveImageKey}
     WHERE c.asset_id=? AND a.state='linked' AND e.scope_key=? LIMIT 1`, [key, assetId, scope]);
-  return verifiedImageBytes(rows[0]);
+  return archiveStorage.imageBytes(scope, rows[0], signal);
 }
 
 // Resolve the live requested binding and every other live binding before serving
@@ -512,7 +506,7 @@ async function authorizedArticleImage(db, { scope, workspace }, projectId, asset
       ...(restrictOwnerless ? [workspace.userId] : []),
       ...(needsGrant ? [workspace.orgId, workspace.unitId, workspace.userId] : []),
       workspace.orgId, ...visible.params]);
-  if (rows.length) return { bytes: verifiedImageBytes(rows[0]) };
+  if (rows.length) return { bytes: await archiveStorage.imageBytes(scope, rows[0]) };
 }
 
 async function assets(db, scope, eventId, assetId = null, lock = false) {
