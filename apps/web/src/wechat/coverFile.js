@@ -1,10 +1,33 @@
 import { requestOriginalBatch, galleryDeliveryUrl, galleryOriginalId, galleryRenditionKey, photoAddress } from '../utils/galleryOriginals';
 import { readImageFile } from '../utils/imageFile';
 import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken';
+import { loadRecoveryPhotos } from '../services/wechatRecoveryPhotosService';
+import { isPlaceholderImage } from './imagePlaceholders';
 
 const maxCoverBytes = 32 * 1024 * 1024;
 
-export async function readCoverFile(src, headers, signal) {
+function decodeCover(url, signal) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const finish = error => {
+      signal.removeEventListener('abort', abort);
+      image.onload = image.onerror = null;
+      if (error) {
+        image.removeAttribute('src');
+        reject(error);
+      } else resolve();
+    };
+    const abort = () => finish(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) { abort(); return; }
+    image.onload = () => finish(image.naturalWidth > 0 ? null : new Error('无法读取封面图片'));
+    image.onerror = () => finish(new Error('无法读取封面图片'));
+    image.src = url;
+  });
+}
+
+// The renewed address and the decoded blob are for this read only. Drafts keep their existing cover reference.
+export async function openCoverImage(value, headers, signal) {
   const controller = new AbortController();
   const token = getToken();
   const binding = tabWorkspaceHeaders(token);
@@ -20,9 +43,10 @@ export async function readCoverFile(src, headers, signal) {
   try {
     if (signal?.aborted) abort();
     check();
+    const src = typeof value === 'string' ? value.trim() : '';
     let address = photoAddress(src);
-    if (!address && (typeof src !== 'string' || (!/^data:image\//i.test(src) &&
-      (!src.startsWith('blob:') || new URL(src).origin !== window.location.origin)))) {
+    if (isPlaceholderImage(src) || (!address && !/^data:image\//i.test(src) &&
+      (!src.startsWith('blob:') || new URL(src).origin !== window.location.origin))) {
       throw new Error('封面地址不可用，请重新选图');
     }
     const photoId = address && galleryOriginalId(src);
@@ -30,20 +54,34 @@ export async function readCoverFile(src, headers, signal) {
       const [original] = await requestOriginalBatch([photoId], sessionHeaders(token, headers), controller.signal);
       check();
       const refreshed = galleryDeliveryUrl(original, src);
-      // An edited gallery rendition may have its own path. Its existing signed
-      // address can still serve that rendition after workspace access is checked.
-      if (refreshed && galleryRenditionKey(refreshed) === galleryRenditionKey(src)) {
-        address = photoAddress(refreshed);
+      const rendition = galleryRenditionKey(src);
+      if (!original || !rendition) throw new Error('无法核对当前封面版本，请重新选图');
+      if (galleryRenditionKey(refreshed) === rendition) address = photoAddress(refreshed);
+      else {
+        // The original manifest cannot renew a separately stored gallery edit or thumbnail.
+        const [photo] = await loadRecoveryPhotos([photoId], controller.signal, sessionHeaders(token, headers));
+        check();
+        const match = [photo?.url, photo?.thumbUrl].find(candidate => galleryRenditionKey(candidate) === rendition);
+        if (match) address = photoAddress(match);
       }
     }
     const external = address && address.origin !== window.location.origin;
     if (external && address.protocol !== 'https:') throw new Error('封面地址不可用，请重新选图');
     const file = await readImageFile(address?.href || src, {
-      signal: controller.signal, maxBytes: maxCoverBytes, credentials: 'omit',
+      signal: controller.signal, maxBytes: maxCoverBytes, credentials: 'omit', cache: 'no-store',
       redirect: 'error', referrerPolicy: 'no-referrer', ...(address && { mode: external ? 'cors' : 'same-origin' }),
     });
     check();
-    return file;
+    const url = URL.createObjectURL(file.blob);
+    const release = () => URL.revokeObjectURL(url);
+    try {
+      await decodeCover(url, controller.signal);
+      check();
+      return { ...file, url, release };
+    } catch (error) {
+      release();
+      throw error;
+    }
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener('abort', abort);
@@ -53,6 +91,6 @@ export async function readCoverFile(src, headers, signal) {
 
 export function coverFilename(title, square, format) {
   const name = Array.from(String(title || '')).slice(0, 60).join('')
-    .replace(/[\/:*?"<>|\\]/g, '_').replace(/\p{Cc}/gu, '').trim();
+    .replace(/[/:*?"<>|\\]/g, '_').replace(/\p{Cc}/gu, '').trim();
   return `${name || '公众号'}-${square ? '小图封面' : '大图封面'}.${format}`;
 }

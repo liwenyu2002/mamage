@@ -400,9 +400,14 @@ async function verifyBackupReplacement(browser, app, quotaFailure) {
     const page = await context.newPage();
     const previousKey = layoutKey + ':previous';
     const embedded = 'data:image/png;base64,' + 'A'.repeat(70 * 1024);
-    const old = { title: '当前排版稿', doc: [...originalDoc, { uid: 'large', kind: 'styled', type: 'imageCard', src: embedded }] };
+    const currentMeta = { wxName: '当前公众号', author: '当前作者', publishTime: '2026-09-10',
+      coverBig: '/fixture/current-big.png', coverSmall: '/fixture/current-small.png' };
+    const old = { title: '当前排版稿', meta: currentMeta,
+      doc: [...originalDoc, { uid: 'large', kind: 'styled', type: 'imageCard', src: embedded }] };
+    const oldMeta = quotaFailure ? { author: '历史作者', coverSmall: '/fixture/old-small.png' } : null;
+    const expectedMeta = { wxName: '', author: '', publishTime: '', coverBig: '', coverSmall: '', ...oldMeta };
     const incoming = { id: 21, title: '待恢复排版稿', doc: [{ uid: 'new', kind: 'para', html: '来自备份的正文。' }],
-      draftKind: 'layout', isBackup: true, updatedAt: '2026-09-10T12:00:00Z' };
+      ...(oldMeta && { meta: oldMeta }), draftKind: 'layout', isBackup: true, updatedAt: '2026-09-10T12:00:00Z' };
     let remoteBackup;
     let rejected = false;
     await page.route('**/api/wechat-compositions**', route => {
@@ -480,6 +485,21 @@ async function verifyBackupReplacement(browser, app, quotaFailure) {
       assert.deepEqual(blocked, { guarded: true, canonical: '当前排版稿' });
     }
     await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).title === '待恢复排版稿', layoutKey);
+    const readMeta = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).meta, layoutKey);
+    assert.deepEqual(await readMeta(), expectedMeta);
+    const undo = page.getByRole('button', { name: '撤销', exact: true });
+    const redo = page.getByRole('button', { name: '重做', exact: true });
+    assert.equal(await undo.isEnabled(), false, '恢复排版稿后不允许撤销回上一份稿件');
+    const paragraph = page.locator('[data-cve-uid="new"] .cve-para');
+    await paragraph.fill('历史稿修改后可撤销。');
+    await title.click();
+    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).doc[0].html.includes('修改后'), layoutKey);
+    await page.reload();
+    await undo.click();
+    assert.equal(await paragraph.textContent(), '来自备份的正文。');
+    await redo.click();
+    assert.equal(await paragraph.textContent(), '历史稿修改后可撤销。');
+    assert.deepEqual(await readMeta(), expectedMeta);
     if (!quotaFailure) {
       assert.deepEqual(await page.evaluate(key => {
         const saved = JSON.parse(localStorage.getItem(key));
@@ -494,7 +514,48 @@ async function verifyBackupReplacement(browser, app, quotaFailure) {
       assert.equal(await page.evaluate(base => Object.keys(localStorage).some(key => key.startsWith(base + ':article:') &&
         JSON.parse(localStorage.getItem(key)).title === '待恢复排版稿'), manualBase), true);
       assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).doc[2].src.length, previousKey), embedded.length);
+      assert.deepEqual(await readMeta(), currentMeta);
     }
+  } finally { await context.close(); }
+}
+
+async function verifyLegacyLayoutReplay(browser, app) {
+  const context = await browser.newContext({ reducedMotion: 'reduce' });
+  try {
+    await setup(context, app, []);
+    const page = await context.newPage();
+    await page.addInitScript(({ layoutKey, originalDoc }) => {
+      if (sessionStorage.getItem('legacy-layout-seeded')) return;
+      sessionStorage.setItem('legacy-layout-seeded', '1');
+      localStorage.setItem(layoutKey + ':history', JSON.stringify({
+        index: 1, stack: [[{ uid: 'other', kind: 'para', html: '只属于当前稿的撤销正文。' }], originalDoc],
+      }));
+      localStorage.setItem(layoutKey + ':previous', JSON.stringify({
+        title: '同正文的旧稿', doc: originalDoc, meta: { wxName: '历史账号' },
+      }));
+    }, { layoutKey, originalDoc });
+    await page.goto(origin);
+    const undo = page.getByRole('button', { name: '撤销', exact: true });
+    await undo.waitFor();
+    assert.equal(await undo.isEnabled(), true, '本地旧版撤销栈仍可用于它所属的稿件');
+    await page.getByRole('button', { name: '恢复上一份排版草稿', exact: true }).click();
+    await page.getByRole('dialog', { name: '恢复上一份排版草稿？' })
+      .getByRole('button', { name: '确认恢复', exact: true }).click();
+    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).title === '同正文的旧稿', layoutKey);
+    assert.equal(await undo.isEnabled(), false, '即使正文相同，恢复的稿也不能回放被替换稿件的旧版撤销栈');
+    const readMeta = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).meta, layoutKey);
+    assert.deepEqual(await readMeta(), { wxName: '历史账号', author: '', publishTime: '', coverBig: '', coverSmall: '' });
+
+    await page.evaluate(key => localStorage.setItem(key + ':previous', JSON.stringify({
+      title: '旧版 Markdown 排版稿', markdown: '只属于旧版 Markdown 的正文。', digest: '旧摘要',
+    })), layoutKey);
+    await page.getByRole('button', { name: '恢复上一份排版草稿', exact: true }).click();
+    await page.getByRole('dialog', { name: '恢复上一份排版草稿？' })
+      .getByRole('button', { name: '确认恢复', exact: true }).click();
+    await page.locator('.cve-para').getByText('只属于旧版 Markdown 的正文。').waitFor();
+    await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).title === '旧版 Markdown 排版稿', layoutKey);
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).digest, layoutKey), '旧摘要');
+    assert.deepEqual(await readMeta(), { wxName: '', author: '', publishTime: '', coverBig: '', coverSmall: '' });
   } finally { await context.close(); }
 }
 
@@ -759,6 +820,7 @@ async function main() {
     await verifyPendingHandoff(browser, app);
     await verifyBackupReplacement(browser, app, false);
     await verifyBackupReplacement(browser, app, true);
+    await verifyLegacyLayoutReplay(browser, app);
     await verifyLegacyIsolation(browser, app);
     await verifyComposerDelivery(browser, app);
     console.log('通过：双标签冲突、图文交接、离页保护、备份与账号隔离、排版历史、样稿来源、手机预览和样式请求');

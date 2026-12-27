@@ -16,7 +16,8 @@
 //    在弹层内示错，不静默失败、不外抛、不自动 onCancel。
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import NativeDialog from '../ui/NativeDialog';
-import { readCoverFile } from './coverFile';
+import { openCoverImage } from './coverFile';
+import { cropCover } from './coverCrop';
 import './imageEditor.css';
 
 const STAGE_MAX_W = 560;
@@ -305,6 +306,7 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
   const [exportError, setExportError] = useState(null);
   const [coverFile, setCoverFile] = useState(null);
   const [gifConfirmed, setGifConfirmed] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [coverStageWidth, setCoverStageWidth] = useState(null);
 
   const canvasAreaRef = useRef(null);
@@ -312,6 +314,7 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
   const imgElRef = useRef(null);
   const prevVisibleRef = useRef(false);
   const lastSrcRef = useRef(null);
+  const coverExport = useRef(null);
 
   // 每次"从关到开"，或开着时 src 变了，重置全部编辑状态——避免上一张图的裁切框/滤镜串到下一张。
   useEffect(() => {
@@ -341,15 +344,16 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
   useEffect(() => {
     if (!visible || !coverRatio || !src) return;
     const controller = new AbortController();
-    let objectUrl;
+    let resource;
     setCoverFile(null);
     setGifConfirmed(false);
+    setExporting(false);
     setRatioKey(defaultRatio);
     setLoadStatus('loading');
-    readCoverFile(src, coverHeaders, controller.signal).then(({ blob, format }) => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob);
-      setCoverFile({ src, ratio: coverRatio, format, url: objectUrl });
+    openCoverImage(src, coverHeaders, controller.signal).then(image => {
+      if (controller.signal.aborted) { image.release(); return; }
+      resource = image;
+      setCoverFile({ src, ratio: coverRatio, format: image.format, url: image.url });
     }).catch(error => {
       if (controller.signal.aborted) return;
       setLoadErrorMsg(error.message || '封面加载失败，请重新选图');
@@ -357,7 +361,9 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
     });
     return () => {
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      resource?.release();
+      coverExport.current?.abort();
+      coverExport.current = null;
     };
   }, [visible, src, coverRatio, coverHeaders, defaultRatio]);
 
@@ -459,7 +465,12 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
     }
   }
 
-  function handleApply() {
+  function handleCancel() {
+    coverExport.current?.abort();
+    onCancel();
+  }
+
+  async function handleApply() {
     setExportError(null);
     const img = imgElRef.current;
     if (loadStatus !== 'ready' || !img || (isGifCover && !gifConfirmed)) return;
@@ -472,6 +483,32 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
     const rot180 = rotation % 180 === 0;
     const oW = rot180 ? naturalW : naturalH;
     const oH = rot180 ? naturalH : naturalW;
+    const cropX = clamp(Math.round(crop.x * oW), 0, oW - 1);
+    const cropY = clamp(Math.round(crop.y * oH), 0, oH - 1);
+    const cropW = clamp(Math.round(crop.w * oW), 1, oW - cropX);
+    const cropH = clamp(Math.round(crop.h * oH), 1, oH - cropY);
+
+    if (coverRatio) {
+      if (!cover || coverExport.current) return;
+      const controller = new AbortController();
+      coverExport.current = controller;
+      setExporting(true);
+      try {
+        const dataUrl = await cropCover(img, {
+          sourceFormat: cover.format, box: { x: cropX, y: cropY, w: cropW, h: cropH },
+          rotation, flipH, flipV, filter: cssFilterString(filters), signal: controller.signal,
+        });
+        if (!controller.signal.aborted) onApply(dataUrl);
+      } catch (error) {
+        if (!controller.signal.aborted) setExportError(error.message || '封面裁剪失败，已保留原封面');
+      } finally {
+        if (coverExport.current === controller) {
+          coverExport.current = null;
+          setExporting(false);
+        }
+      }
+      return;
+    }
 
     try {
       const orientCanvas = document.createElement('canvas');
@@ -486,11 +523,6 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
       octx.drawImage(img, -naturalW / 2, -naturalH / 2, naturalW, naturalH);
       octx.restore();
 
-      const cropX = clamp(Math.round(crop.x * oW), 0, oW - 1);
-      const cropY = clamp(Math.round(crop.y * oH), 0, oH - 1);
-      const cropW = clamp(Math.round(crop.w * oW), 1, oW - cropX);
-      const cropH = clamp(Math.round(crop.h * oH), 1, oH - cropY);
-
       let outW = cropW;
       let outH = cropH;
       if (outW > 1280) {
@@ -498,7 +530,7 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
         outW = 1280;
       }
 
-      const mime = cover ? (cover.format === 'png' ? 'image/png' : 'image/jpeg') : pickExportMime(src);
+      const mime = pickExportMime(src);
       const outCanvas = document.createElement('canvas');
       outCanvas.width = outW;
       outCanvas.height = outH;
@@ -526,13 +558,13 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
   };
 
   return (
-      <NativeDialog className="wxc-editor-dialog wie-panel" aria-label="图片编辑" onDismiss={onCancel}>
+      <NativeDialog className="wxc-editor-dialog wie-panel" aria-label="图片编辑" onDismiss={handleCancel}>
         <div className="wie-header">
           <div className="wie-title">图片编辑</div>
-          <button type="button" className="wie-close" onClick={onCancel} aria-label="关闭">×</button>
+          <button type="button" className="wie-close" onClick={handleCancel} aria-label="关闭">×</button>
         </div>
 
-        <div className="wie-body">
+        <div className="wie-body" inert={exporting}>
           <div className="wie-canvasarea" ref={canvasAreaRef}>
             {loadStatus === 'loading' ? <div className="wie-status">加载中…</div> : null}
             {loadStatus === 'error' ? (
@@ -658,17 +690,18 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
           </div>
         </div>
 
-        {exportError ? <div className="wie-export-error">{exportError}</div> : null}
+        {exportError ? <div className="wie-export-error" role="alert">{exportError}</div> : null}
+        {cover?.format === 'png' && <p className="wie-cover-note">保留 PNG 透明区域，必要时缩小尺寸以保存封面。</p>}
         {isGifCover && <label className="wie-export-error">
-          <input type="checkbox" checked={gifConfirmed} onChange={event => setGifConfirmed(event.target.checked)} />
-          应用后，这张 GIF 封面将保存为静态图片，动画不会保留。
+          <input type="checkbox" checked={gifConfirmed} disabled={exporting} onChange={event => setGifConfirmed(event.target.checked)} />
+          应用后，这张 GIF 封面将保存为静态图片，动画不会保留。有透明区域时保存为 PNG。
         </label>}
 
         <div className="wie-footer">
-          <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={onCancel}>取消</button>
-          <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={handleResetAll} disabled={loadStatus !== 'ready'}>重置全部</button>
+          <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={handleCancel}>取消</button>
+          <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={handleResetAll} disabled={loadStatus !== 'ready' || exporting}>重置全部</button>
           <button type="button" className="wie-btn2 wie-btn2-primary" onClick={handleApply}
-            disabled={loadStatus !== 'ready' || (isGifCover && !gifConfirmed)}>应用</button>
+            disabled={loadStatus !== 'ready' || exporting || (isGifCover && !gifConfirmed)}>{exporting ? '正在压缩…' : '应用'}</button>
         </div>
       </NativeDialog>
   );

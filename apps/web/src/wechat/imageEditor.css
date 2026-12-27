@@ -303,6 +303,12 @@
 
 /* ---- 底部操作条 ---- */
 
+.wie-cover-note {
+  margin: 0;
+  padding: 8px 18px;
+  font-size: 12px;
+}
+
 .wie-footer {
   flex: 0 0 auto;
   display: flex;

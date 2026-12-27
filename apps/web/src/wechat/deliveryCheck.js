@@ -2,6 +2,7 @@ import { missingRequiredFields } from '../utils/wechatRequiredFields';
 import { docToPlainText, listRawPhotos, unproxyWeChatImages } from './docModel';
 import { isPlaceholderImage } from './imagePlaceholders';
 import { renderClipboardArticle } from './wechatExport';
+import { openCoverImage } from './coverFile';
 
 const PLACEHOLDER = /\{\{[^}]+\}\}/;
 const WECHAT_IMAGE_HOSTS = new Set(['mmbiz.qpic.cn', 'mmbiz.qlogo.cn', 'mp.weixin.qq.com']);
@@ -51,44 +52,34 @@ export function inspectClipboardOutput({ html, imageCount, diagnostics, imageSou
   };
 }
 
-function probeCover(src, signal) {
-  let url;
+async function probeCover(src, headers, signal) {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 5000);
   try {
-    url = new URL(src, window.location.href);
+    if (signal?.aborted) return null;
+    const cover = await openCoverImage(src, headers, request.signal);
+    cover.release();
+    return null;
   } catch {
-    return '封面地址无效，请重新选图';
+    if (signal?.aborted) return null;
+    return request.signal.aborted ? '暂时无法确认封面，请重新检查' : '封面无法加载，可能已失效，请重新选图';
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
-  const allowed = ['http:', 'https:', 'blob:'].includes(url.protocol) || /^data:image\//i.test(src);
-  if (!allowed || url.username || url.password || isPlaceholderImage(src)) return '封面地址无效，请重新选图';
-  return new Promise(resolve => {
-    if (signal.aborted) { resolve(null); return; }
-    const image = new Image();
-    function finish(problem) {
-      clearTimeout(timer);
-      signal.removeEventListener('abort', abort);
-      image.onload = image.onerror = null;
-      image.removeAttribute('src');
-      resolve(problem);
-    }
-    const abort = () => finish(null);
-    const unavailable = '封面无法加载，可能已失效，请重新选图';
-    const timer = setTimeout(() => finish('暂时无法确认封面，请重新检查'), 5000);
-    signal.addEventListener('abort', abort, { once: true });
-    image.onload = () => finish(image.naturalWidth > 0 ? null : unavailable);
-    image.onerror = () => finish(unavailable);
-    image.src = url.href;
-  });
 }
 
-export async function checkDeliveryCovers(meta, signal) {
+export async function checkDeliveryCovers(meta, headers, signal) {
   const probes = new Map();
   const covers = [['coverBig', '大图封面'], ['coverSmall', '小图封面']];
   const results = await Promise.all(covers.map(async ([target, label]) => {
     const src = meta[target]?.trim();
     if (!src) return null;
-    if (!probes.has(src)) probes.set(src, probeCover(src, signal));
+    if (!probes.has(src)) probes.set(src, probeCover(src, headers, signal));
     const problem = await probes.get(src);
-    return problem ? { target, label, problems: [problem] } : null;
+    return problem ? { target, label, coverSource: src, problems: [problem] } : null;
   }));
   return results.filter(Boolean);
 }

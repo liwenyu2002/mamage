@@ -11,6 +11,7 @@ import {
   plainTextToManuscriptMarkdown, restoreManuscriptCaptions,
 } from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
+import { parseRecordId } from './utils/recordId';
 import './NewsIntake.css';
 
 function wordTablePreview(markdown) {
@@ -252,7 +253,13 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
     const option = prepared?.[destinationType(destination)];
     if (disabled || !option) return;
     if (option.error) { Toast.warning(option.error); return; }
-    const draft = destination.editor === 'video' ? { ...option.draft, takenAt: Date.now() } : option.draft;
+    const draft = { ...option.draft };
+    if (destination.editor === 'video') draft.takenAt = Date.now();
+    if (destination.key === 'wechat_article' && isSocialChannel(source)) {
+      const first = draft.photos?.[0];
+      const photoId = parseRecordId(first?.id);
+      if (photoId) draft.socialCoverCandidate = { photoId, projectId: parseRecordId(first.projectId) };
+    }
     if (onTransfer(destination, draft)) setOpen(false);
   }
   return <>

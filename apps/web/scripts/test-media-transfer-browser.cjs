@@ -342,7 +342,77 @@ test('小红书转公众号后，封面顺序与图题进入可编辑正文，�
   const material = page.locator('#news-source-material');
   await material.waitFor();
   assert.equal(await material.inputValue(), exampleTitle + '\n\n' + exampleText);
+  assert.equal(await page.evaluate(({ workflowBase, articlePrefix }) => {
+    const id = JSON.parse(localStorage.getItem(workflowBase + ':active-article'));
+    return JSON.parse(localStorage.getItem(articlePrefix + id))?.channelContent?.wechat_article?.extra?.socialCoverCandidate ?? null;
+  }, { workflowBase, articlePrefix }), null);
 });
+
+for (const [channel, name, width] of [['xiaohongshu', '小红书笔记', 1400], ['weibo', '微博', 390]]) {
+  test(`${name}来稿首图仅在确认后用于公众号封面`, async t => {
+    const first = { ...testImage(8), projectId: 71, caption: '来稿首图图题' };
+    const source = draftWith(channel, [testImage(7), first]);
+    source.channelContent[channel].extra.deliveryPhotoIds = [8, 7];
+    const page = await setup(t, { drafts: [[draftBase + ':' + channel, source]] });
+    await page.setViewportSize({ width, height: 800 });
+    const reads = [];
+    await page.route('**/api/photos/station-items', route => {
+      const request = route.request();
+      assert.equal(request.method(), 'POST');
+      assert.equal(request.headers()['x-mamage-unit-id'], '11');
+      const { photoIds } = request.postDataJSON();
+      assert.deepEqual(photoIds, [8]);
+      reads.push(photoIds);
+      if (reads.length === 1 && channel === 'weibo') return route.fulfill({ json: { items: [] } });
+      const projectId = reads.length === 1 ? 72 : 71;
+      return route.fulfill({ json: { items: [{ ...first, projectId, url: first.url + '?verified=' + reads.length }] } });
+    });
+    await page.goto(origin + '/function/' + channel);
+    const incoming = await transfer(page, '公众号推文', 'wechat-composer', `取用${name}稿件`,
+      channel === 'weibo' ? name : exampleTitle, exampleText);
+    await button(incoming, '直接编辑').click();
+    const field = await markdownField(page);
+    assert.match(await field.inputValue(), /来稿首图图题/);
+    await button(page, '确认内容，选择样式').click();
+    await page.locator('.wechat-layout-templates > button').first().click();
+    await button(page, '整篇试排').click();
+    const trial = page.getByRole('dialog', { name: '整篇试排', exact: true });
+    await button(trial, '使用此排版').click();
+    await trial.waitFor({ state: 'hidden' });
+    const toolbar = page.getByRole('complementary', { name: '排版工具栏', exact: true });
+    const publishing = toolbar.getByRole('group', { name: '发布操作', exact: true });
+    if (width <= 520) {
+      await button(publishing, '更多').click();
+      await toolbar.getByRole('menu', { name: '更多排版工具', exact: true })
+        .getByRole('menuitem', { name: '推文预览', exact: true }).click();
+    } else await button(publishing, '推文预览').click();
+    const preview = page.getByRole('dialog', { name: '推文预览', exact: true });
+    if (width > 768) await button(preview, '推文信息').click();
+    const big = button(preview, '用来稿首图作大图封面');
+    const small = button(preview, '用来稿首图作小图封面');
+    const share = preview.getByRole('group', { name: '单图文分享卡片' }).locator('img');
+    const list = preview.getByRole('group', { name: '次条列表卡片' }).locator('img');
+    await big.waitFor();
+    assert.ok(await small.evaluate(control => control.getBoundingClientRect().right <= control.parentElement.getBoundingClientRect().right + 1));
+    assert.equal(await share.count(), 0);
+    assert.equal(await list.count(), 0);
+    assert.deepEqual(reads, []);
+    await big.click();
+    await page.getByText(channel === 'weibo' ? '所选照片已无法在当前小组使用，请重新选图'
+      : '来稿首图已移至其他相册，请重新选图', { exact: true }).waitFor();
+    assert.equal(await share.count(), 0);
+    await big.click();
+    await share.waitFor();
+    const bigUrl = await share.getAttribute('src');
+    assert.match(bigUrl, /\/test-image\/8\?verified=2#mamage-photo=8$/);
+    assert.equal(await big.count(), 0);
+    await small.click();
+    await small.waitFor({ state: 'detached' });
+    assert.match(await list.getAttribute('src'), /\/test-image\/8\?verified=3#mamage-photo=8$/);
+    assert.equal(await share.getAttribute('src'), bigUrl, 'setting the small cover preserves the existing wide cover');
+    assert.deepEqual(reads, [[8], [8], [8]]);
+  });
+}
 
 
 test('观察库为空时直接用本稿标题试排，手机上能滚到最后一个模板并应用', async t => {

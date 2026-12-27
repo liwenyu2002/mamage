@@ -3,7 +3,8 @@ import PreviewBody from '../ui/PreviewBody';
 import { Crop, Download, ImagePlus, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react';
 import { Button, Modal, SegmentedControl, Toast } from '../ui';
 import { downloadBlob } from '../utils/downloadBlob';
-import { coverFilename, readCoverFile } from './coverFile';
+import { subscribeSessionChange } from '../services/sessionToken';
+import { coverFilename, openCoverImage } from './coverFile';
 import './articlePreview.css';
 
 const modes = [
@@ -11,7 +12,40 @@ const modes = [
   { value: 'night', label: <><Moon size={14} aria-hidden="true" />夜间</> },
 ];
 
-function CoverBox({ url, square = false, title, headers, onPick, onEdit }) {
+function useCoverPreview(src, headers, enabled) {
+  const [result, setResult] = React.useState(null);
+  const [attempt, setAttempt] = React.useState(0);
+  React.useEffect(() => {
+    if (!enabled || !src) return;
+    const controller = new AbortController();
+    let cover;
+    const cancel = () => {
+      controller.abort();
+      cover?.release();
+      cover = null;
+      setResult(null);
+    };
+    const unsubscribe = subscribeSessionChange(() => {
+      cancel();
+      setResult({ src, headers, attempt, failed: true });
+    });
+    openCoverImage(src, headers, controller.signal).then(image => {
+      if (controller.signal.aborted) { image.release(); return; }
+      cover = image;
+      setResult({ src, headers, attempt, url: image.url });
+    }).catch(() => {
+      if (!controller.signal.aborted) setResult({ src, headers, attempt, failed: true });
+    });
+    return () => {
+      unsubscribe();
+      cancel();
+    };
+  }, [src, headers, enabled, attempt]);
+  const current = enabled && result?.src === src && result?.headers === headers && result?.attempt === attempt ? result : null;
+  return { url: current?.url, failed: current?.failed, retry: () => setAttempt(value => value + 1) };
+}
+
+function CoverBox({ url, preview, square = false, title, headers, onPick, onEdit, onClear, onUseCandidate, applyingCandidate }) {
   const label = square ? '小图封面' : '大图封面';
   const pickLabel = `${url ? '更换' : '设置'}${label}`;
   const cropLabel = `裁剪${label}`;
@@ -30,12 +64,17 @@ function CoverBox({ url, square = false, title, headers, onPick, onEdit }) {
     const controller = new AbortController();
     downloadRequest.current = controller;
     setDownloading(true);
+    let cover;
     try {
-      const { blob, format } = await readCoverFile(url, headers, controller.signal);
-      if (!controller.signal.aborted) downloadBlob(blob, coverFilename(title, square, format));
+      cover = await openCoverImage(url, headers, controller.signal);
+      if (!controller.signal.aborted) downloadBlob(cover.blob, coverFilename(title, square, cover.format));
     } catch (error) {
-      if (!controller.signal.aborted) Toast.error(error.message || '封面下载失败，请重试');
+      if (!controller.signal.aborted) {
+        Toast.error(error.message || '封面下载失败，请重试');
+        preview.retry();
+      }
     } finally {
+      cover?.release();
       if (downloadRequest.current === controller) {
         downloadRequest.current = null;
         setDownloading(false);
@@ -46,14 +85,25 @@ function CoverBox({ url, square = false, title, headers, onPick, onEdit }) {
     <div className="wx-preview-cover-label"><span>{label}</span><span>{square ? '1:1' : '2.35:1'}</span></div>
     <div className="wx-preview-cover-media">
       <button type="button" className="wx-preview-cover-pick" title={pickLabel} aria-label={pickLabel} onClick={onPick}>
-        {url ? <img src={url} alt="" /> : <ImagePlus size={19} aria-hidden="true" />}
+        {preview.url ? <img src={preview.url} alt="" /> : <ImagePlus size={19} aria-hidden="true" />}
       </button>
-      {url ? <button type="button" className="wx-preview-cover-crop" title={cropLabel} aria-label={cropLabel} onClick={onEdit}>
+      {preview.url ? <button type="button" className="wx-preview-cover-crop" title={cropLabel} aria-label={cropLabel} onClick={onEdit}>
         <Crop size={15} aria-hidden="true" />
       </button> : null}
     </div>
-    {url ? <Button size="small" theme="borderless" className="wx-preview-cover-download" icon={<Download size={14} />}
+    {preview.url ? <Button size="small" theme="borderless" className="wx-preview-cover-action" icon={<Download size={14} />}
       loading={downloading} disabled={downloading} onClick={download}>{downloadLabel}</Button> : null}
+    {url && !preview.url && <p className="wx-preview-cover-status" role="status">
+      {preview.failed ? '封面无法加载' : '正在加载封面…'}
+    </p>}
+    {preview.failed && <>
+      <Button size="small" theme="borderless" className="wx-preview-cover-action" aria-label={`重新加载${label}`} onClick={preview.retry}>重试</Button>
+      <Button size="small" theme="borderless" className="wx-preview-cover-action" aria-label={`清除${label}`} onClick={onClear}>清除封面</Button>
+    </>}
+    {!url && onUseCandidate ? <Button size="small" theme="borderless" className="wx-preview-cover-action" disabled={Boolean(applyingCandidate)}
+      loading={applyingCandidate === (square ? 'small' : 'big')} onClick={onUseCandidate}>
+      用来稿首图作{label}
+    </Button> : null}
   </div>;
 }
 
@@ -67,17 +117,25 @@ export default function ArticlePreviewModal({
   visible, onClose, isMobile,
   title = '', wxName = '', author = '', publishTime = '', body = null,
   coverBig = '', coverSmall = '', coverHeaders, output = 'article', onOutputChange,
-  onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {},
+  onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {}, onUseCoverCandidate,
 }) {
   const panelId = React.useId();
   const [mode, setMode] = React.useState('day');
   const [detailsOpen, setDetailsOpen] = React.useState(false);
+  const [applyingCandidate, setApplyingCandidate] = React.useState(null);
   React.useEffect(() => { if (!visible) setDetailsOpen(false); }, [visible]);
+  const detailsVisible = visible && (isMobile || detailsOpen);
+  const bigPreview = useCoverPreview(coverBig, coverHeaders, detailsVisible);
+  const smallPreview = useCoverPreview(coverSmall, coverHeaders, detailsVisible);
   const titleText = title || '（未填标题）';
   const meta = { wxName, author, publishTime };
   // When no square cover is selected, WeChat takes the center of the wide cover.
-  const smallForCard = coverSmall || coverBig;
+  const smallForCard = coverSmall ? smallPreview.url : bigPreview.url;
   const detailsIcon = detailsOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />;
+  async function applyCandidate(which) {
+    setApplyingCandidate(which);
+    try { await onUseCoverCandidate(which); } finally { setApplyingCandidate(null); }
+  }
 
   return <Modal title="推文预览" visible={visible} onCancel={onClose} footer={null}
     className={`wx-preview-dialog${isMobile ? '' : ' is-desktop'}${detailsOpen ? ' is-details-open' : ''}`}
@@ -108,8 +166,12 @@ export default function ArticlePreviewModal({
         <section>
           <h2>封面</h2>
           <div className="wx-preview-covers">
-            <CoverBox url={coverBig} title={title} headers={coverHeaders} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')} />
-            <CoverBox url={coverSmall} title={title} headers={coverHeaders} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')} />
+            <CoverBox url={coverBig} preview={bigPreview} title={title} headers={coverHeaders} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')}
+              onClear={() => onChangeMeta('coverBig', '')}
+              onUseCandidate={onUseCoverCandidate && (() => applyCandidate('big'))} applyingCandidate={applyingCandidate} />
+            <CoverBox url={coverSmall} preview={smallPreview} title={title} headers={coverHeaders} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')}
+              onClear={() => onChangeMeta('coverSmall', '')}
+              onUseCandidate={onUseCoverCandidate && (() => applyCandidate('small'))} applyingCandidate={applyingCandidate} />
           </div>
         </section>
         <section>
@@ -123,7 +185,7 @@ export default function ArticlePreviewModal({
         <section>
           <h2>分享 / 列表卡片</h2>
           <div className="wx-preview-share" role="group" aria-label="单图文分享卡片">
-            {coverBig ? <img src={coverBig} alt="" /> : null}
+            {bigPreview.url ? <img src={bigPreview.url} alt="" /> : null}
             <div><strong>{titleText}</strong></div>
           </div>
           <div className="wx-preview-list-card" role="group" aria-label="次条列表卡片">

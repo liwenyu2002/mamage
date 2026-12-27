@@ -15,10 +15,10 @@ import { manuscriptTopics } from './utils/manuscriptHandoff';
 import { articleImages } from './utils/newsArticle';
 import { indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 import WechatDraftBackups from './WechatDraftBackups';
+import Writer from './LazyAiNewsWriter';
 import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
 
 const Composer = React.lazy(() => import('./WechatComposer'));
-const Writer = React.lazy(() => import(/* webpackChunkName: "ai-news-writer" */ './AiNewsWriter'));
 const read = key => readDraftSnapshot(key).draft;
 function planArticleRemoval({ id, key, raw }, bases, activeKey) {
   const roots = bases.filter(Boolean).map(base => articleKey(base, id));
@@ -133,7 +133,9 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
       const photos = draft.photos || [];
       const hashtags = manuscriptTopics(draft);
       const wechat = { title: draft.title || '', markdownText: draft.markdown, manual: true, photos,
-        extra: { ...draft.extra, ...(hashtags && { hashtags }) }, generatedHtml: '', factCheck: null };
+        extra: { ...draft.extra, ...(hashtags && { hashtags }),
+          ...(draft.socialCoverCandidate && { socialCoverCandidate: draft.socialCoverCandidate }) },
+        generatedHtml: '', factCheck: null };
       return openArticle({
         channelContent: mode === 'edit' ? { wechat_article: wechat } : {},
         formValues: { ...(draft.asDocument ? draft.formValues : {}), ...(mode === 'material' ? { sourceMaterial } : {}) },

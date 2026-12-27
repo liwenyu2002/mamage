@@ -35,6 +35,7 @@
 }
 .ctr-delivery-issues > li + li { border-top: 1px solid var(--glass-line); }
 .ctr-delivery-issues p { margin: 4px 0 0; }
+.ctr-delivery-actions { display: grid; gap: 4px; }
 .ctr-icon-label, .ctr-icon-short { font-size: 11px; line-height: 1.15; white-space: nowrap; }
 .ctr-icon-short { display: none; }
 .ctr-icon {

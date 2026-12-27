@@ -59,7 +59,7 @@ import { articleKey, wechatDraftKey, hasWechatDraft, compositionBackupKind, comp
 import { articleBodyMarkdown } from './utils/newsArticle';
 import { MAX_WECHAT_GROUP_PHOTOS } from './utils/newsImageGroups';
 import useWechatDraftRecovery from './useWechatDraftRecovery';
-import useComposerDraftQueue from './wechat/useComposerDraftQueue';
+import useComposerDraftQueue, { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
 import useComposerStyleDrawer from './wechat/useComposerStyleDrawer';
 import { createComposerHistory } from './wechat/composerHistory';
 import { layoutSampleReferences, wechatSampleReference } from './wechat/sampleReferences';
@@ -128,6 +128,11 @@ function defaultFileName() {
   return `未命名推文 ${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function restorePreviewMeta(meta) {
+  const fields = ['wxName', 'author', 'publishTime', 'coverBig', 'coverSmall'];
+  return Object.fromEntries(fields.map(field => [field, typeof meta?.[field] === 'string' ? meta[field] : '']));
+}
+
 // The workspace confirms imports before mounting; reading initial state has no side effects.
 function buildInitialState(stored, imported) {
   const draft = stored || {};
@@ -137,25 +142,18 @@ function buildInitialState(stored, imported) {
   const blockConfig = (input.blockConfig && typeof input.blockConfig === 'object') ? input.blockConfig : null;
   const effective = blockConfig || THEME_PRESETS[themeKey] || THEME_PRESETS[DEFAULT_THEME_KEY];
 
-  // 文档来源优先级：矩阵导入 markdown > v3 草稿 doc > 旧草稿 markdown（一次性转块）> 空文档
-  let doc = null;
-  if (hasImport && Array.isArray(imported.doc)) {
-    doc = imported.doc;
-  } else if (hasImport && imported.markdown) {
-    doc = markdownToDoc(articleBodyMarkdown(imported.markdown, imported.title), { blockConfig: effective });
-  } else if (Array.isArray(draft.doc) && draft.doc.length) {
-    doc = draft.doc;
-  } else if (draft.markdown) {
-    doc = markdownToDoc(draft.markdown, { blockConfig: effective });
+  // Read all fields from the same snapshot. Old drafts can store the body as Markdown.
+  let doc = [];
+  if (Array.isArray(input.doc) && (hasImport || input.doc.length)) {
+    doc = input.doc;
+  } else if (typeof input.markdown === 'string' && input.markdown) {
+    const markdown = hasImport ? articleBodyMarkdown(input.markdown, input.title) : input.markdown;
+    doc = markdownToDoc(markdown, { blockConfig: effective });
   }
-  const title = hasImport ? imported.title || '' : draft.title || '';
+  const title = input.title || '';
   const digest = input.digest || '';
-  // 排版稿快照通常不带封面/作者/公众号名；不能因此把草稿里已填的 meta 清空。
-  const meta = (hasImport && imported.meta && typeof imported.meta === 'object' ? imported.meta : null)
-    || (draft.meta && typeof draft.meta === 'object' ? draft.meta : {});
-  const finalDoc = doc || [];
   const draftId = parseRecordId(draft.openId);
-  const hasBody = finalDoc.length > 0 || Boolean(title.trim() || digest.trim());
+  const hasBody = doc.length > 0 || Boolean(title.trim() || digest.trim());
   // Older local snapshots don't record whether the server has this text. Recover them as a copy.
   const pendingCreation = !hasImport && typeof draft.pendingCreation?.id === 'string' && typeof draft.pendingCreation.name === 'string'
     ? draft.pendingCreation : null;
@@ -164,14 +162,8 @@ function buildInitialState(stored, imported) {
   return {
     title,
     digest,
-    meta: {
-      wxName: meta.wxName || '',
-      author: meta.author || '',
-      publishTime: meta.publishTime || '',
-      coverBig: meta.coverBig || '',
-      coverSmall: meta.coverSmall || '',
-    },
-    doc: finalDoc,
+    meta: restorePreviewMeta(input.meta),
+    doc,
     themeKey,
     blockConfig,
     sourceDocument: input.sourceDocument || null,
@@ -236,11 +228,14 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const styleCloseRef = React.useRef(null);
   const canvasApiRef = React.useRef(null); // CanvasEditor 命令式句柄（insertIntoRawCaret 容器内嵌套插入）
   const HISTORY_KEY = DRAFT_KEY ? `${DRAFT_KEY}:history` : null;
+  const loadedCanonicalDraft = React.useContext(RestoredLayoutDraft);
   const historyRef = React.useRef(null);
   const persistedHistory = React.useRef(null);
   if (!historyRef.current) {
     const recoveredKey = manualEditor?.initial?.key;
-    historyRef.current = createComposerHistory(layout, initial.historyRevision, [recoveredKey && recoveredKey + ':history', HISTORY_KEY]);
+    // A staged replacement may have the same text as the outgoing draft.
+    const keys = initial.imported && !loadedCanonicalDraft ? [] : [recoveredKey && recoveredKey + ':history', HISTORY_KEY];
+    historyRef.current = createComposerHistory(layout, initial.historyRevision, keys);
   }
   const [historyTick, setHistoryTick] = React.useState(0); // 撤销/重做按钮禁用态的重渲信号
   const [replaceTarget, setReplaceTarget] = React.useState(null); // 换样式模式：目标块 uid
@@ -521,6 +516,30 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   React.useLayoutEffect(() => () => coverRequest.current?.abort(), [scopeHeaders, active]);
   const currentContent = React.useRef(archiveContent);
   React.useLayoutEffect(() => { currentContent.current = archiveContent; }, [archiveContent]);
+  const candidatePreview = React.useRef(null);
+  React.useLayoutEffect(() => {
+    if (!articlePreviewOpen || !active || view !== 'editor') return;
+    candidatePreview.current = {};
+    return () => { candidatePreview.current = null; };
+  }, [articlePreviewOpen, active, view, scopeHeaders]);
+  const socialCoverCandidate = sourceDocument?.extra?.socialCoverCandidate;
+  const coverCandidateId = parseRecordId(socialCoverCandidate?.photoId);
+  const useCoverCandidate = which => {
+    const field = which === 'small' ? 'coverSmall' : 'coverBig';
+    const visit = candidatePreview.current;
+    const draft = currentContent.current;
+    if (!visit || !coverCandidateId || draft.meta[field]) return;
+    const projectId = parseRecordId(socialCoverCandidate.projectId);
+    return confirmPhotos([{ id: coverCandidateId }], ([photo]) => {
+      if (projectId && projectId !== parseRecordId(photo.projectId)) {
+        Toast.warning('来稿首图已移至其他相册，请重新选图');
+        return false;
+      }
+      const url = layoutCoverUrl(photo.url, coverCandidateId);
+      setPreviewMeta(meta => meta[field] ? meta : { ...meta, [field]: url });
+      return true;
+    }, () => candidatePreview.current === visit && currentContent.current === draft);
+  };
   const clipboardScope = React.useRef(null);
   const clipboardPending = React.useRef(null);
   const [clipboardConfirmation, setClipboardConfirmation] = React.useState(null);
@@ -1174,7 +1193,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       const checking = Boolean(previewMeta.coverBig || previewMeta.coverSmall);
       setDeliveryReview({ issues, checking });
       if (!checking) return;
-      const coverIssues = await checkDeliveryCovers(previewMeta, request.signal);
+      const coverIssues = await checkDeliveryCovers(previewMeta, scopeHeaders, request.signal);
       if (!request.signal.aborted) setDeliveryReview({ issues: [...issues, ...coverIssues], checking: false });
     } catch {
       if (!request.signal.aborted) {
@@ -1209,6 +1228,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       target?.focus({ preventScroll: true });
       target?.scrollIntoView({ block: 'center' });
     });
+  }
+
+  function clearDeliveryCover(issue) {
+    if (previewMeta[issue.target]?.trim() !== issue.coverSource) {
+      runDeliveryCheck();
+      return;
+    }
+    setPreviewMeta(meta => meta[issue.target]?.trim() === issue.coverSource ? { ...meta, [issue.target]: '' } : meta);
+    setDeliveryReview(review => review && { ...review, issues: review.issues.filter(item => item !== issue) });
   }
 
   const runWechatCopy = React.useCallback(async (scope, copy, onCopied) => {
@@ -1377,7 +1405,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const nextBlockConfig = (next && next.blockConfig && typeof next.blockConfig === 'object') ? next.blockConfig : null;
     const nextThemeKey = (next && next.themeKey) || DEFAULT_THEME_KEY;
     setTitle((next && next.title) || '');
-    setPreviewMeta(next?.meta || { wxName: '', author: '', publishTime: '', coverBig: '', coverSmall: '' });
+    setPreviewMeta(restorePreviewMeta(next?.meta));
     setDigest((next && next.digest) || '');
     setThemeKey(nextThemeKey);
     setSourceDocument(next?.sourceDocument || null);
@@ -2175,7 +2203,11 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
               <strong>{issue.label}</strong>
               <p>{issue.problems.join('；')}</p>
             </div>
-            <Button size="small" aria-label={`定位到${issue.label}`} onClick={() => locateDeliveryIssue(issue)}>去处理</Button>
+            <div className="ctr-delivery-actions">
+              <Button size="small" aria-label={`定位到${issue.label}`} onClick={() => locateDeliveryIssue(issue)}>去处理</Button>
+              {issue.coverSource && <Button size="small" theme="borderless" aria-label={`清除${issue.label}`}
+                onClick={() => clearDeliveryCover(issue)}>清除封面</Button>}
+            </div>
           </li>)}
         </ul> : deliveryReview && !deliveryReview.checking ? <p role="status">本次检查未发现待处理项。</p> : null}
       </Modal>
@@ -2240,6 +2272,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         coverBig={previewMeta.coverBig}
         coverSmall={previewMeta.coverSmall}
         coverHeaders={scopeHeaders}
+        onUseCoverCandidate={coverCandidateId ? useCoverCandidate : undefined}
         onChangeMeta={setMetaField}
         onPickCover={which => openPhotoPicker({ cover: which })}
         onEditCover={handleRequestCoverEdit}
