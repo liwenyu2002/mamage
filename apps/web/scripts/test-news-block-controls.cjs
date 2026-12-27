@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
+const { confirmNewUsage, waitForRevision, assertResolved } = require('./test-news-editor-selection.cjs');
 const draftKey = 'mamage.aiNewsWriter.draft.v2:900003:900003';
 const markdown = '# 学生实践交流\n\n同学们介绍了项目的观察过程。\n\n教师结合项目进展提出建议。\n\n![活动现场](/__news-qa/images/1681.jpg)';
 
@@ -55,8 +56,10 @@ async function main() {
         await menu.getByRole('button', { name: 'AI 辅助', exact: true }).click();
         await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).waitFor();
         await page.getByRole('button', { name: '润色', exact: true }).click();
+        const polished = await waitForRevision(page, 'polish');
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         await page.getByRole('button', { name: '采用修改', exact: true }).click();
+        await assertResolved(page);
         await editor.locator('[data-news-index="1"]').evaluate(element => {
           element.closest('.ProseMirror').focus();
           const range = document.createRange(); range.setStart(element.firstChild, 1); range.collapse(true);
@@ -64,9 +67,11 @@ async function main() {
         });
         await page.keyboard.press('Shift');
         await handle.hover(); await handle.click(); await menu.getByRole('button', { name: 'AI 辅助', exact: true }).click();
-        await page.getByRole('button', { name: '补全', exact: true }).click();
+        await confirmNewUsage(page, page.getByRole('button', { name: '补全', exact: true }));
+        assert.notEqual(await waitForRevision(page, 'complete'), polished);
         await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
         await page.getByRole('button', { name: '采用修改', exact: true }).click();
+        await assertResolved(page);
         await editor.locator('[data-news-index="1"]').click();
         await handle.hover(); await handle.click(); await menu.getByRole('button', { name: 'AI 辅助', exact: true }).click();
         await page.getByRole('dialog', { name: 'AI 就地改稿', exact: true }).waitFor();
@@ -88,6 +93,7 @@ async function main() {
         const emptyBefore = await editor.locator('[data-news-index]').allTextContents();
         assert.equal(emptyBefore.filter(text => !text).length, 2);
         await page.reload(); await editor.waitFor();
+        await assertResolved(page);
         assert.deepEqual(await editor.locator('[data-news-index]').allTextContents(), emptyBefore, 'inserted empty paragraphs survive reload');
         await page.getByRole('button', { name: '撤销编辑', exact: true }).click();
         assert.equal((await editor.locator('[data-news-index]').allTextContents()).filter(text => !text).length, 1);
@@ -160,6 +166,7 @@ async function main() {
         await page.getByRole('button', { name: '重做编辑', exact: true }).click();
         assert.equal(await caption.isVisible(), false);
         await page.reload(); await editor.waitFor();
+        await assertResolved(page);
         assert.equal(await caption.isVisible(), false, 'removed captions stay removed after reload');
         assert.equal(await photo.locator('img').getAttribute('src'), originalURL);
         await photoHandle.hover(); await photoHandle.click();

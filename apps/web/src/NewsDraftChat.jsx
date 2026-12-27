@@ -35,7 +35,8 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
   const [question, setQuestion] = React.useState(initial.version === 2 ? initial.question || '' : '');
   const [instruction, setInstruction] = React.useState('');
   const [scope, setScope] = React.useState(initial.proposal ? 'proposal' : 'selection');
-  const [open, setOpen] = React.useState(Boolean(initial.pending || initial.proposal));
+  const [open, setOpen] = React.useState(() => Boolean(initial.pending ||
+    (initial.proposal && contentSignature(article) === contentSignature(initial.proposal.base))));
   const openReason = React.useRef(initial.pending || initial.proposal ? 'resume' : 'selection');
   const [anchor, setAnchor] = React.useState(initial.pending?.anchor || initial.proposal?.anchor || null);
   const [position, setPosition] = React.useState({ left: 12, top: 100, width: 420 });
@@ -47,7 +48,7 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
   const busy = React.useRef(false);
   const savedRaw = React.useRef(initial.raw);
   const settled = React.useRef(null);
-  const knownReceipt = React.useRef(initial.pending ? null : initial.context?.clientRequestId);
+  const knownReceipt = React.useRef(initial.pending ? null : initial.knownReceipt || initial.context?.clientRequestId);
   const receiptKey = storageKey && `${storageKey}:revision:${execution}`;
   const alive = React.useRef(true);
   const current = proposal && contentSignature(article) === contentSignature(proposal.base);
@@ -118,29 +119,56 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
   }, [open, place]);
   React.useLayoutEffect(() => { if (open) place(); }, [open, anchor, place]);
   React.useLayoutEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const remember = React.useCallback(value => {
-    if (!storageKey) return false;
+  const checkSnapshot = React.useCallback(() => {
     try {
-      if (localStorage.getItem(storageKey) !== savedRaw.current) throw new Error('Draft changed');
+      if (storageKey && localStorage.getItem(storageKey) === savedRaw.current) return true;
+    } catch {
+      setError('无法读取本机改稿记录，请检查浏览器存储后重试。');
+      return false;
+    }
+    setError('其他页面已更新这份改稿，请重新打开草稿。');
+    return false;
+  }, [storageKey]);
+  const remember = React.useCallback((value, failureMessage) => {
+    if (!checkSnapshot()) return false;
+    try {
       const raw = JSON.stringify({ version: 2, execution, ...value });
-      localStorage.setItem(storageKey, raw);
+      if (raw !== savedRaw.current) localStorage.setItem(storageKey, raw);
       savedRaw.current = raw;
       setStorageFailed(false);
       return true;
     } catch {
-      setStorageFailed(true);
+      if (failureMessage) setError(failureMessage);
+      else setStorageFailed(true);
       return false;
     }
-  }, [storageKey, execution]);
+  }, [storageKey, execution, checkSnapshot]);
+  const acknowledge = React.useCallback(() => {
+    const id = settled.current;
+    if (!id) return;
+    knownReceipt.current = id;
+    settled.current = null;
+    completeNewsSubmission(receiptKey, id, id).catch(() => {});
+  }, [receiptKey]);
+  React.useEffect(() => {
+    // A reload can interrupt the IndexedDB acknowledgement after the local decision.
+    const id = initial.knownReceipt;
+    if (id) completeNewsSubmission(receiptKey, id, id).catch(() => {});
+  }, [initial.knownReceipt, receiptKey]);
   React.useEffect(() => {
     if (pending || (!proposal && !context && !question && !settled.current)) return;
-    if (remember({ proposal, context, question }) && settled.current) {
-      const id = settled.current;
-      knownReceipt.current = id;
-      settled.current = null;
-      completeNewsSubmission(receiptKey, id, id).catch(() => {});
-    }
-  }, [pending, proposal, context, question, receiptKey, remember]);
+    if (remember({ proposal, context, question })) acknowledge();
+  }, [pending, proposal, context, question, acknowledge, remember]);
+  const resolveProposal = adopt => {
+    if (!proposal || pending || busy.current || (adopt && (!current || disabled))) return;
+    // Closing the panel is reversible. Only an explicit decision retires the
+    // snapshot, keeping the receipt for an identical request after undo/reload.
+    const id = settled.current || knownReceipt.current;
+    if (!remember({ knownReceipt: id }, '无法保存处理结果，请释放浏览器空间后重试。建议仍保留。')) return;
+    acknowledge();
+    if (adopt) onApply(proposal);
+    setProposal(null); setContext(null); setQuestion(''); setInstruction(''); setError(''); setOpen(false);
+  };
   React.useEffect(() => {
     if (!pending || submitting) return undefined;
     return pollEditorJob(`/api/wechat-compositions/revision/${pending.clientRequestId}`, {
@@ -182,6 +210,7 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
     const token = getToken();
     let submittedId;
     try {
+      if (!checkSnapshot()) return;
       const data = {
         source: snapshot.source, instruction: snapshot.instruction,
         mode: snapshot.mode || 'custom', target: snapshot.target || null, originalSelection: snapshot.originalSelection || null, conversation: snapshot.conversation || [],
@@ -203,10 +232,8 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
       }
       const next = { ...snapshot, clientRequestId: intent.clientRequestId };
       // Keep the existing draft recovery snapshot durable before any network write.
-      if (!remember({ pending: next })) {
-        setError('无法保存改稿进度。请重新打开草稿，或释放浏览器存储后重试。');
-        return;
-      }
+      if (!remember({ pending: next }, '无法保存改稿进度。请重新打开草稿，或释放浏览器存储后重试。')) return;
+      settled.current = null;
       setPending(next); setProposal(null); setContext(next); setQuestion(''); setInstruction('');
       submittedId = next.clientRequestId;
       await request('/api/wechat-compositions/revision', {
@@ -268,13 +295,14 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
     {(pending?.originalSelection || (scope === 'proposal' && context?.originalSelection)) ? <p className="news-chat-scope">允许为衔接调整同一句文字，句外内容保持不变</p> : null}
     <div className="news-chat-presets">
       {REVISION_ACTIONS.filter(item => ['polish', 'shorten', 'expand', ...(followUp ? [] : ['complete', 'add_paragraph'])].includes(item.value)).map(item =>
-        <button type="button" key={item.value} disabled={Boolean(pending) || disabled || (!followUp && !selectionCurrent) || (item.value === 'complete' && selection?.ranges?.length > 1)}
+        <button type="button" key={item.value} disabled={submitting || Boolean(pending) || disabled || (!followUp && !selectionCurrent) || (item.value === 'complete' && selection?.ranges?.length > 1)}
           onPointerDown={event => event.preventDefault()} onClick={() => send(item.value)}>{item.value === 'expand' ? '扩充' : item.label}</button>)}
     </div>
     {pending ? <p className="news-chat-pending" role="status"><span className="news-status-dot" />后台改稿中</p> : null}
     {question ? <p className="news-chat-question" role="status">{question}</p> : null}
     {error ? <p className="news-input-error" role="alert">{error}</p> : null}
-    {storageFailed && <p className="news-input-error" role="status">浏览器未能保存这次改稿，离开页面前请先采用或复制建议。</p>}
+    {storageFailed && !error && <p className="news-input-error" role="status">{proposal
+      ? '浏览器未能保存这次改稿，离开页面前请先采用或复制建议。' : '浏览器未能保存这次改稿，请检查本机存储空间。'}</p>}
     {pending && error ? <>
       <Button size="small" disabled={submitting || disabled} onClick={() => submit(pending)}>重试改稿任务</Button>
       <Button size="small" theme="borderless" disabled={submitting || disabled} onClick={() => submit(pending, true)}>另发新任务</Button>
@@ -289,12 +317,10 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
         </div>)}
       </div>
       {!current ? <p role="status">正文已修改，这份建议不能覆盖当前稿件。</p> : null}
-      <div className="news-chat-actions"><Button size="small" type="primary" disabled={!current || disabled} onClick={() => {
-        if (!current) return;
-        onApply(proposal); setProposal(null); setContext(null); setQuestion(''); setInstruction(''); setOpen(false);
-      }}>采用修改</Button><Button size="small" theme="borderless" onClick={() => {
-        setProposal(null); setContext(null); setQuestion(''); setInstruction(''); setOpen(false);
-      }}>放弃建议</Button></div>
+      <div className="news-chat-actions">
+        <Button size="small" type="primary" disabled={!current || disabled || submitting} onClick={() => resolveProposal(true)}>采用修改</Button>
+        <Button size="small" theme="borderless" disabled={submitting} onClick={() => resolveProposal(false)}>放弃建议</Button>
+      </div>
     </div> : null}
     <div className="news-chat-input"><TextArea aria-label="改稿要求" value={instruction} onChange={setInstruction} rows={2} maxLength={2000}
       placeholder="希望怎么改？" disabled={Boolean(pending) || disabled}

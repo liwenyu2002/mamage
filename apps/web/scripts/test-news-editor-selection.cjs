@@ -1,9 +1,42 @@
 const assert = require('node:assert/strict');
 const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
 const draftKey = 'mamage.aiNewsWriter.draft.v2:900003:900003';
+const chatKey = draftKey + ':wechat_article:chat';
+const revisionPrefix = 'news-usability-fixture:900003:900003:revision:';
 const first = '学校在报告厅举行学生实践交流。';
 const second = '教师结合项目进展提出建议，师生共同讨论下一步。';
 const markdown = '# 学生实践交流\n\n' + first + '\n\n![活动现场](/__news-qa/images/1681.jpg)\n\n' + second;
+
+// Handle only the action that starts a second billable request.
+async function confirmNewUsage(page, button, accept = true) {
+  const confirmation = page.waitForEvent('dialog').then(async dialog => {
+    const expected = dialog.type() === 'confirm' && dialog.message().includes('新任务会另计用量');
+    if (expected && accept) await dialog.accept();
+    else await dialog.dismiss();
+    assert.ok(expected, dialog.message());
+  });
+  await Promise.all([confirmation, button.click()]);
+}
+
+async function waitForRevision(page, mode) {
+  // The click precedes the IndexedDB commit. Match the persisted selection
+  // to the offline server's receipt before allowing a reload.
+  const request = await page.waitForFunction(({ chatKey, revisionPrefix, mode }) => {
+    const pending = JSON.parse(localStorage.getItem(chatKey))?.pending;
+    if (!pending?.clientRequestId || pending.mode !== mode) return false;
+    const task = JSON.parse(localStorage.getItem(revisionPrefix + pending.clientRequestId));
+    return task?.payload.clientRequestId === pending.clientRequestId && task.payload.mode === mode && pending.clientRequestId;
+  }, { chatKey, revisionPrefix, mode });
+  return request.jsonValue();
+}
+
+async function assertResolved(page, receipt) {
+  const chat = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), chatKey);
+  assert.ok(!chat?.pending && !chat?.proposal && !chat?.context && !chat?.question, 'a decision retires the saved suggestion');
+  if (receipt) assert.equal(chat.knownReceipt, receipt, 'only the completed request identity should survive a decision');
+  assert.equal(await page.getByRole('dialog', { name: 'AI 就地改稿' }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: '查看修改建议' }).count(), 0);
+}
 
 async function select(page, start, end, crossParagraph = false) {
   await page.getByRole('textbox', { name: '正文段落 1', exact: true }).scrollIntoViewIfNeeded();
@@ -106,34 +139,101 @@ async function main() {
         assert.equal(await page.getByRole('textbox', { name: '正文段落 1', exact: true }).textContent(), first);
         assert.equal(await page.getByRole('button', { name: '撤销编辑', exact: true }).isDisabled(), true, 'selection paint never enters undo history');
 
-        await select(page, 2, 3, true);
-        await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('精简选中内容');
+        const shorten = page.getByRole('button', { name: '精简', exact: true });
+        const polish = page.getByRole('button', { name: '润色', exact: true });
+        const apply = page.getByRole('button', { name: '采用修改', exact: true });
+        const paragraph = page.getByRole('textbox', { name: '正文段落 1', exact: true });
+        const tasks = () => page.evaluate(prefix => Object.keys(localStorage).filter(k => k.startsWith(prefix)), revisionPrefix);
+        const selectAcrossPhoto = async () => {
+          await select(page, 2, 3, true);
+          await page.getByRole('textbox', { name: '改稿要求', exact: true }).fill('精简选中内容');
+        };
+        await selectAcrossPhoto();
         assert.deepEqual(await highlight.allTextContents(), [first.slice(2), second.slice(0, 3)]);
         assert.equal(await page.locator('.news-edit-photo .news-ai-selection').count(), 0, 'cross-photo selections never paint excluded captions');
-        await page.getByRole('button', { name: '精简', exact: true }).click();
+        await shorten.click();
+        const firstId = await waitForRevision(page, 'shorten');
         assert.equal(await highlight.count(), 2, 'pending requests keep the original target highlighted');
         await page.reload();
-        await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
+        await apply.waitFor();
         assert.deepEqual(await highlight.allTextContents(), [first.slice(2), second.slice(0, 3)], 'the same execution can resume its real selection snapshot');
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: '查看修改建议', exact: true }).click();
+        const other = width === 1440 ? await context.newPage() : null;
+        if (other) {
+          await other.goto(page.url());
+          await other.getByRole('button', { name: '采用修改', exact: true }).waitFor();
+          await page.bringToFront();
+        }
         await page.getByRole('button', { name: '放弃建议', exact: true }).click();
         assert.equal(await highlight.count(), 0);
+        await assertResolved(page, firstId);
+        await page.reload();
+        await paragraph.waitFor();
+        await assertResolved(page, firstId);
+        assert.equal(await paragraph.textContent(), first);
+
+        // A deliberate repeat with identical input still requires a fresh usage confirmation.
+        await selectAcrossPhoto();
+        await confirmNewUsage(page, shorten, false);
+        assert.deepEqual(await tasks(), [revisionPrefix + firstId]);
+        await page.keyboard.press('Escape');
 
         await select(page, 0, 2);
         await page.evaluate(() => {
           const write = Storage.prototype.setItem;
+          window.failChat = 'pending';
           Storage.prototype.setItem = function(key, value) {
-            if (String(key).endsWith(':chat')) throw new DOMException('fixture storage full', 'QuotaExceededError');
+            if (String(key).endsWith(':chat') && (window.failChat === 'all' || JSON.parse(value)[window.failChat])) {
+              if (window.failChat === 'pending') window.failedRequestId = JSON.parse(value).pending.clientRequestId;
+              throw new DOMException('fixture storage full', 'QuotaExceededError');
+            }
             return write.call(this, key, value);
           };
         });
-        await page.getByRole('button', { name: '润色', exact: true }).click();
+        await confirmNewUsage(page, polish);
+        await page.getByRole('alert').filter({ hasText: '无法保存改稿进度' }).waitFor();
+        assert.deepEqual(await tasks(), [revisionPrefix + firstId], 'a failed pending snapshot cannot start a billable request');
+        assert.equal(await apply.count(), 0);
+        assert.equal(await page.getByText(/采用或复制建议/).count(), 0);
+        await page.evaluate(() => { window.failChat = 'proposal'; });
+        await polish.click(); // retry the already confirmed intent
+        const retryId = await waitForRevision(page, 'polish');
+        assert.equal(retryId, await page.evaluate(() => window.failedRequestId), 'retry uses the original confirmed receipt');
+        assert.notEqual(retryId, firstId);
         await page.getByText('浏览器未能保存这次改稿，离开页面前请先采用或复制建议。', { exact: true }).waitFor();
-        await page.getByRole('button', { name: '采用修改', exact: true }).waitFor();
-        await page.getByRole('button', { name: '采用修改', exact: true }).click();
+        await apply.waitFor();
+        if (other) {
+          const newer = await page.evaluate(key => localStorage.getItem(key), chatKey);
+          for (const name of ['采用修改', '放弃建议']) {
+            await other.getByRole('button', { name, exact: true }).click();
+            await other.getByRole('alert').filter({ hasText: /其他页面/ }).waitFor();
+            assert.equal(await other.getByRole('textbox', { name: '正文段落 1', exact: true }).textContent(), first);
+            assert.equal(await page.evaluate(key => localStorage.getItem(key), chatKey), newer);
+          }
+          await other.close();
+        }
+        await page.evaluate(() => { window.failChat = 'all'; });
+        await apply.click();
+        await page.getByRole('alert').filter({ hasText: /保存.*处理结果/ }).waitFor();
+        assert.equal(await paragraph.textContent(), first);
+        await page.evaluate(() => { window.failChat = 'proposal'; });
+        await apply.click();
+        assert.notEqual(await paragraph.textContent(), first);
         assert.equal(await highlight.count(), 0);
+        await assertResolved(page, retryId);
         await page.getByRole('button', { name: '撤销编辑', exact: true }).click();
-        assert.equal(await page.getByRole('textbox', { name: '正文段落 1', exact: true }).textContent(), first);
+        assert.equal(await paragraph.textContent(), first);
         assert.equal(await highlight.count(), 0);
+        await page.reload();
+        await paragraph.waitFor();
+        await assertResolved(page, retryId);
+        assert.equal(await paragraph.textContent(), first);
+        assert.equal((await tasks()).length, 2);
+        await select(page, 0, 2);
+        await confirmNewUsage(page, polish, false);
+        await page.keyboard.press('Escape');
+        assert.equal((await tasks()).length, 2);
 
         await select(page, 0, 2);
         await page.keyboard.press('Escape');
@@ -149,4 +249,5 @@ async function main() {
     }
   } finally { await close(); }
 }
-main().catch(error => { console.error(error.stack); process.exitCode = 1; });
+module.exports = { confirmNewUsage, waitForRevision, assertResolved };
+if (require.main === module) main().catch(error => { console.error(error.stack); process.exitCode = 1; });

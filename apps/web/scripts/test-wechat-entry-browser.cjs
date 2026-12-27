@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
+const { confirmNewUsage } = require('./test-news-editor-selection.cjs');
 const manualKey = 'wechat-composer-draft.v2:900003:900003';
 const aiKey = `${manualKey}:ai`;
 const old = { id: 401, name: '原有推文', title: '原有推文标题', draftKind: 'layout',
@@ -111,7 +112,16 @@ async function main() {
         await page.getByRole('textbox', { name: '稿件标题', exact: true }).waitFor();
         if (width === 1440) {
           await page.getByRole('button', { name: '补充材料 / 重新生成' }).click();
-          await page.getByRole('button', { name: '重新生成', exact: true }).click();
+          const batchKey = 'news-usability-fixture:900003:900003';
+          const previous = await page.evaluate(key => JSON.parse(localStorage.getItem(key)).payload.clientRequestId, batchKey);
+          assert.ok(previous);
+          await confirmNewUsage(page, page.getByRole('button', { name: '重新生成', exact: true }));
+          await page.waitForFunction(({ batchKey, previous }) => {
+            const batch = JSON.parse(localStorage.getItem(batchKey));
+            const article = JSON.parse(localStorage.getItem('mamage.wechat.workflow.v1:900003:900003:active-article'));
+            const draft = JSON.parse(localStorage.getItem('mamage.aiNewsWriter.draft.v2:900003:900003:article:' + article));
+            return batch?.payload.clientRequestId && batch.payload.clientRequestId !== previous && batch.id === draft?.batchId;
+          }, { batchKey, previous });
           const title = page.getByRole('textbox', { name: '稿件标题', exact: true });
           await title.fill('人工修改的测试标题');
           await title.press('Tab');
