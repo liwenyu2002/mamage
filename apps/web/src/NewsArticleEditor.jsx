@@ -7,9 +7,11 @@ import { keymap } from 'prosemirror-keymap';
 import 'prosemirror-view/style/prosemirror.css';
 import './NewsArticleEditor.css';
 import { TextArea, Toast } from './ui';
+import { readVisualViewport } from './ui/visualViewport';
 import { editorDocument, editorMarkdown, editorSelection, setEditorBlockStyle, editorPhotoGroups,
   changeEditorImageGroup, moveEditorPhoto, newEditorGalleryId, newsEditorSchema as schema } from './utils/newsEditorModel';
 import { editorPhotoDropPlacement } from './utils/newsEditorPhotoDrag';
+import { NEWS_EDIT_LIMIT } from './utils/newsWriterState';
 import { MAX_WECHAT_GROUP_PHOTOS, draftGalleryColumns } from './utils/newsImageGroups';
 import { beginDrag, registerDropZone } from './wechat/pointerDrag';
 import { NewsPhotoPicker } from './newsDialogs';
@@ -20,6 +22,63 @@ import { withGalleryPhotoId } from './utils/galleryOriginals.js';
 import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 
 const MemoizedBlockControls = React.memo(NewsBlockControls);
+
+// The writer owns undo/redo. Keep just the selections for its local edits, using
+// the same Markdown strings, never retaining ProseMirror documents or DOM nodes.
+function selectionSnapshot(state, markdown, caption) {
+  return { markdown, size: state.doc.content.size, bookmark: state.selection.getBookmark(), caption };
+}
+
+function rememberSelection(history, before, after, group, now) {
+  if (before.markdown === after.markdown) return;
+  history.future.length = 0;
+  history.redoRequested = false;
+  const edits = history.past;
+  const last = edits.at(-1);
+  // Match recordNewsEdit's typing window, including intermediate IME candidates.
+  if (group && last?.group === group && last.after.markdown === before.markdown && now >= last.time && now - last.time < 750) {
+    last.after = after;
+    last.time = now;
+  } else {
+    edits.push({ before, after, group, time: now });
+    if (edits.length > NEWS_EDIT_LIMIT) edits.shift();
+  }
+}
+
+function restoredSelection(history, from, to, doc) {
+  // A → B → A can have different selections on each visit to A. Only the
+  // adjacent undo/redo steps are candidates, even when the text is identical.
+  const { past, future, redoRequested } = history;
+  history.redoRequested = false;
+  const back = past.at(-1), forward = future.at(-1);
+  const undo = back && back.after.markdown === from && back.before.markdown === to;
+  const redo = forward && forward.before.markdown === from && forward.after.markdown === to;
+  if (redo && (!undo || redoRequested)) {
+    past.push(future.pop());
+    return forward.after.size === doc.content.size ? forward.after : null;
+  }
+  if (undo) {
+    future.push(past.pop());
+    return back.before.size === doc.content.size ? back.before : null;
+  }
+  return null;
+}
+
+// After a reload there is no live bookmark. Resolve a text edit within its block
+// so a shorter paragraph cannot send the next keystroke into a following heading.
+function selectionWithoutBookmark(state, doc) {
+  const { $head } = state.selection;
+  if ($head.depth === 1 && state.doc.childCount === doc.childCount) {
+    const index = $head.index(0), before = $head.parent, after = doc.child(index);
+    if (before.type === after.type && before.attrs.href === after.attrs.href) {
+      const end = before.content.findDiffEnd(after.content);
+      // The common prefix and suffix may overlap, e.g. when both sentences end in "。".
+      const offset = end ? Math.max(end.b, before.content.findDiffStart(after.content) + Math.max(0, end.b - end.a)) : $head.parentOffset;
+      return TextSelection.create(doc, doc.resolve(0).posAtIndex(index) + 1 + offset);
+    }
+  }
+  return TextSelection.near(doc.resolve(Math.min(state.selection.from, doc.content.size)));
+}
 
 function isInlineTextChange(before, after) {
   if (before.childCount !== after.childCount) return false;
@@ -80,7 +139,12 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     return href => gallerySource(href)?.url ?? null;
   }, [photos]);
   const host = React.useRef(null), view = React.useRef(null), emitted = React.useRef(markdown);
-  const callbacks = React.useRef(null); callbacks.current = { onChange, onSelectionChange, onUndo, onRedo };
+  const selectionEdits = React.useRef({ past: [], future: [] }), resumeSelection = React.useRef(false);
+  const callbacks = React.useRef(null);
+  callbacks.current = { onChange, onSelectionChange,
+    onUndo: () => { selectionEdits.current.redoRequested = false; onUndo?.(); },
+    onRedo: () => { selectionEdits.current.redoRequested = true; onRedo?.(); },
+  };
   const editSession = React.useRef(`manual-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const typing = React.useRef({ group: 0, caret: null });
   const captureRef = React.useRef(null), pointerDown = React.useRef(false);
@@ -189,13 +253,16 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
         const boundary = transaction.getMeta('newsEditBoundary') || replacement;
         if (boundary || (typing.current.caret !== null && typing.current.caret !== origin.pos)) typing.current.group++;
         const group = boundary ? null : `${editSession.current}:${origin.depth ? origin.before() : 0}:${typing.current.group}`;
-        const previousDoc = editor.state.doc;
+        const previousState = editor.state, previousDoc = previousState.doc, previousCaption = captionEditing.current;
         const nextState = editor.state.apply(transaction);
         if (transaction.docChanged || !locatedSelection.current?.eq(nextState.selection)) locatedSelection.current = null;
-        if (captionEditing.current !== null) {
-          const mapped = transaction.mapping.map(captionEditing.current);
-          captionEditing.current = nextState.selection.$from.parent.type.name === 'photo' && nextState.selection.$from.before() === mapped ? mapped : null;
-        }
+        // A hidden figcaption makes Chromium compose in the next text block.
+        // Keep it open on insertion and when typing deletes the last character.
+        const { $from, empty } = nextState.selection;
+        const caption = $from.parent.type === schema.nodes.photo ? $from.before() : null;
+        const keepOpen = previousCaption !== null && transaction.mapping.map(previousCaption) === caption;
+        const editEmpty = caption !== null && transaction.docChanged && empty && !$from.parent.textContent.trim();
+        captionEditing.current = !transaction.getMeta('removeCaption') && (keepOpen || editEmpty) ? caption : null;
         editor.updateState(nextState);
         if (transaction.docChanged) {
           if (isInlineTextChange(previousDoc, nextState.doc)) {
@@ -207,8 +274,11 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
           } else resetBlockLayout(nextState.doc);
           setEditorDoc(nextState.doc);
           typing.current.caret = editor.state.selection.from;
-          emitted.current = editorMarkdown(editor.state.doc).markdown;
-          callbacks.current.onChange(emitted.current, { group }); callbacks.current.onSelectionChange?.(null); updateMeta(editor.state.doc);
+          const nextMarkdown = editorMarkdown(nextState.doc).markdown, now = Date.now();
+          rememberSelection(selectionEdits.current, selectionSnapshot(previousState, emitted.current, previousCaption),
+            selectionSnapshot(nextState, nextMarkdown, captionEditing.current), group, now);
+          emitted.current = nextMarkdown;
+          callbacks.current.onChange(nextMarkdown, { group, now }); callbacks.current.onSelectionChange?.(null); updateMeta(nextState.doc);
         }
       },
       handleTextInput: (editor, from, to, text) => {
@@ -232,8 +302,16 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       handleDOMEvents: {
         // Native focus can target any block. ProseMirror's delayed focus repair can
         // restore the previous block before it observes the new browser selection.
-        focus: () => true,
+        focus: editor => {
+          // Toolbar undo can rebuild the DOM while the editor is blurred.
+          if (resumeSelection.current) {
+            resumeSelection.current = false;
+            editor.focus();
+          }
+          return true;
+        },
         pointerdown: (editor, event) => {
+          resumeSelection.current = false;
           locatedSelection.current = null;
           lastCapture.current = null;
           callbacks.current.onSelectionChange?.(null);
@@ -355,11 +433,16 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
   }, []);
   React.useLayoutEffect(() => {
     if (markdown === emitted.current || !view.current) return;
+    const editor = view.current, doc = editorDocument(markdown, altFor, displayFor);
+    const saved = restoredSelection(selectionEdits.current, emitted.current, markdown, doc);
+    const selection = saved ? saved.bookmark.resolve(doc) : selectionWithoutBookmark(editor.state, doc);
     emitted.current = markdown;
-    captionEditing.current = null;
-    locatedSelection.current = null;
-    const doc = editorDocument(markdown, altFor, displayFor), position = Math.min(view.current.state.selection.from, doc.content.size);
-    view.current.updateState(EditorState.create({ schema, doc, selection: TextSelection.near(doc.resolve(position)), plugins: plugins(callbacks) }));
+    typing.current = { group: typing.current.group + 1, caret: null };
+    const emptyCaption = selection.empty && selection.$head.parent.type === schema.nodes.photo && !selection.$head.parent.textContent.trim();
+    captionEditing.current = saved ? saved.caption : emptyCaption && editor.hasFocus() ? selection.$head.before() : null;
+    resumeSelection.current = !!saved && !editor.hasFocus() && (!emptyCaption || saved.caption !== null);
+    locatedSelection.current = selection.empty ? null : selection;
+    editor.updateState(EditorState.create({ schema, doc, selection, plugins: plugins(callbacks) }));
     resetBlockLayout(doc);
     setEditorDoc(doc);
     updateMeta(view.current.state.doc);
@@ -422,6 +505,30 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     editor.focus();
   }, []);
   React.useLayoutEffect(() => {
+    const editor = view.current;
+    if (picking || !editor) return;
+    // The dialog, image load and soft keyboard can each change the available space.
+    const revealCaption = () => {
+      if (captionEditing.current === null || !editor.hasFocus()) return;
+      const caption = editor.nodeDOM(captionEditing.current)?.querySelector('.news-edit-caption');
+      if (!caption) return;
+      const rect = caption.getBoundingClientRect(), viewport = readVisualViewport();
+      if (rect.top < viewport.top || rect.bottom > viewport.top + viewport.height) {
+        caption.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+      }
+    };
+    const frame = requestAnimationFrame(revealCaption);
+    editor.dom.addEventListener('load', revealCaption, true);
+    window.addEventListener('resize', revealCaption);
+    window.visualViewport?.addEventListener('resize', revealCaption);
+    return () => {
+      cancelAnimationFrame(frame);
+      editor.dom.removeEventListener('load', revealCaption, true);
+      window.removeEventListener('resize', revealCaption);
+      window.visualViewport?.removeEventListener('resize', revealCaption);
+    };
+  }, [picking]);
+  React.useLayoutEffect(() => {
     const target = captionToResume.current;
     if (sourcePhoto || !target) return;
     captionToResume.current = null;
@@ -454,8 +561,8 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     }
     if (action === 'addCaption') { focusCaption(target); return; }
     if (action === 'removeCaption' && node.type.name === 'photo') {
-      captionEditing.current = null;
-      editor.dispatch(editor.state.tr.delete(target.pos + 1, target.pos + node.nodeSize - 1).setMeta('newsEditBoundary', true)); return;
+      editor.dispatch(editor.state.tr.delete(target.pos + 1, target.pos + node.nodeSize - 1)
+        .setMeta('removeCaption', true).setMeta('newsEditBoundary', true)); return;
     }
     const inside = editor.state.selection.from >= target.pos + 1 && editor.state.selection.to <= target.pos + node.nodeSize - 1;
     if (action === 'format' && node.type.name !== 'photo') {

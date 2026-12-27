@@ -99,9 +99,185 @@ async function verifyRapidBlockInput(page) {
   assert.equal(await page.getByRole('textbox', { name: '正文段落 2', exact: true }).textContent(), second);
 }
 
+// Drive Chromium's IME path so the editor sees live composition and candidate replacement.
+async function composePinyin(page, spelling, text, whileComposing) {
+  const session = await page.context().newCDPSession(page);
+  const compose = part => session.send('Input.imeSetComposition', {
+    text: part, selectionStart: part.length, selectionEnd: part.length,
+  });
+  try {
+    await compose(spelling);
+    if (whileComposing) await whileComposing();
+    await compose(text);
+    await session.send('Input.insertText', { text });
+    await afterLayout(page);
+  } finally { await session.detach(); }
+}
+
+async function assertRange(block, anchor, head = anchor) {
+  const actual = await block.evaluate(el => {
+    const sel = getSelection();
+    const offset = (node, index) => {
+      if (!el.contains(node)) return null;
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      range.setEnd(node, index);
+      return range.toString().length;
+    };
+    return {
+      focused: el.closest('.ProseMirror') === document.activeElement,
+      visible: !!el.getClientRects().length,
+      anchor: offset(sel.anchorNode, sel.anchorOffset), head: offset(sel.focusNode, sel.focusOffset),
+    };
+  });
+  assert.deepEqual(actual, { focused: true, visible: true, anchor, head }, await block.getAttribute('aria-label'));
+}
+
+async function verifyInputHistory({ base, newContext }, mobile) {
+  const context = await newContext({ viewport: { width: mobile ? 390 : 1440, height: 844 }, isMobile: mobile, hasTouch: mobile });
+  try {
+    const page = await context.newPage(), errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    const heading = '从观察到记录';
+    const article = ['# 学生实践交流', first, '## ' + heading, second, '![活动现场](/__news-qa/images/1681.jpg)'].join('\n\n');
+    await page.addInitScript(({ draftKey, article }) => {
+      if (sessionStorage.getItem('seeded')) return;
+      sessionStorage.setItem('seeded', '1');
+      localStorage.setItem(draftKey, JSON.stringify({
+        channelContent: { wechat_article: { title: '学生实践交流', markdownText: article, manual: true } },
+        activeChannelKey: 'wechat_article', selectedChannels: ['wechat_article'],
+      }));
+    }, { draftKey, article });
+    await page.goto(base + '/?channel=wechat');
+    const body = page.getByRole('textbox', { name: '正文段落 1', exact: true });
+    const subtitle = page.getByRole('textbox', { name: '二级标题', exact: true });
+    const captions = page.locator('.news-edit-caption');
+    const step = async (redo = false) => {
+      await page.keyboard.press(redo ? 'ControlOrMeta+Shift+z' : 'ControlOrMeta+z');
+      await afterLayout(page);
+    };
+    await body.waitFor();
+    if (mobile) {
+      await page.getByRole('button', { name: '编辑第 2 个内容块', exact: true }).tap();
+      await page.getByRole('dialog', { name: '段落操作' }).getByRole('button', { name: '在下方插入图片' }).tap();
+      const picker = page.getByRole('dialog');
+      await picker.getByRole('button', { name: /学生实践交流/ }).tap();
+      await picker.getByRole('button', { name: '选择照片 9240' }).tap();
+      await picker.getByRole('button', { name: /使用所选照片/ }).tap();
+      await picker.waitFor({ state: 'hidden' });
+      await page.setViewportSize({ width: 390, height: 468 });
+      await afterLayout(page);
+      const caption = captions.first();
+      await assertRange(caption, 0);
+      assert.ok(await caption.evaluate(el => {
+        const rect = el.getBoundingClientRect();
+        return el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2));
+      }), 'the empty caption stays reachable above the keyboard after the picker closes');
+      await composePinyin(page, 'yanhecaiyang', '沿河采样');
+      assert.deepEqual(await captions.allTextContents(), ['沿河采样', '活动现场']);
+      assert.equal(await subtitle.textContent(), heading);
+      await step();
+      await assertRange(caption, 0);
+      await step();
+      assert.deepEqual(await captions.allTextContents(), ['活动现场']);
+      await step(true);
+      await assertRange(caption, 0);
+      await step(true);
+      await assertRange(caption, 4);
+      for (const [name, offset] of [['撤销编辑', 0], ['重做编辑', 4]]) {
+        await page.getByRole('button', { name, exact: true }).tap();
+        await page.locator('.ProseMirror').focus();
+        await afterLayout(page);
+        await assertRange(caption, offset);
+      }
+      await body.tap();
+      await caption.tap({ position: { x: 6, y: 10 } });
+      await assertRange(caption, 0);
+      await composePinyin(page, 'tongxue', '同学');
+      await page.reload();
+      await caption.waitFor();
+      assert.deepEqual(await captions.allTextContents(), ['同学沿河采样', '活动现场']);
+      assert.equal(await body.textContent(), first);
+      assert.equal(await subtitle.textContent(), heading);
+    } else {
+      await body.click();
+      await page.keyboard.press('End');
+      await assertRange(body, first.length);
+      await composePinyin(page, 'zhiyuanzhezaichang', '志愿者在场。');
+      assert.equal(await body.textContent(), first + '志愿者在场。');
+      await step();
+      assert.equal(await body.textContent(), first);
+      await assertRange(body, first.length);
+      await step(true);
+      await assertRange(body, first.length + 6);
+      await step();
+      await composePinyin(page, 'shishengtongxing', '师生同行');
+      assert.equal(await body.textContent(), first + '师生同行');
+      assert.equal(await subtitle.textContent(), heading);
+      await page.reload();
+      await body.click();
+      await page.keyboard.press('End');
+      await afterLayout(page);
+      await step();
+      await assertRange(body, first.length);
+      await step(true);
+      await assertRange(body, first.length + 4);
+      await subtitle.click();
+      await page.keyboard.press('End');
+      await page.keyboard.press('Shift+ArrowLeft');
+      await page.keyboard.press('Shift+ArrowLeft');
+      await assertRange(subtitle, 6, 4);
+      await composePinyin(page, 'faxian', '发现');
+      assert.equal(await subtitle.textContent(), '从观察到发现');
+      await step();
+      assert.equal(await subtitle.textContent(), heading);
+      await assertRange(subtitle, 6, 4);
+      await step(true);
+      await assertRange(subtitle, 6);
+      await step();
+      await composePinyin(page, 'shijian', '实践');
+      // Returning to identical Markdown must not conflate two different ranges.
+      await page.keyboard.press('Shift+ArrowLeft');
+      await page.keyboard.press('Shift+ArrowLeft');
+      await afterLayout(page);
+      await page.keyboard.insertText('践');
+      await afterLayout(page);
+      await page.keyboard.press('ArrowLeft');
+      await afterLayout(page);
+      await composePinyin(page, 'shi', '实');
+      await step();
+      await assertRange(subtitle, 4);
+      await step();
+      await assertRange(subtitle, 6, 4);
+      await step(true);
+      await assertRange(subtitle, 5);
+      await step(true);
+      await assertRange(subtitle, 5);
+      await page.reload();
+      await subtitle.waitFor();
+      assert.equal(await subtitle.textContent(), '从观察到实践');
+      assert.equal(await body.textContent(), first + '师生同行');
+      assert.equal(await captions.textContent(), '活动现场');
+      await captions.click();
+      await page.keyboard.press('End');
+      await afterLayout(page);
+      for (let i = 0; i < '活动现场'.length; i++) await page.keyboard.press('Backspace');
+      await afterLayout(page);
+      await assertRange(captions, 0);
+      await composePinyin(page, 'jiaoliu', '交流');
+      assert.equal(await captions.textContent(), '交流');
+      assert.equal(await subtitle.textContent(), '从观察到实践');
+    }
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ mobile, pinyin: true, undoSelection: true, captionInput: true }));
+  } finally { await context.close(); }
+}
+
 async function main() {
   const { base, newContext, close } = await openOfflineWorkbench('news-editor-selection');
   try {
+    await verifyInputHistory({ base, newContext }, false);
+    await verifyInputHistory({ base, newContext }, true);
     for (const width of [1440, 390]) {
       const context = await newContext({ viewport: { width, height: 960 } });
       try {
@@ -249,5 +425,5 @@ async function main() {
     }
   } finally { await close(); }
 }
-module.exports = { confirmNewUsage, waitForRevision, assertResolved };
+module.exports = { confirmNewUsage, waitForRevision, assertResolved, composePinyin, assertRange };
 if (require.main === module) main().catch(error => { console.error(error.stack); process.exitCode = 1; });

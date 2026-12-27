@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { createServer, output, root } = require('./serve-news-usability.cjs');
+const { composePinyin, assertRange } = require('./test-news-editor-selection.cjs');
 const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
 const draftRoot = 'mamage.aiNewsWriter.draft.v2:900003:900003';
 const pressKey = draftRoot + ':press_release';
@@ -861,10 +862,16 @@ async function main() {
         assert.equal(await textValue(page.getByRole('textbox', { name: '正文段落 1', exact: true })), '旧稿正文没有一级标题。');
         const legacyBody = page.getByRole('textbox', { name: '正文段落 1', exact: true });
         await legacyBody.click();
-        await page.locator('.ProseMirror').dispatchEvent('compositionstart', { data: 'zhong' });
-        assert.equal(await floating.isVisible(), false, 'composition starts without the AI popup interrupting the editor');
-        await page.locator('.ProseMirror').dispatchEvent('compositionend', { data: '中' });
-        await page.waitForTimeout(80);
+        await page.keyboard.press('Home');
+        await page.keyboard.press('ArrowRight');
+        await page.keyboard.press('ArrowRight');
+        await composePinyin(page, 'zhong', '中', async () => {
+          assert.equal(await floating.isVisible(), false, 'composition starts without the AI popup interrupting the editor');
+        });
+        assert.equal(await textValue(legacyBody), '旧稿中正文没有一级标题。');
+        await page.keyboard.press('ControlOrMeta+z');
+        await assertRange(legacyBody, 2);
+        assert.equal(await textValue(legacyBody), '旧稿正文没有一级标题。');
         const beforeEnter = await textValue(legacyBody);
         await selectText(page, legacyBody, 2);
         await page.keyboard.press('Enter');
