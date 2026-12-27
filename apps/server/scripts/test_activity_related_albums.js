@@ -412,3 +412,119 @@ test('replacing an original at the same thumbnail address expires the cross-albu
     assert.equal(compares, 2, 'the same media version does not trigger another comparison');
   }, async () => ++compares === 1 ? [{ projectId: 2, photoIds: [21, 22] }] : []);
 });
+
+test('leader warms one cross-album batch after all local matches and rotates past changed sources', activityDbTest, () =>
+  fixture(async ({ db, api }) => {
+    const { createWorker } = require('../lib/activity_photo_worker');
+    await db.query(`INSERT INTO projects(id,name,organization_id,unit_id,admin_id,event_date)
+      VALUES(6,'另一本册',10,20,7,'2025-09-23');
+      INSERT INTO activity_events(id,scope_key,name,created_by) VALUES(6,'10:20','活动',7);
+      INSERT INTO activity_albums(event_id,project_id,detached) VALUES(6,6,0);
+      INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
+        VALUES(2,1,'公众号','同册','https://example.org/2','b','linked'),
+              (3,6,'公众号','另册','https://example.org/3','c','linked'),
+              (4,6,'公众号','待审','https://example.org/4','d','pending');
+      INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
+        SELECT a.id,c.blocks,'正文',0 FROM activity_assets a JOIN activity_article_archives c ON c.asset_id=1 WHERE a.id>1`);
+    const calls = [];
+    let leader = false;
+    const worker = createWorker({ db, isLeader: () => leader, reports: new Map(),
+      matcher: async ({ projectId, articles }) => {
+        calls.push(['local', projectId]);
+        return { matches: articles.map(({ id }) => ({ id, state: 'empty', photoIds: [] })) };
+      },
+      matchRelatedPhotos: async ({ scope, article, albums }) => {
+        calls.push([scope, article.id, albums.map(a => a.projectId)]);
+        return [{ projectId: 2, photoIds: [21, 22] }];
+      },
+    });
+    await worker.sweep();
+    assert.deepEqual(calls, []);
+    leader = true;
+    await worker.sweep();
+    assert.deepEqual(calls, [['local', 1], ['local', 6], ['10:20', 1, [2]]]);
+    await db.query("UPDATE activity_assets SET title='已更新' WHERE id=1");
+    await worker.sweep();
+    await worker.sweep();
+    assert.deepEqual(calls.slice(3), [['10:20', 2, [2]], ['10:20', 3, [2]]]);
+    await worker.sweep();
+    await worker.sweep();
+    assert.deepEqual(calls.slice(5), [['10:20', 1, [2]]]);
+    assert.deepEqual((await db.query('SELECT asset_id FROM activity_album_scans ORDER BY asset_id'))[0]
+      .map(row => row.asset_id), [1, 2, 3]);
+    assert.deepEqual((await api('/albums/2')).events, []);
+    const page = await api(basePath);
+    assert.equal(page.pending, false);
+    assert.deepEqual(page.suggestions.map(item => item.assetId).sort(), [1, 2]);
+    await worker.stop();
+  }, () => assert.fail('the page should reuse the prepared results')));
+
+test('background rechecks native unrestricted sources, skips broken bindings and never saves archives', activityDbTest, () =>
+  fixture(async ({ db }) => {
+    const { createRelatedAlbums } = require('../lib/activity_related_albums');
+    const source = { projectId: 1, assetId: 1, orgId: 10, unitId: 20 };
+    const related = createRelatedAlbums({ pool: db, match: async () => [] });
+    for (const change of [{ orgId: 11 }, { unitId: 30 }, { unitId: null }, { assetId: 2 }]) {
+      assert.equal(await related.prepare({ ...source, ...change }), false);
+    }
+    await db.query('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
+    assert.equal(await related.prepare(source), false);
+    await db.query('UPDATE projects SET restricted_to_user_id=NULL WHERE id=1; UPDATE activity_albums SET section_id=999');
+    assert.equal(await related.prepare(source), false);
+    await db.query("UPDATE activity_albums SET section_id=NULL; UPDATE activity_assets SET state='excluded'");
+    assert.equal(await related.prepare(source), false);
+    assert.deepEqual((await db.query('SELECT * FROM activity_album_scans'))[0], []);
+    await db.query("UPDATE activity_assets SET state='linked'; DELETE FROM activity_article_archives");
+    await related.prepare(source);
+    assert.deepEqual((await db.query('SELECT asset_id FROM activity_article_archives'))[0], []);
+  }));
+
+test('worker uses a null-user reader, shares the page lock and advances past a failed full batch', async t => {
+  const { createRelatedAlbums } = require('../lib/activity_related_albums');
+  const activities = require('../lib/activity_assets');
+  const assets = require('../lib/queries/activity_assets');
+  const dao = require('../lib/queries/activity_related_albums');
+  const conn = { async beginTransaction() {}, async commit() {}, async rollback() {}, release() {},
+    async query() { return [[{ id: 1, blocks: [image(1), image(2)] }]]; } };
+  const pool = { getConnection: async () => conn };
+  const source = { orgId: 10, unitId: 20, projectId: 1, assetId: 1 };
+  const project = { id: 1, organization_id: 10, unit_id: 20, albumDate: day };
+  t.mock.method(assets, 'project', async () => project);
+  t.mock.method(activities, 'album', async () => project);
+  t.mock.method(activities, 'list', async (_, ctx, options) => {
+    assert.deepEqual(options, { projectId: 1, unrestricted: true, lock: false });
+    if (!ctx.workspace.userId) assert.deepEqual(ctx.workspace,
+      { enabled: true, role: 'viewer', orgId: 10, unitId: 20, userId: null });
+    return [{ id: 5, date: day, canEdit: !!ctx.workspace.userId, albums: [{ projectId: 1 }] }];
+  });
+  t.mock.method(assets, 'linkedArticles', async (_, scope, events, id, lock) => {
+    assert.deepEqual([scope, events, lock], ['10:20', [5], false]);
+    return [{ ...news, id: 1, eventId: 5, url: 'https://example.org/a' }];
+  });
+  t.mock.method(dao, 'targets', async () => [2, 3].map(projectId => ({ projectId, day })));
+  t.mock.method(dao, 'photoRevisions', async () => new Map([2, 3].map(id => [id, { count: dao.PHOTO_SCAN_LIMIT }])));
+  t.mock.method(dao, 'photos', async (_, ctx, ids) => ids.map(projectId => ({ id: projectId, projectId })));
+  let now = Date.now(), scan;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(dao, 'scans', async () => new Map([[1, scan]]));
+  t.mock.method(dao, 'claim', async () => true);
+  t.mock.method(dao, 'finish', async (_, article, key, matches, next_run) => {
+    scan = { fingerprint: article.fingerprint, scan_key: key, matches, next_run };
+  });
+  const calls = [];
+  const worker = createRelatedAlbums({ pool, match: async ({ albums, onIncomplete }) => {
+    calls.push(albums.map(a => a.projectId));
+    onIncomplete(2);
+    return [];
+  } });
+  const page = createRelatedAlbums({ pool, match: async () => [] });
+  const ctx = { scope: '10:20', workspace: { enabled: true, role: 'manager', userId: 7, orgId: 10, unitId: 20 } };
+  await Promise.all([worker.prepare(source), worker.prepare(source)]);
+  assert.deepEqual(calls, [[2]]);
+  now = scan.next_run;
+  assert.equal(await worker.prepare(source), true);
+  assert.deepEqual(calls, [[2], [3]]);
+  assert.equal((await page.suggest(ctx, 1)).pending, true);
+  assert.equal(await worker.prepare(source), false);
+  await new Promise(resolve => setImmediate(resolve));
+});

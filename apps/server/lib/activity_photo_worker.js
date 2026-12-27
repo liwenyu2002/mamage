@@ -5,7 +5,10 @@ const { articles } = require('./activity_assets');
 const { archivedImage } = require('./queries/activity_assets');
 const { createArticlePhotoLookup, matchArticlePhotos } = require('./activity_article_photos');
 const { preparedStore } = require('./activity_photo_lookup');
+const { createRelatedAlbums } = require('./activity_related_albums');
 
+const RELATED_CHECKS = 8;
+const START = { projectId: 0, assetId: 0 };
 const INTERVAL = 5 * 60_000;
 const PAGE = 32;
 
@@ -22,16 +25,21 @@ async function targets(db, after) {
   return rows;
 }
 
-function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, reports = configuredReports(), replenish }) {
+function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, matchRelatedPhotos, reports = configuredReports(), replenish }) {
   const prepared = preparedStore(db);
   const lookup = createArticlePhotoLookup({ db, matcher, prepared });
   const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: matchRelatedPhotos });
+  let after = START;
   let timer, running, stopped = false;
   const active = () => !stopped && isLeader();
   const warn = error => console.warn('[activity-photo-worker]', error.code || error.name);
 
   async function sweep() {
     if (active() && replenish) await replenish(active).catch(warn);
+    // Keep only IDs from the existing pass. A hot album or a failing article
+    // must not monopolize the one comparison batch allowed per sweep.
+    const candidates = [];
     let cursor = 0;
     while (active()) {
       const page = await targets(db, cursor);
@@ -42,9 +50,17 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
         const scope = `${orgId}:${unitId || 0}`;
         const ctx = { scope, workspace, reports: reports.get(scope) };
         try {
-          await lookup.prepare({ scope, projectId }, withPhotos => withTransaction(db, async conn => ({
-            ...await articles(conn, ctx, projectId, withPhotos), readArchived,
-          })));
+          await lookup.prepare({ scope, projectId }, withPhotos => withTransaction(db, async conn => {
+            const input = await articles(conn, ctx, projectId, withPhotos);
+            if (unitId && projectId >= after.projectId && candidates.length < RELATED_CHECKS) {
+              const ids = input.articles.filter(a => !a.unavailable &&
+                (projectId > after.projectId || a.id > after.assetId)).map(a => a.id).sort((a, b) => a - b);
+              for (const assetId of ids.slice(0, RELATED_CHECKS - candidates.length)) {
+                candidates.push({ projectId, assetId, orgId, unitId, reports: ctx.reports });
+              }
+            }
+            return { ...input, readArchived };
+          }));
         } catch (error) {
           if (error.status !== 404 && error.code !== 'MATCH_BUSY') warn(error);
         }
@@ -52,6 +68,15 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
       if (page.length < PAGE) break;
     }
     if (active()) await prepared.pruneExpired(128);
+    for (const candidate of candidates) {
+      if (!active()) return;
+      after = candidates.length < RELATED_CHECKS && candidate === candidates.at(-1)
+        ? START : { projectId: candidate.projectId, assetId: candidate.assetId };
+      try {
+        if (await related.prepare(candidate, active)) return;
+      } catch (error) { warn(error); }
+    }
+    if (!candidates.length) after = START;
   }
   function wake() {
     if (stopped || running) return;

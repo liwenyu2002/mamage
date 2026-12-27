@@ -192,8 +192,32 @@ function plenaryEvidence(code, year) {
   };
 }
 
+const CREDIT = /作者|记者|通讯员|编辑|责编|撰稿|供稿|供图|摄影|摄像|图文|审校|审核|校对|来源|署名|[图文摄编][:|/]/;
+// 没有“老师”后缀时，姓名后须有标点或明确的行文线索，避免把“刘震宇”当成“刘震”。
+const AFTER_NAME = /^(?:$|[^\p{L}\p{N}]|出席|参加|主持|致辞|发言|讲话|主讲|授课|讲授|分享|带来|发表|表示|指出|一行|到访|来访|应邀|受邀|作报告|在|为|与|向|以)/u;
+
+function personEvidence(name) {
+  const person = name.match(/^(\p{Script=Han}{2,3})(区长|老师)$/u);
+  if (!person) return null;
+  const role = person[2] === '区长' ? '副?区长' : '副?院长';
+  const mention = new RegExp(role + '的?' + person[1] + '(?:老师)?', 'u');
+  return (_title, body, day) => {
+    for (const line of body.split(/[。！？；!?;\r\n]/)) {
+      const text = fold(line);
+      if (text.length > 300 || CREDIT.test(text) || /预告|将于|报名|往届|去年|资料图/.test(text)) continue;
+      const found = text.match(mention);
+      if (!found || (!found[0].endsWith('老师') && !AFTER_NAME.test(text.slice(found.index + found[0].length)))) continue;
+      if (text.match(DATE)?.length !== 1 || !dateEvidence([text], day)) continue;
+      return `正文提及“${found[0]}”，与“${name}”的称谓对应关系待核对`;
+    }
+    return null;
+  };
+}
+
 function albumEvidence(event, year) {
   const name = clean(event.name).normalize('NFKC');
+  const person = personEvidence(name);
+  if (person && (!event.albumTitle || fold(event.albumTitle) === name)) return { check: person, person: true };
   const hall = name.match(/^([A-Z]{3,12})\s*主会场(?:\s*[-_—]?\s*会务拍摄)?$/);
   if (hall) return { check: plenaryEvidence(hall[1], year), plenary: true };
   const alias = bilingualName(name);
@@ -316,7 +340,8 @@ function match(clue, row, captureDays) {
   if (published != null && (published < clue.from || published > clue.until)) return null;
   const offset = day != null && published != null ? (published - day) / DAY : null;
   if (clue.race) return matchTournament(clue, row, offset);
-  const fields = [row.title, row.summary, bodyText(row)].map(fold);
+  const body = bodyText(row);
+  const fields = [row.title, row.summary, body].map(fold);
   const names = fields.map(letters);
   const reasons = [];
   let source = 0, fallback = false;
@@ -330,8 +355,10 @@ function match(clue, row, captureDays) {
       // 主会场也可能只是分会报道中的背景，原名命中仍要核对本届和报道主体。
       if (index < 0 || alternative?.plenary) {
         if (!alternative || offset < 0 || /预告|报名|预约|倒计时|即将|将于|明日|议程|预热|前瞻|在即/.test(fields[0])) return null;
-        const evidence = alternative.check(fields[0], fields[2], day);
+        // 人名称谓要保留正文分段，避免跨段拼接日期和姓名。
+        const evidence = alternative.check(fields[0], alternative.person ? body : fields[2], day);
         if (!evidence) return null;
+        if (alternative.person) source = 2;
         reasons.push(evidence);
         if (index < 0) { fallback = true; continue; }
       }
@@ -348,6 +375,8 @@ function match(clue, row, captureDays) {
   const years = fields[0].match(YEAR) || fields[source].match(YEAR);
   if (year && years && !years.some(item => item.startsWith(year))) return null;
   const sameDate = dateEvidence(fields, day);
+  // 称谓补召回不能用其他连续拍摄日替代活动日。
+  if (fallback && alternative.person && (offset == null || !sameDate)) return null;
   let captureDay;
   if (sameDate === false) {
     // 仅整册连续拍摄可为后续会期作证。不能用发稿日或同系列不同期补齐。

@@ -50,12 +50,14 @@ async function authorize(db, ctx, projectId, write) {
   return project;
 }
 
-async function sources(db, ctx, project, assetId) {
+async function sources(db, ctx, project, { assetId, background = false } = {}) {
   const projectId = project.id;
-  const events = await activities.list(db, ctx, { projectId, unrestricted: true, lock: !!assetId });
-  const eligible = new Map(events.filter(e => e.canEdit && !e.albums.some(a => a.needsReview)).map(e => [e.id, e]));
-  const rows = await assets.linkedArticles(db, ctx.scope, [...eligible.keys()], assetId, !!assetId);
-  await loadArchives(db, ctx, rows);
+  const lock = !!assetId && !background;
+  const events = await activities.list(db, ctx, { projectId, unrestricted: true, lock });
+  const eligible = new Map(events.filter(e => !e.albums.some(a => a.needsReview) &&
+    (background ? e.albums.some(a => a.projectId === projectId) : e.canEdit)).map(e => [e.id, e]));
+  const rows = await assets.linkedArticles(db, ctx.scope, [...eligible.keys()], assetId, lock);
+  await loadArchives(db, ctx, rows, { persist: !background, capture: false });
   const fallback = !project.albumDate && rows.some(a => !eligible.get(a.eventId).date)
     ? await dao.captureDay(db, ctx, projectId) : null;
   return rows.filter(a => a.archive?.blocks.length || a.illustrationUrls?.length || (a.intelId && !a.stale)).map(article => {
@@ -96,11 +98,13 @@ async function candidatePlan(db, ctx, source, targetId) {
 
 // Compare changed albums only. Preserve the photo budget across each job;
 // unprocessed albums stay eligible for the next poll instead of being cached as misses.
-function scanBatch(source, changed) {
-  const ordered = [...changed].sort((a, b) => {
-    const distance = target => target.day ? Math.abs(days(target.day, source.day || source.publishedAt)) : Infinity;
-    return distance(a) - distance(b) || a.projectId - b.projectId;
-  });
+function scanBatch(source, changed, cached) {
+  const distance = target => target.day ? Math.abs(days(target.day, source.day || source.publishedAt)) : Infinity;
+  // Drain unseen albums before retries, then retry the oldest failure first.
+  const retry = t => cached.failures?.[t.projectId]?.version === t.candidateVersion
+    ? cached.failures[t.projectId].retryAt : 0;
+  const ordered = [...changed].sort((a, b) =>
+    retry(a) - retry(b) || distance(a) - distance(b) || a.projectId - b.projectId);
   let used = 0;
   return ordered.filter(target => {
     if (target.photoCount < 2) return true;
@@ -184,7 +188,7 @@ async function review(db, ctx, projectId, assetId, body) {
   for (const key of [projectId, targetId].sort((a, b) => a - b)) {
     projects.set(key, await authorize(db, ctx, key, true));
   }
-  const [source] = await sources(db, ctx, projects.get(projectId), assetId);
+  const [source] = await sources(db, ctx, projects.get(projectId), { assetId });
   if (!source) throw stale();
   const scan = (await dao.scans(db, projectId, [assetId], true)).get(assetId);
   const { targets } = await candidatePlan(db, ctx, source, targetId);
@@ -206,10 +210,15 @@ async function review(db, ctx, projectId, assetId, body) {
   return { ok: true };
 }
 
-function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }) {
-  // At most one comparison in this process. Other readers can use completed
-  // results immediately and poll for the remaining work while the page is open.
-  let busy = false;
+// The router and the leader worker are constructed independently.
+const scanners = new WeakMap();
+function createRelatedAlbums({ pool, readImage, match }) {
+  if (!scanners.has(pool)) scanners.set(pool, { busy: false });
+  const scanner = scanners.get(pool);
+  if (!match) {
+    scanner.match ??= createRelatedMatcher();
+    match = scanner.match;
+  }
 
   async function run(ctx, { source, key, plan, batch, cached }) {
     try {
@@ -243,15 +252,24 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
       await dao.finish(pool, source, key, { items, versions, failures }, nextRun);
     } catch (error) {
       console.warn('[activity-album-scan-cache]', error.code || error.name);
-    } finally { busy = false; }
+    } finally { scanner.busy = false; }
   }
 
-  async function suggest(ctx, projectId) {
+  async function schedule(ctx, projectId, background) {
     let job;
     try {
       const response = await withTransaction(pool, async db => {
-        const project = await authorize(db, ctx, projectId, false);
-        const articles = await sources(db, ctx, project);
+        let project;
+        if (background) {
+          // Recheck the native binding after the local pass. No shared or private albums.
+          project = await assets.project(db, projectId);
+          const { orgId, unitId } = ctx.workspace;
+          if (!project || project.restricted_to_user_id != null ||
+              Number(project.organization_id) !== orgId || Number(project.unit_id) !== unitId) return;
+        } else {
+          project = await authorize(db, ctx, projectId, false);
+        }
+        const articles = await sources(db, ctx, project, { assetId: background?.assetId, background: !!background });
         const scans = await dao.scans(db, projectId, articles.map(a => a.id));
         const suggestions = [];
         let pending = false;
@@ -265,7 +283,7 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
             continue;
           }
           const plan = await candidatePlan(db, ctx, source);
-          suggestions.push(...await visible(db, ctx, source, cached, plan.targets));
+          if (!background) suggestions.push(...await visible(db, ctx, source, cached, plan.targets));
           if (scan?.fingerprint === source.fingerprint && scan.next_run > now &&
               cached.running) {
             pending = true;
@@ -281,26 +299,36 @@ function createRelatedAlbums({ pool, readImage, match = createRelatedMatcher() }
           });
           if (!changed.length) continue;
           pending = true;
-          if (!busy) {
-            busy = true;
-            job = { source, key: randomUUID(), plan, batch: scanBatch(source, changed), cached };
+          if (!scanner.busy && (!background || background.active())) {
+            job = { source, key: randomUUID(), plan, batch: scanBatch(source, changed, cached), cached };
+            scanner.busy = true;
             if (!await dao.claim(db, source, job.key, now, scan?.scan_key)) {
               job = null;
-              busy = false;
+              scanner.busy = false;
             }
           }
         }
         return { pending, suggestions, scope: ctx.scope, ...(Number.isFinite(retryAt) && { retryAfterMs: Math.max(1, retryAt - Date.now()) }) };
       });
+      if (background) {
+        if (job) await run(ctx, job);
+        return !!job;
+      }
       if (job) setImmediate(() => run(ctx, job));
       return response;
     } catch (error) {
-      if (job) busy = false;
+      if (job) scanner.busy = false;
       throw error;
     }
   }
 
-  return { suggest, review };
+  async function prepare({ orgId, unitId, projectId, assetId, reports }, active = () => true) {
+    if (!active() || scanner.busy || !orgId || !unitId || !projectId || !assetId) return false;
+    const workspace = { enabled: true, role: 'viewer', orgId, unitId, userId: null };
+    return schedule({ scope: `${orgId}:${unitId}`, workspace, reports }, projectId, { assetId, active });
+  }
+
+  return { suggest: (ctx, projectId) => schedule(ctx, projectId), prepare, review };
 }
 
 module.exports = { createRelatedAlbums };

@@ -124,6 +124,49 @@ const hall = { name: 'ICAIS 主会场-会务拍摄', date: event.date };
 const festival = { name: '才聚中关村 社会实践嘉年华', date: event.date };
 const coverage = (title, plainText = '') => article(1, { title, plainText });
 
+const district = { name: '唐超区长', albumTitle: '唐超区长', date: '2026-04-13' };
+const teacher = { name: '刘震老师', date: district.date };
+const visit = '4月13日下午，北京中关村学院邀请海淀区副区长的唐超老师走进课堂。';
+const talk = '4月13日，北京中关村学院院长刘震出席座谈会。';
+const campusNews = (plainText, overrides) => article(1, { title: '校园动态', publishedAt: '2026-04-16', plainText, ...overrides });
+
+test('整册人名称谓仅作待核对候选，原名优先，观察库允许活动后发稿', async t => {
+  const { db, add } = monitor(t);
+  add(1, { title: '校园动态', text: visit, time: '2026-04-16T10:00:00+08:00' });
+  add(2, { title: '唐超区长来访', time: '2026-04-17T10:00:00+08:00' });
+  const result = await findCandidates(db, '1:2', district);
+  assert.deepEqual(ids(result), [2, 1]);
+  assert.match(result[0].reason, /标题提及“唐超区长”/);
+  assert.match(result[1].reason, /正文.*副区长的唐超老师.*待核对.*4月13日.*后 3 天/);
+  assert.deepEqual(ids(await findCandidates(db, '1:2', district, new Set([url(1)]))), [2]);
+  assert.deepEqual(ids(rankCandidates(district, [campusNews('4月13日下午，北京中关村学院…海淀区副区长的唐超老师…')])), [1]);
+  const [item] = rankCandidates(teacher, [campusNews(talk)]);
+  assert.match(item.reason, /正文.*院长刘震.*待核对.*4月13日/);
+  assert.deepEqual(ids(rankCandidates({ ...teacher, name: '陈晓明老师' },
+    [campusNews('2026年4月13日，院长陈晓明主持座谈会。')])), [1]);
+});
+
+test('称谓补召回要求正文同句同日，不借用发稿、摘要、其他场次或署名', () => {
+  for (const row of [
+    campusNews('北京中关村学院院长刘震出席。', { publishedAt: district.date, summary: talk }),
+    campusNews('4月13日举办活动。院长刘震参加另一次座谈。'),
+    campusNews('4月13日举办活动\n院长刘震参加另一次座谈。'),
+    campusNews('4月13日开幕，4月14日院长刘震出席。'),
+    campusNews('4月13日，刘震发言。'), campusNews('4月13日，院长刘震宇发言。'),
+    campusNews('4月13日，刘震同学和院长王明发言。'),
+    campusNews('4月13日，编辑：院长刘震。'), campusNews('4月13日活动现场，摄影｜院长刘震。'),
+    campusNews('4月13日活动纪实 文 | 院长刘震。'), campusNews('发布时间：4月13日，院长刘震主讲。'),
+    campusNews('报名截止：4月13日，院长刘震主讲。'), campusNews('往期报道\n推荐阅读\n' + talk),
+    campusNews('2025年' + talk), campusNews(talk, { publishedAt: '2026-04-12' }), campusNews(talk, { publishedAt: null }),
+    campusNews(talk.replace('13日', '14日')), campusNews(talk, { summary: '活动时间：4月14日' }),
+    campusNews(talk, { title: '讲座预告' }), campusNews(talk, { title: '4月14日座谈会举行' }),
+  ]) assert.deepEqual(rankCandidates(teacher, [row], undefined, { captureDays: ['2026-04-14'] }), [], row.plainText);
+  for (const text of ['4月13日，唐超老师出席。', '4月13日，院长唐超出席。', '4月13日，副区长王明和唐超老师出席。',
+    '4月13日，海淀区副区长唐超然讲话。', '4月13日，撰稿：海淀区副区长的唐超老师。']) {
+    assert.deepEqual(rankCandidates(district, [campusNews(text)]), [], text);
+  }
+});
+
 test('双语整册优先原名，只以标题中完整中文长名补召回，不截断跨语言复合活动', () => {
   const title = '教育何为？| 北纬诺贝巅峰对话 @ICAIS 2026 Day 2';
   const result = rankCandidates(dialogue, [
@@ -203,6 +246,7 @@ test('整册题头、正文同日和完整副题两段缺一不可，不能从�
 
 test('补召回仅限有明确日期、无具体分区、无正式描述标题和期次约束的整册', () => {
   for (const [album, row] of [[dialogue, coverage('北纬诺贝巅峰对话')], [hall, coverage('ICAIS 2026开幕')],
+    [district, campusNews(visit)], [teacher, campusNews(talk)],
     [festival, coverage('才聚中关村·实践育新锐', '9月23日，嘉年华开幕，社会实践启动。')]]) {
     for (const change of [{ date: null }, { dateFromDescription: true }, { sectionId: 7 }, { sectionName: '开幕式' },
       { albumDescription: album.name + '圆满举行' }, { name: album.name + '第二场' }, { albumTitle: '第三届专题' }]) {
