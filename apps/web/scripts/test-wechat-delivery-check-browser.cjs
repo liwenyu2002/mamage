@@ -41,6 +41,11 @@ async function bundle() {
           import './global.css';
           import { createAppRoot } from './createAppRoot';
           import WechatComposer from './WechatComposer';
+          import { bindTabWorkspace, setToken } from './services/sessionToken';
+          if (window.fixtureClipboardSession) {
+            setToken('synthetic-session');
+            bindTabWorkspace({ 'x-mamage-unit-id': '23' });
+          }
           import { checkDelivery, inspectClipboardOutput } from './wechat/deliveryCheck';
           const app = createAppRoot();
           window.inspectClipboardOutput = inspectClipboardOutput;
@@ -63,7 +68,8 @@ async function bundle() {
   });
   const html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<link rel="stylesheet" href="/' + output.find(asset => asset.fileName.endsWith('.css')).fileName + '">' +
-    '<div id="root"></div><script type="module" src="/' + output.find(chunk => chunk.isEntry).fileName + '"></script>';
+    '<div id="root"></div><div class="mamage-toast-root"><div role="status"></div><div role="alert"></div></div>' +
+    '<script type="module" src="/' + output.find(chunk => chunk.isEntry).fileName + '"></script>';
   return { html, files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
@@ -253,11 +259,83 @@ async function verify(browser, app, width) {
   }
 }
 
+async function verifyDelayedHttpCopy(browser, app) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(9000);
+  const release = Promise.withResolvers();
+  let manifests = 0;
+  try {
+    await page.addInitScript(() => {
+      window.fixtureClipboardSession = true;
+      window.fixtureDraft = { title: '延迟验权', doc: [
+        { kind: 'para', uid: 'intro', html: '已经核实的正文。' },
+        { kind: 'styled', type: 'imageCard', uid: 'gallery', photoId: 52, src: '/api/image/52.png?ma=old-fixture' },
+      ] };
+      window.actualCopies = [];
+      document.addEventListener('copy', event => {
+        const html = event.clipboardData.getData('text/html');
+        window.actualCopies.push({ active: navigator.userActivation.isActive, renewed: html.includes('ma=new-fixture') });
+      });
+    });
+    await page.route('**/*', async route => {
+      const url = new URL(route.request().url());
+      if (url.origin !== origin) return route.abort();
+      if (route.request().isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+      const asset = app.files.get(url.pathname);
+      if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript',
+        body: asset.source || asset.code });
+      if (url.pathname === '/api/photos/delivery-sources') {
+        manifests++;
+        assert.deepEqual(route.request().postDataJSON().photoIds, [52]);
+        await release.promise;
+        return route.fulfill({ json: { items: [{ id: 52, url: '/api/image/52.png?ma=new-fixture&original=1' }] } });
+      }
+      if (url.pathname === '/api/image/52.png') return route.fulfill({ status: 403 });
+      return route.fulfill({ json: { items: [], list: [] } });
+    });
+    await page.goto(origin);
+    assert.equal(await page.evaluate(() => window.isSecureContext), false);
+    const authorizing = page.waitForRequest(request => new URL(request.url()).pathname === '/api/photos/delivery-sources');
+    await page.getByRole('button', { name: '复制到公众号', exact: true }).click();
+    await authorizing;
+    // Let Chromium's real activation expire before fulfilling the request.
+    const cdp = await page.context().newCDPSession(page);
+    await new Promise(resolve => setTimeout(resolve, 5600));
+    const activation = await cdp.send('Runtime.evaluate', { expression: 'navigator.userActivation.isActive' });
+    assert.equal(activation.result.value, false);
+    release.resolve();
+    // Playwright locator evaluations can themselves grant activation while waiting.
+    // Observe the result through CDP without a user gesture before locating the button.
+    let state;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const { result } = await cdp.send('Runtime.evaluate', { expression:
+        "({ ready: [...document.querySelectorAll('[role=dialog]')].some(dialog => dialog.textContent.includes('配图已核验')), copies: window.actualCopies.length })",
+        returnByValue: true,
+      });
+      state = result.value;
+      if (state.ready || state.copies) break;
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.deepEqual(state, { ready: true, copies: 0 });
+    const confirmation = page.getByRole('dialog', { name: '配图已核验' });
+    await confirmation.getByRole('button', { name: '继续复制', exact: true }).click();
+    await confirmation.waitFor({ state: 'hidden' });
+    assert.equal(manifests, 1, 'the new gesture only writes the prepared payload');
+    assert.deepEqual(await page.evaluate(() => window.actualCopies), [{ active: true, renewed: true }]);
+    await page.getByText(/^已复制正文，去公众号后台粘贴/).waitFor();
+    console.log('HTTP 延迟验权后用新点击复制通过');
+  } finally {
+    release.resolve();
+    await page.close();
+  }
+}
+
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 320]) await verify(browser, app, width);
+    await verifyDelayedHttpCopy(browser, app);
   } finally {
     await browser.close();
   }

@@ -16,6 +16,7 @@
 //    在弹层内示错，不静默失败、不外抛、不自动 onCancel。
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import NativeDialog from '../ui/NativeDialog';
+import { readCoverFile } from './coverFile';
 import './imageEditor.css';
 
 const STAGE_MAX_W = 560;
@@ -46,7 +47,7 @@ const FILTER_PRESETS = [
   { key: 'fresh', label: '清新', values: { brightness: 1.08, contrast: 1.02, saturate: 1.15, grayscale: 0 } },
 ];
 
-const RATIOS = { free: null, '1:1': 1, '4:3': 4 / 3, '3:4': 3 / 4, '16:9': 16 / 9, '9:16': 9 / 16 };
+const RATIOS = { free: null, '2.35:1': 2.35, '1:1': 1, '4:3': 4 / 3, '3:4': 3 / 4, '16:9': 16 / 9, '9:16': 9 / 16 };
 const RATIO_ORDER = ['free', '1:1', '4:3', '3:4', '16:9', '9:16'];
 const RATIO_LABELS = { free: '自由', '1:1': '1:1', '4:3': '4:3', '3:4': '3:4', '16:9': '16:9', '9:16': '9:16' };
 
@@ -72,9 +73,10 @@ function defaultCropRect(ratioValue, dw, dh) {
 }
 
 // 等比缩到 maxW/maxH 内（不放大），供舞台显示尺寸使用。
-function fitContain(w, h, maxW, maxH) {
+function fitContain(w, h, maxW, maxH, round = true) {
   if (!w || !h) return { displayW: 1, displayH: 1 };
   const scale = Math.min(maxW / w, maxH / h, 1);
+  if (!round) return { displayW: w * scale, displayH: h * scale };
   return { displayW: Math.max(1, Math.round(w * scale)), displayH: Math.max(1, Math.round(h * scale)) };
 }
 
@@ -289,7 +291,8 @@ function CropOverlay({ stageRef, displayW, displayH, crop, ratioValue, onCropCha
   );
 }
 
-function ImageEditorModal({ visible, src, onCancel, onApply }) {
+function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, onApply }) {
+  const defaultRatio = coverRatio || 'free';
   const [loadStatus, setLoadStatus] = useState('loading'); // loading | ready | error
   const [loadErrorMsg, setLoadErrorMsg] = useState('');
   const [imgSize, setImgSize] = useState({ w: 0, h: 0 });
@@ -297,10 +300,14 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
   const [flipH, setFlipH] = useState(false);
   const [flipV, setFlipV] = useState(false);
   const [filters, setFilters] = useState(DEFAULT_FILTERS);
-  const [ratioKey, setRatioKey] = useState('free');
+  const [ratioKey, setRatioKey] = useState(defaultRatio);
   const [crop, setCrop] = useState({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
   const [exportError, setExportError] = useState(null);
+  const [coverFile, setCoverFile] = useState(null);
+  const [gifConfirmed, setGifConfirmed] = useState(false);
+  const [coverStageWidth, setCoverStageWidth] = useState(null);
 
+  const canvasAreaRef = useRef(null);
   const stageRef = useRef(null);
   const imgElRef = useRef(null);
   const prevVisibleRef = useRef(false);
@@ -317,7 +324,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
       setFlipH(false);
       setFlipV(false);
       setFilters(DEFAULT_FILTERS);
-      setRatioKey('free');
+      setRatioKey(defaultRatio);
       setCrop({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
       setExportError(null);
       setImgSize({ w: 0, h: 0 });
@@ -329,13 +336,50 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
         setLoadErrorMsg('');
       }
     }
-  }, [visible, src]);
+  }, [visible, src, defaultRatio]);
+
+  useEffect(() => {
+    if (!visible || !coverRatio || !src) return;
+    const controller = new AbortController();
+    let objectUrl;
+    setCoverFile(null);
+    setGifConfirmed(false);
+    setRatioKey(defaultRatio);
+    setLoadStatus('loading');
+    readCoverFile(src, coverHeaders, controller.signal).then(({ blob, format }) => {
+      if (controller.signal.aborted) return;
+      objectUrl = URL.createObjectURL(blob);
+      setCoverFile({ src, ratio: coverRatio, format, url: objectUrl });
+    }).catch(error => {
+      if (controller.signal.aborted) return;
+      setLoadErrorMsg(error.message || '封面加载失败，请重新选图');
+      setLoadStatus('error');
+    });
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [visible, src, coverRatio, coverHeaders, defaultRatio]);
+
+  useEffect(() => {
+    if (!visible || !coverRatio || !canvasAreaRef.current) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setCoverStageWidth(entry.contentRect.width);
+    });
+    observer.observe(canvasAreaRef.current);
+    return () => observer.disconnect();
+  }, [visible, coverRatio]);
+
+  const cover = coverFile && coverFile.src === src && coverFile.ratio === coverRatio ? coverFile : null;
+  const renderedSrc = coverRatio ? cover?.url : src;
+  const isGifCover = Boolean(coverRatio && cover?.format === 'gif');
 
   const orientedW = rotation % 180 === 0 ? imgSize.w : imgSize.h;
   const orientedH = rotation % 180 === 0 ? imgSize.h : imgSize.w;
+  const stageMaxWidth = coverRatio ? Math.min(coverStageWidth ?? STAGE_MAX_W, STAGE_MAX_W) : STAGE_MAX_W;
   const { displayW, displayH } = useMemo(
-    () => fitContain(orientedW, orientedH, STAGE_MAX_W, STAGE_MAX_H),
-    [orientedW, orientedH],
+    () => fitContain(orientedW, orientedH, stageMaxWidth, STAGE_MAX_H, !coverRatio),
+    [orientedW, orientedH, stageMaxWidth, coverRatio],
   );
 
   if (!visible) return null;
@@ -350,7 +394,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
     }
     setImgSize({ w, h });
     setLoadStatus('ready');
-    const { displayW: dw, displayH: dh } = fitContain(w, h, STAGE_MAX_W, STAGE_MAX_H);
+    const { displayW: dw, displayH: dh } = fitContain(w, h, stageMaxWidth, STAGE_MAX_H, !coverRatio);
     setCrop(defaultCropRect(RATIOS[ratioKey] || null, dw, dh));
   }
 
@@ -367,7 +411,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
       const rot180 = next % 180 === 0;
       const oW = rot180 ? imgSize.w : imgSize.h;
       const oH = rot180 ? imgSize.h : imgSize.w;
-      const { displayW: dw, displayH: dh } = fitContain(oW, oH, STAGE_MAX_W, STAGE_MAX_H);
+      const { displayW: dw, displayH: dh } = fitContain(oW, oH, stageMaxWidth, STAGE_MAX_H, !coverRatio);
       setCrop(defaultCropRect(RATIOS[ratioKey] || null, dw, dh));
     }
   }
@@ -407,18 +451,18 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
     setFlipH(false);
     setFlipV(false);
     setFilters(DEFAULT_FILTERS);
-    setRatioKey('free');
+    setRatioKey(defaultRatio);
     setExportError(null);
     if (loadStatus === 'ready' && imgSize.w && imgSize.h) {
-      const { displayW: dw, displayH: dh } = fitContain(imgSize.w, imgSize.h, STAGE_MAX_W, STAGE_MAX_H);
-      setCrop(defaultCropRect(null, dw, dh));
+      const { displayW: dw, displayH: dh } = fitContain(imgSize.w, imgSize.h, stageMaxWidth, STAGE_MAX_H, !coverRatio);
+      setCrop(defaultCropRect(RATIOS[defaultRatio], dw, dh));
     }
   }
 
   function handleApply() {
     setExportError(null);
     const img = imgElRef.current;
-    if (loadStatus !== 'ready' || !img) return;
+    if (loadStatus !== 'ready' || !img || (isGifCover && !gifConfirmed)) return;
     const naturalW = img.naturalWidth;
     const naturalH = img.naturalHeight;
     if (!naturalW || !naturalH) {
@@ -454,7 +498,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
         outW = 1280;
       }
 
-      const mime = pickExportMime(src);
+      const mime = cover ? (cover.format === 'png' ? 'image/png' : 'image/jpeg') : pickExportMime(src);
       const outCanvas = document.createElement('canvas');
       outCanvas.width = outW;
       outCanvas.height = outH;
@@ -489,12 +533,12 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
         </div>
 
         <div className="wie-body">
-          <div className="wie-canvasarea">
+          <div className="wie-canvasarea" ref={canvasAreaRef}>
             {loadStatus === 'loading' ? <div className="wie-status">加载中…</div> : null}
             {loadStatus === 'error' ? (
               <div className="wie-status wie-status-error">{loadErrorMsg || '图片加载失败'}</div>
             ) : null}
-            {src ? (
+            {renderedSrc ? (
               <div
                 className="wie-stage"
                 ref={stageRef}
@@ -512,7 +556,7 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
                       这类图本就无法 canvas 导出编辑,错误态即预期结果；自家 COS 图带 ACAO,可正常编辑。 */}
                   <img
                     ref={imgElRef}
-                    src={src}
+                    src={renderedSrc}
                     crossOrigin="anonymous"
                     referrerPolicy="no-referrer"
                     alt=""
@@ -561,15 +605,16 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
             <div className="wie-group">
               <div className="wie-group-title">裁切比例</div>
               <div className="wie-row">
-                {RATIO_ORDER.map((key) => (
+                {(coverRatio ? ['2.35:1', ...RATIO_ORDER] : RATIO_ORDER).map((key) => (
                   <button
                     type="button"
                     key={key}
                     className={`wie-pill${ratioKey === key ? ' is-active' : ''}`}
+                    aria-pressed={ratioKey === key}
                     onClick={() => handleRatioSelect(key)}
                     disabled={loadStatus !== 'ready'}
                   >
-                    {RATIO_LABELS[key]}
+                    {RATIO_LABELS[key] || key}
                   </button>
                 ))}
               </div>
@@ -614,11 +659,16 @@ function ImageEditorModal({ visible, src, onCancel, onApply }) {
         </div>
 
         {exportError ? <div className="wie-export-error">{exportError}</div> : null}
+        {isGifCover && <label className="wie-export-error">
+          <input type="checkbox" checked={gifConfirmed} onChange={event => setGifConfirmed(event.target.checked)} />
+          应用后，这张 GIF 封面将保存为静态图片，动画不会保留。
+        </label>}
 
         <div className="wie-footer">
           <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={onCancel}>取消</button>
           <button type="button" className="wie-btn2 wie-btn2-ghost" onClick={handleResetAll} disabled={loadStatus !== 'ready'}>重置全部</button>
-          <button type="button" className="wie-btn2 wie-btn2-primary" onClick={handleApply} disabled={loadStatus !== 'ready'}>应用</button>
+          <button type="button" className="wie-btn2 wie-btn2-primary" onClick={handleApply}
+            disabled={loadStatus !== 'ready' || (isGifCover && !gifConfirmed)}>应用</button>
         </div>
       </NativeDialog>
   );

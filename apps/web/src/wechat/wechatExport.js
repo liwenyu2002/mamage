@@ -5,6 +5,7 @@ import { galleryDeliveryUrl, galleryOriginalId, isGalleryImageAddress, photoAddr
   requestOriginalBatch, withGalleryPhotoId } from '../utils/galleryOriginals';
 import { assertCurrentSession, getToken, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken';
 import { requestDeadline } from '../services/requestDeadline';
+import { readableStationPhotos } from '../services/newsStationPhotos';
 import { wechatSampleReference } from './sampleReferences';
 import { isPlaceholderImage } from './imagePlaceholders';
 
@@ -382,7 +383,9 @@ function clipboardArticle(doc, options) {
  */
 const MISSING_GALLERY_SOURCE = new Set(['PHOTO_NOT_FOUND', 'PHOTO_ORIGINAL_UNAVAILABLE', 'PHOTOS_ONLY']);
 
-async function prepareClipboardHtml(html) {
+async function prepareWechatImages(html, { preview = false, workspaceId, signal } = {}) {
+  const retry = preview ? '重新选图后再生成手机预览' : '重新选图后再复制';
+  const startedAt = Date.now();
   const template = clipboardTemplate(html);
   resolveClipboardLinks(template.content, window.location.href);
   const images = [...template.content.querySelectorAll('img,image,[style]')].flatMap(element => {
@@ -392,7 +395,7 @@ async function prepareClipboardHtml(html) {
   const placements = new Map();
   for (const [index, image] of images.entries()) {
     if (!isGalleryImageAddress(image.address) || !image.address.searchParams.has('ma')) continue;
-    if (!image.id) throw Object.assign(new Error(`第 ${index + 1} 张配图无法核对图库编号，请重新选图后再复制`),
+    if (!image.id) throw Object.assign(new Error(`第 ${index + 1} 张配图无法核对图库编号，请${retry}`),
       { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions: [index + 1] });
     if (!placements.has(image.id)) placements.set(image.id, []);
     placements.get(image.id).push({ ...image, index });
@@ -401,17 +404,18 @@ async function prepareClipboardHtml(html) {
   const token = getToken(), binding = tabWorkspaceHeaders(token);
   const isCurrent = () => token === getToken() && binding === tabWorkspaceHeaders(token);
   if (placements.size) {
-    if (!token) throw new Error('登录已失效，请重新登录后再复制');
+    if (!token) throw new Error('登录已失效，请重新登录');
     const check = () => {
       assertCurrentSession(token);
-      if (!isCurrent()) throw new Error('工作空间已切换，请重新复制');
+      if (!isCurrent()) throw new Error('工作空间已切换');
+      if (signal?.aborted) throw signal.reason ?? new DOMException('已取消', 'AbortError');
     };
     const ids = [...placements.keys()];
     const headers = sessionHeaders(token, { 'Content-Type': 'application/json' });
-    const deadline = requestDeadline(undefined, 12000);
+    const deadline = requestDeadline(signal, 12000);
     function unavailable(batch) {
       const positions = batch.flatMap(id => placements.get(id).map(image => image.index + 1)).sort((a, b) => a - b);
-      return Object.assign(new Error(`第 ${positions.join('、')} 张图库配图无法核对或已失效，请在画布重新选图后再复制`),
+      return Object.assign(new Error(`第 ${positions.join('、')} 张图库配图无法核对或已失效，请在画布${retry}`),
         { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions });
     }
     async function refresh(batch) {
@@ -435,8 +439,30 @@ async function prepareClipboardHtml(html) {
       });
     }
     try {
-      for (let start = 0; start < ids.length; start += PHOTO_SOURCE_BATCH) {
-        await refresh(ids.slice(start, start + PHOTO_SOURCE_BATCH));
+      if (preview) {
+        // Preview pages live longer than the five-minute delivery manifest.
+        // Editor URLs keep the proxy's live access checks without embedding private pixels.
+        const photos = await readableStationPhotos(ids.map(id => ({ id })), {
+          workspaceId: workspaceId ?? binding?.['x-mamage-unit-id'], signal: deadline.signal, requireScopedProjection: true,
+        });
+        check();
+        const byId = new Map(photos.map(photo => [photo.id, photoAddress(photo.url)]));
+        const missing = ids.filter(id => {
+          const url = byId.get(id);
+          return !isGalleryImageAddress(url) || !url.searchParams.get('ma');
+        });
+        if (missing.length) throw unavailable(missing);
+        for (const id of ids) {
+          const original = byId.get(id);
+          original.searchParams.set('original', '1');
+          for (const { element, src } of placements.get(id)) {
+            setClipboardImageUrl(element, galleryDeliveryUrl(original.href, src));
+          }
+        }
+      } else {
+        for (let start = 0; start < ids.length; start += PHOTO_SOURCE_BATCH) {
+          await refresh(ids.slice(start, start + PHOTO_SOURCE_BATCH));
+        }
       }
     } finally { deadline.close(); }
   }
@@ -451,20 +477,46 @@ async function prepareClipboardHtml(html) {
       }
     }
   }
-  return { html: template.innerHTML, isCurrent };
+  return { html: template.innerHTML, isCurrent, galleryCheckedAt: placements.size ? startedAt : null };
 }
 
-export async function copyWechatRichText({ html, plainText }) {
-  const prepared = await prepareClipboardHtml(String(html || ''));
-  if (!prepared.isCurrent()) throw new Error('工作空间已切换，请重新复制');
-  await copyContent({ ...prepared, plainText: String(plainText || '') });
+export async function renderWechatMobilePreviewHtml(doc, options, signal, workspaceId) {
+  const layout = renderNativeLayout(doc, options, false, true);
+  const prepared = await prepareWechatImages(layout, { preview: true, signal, workspaceId });
+  if (!prepared.isCurrent()) throw new Error('工作空间已切换，请重新生成手机预览');
+  return prepared.html;
+}
+
+async function writeWechatClipboard(prepared, content, { isCurrent = () => true, onNeedsGesture } = {}) {
+  const checkCurrent = () => isCurrent() && prepared.isCurrent();
+  const write = async () => {
+    if (!checkCurrent()) throw new Error('稿件或工作空间已变化，请重新复制');
+    if (prepared.galleryCheckedAt !== null && Date.now() - prepared.galleryCheckedAt >= 45000) {
+      throw new Error('配图核验已超时，请关闭后重新复制');
+    }
+    await copyContent({ ...content, isCurrent: checkCurrent });
+    if (!checkCurrent()) throw new Error('稿件或工作空间已变化，请重新复制');
+  };
+  if (!checkCurrent()) throw new Error('稿件或工作空间已变化，请重新复制');
+  const hasAsyncClipboard = window.isSecureContext && (content.html === undefined
+    ? typeof navigator.clipboard?.writeText === 'function'
+    : typeof navigator.clipboard?.write === 'function' && typeof window.ClipboardItem === 'function');
+  if (onNeedsGesture && prepared.galleryCheckedAt !== null && !hasAsyncClipboard && !navigator.userActivation?.isActive) {
+    onNeedsGesture(write);
+    return { ok: false };
+  }
+  await write();
   return { ok: true };
 }
 
-export async function copyWechatSvgSource(doc, options) {
+export async function copyWechatRichText({ html, plainText }, options) {
+  const prepared = await prepareWechatImages(String(html || ''));
+  return writeWechatClipboard(prepared, { html: prepared.html, plainText: String(plainText || '') }, options);
+}
+
+export async function copyWechatSvgSource(doc, options, clipboardOptions) {
   const layout = renderNativeLayout(doc, options, false, true);
   if (hasTemplatePlaceholder(layout)) throw new Error('仍有未替换的模板占位符，先在画布中补全再复制');
-  const prepared = await prepareClipboardHtml(unproxyWeChatImages(layout));
-  if (!prepared.isCurrent()) throw new Error('工作空间已切换，请重新复制');
-  await copyContent({ plainText: dequoteWeChatCssUrls(prepared.html), isCurrent: prepared.isCurrent });
+  const prepared = await prepareWechatImages(unproxyWeChatImages(layout));
+  return writeWechatClipboard(prepared, { plainText: dequoteWeChatCssUrls(prepared.html) }, clipboardOptions);
 }

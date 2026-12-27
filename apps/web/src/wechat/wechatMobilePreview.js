@@ -1,4 +1,4 @@
-import { renderLinkedWechatPreview } from './wechatExport';
+import { renderWechatMobilePreviewHtml } from './wechatExport';
 
 const HTML_LIMIT = 2 * 1024 * 1024;
 const INLINE_RASTER = /data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+/gi;
@@ -22,8 +22,8 @@ async function previewRaster(source, maxSide, quality) {
   }
 }
 
-export async function buildWechatMobilePreview(doc, options, signal) {
-  let html = renderLinkedWechatPreview(doc, options);
+export async function buildWechatMobilePreview(doc, options, signal, workspaceId) {
+  let html = await renderWechatMobilePreviewHtml(doc, options, signal, workspaceId);
   const encoder = new TextEncoder();
   if (encoder.encode(html).length <= HTML_LIMIT) return html;
   // Optimize only raster bytes already embedded in the output. Never fetch
@@ -31,7 +31,7 @@ export async function buildWechatMobilePreview(doc, options, signal) {
   for (const [maxSide, quality] of [[1200, 0.78], [800, 0.66]]) {
     const replacements = new Map();
     for (const [source] of html.matchAll(INLINE_RASTER)) {
-      signal?.throwIfAborted();
+      if (signal?.aborted) throw signal.reason ?? new DOMException('已取消', 'AbortError');
       if (source.length < 64 * 1024 || replacements.has(source)) continue;
       replacements.set(source, await previewRaster(source, maxSide, quality));
     }

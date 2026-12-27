@@ -68,6 +68,7 @@
 .wx-preview-cover-pick { width: 100%; height: 100%; overflow: hidden; background: var(--wx-preview-fill); }
 .wx-preview-cover-pick:hover, .wx-preview-cover-crop:hover { border-color: var(--wx-preview-muted); }
 .wx-preview-cover-crop { position: absolute; top: 5px; right: 5px; width: 28px; height: 28px; background: var(--wx-preview-field); }
+.wx-preview-cover-download { margin-top: 6px; max-width: 100%; white-space: normal; }
 .wx-preview-cover-pick img, .wx-preview-share img, .wx-preview-list-card img {
   display: block; width: 100%; height: 100%; object-fit: cover;
 }

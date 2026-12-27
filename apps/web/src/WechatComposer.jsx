@@ -521,6 +521,14 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   React.useLayoutEffect(() => () => coverRequest.current?.abort(), [scopeHeaders, active]);
   const currentContent = React.useRef(archiveContent);
   React.useLayoutEffect(() => { currentContent.current = archiveContent; }, [archiveContent]);
+  const clipboardScope = React.useRef(null);
+  const clipboardPending = React.useRef(null);
+  const [clipboardConfirmation, setClipboardConfirmation] = React.useState(null);
+  React.useLayoutEffect(() => {
+    clipboardScope.current = {};
+    setClipboardConfirmation(null);
+    return () => { clipboardScope.current = null; };
+  }, [archiveContent, scopeHeaders, active, view]);
   React.useImperativeHandle(draftSaveHandle, () => ({ read: () => currentContent.current, flush: flushDraft }), [flushDraft]);
   // 全局属性写回 blockConfig（body/accent/page）——一改即转为自定义配置，随草稿/文件持久化。
   // patch 是 {body?,accent?,page?} 顶层片段（body/page 传 null=复位默认）；ComposerToolRail 已合好子对象。
@@ -1203,6 +1211,24 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     });
   }
 
+  const runWechatCopy = React.useCallback(async (scope, copy, onCopied) => {
+    const isCurrent = () => scope !== null && clipboardScope.current === scope;
+    if (!isCurrent()) { Toast.warning('稿件已变化，请重新复制。'); return; }
+    if (clipboardPending.current === scope) return;
+    clipboardPending.current = scope;
+    try {
+      const result = await copy({
+        isCurrent,
+        onNeedsGesture: write => setClipboardConfirmation({ scope, write, onCopied }),
+      });
+      if (result.ok) onCopied();
+    } catch (error) {
+      if (isCurrent()) Toast.error(error.message || '复制失败');
+    } finally {
+      if (clipboardPending.current === scope) clipboardPending.current = null;
+    }
+  }, []);
+
   const handleCopyRich = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }
     const missing = missingRequiredFields(docToPlainText(doc));
@@ -1215,16 +1241,16 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       const blockingProblems = [];
       if (missingImages) blockingProblems.push(`${missingImages} 张图片未进入复制内容`);
       if (hasPlaceholder) blockingProblems.push('仍有未替换的模板占位符');
-      const copyPrepared = async () => {
-        await copyWechatRichText({ html: wechatHtml, plainText: [title, digest, docToPlainText(doc)].filter(Boolean).join('\n\n') });
-        const format = output.diagnostics.some(item => item.simplifiedStyle || item.flattenedSvg) ? '；部分内容已改用兼容排版' : '';
-        Toast.success(`已复制正文，去公众号后台粘贴（标题单独填）${format}`);
-      };
+      const scope = clipboardScope.current;
+      const plainText = [title, digest, docToPlainText(doc)].filter(Boolean).join('\n\n');
+      const format = output.diagnostics.some(item => item.simplifiedStyle || item.flattenedSvg) ? '；部分内容已改用兼容排版' : '';
+      const copyPrepared = () => runWechatCopy(scope, options => copyWechatRichText({ html: wechatHtml, plainText }, options),
+        () => Toast.success(`已复制正文，去公众号后台粘贴（标题单独填）${format}`));
       if (blockingProblems.length) {
         Modal.confirm({
           title: '导出前检查发现问题', okText: '仍然复制', cancelText: '先修改',
           content: `${blockingProblems.join('；')}。建议先处理后复制，否则公众号里会缺图或出现占位符。`,
-          onOk: async () => { try { await copyPrepared(); } catch (e) { Toast.error(e && e.message ? e.message : '复制失败'); } },
+          onOk: copyPrepared,
         });
         return;
       }
@@ -1235,7 +1261,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       console.error('[WechatComposer] copy rich text failed', e);
       Toast.error(e && e.message ? e.message : '复制失败');
     }
-  }, [docHasContent, doc, renderOptions, title, digest]);
+  }, [docHasContent, doc, renderOptions, title, digest, runWechatCopy]);
 
   // 手机预览：把当前排版渲染成 HTML 存到后端，拿到公开 token，拼成绝对 URL + 二维码，手机扫码即看
   React.useEffect(() => {
@@ -1250,7 +1276,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const session = getToken();
     setPreviewGen(true);
     try {
-      const html = await buildWechatMobilePreview(doc, renderOptions, controller.signal);
+      const html = await buildWechatMobilePreview(doc, renderOptions, controller.signal, workspaceId);
       if (controller.signal.aborted) return;
       assertCurrentSession(session);
       const { wxName, author, publishTime } = previewMeta;
@@ -1266,6 +1292,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     } catch (e) {
       if (controller.signal.aborted) return;
       if (e.message === PREVIEW_SIZE_MESSAGE || e?.status === 413) Toast.warning(PREVIEW_SIZE_MESSAGE);
+      else if (e.code === 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE') Toast.warning(e.message);
       else {
         console.error('[WechatComposer] mobile preview failed', e);
         Toast.error('手机预览生成失败，请稍后重试；若持续失败请联系管理员');
@@ -1273,7 +1300,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     } finally {
       if (mobilePreviewRequest.current === controller) { mobilePreviewRequest.current = null; setPreviewGen(false); }
     }
-  }, [scopeHeaders, docHasContent, doc, renderOptions, title, digest, previewMeta]);
+  }, [scopeHeaders, workspaceId, docHasContent, doc, renderOptions, title, digest, previewMeta]);
 
   const handleCopyPreviewUrl = React.useCallback(async () => {
     if (!previewInfo) return;
@@ -1308,15 +1335,11 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // Source export keeps interactive SVG, links and approved image variants.
   const handleCopySvgSource = React.useCallback(async () => {
     if (!docHasContent) { Toast.warning('画布还是空的，先从样式库插入内容'); return; }
-    try {
-      const missing = missingRequiredFields(docToPlainText(doc));
-      if (missing.length) { Toast.warning(`请先处理待补项：${missing.join('、')}`); return; }
-      await copyWechatSvgSource(doc, renderOptions);
-      Toast.success('已复制 SVG 源码，请粘贴到支持 HTML 源码的编辑器。');
-    } catch (e) {
-      Toast.error(e && e.message ? e.message : '复制失败');
-    }
-  }, [docHasContent, doc, renderOptions]);
+    const missing = missingRequiredFields(docToPlainText(doc));
+    if (missing.length) { Toast.warning(`请先处理待补项：${missing.join('、')}`); return; }
+    await runWechatCopy(clipboardScope.current, options => copyWechatSvgSource(doc, renderOptions, options),
+      () => Toast.success('已复制 SVG 源码，请粘贴到支持 HTML 源码的编辑器。'));
+  }, [docHasContent, doc, renderOptions, runWechatCopy]);
 
   // ── 推文文件管理器：列表 ──────────────────────────────────────
   const loadArchiveList = React.useCallback(async () => {
@@ -2196,6 +2219,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       <ImageEditorModal
         visible={!!imgEditTarget}
         src={imgEditTarget ? imgEditTarget.src : ''}
+        coverRatio={imgEditTarget?.cover ? imgEditTarget.cover === 'small' ? '1:1' : '2.35:1' : undefined}
+        coverHeaders={scopeHeaders}
         onCancel={() => setImgEditTarget(null)}
         onApply={applyImageEdit}
       />
@@ -2214,10 +2239,23 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         onOutputChange={setPreviewOutput}
         coverBig={previewMeta.coverBig}
         coverSmall={previewMeta.coverSmall}
+        coverHeaders={scopeHeaders}
         onChangeMeta={setMetaField}
         onPickCover={which => openPhotoPicker({ cover: which })}
         onEditCover={handleRequestCoverEdit}
       />
+
+      {clipboardConfirmation && <Modal visible title="配图已核验" okText="继续复制"
+        onCancel={() => setClipboardConfirmation(null)} lockWhilePending onOk={async () => {
+          if (clipboardConfirmation.scope !== clipboardScope.current) return;
+          try {
+            await clipboardConfirmation.write();
+            clipboardConfirmation.onCopied();
+          } catch (error) { Toast.error(error.message || '复制失败'); }
+          finally { setClipboardConfirmation(null); }
+        }}>
+        <p>点击「继续复制」即可写入剪贴板。</p>
+      </Modal>}
 
       {exportReview && <Modal visible title={exportReview.title} onCancel={() => setExportReview(null)}
         okText={exportReview.label} footer={exportReview.confirm ? undefined : null} onOk={async () => {

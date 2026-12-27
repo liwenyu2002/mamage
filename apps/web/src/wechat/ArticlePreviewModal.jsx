@@ -1,7 +1,9 @@
 import React from 'react';
 import PreviewBody from '../ui/PreviewBody';
-import { Crop, ImagePlus, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react';
-import { Button, Modal, SegmentedControl } from '../ui';
+import { Crop, Download, ImagePlus, Moon, PanelRightClose, PanelRightOpen, Sun } from 'lucide-react';
+import { Button, Modal, SegmentedControl, Toast } from '../ui';
+import { downloadBlob } from '../utils/downloadBlob';
+import { coverFilename, readCoverFile } from './coverFile';
 import './articlePreview.css';
 
 const modes = [
@@ -9,10 +11,37 @@ const modes = [
   { value: 'night', label: <><Moon size={14} aria-hidden="true" />夜间</> },
 ];
 
-function CoverBox({ url, square = false, onPick, onEdit }) {
+function CoverBox({ url, square = false, title, headers, onPick, onEdit }) {
   const label = square ? '小图封面' : '大图封面';
   const pickLabel = `${url ? '更换' : '设置'}${label}`;
   const cropLabel = `裁剪${label}`;
+  const downloadLabel = `下载${label}`;
+  const [downloading, setDownloading] = React.useState(false);
+  const downloadRequest = React.useRef(null);
+  React.useEffect(() => {
+    setDownloading(false);
+    return () => {
+      downloadRequest.current?.abort();
+      downloadRequest.current = null;
+    };
+  }, [url, headers]);
+  async function download() {
+    if (!url || downloadRequest.current) return;
+    const controller = new AbortController();
+    downloadRequest.current = controller;
+    setDownloading(true);
+    try {
+      const { blob, format } = await readCoverFile(url, headers, controller.signal);
+      if (!controller.signal.aborted) downloadBlob(blob, coverFilename(title, square, format));
+    } catch (error) {
+      if (!controller.signal.aborted) Toast.error(error.message || '封面下载失败，请重试');
+    } finally {
+      if (downloadRequest.current === controller) {
+        downloadRequest.current = null;
+        setDownloading(false);
+      }
+    }
+  }
   return <div className={`wx-preview-cover${square ? ' is-square' : ''}`}>
     <div className="wx-preview-cover-label"><span>{label}</span><span>{square ? '1:1' : '2.35:1'}</span></div>
     <div className="wx-preview-cover-media">
@@ -23,6 +52,8 @@ function CoverBox({ url, square = false, onPick, onEdit }) {
         <Crop size={15} aria-hidden="true" />
       </button> : null}
     </div>
+    {url ? <Button size="small" theme="borderless" className="wx-preview-cover-download" icon={<Download size={14} />}
+      loading={downloading} disabled={downloading} onClick={download}>{downloadLabel}</Button> : null}
   </div>;
 }
 
@@ -35,7 +66,7 @@ const metaFields = [
 export default function ArticlePreviewModal({
   visible, onClose, isMobile,
   title = '', wxName = '', author = '', publishTime = '', body = null,
-  coverBig = '', coverSmall = '', output = 'article', onOutputChange,
+  coverBig = '', coverSmall = '', coverHeaders, output = 'article', onOutputChange,
   onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {},
 }) {
   const panelId = React.useId();
@@ -77,8 +108,8 @@ export default function ArticlePreviewModal({
         <section>
           <h2>封面</h2>
           <div className="wx-preview-covers">
-            <CoverBox url={coverBig} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')} />
-            <CoverBox url={coverSmall} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')} />
+            <CoverBox url={coverBig} title={title} headers={coverHeaders} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')} />
+            <CoverBox url={coverSmall} title={title} headers={coverHeaders} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')} />
           </div>
         </section>
         <section>

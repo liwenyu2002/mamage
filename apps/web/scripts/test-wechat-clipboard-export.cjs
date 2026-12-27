@@ -49,7 +49,8 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
   const context = await browser.newContext({ serviceWorkers: 'block' });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: source });
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: target });
-  const errors = [], requested = [], manifests = [];
+  const errors = [], requested = [], manifests = [], stationReads = [];
+  let publicHtml = '';
   const denied = new Set();
   await context.route('**/*', route => {
     const url = new URL(route.request().url());
@@ -58,6 +59,17 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
         (url.origin === source ? '<script type="module" src="/fixture.js"></script>' : '') });
     }
     if (url.href === source + '/fixture.js') return route.fulfill({ contentType: 'application/javascript', body: script });
+    if (url.origin === target && url.pathname === '/preview/fixture') {
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: publicHtml });
+    }
+    if (url.origin === source && url.pathname === '/api/photos/station-items') {
+      const { photoIds, projection } = route.request().postDataJSON();
+      assert.equal(route.request().headers()['x-mamage-unit-id'], '23');
+      stationReads.push({ photoIds, projection });
+      return route.fulfill({ json: { items: photoIds.filter(id => !denied.has(id)).map(id => ({
+        id, url: '/api/image/' + id + '.png?ma=fresh-editor',
+      })) } });
+    }
     if (url.origin === source && url.pathname === '/api/photos/delivery-sources') {
       const { photoIds } = route.request().postDataJSON();
       manifests.push(photoIds);
@@ -69,6 +81,7 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
     }
     if (url.origin === source && url.pathname.startsWith('/api/image/')) {
       requested.push(url.pathname + url.search);
+      if (url.searchParams.get('ma') === 'expired-fixture') return route.fulfill({ status: 403 });
       return route.fulfill({ contentType: 'image/png', body: png });
     }
     errors.push(url.href);
@@ -310,6 +323,50 @@ test('WeChat rich-text export retains article semantics in an offline clipboard 
     assert.equal(result.originalLength, 700000);
   });
   assert.deepEqual(errors, []);
+  await t.test('mobile preview publishes renewed editor URLs and source-relative raw links', async () => {
+    await page.goto(source);
+    await page.waitForFunction(() => window.fixture);
+    manifests.length = 0;
+    stationReads.length = 0;
+    const doc = [
+      { uid: 'intro', kind: 'para', html: '图前' },
+      { uid: 'display', kind: 'styled', type: 'imageCard', photoId: 52,
+        src: '/api/image/52.png?ma=expired-fixture', caption: '展示图' },
+      { uid: 'original', kind: 'styled', type: 'imageCard', photoId: 52,
+        src: '/api/image/52.png?ma=expired-fixture&original=1', caption: '原图' },
+      { uid: 'source', kind: 'raw', sampleReference: { sourceUrl: 'https://mp.weixin.qq.com/s/sample' },
+        html: '<p>图后</p><svg viewBox="0 0 20 20"><a href="/s/related"><image href="/api/image/9.png"></image></a></svg>' },
+    ];
+    publicHtml = await page.evaluate(doc => window.fixture.buildWechatMobilePreview(doc, undefined, undefined, 23), doc);
+    assert.doesNotMatch(publicHtml, /expired-fixture/);
+    assert.deepEqual(stationReads, [{ photoIds: [52], projection: 'editor' }]);
+    assert.deepEqual(manifests, [], 'preview must not depend on five-minute delivery links');
+    await page.goto(target + '/preview/fixture');
+    const published = await page.evaluate(async () => {
+      const images = [...document.images];
+      await Promise.all(images.map(image => image.decode()));
+      return {
+        urls: images.map(image => image.src),
+        svgLink: document.querySelector('svg a').getAttribute('href'),
+        text: document.body.textContent,
+      };
+    });
+    assert.deepEqual(published.urls, [
+      source + '/api/image/52.png?ma=fresh-editor',
+      source + '/api/image/52.png?ma=fresh-editor&original=1',
+    ]);
+    assert.equal(published.svgLink, 'https://mp.weixin.qq.com/s/related');
+    assert.match(published.text, /图前[\s\S]*展示图[\s\S]*原图[\s\S]*图后/);
+
+    await page.goto(source);
+    await page.waitForFunction(() => window.fixture);
+    denied.add(52);
+    try {
+      await assert.rejects(page.evaluate(doc => window.fixture.buildWechatMobilePreview(doc, undefined, undefined, 23), doc),
+        /第 1、2 张图库配图.*再生成手机预览/);
+    } finally { denied.delete(52); }
+  });
+
   await t.test('raw links use the source article and cropped SVG keeps the image link and viewport', async () => {
     await page.goto(source);
     await page.waitForFunction(() => window.fixture);
