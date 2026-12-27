@@ -13,6 +13,7 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   const localLabel = scope?.type === 'album' ? '当前相册' : scope?.type === 'workspace' ? '当前小组' : '当前文件夹';
   const panelId = React.useId();
   const panelRef = React.useRef(null);
+  const composing = React.useRef(false);
   const expanded = open && Boolean(localScopeKey || onReportSearch) && !personal;
   const label = selected === 'local' ? `${localLabel}内智能检索` : '用自然语言搜索项目、照片、人物或场景';
   const placeholder = mobile && !active ? '搜索' : selected === 'local' ? `在${localLabel}内搜索` : `试试：${suggestion}`;
@@ -53,7 +54,10 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   }
 
   function handleKeyDown(event) {
-    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (composing.current || event.nativeEvent.isComposing || event.keyCode === 229) {
+      if (event.key === 'Enter') event.preventDefault();
+      return;
+    }
     if (event.key === 'Escape' && (expanded || mobile && active)) {
       event.preventDefault();
       event.stopPropagation();
@@ -79,15 +83,15 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   return <form ref={groupRef} className="mamage-nav-search-group mamage-header-glass" role={personal ? undefined : 'search'}
     data-personal={personal} data-glass-host={personal ? undefined : ''} data-scope-open={expanded}
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}
-    onKeyDown={handleKeyDown} onSubmit={event => { event.preventDefault(); submit(); }}>
+    onKeyDown={handleKeyDown} onSubmit={event => { event.preventDefault(); if (!composing.current) submit(); }}>
     {personal ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : <GlassLayer material="clear" swell={false} />}
     <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
       <input ref={inputRef} className="mamage-nav-search-input" aria-label={label} autoComplete="off"
         aria-controls={expanded ? panelId : undefined} placeholder={placeholder} value={keyword}
         onFocus={activate} onClick={activate} onChange={event => { onChange(event.target.value); activate(); }}
-        onKeyDown={event => {
-          if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault();
-        }} />
+        onCompositionStart={() => { composing.current = true; }}
+        onCompositionEnd={() => { composing.current = false; }}
+        onBlur={() => { composing.current = false; }} />
       {expanded && <div className="mamage-search-scopes" id={panelId} ref={panelRef} role="group" aria-label="搜索范围">
         {choices.map(({ value, label: title, icon: Icon }) => <button key={value} type="button"
           aria-label={title} aria-pressed={selected === value} onPointerDown={event => {

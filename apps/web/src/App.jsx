@@ -1298,7 +1298,7 @@ function AppSession() {
               onInitialUploadHandled={handleInitialUploadHandled}
               onInitialOpenPhotoHandled={handleInitialPhotoOpened}
               onProjectHeaderChange={setActiveProjectHeader}
-              onFocusHeaderSearch={isMobileHeader ? focusHeaderSearch : undefined}
+              onFocusHeaderSearch={focusHeaderSearch}
               onShareAlbum={!isDemoPath && canShareWorkspace ? openAlbumShare : null}
               reportScope={previewScope} onWriteReport={openWriting}
               shareUnitId={workspaceInfo?.activeUnitId}

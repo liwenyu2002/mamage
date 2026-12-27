@@ -39,7 +39,6 @@ import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
 import AlbumFunctionsPopover from './AlbumFunctionsPopover';
 import AlbumArticles from './AlbumArticles';
-import AlbumSearchInput from './AlbumSearchInput';
 import AlbumTimelineRail from './AlbumTimelineRail';
 import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
@@ -50,7 +49,7 @@ import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
 import { FindMePhotoPreview, findMePreviewTarget } from './PhotoPreviewOverlay';
-import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
+import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, SearchMatchEvidence, SearchSkeleton } from './SearchFeedback';
 import {
 
   IconClose,
@@ -906,7 +905,6 @@ function ProjectDetailInner({
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
   const hasSearch = routeParams.has('q');
   const setSearchKeyword = React.useCallback(value => navigatePhotoSearch(value, { replace: hasSearch }), [hasSearch]);
-  const [searchOpen, setSearchOpen] = React.useState(false);
   const searching = Boolean(albumSearchOptions && albumSearch.loading);
   const searchError = albumSearchOptions ? albumSearch.error : null;
   const searchMeta = albumSearch.search;
@@ -929,7 +927,6 @@ function ProjectDetailInner({
 
   React.useEffect(() => {
     setActionSheetOpen(false);
-    setSearchOpen(false);
   }, [projectId]);
 
   React.useLayoutEffect(() => {
@@ -2247,7 +2244,7 @@ function ProjectDetailInner({
     }
     setInternalGalleryMode('grid');
   }, [controlledGalleryMode, onGalleryModeChange, projectId, useTimelineGallery]);
-  const detailSearchVisible = !accessLost && Boolean(searchOpen || searching || searchError || searchKeywordTrimmed);
+  const detailSearchVisible = !accessLost && Boolean(searching || searchError || searchKeywordTrimmed);
   const mediaFilterLabel = mediaFilter === 'video' ? '视频' : mediaFilter === 'image' ? '照片' : '全部';
   const compactCountText = !albumReady ? `已显示 ${visiblePhotoCount} 项，整册尚未加载完成` : onlyOwnUploads ?
   `我上传的${mediaFilter === 'all' ? '照片和视频' : mediaFilterLabel} ${mediaFilteredIndexes.length} 项，已显示 ${visiblePhotoCount}` :
@@ -3953,7 +3950,7 @@ function ProjectDetailInner({
       onClick: closeAndRunAlbumAction(() => setFindMeOpen(true)) },
     { key: 'search', label: '搜索', ariaLabel: '搜索照片', icon: <IconSearch />, pressed: detailSearchVisible,
       note: searchKeywordTrimmed ? `${images.length} 张结果` : '照片/标签/人',
-      onClick: closeAndRunAlbumAction(() => onFocusHeaderSearch ? onFocusHeaderSearch() : setSearchOpen(true)) },
+      onClick: closeAndRunAlbumAction(onFocusHeaderSearch) },
     activityProjectId && {
       key: 'activity-assets', label: '活动资料', icon: <Newspaper />, note: '关联场次与报道',
       onClick: closeAndRunAlbumAction(() => setActivityAssetsFrom('functions')),
@@ -3997,34 +3994,23 @@ function ProjectDetailInner({
 
       null}
 
-      {detailSearchVisible ?
-      <section ref={searchRegion} tabIndex={-1} aria-label="当前相册内检索" className="detail-header detail-header--search-only">
-          <div className="detail-header-inner">
-            <SearchScopeHeading title={searchKeywordTrimmed || '当前相册内检索'}
-              description={searchKeywordTrimmed ? '当前相册内检索' : undefined} />
-            {!onFocusHeaderSearch && <div className="detail-search-row">
-              <AlbumSearchInput query={searchKeyword} entryKey={route.entry.key} onSubmit={setSearchKeyword} />
-              <Button
-              className="detail-search-close"
-              icon={<IconClose />}
-              theme="borderless"
-              onClick={() => {
-                if (searchKeywordTrimmed) setSearchKeyword('');
-                setSearchOpen(false);
-              }}
-              aria-label="收起搜索"
-              title="收起搜索" />
-            
-            </div>}
-            {!searching && <SearchCriteria search={searchMeta} />}
-            <SearchFeedback search={searchMeta} loading={searching}
-              phase={albumSearch.phase} found={images.length}
-              unconfirmed={albumSearch.unconfirmed} onUnconfirmed={() => albumSearch.setUnconfirmed(true)}
-              onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
-            <SearchFailure error={searchError} onRetry={albumSearch.retry} />
+      {detailSearchVisible && (
+        <section ref={searchRegion} tabIndex={-1} aria-label="当前相册内检索" className="album-search-summary">
+          <div className="album-search-summary__row">
+            <span className="album-search-scope"><IconSearch aria-hidden="true" />当前相册内检索</span>
+            {!searching && <SearchCriteria search={searchMeta} compact />}
+            {!searching && !searchError && images.length > 0 && (
+              <span className="album-search-count" role="status">{albumSearch.hasMore ? '已显示 ' : ''}{images.length} 张</span>
+            )}
+            <button type="button" className="album-search-reset" onClick={() => setSearchKeyword('')}>查看全部</button>
           </div>
-        </section> :
-      null}
+          <SearchFeedback search={searchMeta} loading={searching}
+            phase={albumSearch.phase} found={images.length} displayedTotal={images.length}
+            unconfirmed={albumSearch.unconfirmed} onUnconfirmed={() => albumSearch.setUnconfirmed(true)}
+            onRefresh={albumSearch.refresh} onRelated={() => albumSearch.setRelated(true)} onStrict={() => albumSearch.setRelated(false)} />
+          <SearchFailure error={searchError} onRetry={albumSearch.retry} />
+        </section>
+      )}
 
       <AlbumActionBar variant={canUploadPhotos ? 'adaptive-album' : 'reader-album'}
       selecting={selectingGallery || canSelectRecommendations} selectedCount={selectedCount} onSelect={albumReady ? toggleDeleteMode : undefined}
@@ -4160,7 +4146,7 @@ function ProjectDetailInner({
         </div>}
         {canBrowse && galleryPhase === 'partial' && <p role="status">正在加载整册，可先浏览已显示的照片</p>}
         {canBrowse && !albumReady && !detailSearchVisible && <Button size="small"
-          onClick={onFocusHeaderSearch || (() => setSearchOpen(true))}>搜索照片</Button>}
+          onClick={onFocusHeaderSearch}>搜索照片</Button>}
 
         {!loading && !error && images.length === 0 && searching ? <SearchSkeleton square /> : null}
         {!recommendationReview && (albumReady || (canBrowse && albumSearchOptions)) && !searching && !searchError && !images.length &&

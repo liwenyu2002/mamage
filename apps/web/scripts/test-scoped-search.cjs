@@ -152,7 +152,9 @@ async function main() {
       const albumRequest = await waitRequest(beforeAlbum, request => request.projectId === '9001');
       assert.equal(albumRequest.smart, '1'); assert.equal(albumRequest.folderId, undefined);
       await page.getByText('当前相册内检索', { exact: true }).waitFor();
-      if (width <= 768) assert.equal(await page.locator('.detail-search-row input:visible').count(), 0);
+      const albumSummary = page.getByRole('region', { name: '当前相册内检索' });
+      assert.equal(await albumSummary.getByRole('textbox').count(), 0);
+      assert.equal(await page.locator('.mamage-search-clear:visible').count(), 1);
       assert.equal(await page.locator('.detail-photo-item .search-match-evidence').first().textContent(),'画面核验 · 甲老师 · 发言');
       assert.ok(await page.locator('.detail-photo-item .search-match-evidence').first().isVisible(), 'The reason for a match is visible on the photo');
       const albumPhoto = page.locator('.detail-photo-item').first().getByRole('button', {name:/打开照片/});
@@ -160,7 +162,7 @@ async function main() {
       assert.ok(describedBy && await page.evaluate(ids => ids.split(/\s+/).some(id => document.getElementById(id)?.textContent.includes('发言')), describedBy));
       await page.getByRole('button', { name: '加载更多检索结果', exact: true }).click();
       await waitRequest(beforeAlbum, request => request.projectId === '9001' && request.page === '2');
-      const albumFailure = page.locator('.detail-header--search-only').getByRole('alert');
+      const albumFailure = albumSummary.getByRole('alert');
       await albumFailure.waitFor();
       assert.equal(await page.locator('.detail-photo-item').count(), 2);
       await albumFailure.getByRole('button', {name:'重试'}).click();
@@ -180,7 +182,7 @@ async function main() {
       await page.getByText('本相册可见的 4 张照片中，有 2 张正在等待或进行画面分析。', {exact:true}).waitFor();
       assert.equal(await page.locator('.detail-photo-item').count(), 0);
       if (artifactDir) await page.screenshot({animations:'disabled', path:path.join(artifactDir, `analysis-${style}-${width}.png`)});
-      await page.locator('.scoped-search-heading').getByText('待分析横幅', {exact:true}).waitFor();
+      assert.equal(await albumInput.inputValue(), '待分析横幅');
       pendingAnalysis = false;
       await page.getByRole('button', {name:'重新检索',exact:true}).click();
       await page.locator('.detail-photo-item').first().waitFor();
@@ -217,7 +219,7 @@ async function main() {
       await page.locator('.mamage-search-clear').click();
       await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);
       assert.deepEqual(await galleryIds(), ['11', '14']);
-      assert.equal(await page.locator('.detail-header--search-only').count(), 0);
+      assert.equal(await albumSummary.count(), 0);
       assert.equal(galleryReads, readsBeforeClear, 'Clearing search restores the gallery snapshot without making another request');
       assert.equal(requests.length, searchesBeforeClear);
 

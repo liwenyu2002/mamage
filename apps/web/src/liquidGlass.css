@@ -71,9 +71,7 @@
 .cam-tag,
 .cam-tag-input,
 .cam-file-picker,
-.detail-header,
 .detail-toolbar-main,
-.detail-search-row,
 .detail-bottom-nav,
 .detail-bottom-upload,
 .detail-actions-sheet,
@@ -140,8 +138,7 @@
   .liquid-glass-surface::before,
   [data-liquid-glass='surface']::before,
   .auth-card::before,
-  .project-card::before,
-  .detail-header::before {
+  .project-card::before {
     animation: none;
   }
 }

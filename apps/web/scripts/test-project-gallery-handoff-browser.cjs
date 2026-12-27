@@ -118,7 +118,9 @@ test('search owns the display until cleared, then reuses the completed album', a
   gates[0].resolve();
   await button(page, '选择').waitFor();
   assert.equal(await card(page, 11).count(), 0);
-  await button(page, '收起搜索').click();
+  await button(page, '查看全部').click();
+  await page.locator('.album-search-summary').waitFor({ state: 'detached' });
+  assert.equal(await page.locator('.mamage-nav-search-input').inputValue(), '');
   await card(page, 11).waitFor();
   await card(page, 12).waitFor();
   await card(page, 13).waitFor();

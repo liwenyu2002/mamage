@@ -22,13 +22,15 @@ export function SearchScopeHeading({ title, description, total }) {
   </div>;
 }
 
-export function SearchCriteria({ search, query }) {
+export function SearchCriteria({ search, query, compact = false }) {
   if (!Array.isArray(search?.chips) || !search.chips.length) return null;
   if (query && !search.aiUsed && !search.visual && search.chips.length === 1 &&
       search.chips[0] === '内容：' + query.trim()) return null;
   const mode = search.visual ? '视觉核验' : search.aiUsed ? 'AI 解析' : '条件匹配';
   return <div className="app-search-insight" aria-label="智能搜索理解结果">
-    <span className={'app-search-insight__mode' + (search.aiUsed ? ' is-ai' : '')}><IconSparkleAI />{mode}</span>
+    {(!compact || search.visual || search.aiUsed) && (
+      <span className={'app-search-insight__mode' + (search.aiUsed ? ' is-ai' : '')}><IconSparkleAI />{mode}</span>
+    )}
     <div className="app-search-insight__chips">{search.chips.map(chip => <span key={chip}>{chip}</span>)}</div>
   </div>;
 }
@@ -83,7 +85,8 @@ export function SearchMatchEvidence({ evidence, className = '', id }) {
   const label = [source, timestamp, evidence.person].filter(Boolean).join(' · ');
   const content = evidence.excerpt || evidence.text;
   return <span id={id} className={`search-match-evidence ${className}`} title={label + ' · ' + content}>
-    {label} · <SearchMatchText text={content} term={evidence.excerpt && evidence.text} />
+    {evidence.source === 'person' ? <span className="search-person-prefix">{label} · </span> : `${label} · `}
+    <SearchMatchText text={content} term={evidence.excerpt && evidence.text} />
   </span>;
 }
 

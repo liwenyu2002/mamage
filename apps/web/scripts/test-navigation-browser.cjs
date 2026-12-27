@@ -783,7 +783,11 @@ async function main() {
       await page.locator('.detail-gallery').waitFor();
       const input = page.locator('.mamage-nav-search-input');
       await input.fill('speaker'); await input.press('Enter');
-      await page.locator('.detail-search-input input').waitFor();
+      const summary = page.getByRole('region', { name: '当前相册内检索' });
+      await summary.waitFor();
+      assert.equal(await summary.getByRole('textbox').count(), 0, 'Album search uses the navigation field only');
+      await summary.locator('.album-search-count').waitFor();
+      assert.ok((await summary.boundingBox()).height <= 48, 'Completed search leaves room for photos');
       await page.locator('[data-photo-id="101"] img').first().click();
       await page.locator('.viewer-overlay.is-open').waitFor();
       await page.goBack();
@@ -793,6 +797,23 @@ async function main() {
       await page.waitForFunction(() => !new URL(location.href).searchParams.has('q'));
       assert.equal(await input.inputValue(), '');
       await page.locator('.detail-gallery').waitFor();
+    },
+    async albumPersonLabels(page) {
+      const name = '甲老师';
+      await page.route('**/api/photos/search?**', route => route.fulfill({ json: {
+        list: [{ ...photos[0], timelineSectionName: '开幕式暨志愿者表彰大会', matchEvidence: { source: 'person', text: name } }],
+        total: 1, hasMore: false, search: { scope: { type: 'project', id: '1' }, chips: ['人物：' + name] },
+      } }));
+      await page.goto(base + '/?projectId=1&q=' + encodeURIComponent(name));
+      const badge = page.locator('.detail-photo-chip-row .search-match-evidence');
+      await badge.waitFor();
+      assert.equal(await badge.textContent(), '人物档案 · ' + name);
+      for (const width of [1297, 520, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        assert.ok(await badge.evaluate(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth),
+          'Person name fits next to a long timeline label at ' + width);
+        assert.ok((await page.locator('.album-search-summary').boundingBox()).height <= 48);
+      }
     },
     async albumReportSearch(page) {
       const requests = [];
@@ -838,13 +859,13 @@ async function main() {
       await result.waitFor();
       assert.equal(await input.inputValue(), '青舟社');
       assert.equal(lookups, 0, 'Reading an album search result must not start a batch match on filtered photos');
-      const inline = page.locator('.detail-search-input input');
-      await inline.dispatchEvent('compositionstart');
-      await inline.fill('jie');
-      await inline.press('Enter');
-      await inline.fill('结束');
-      await inline.dispatchEvent('compositionend');
-      await inline.press('Enter');
+      await input.focus();
+      await input.dispatchEvent('compositionstart');
+      await input.fill('jie');
+      await input.press('Enter');
+      await input.fill('结束');
+      await input.dispatchEvent('compositionend');
+      await input.press('Enter');
       await result.waitFor({ state: 'detached' });
       await page.waitForFunction(() => new URL(location.href).searchParams.get('q') === '结束');
       await page.waitForLoadState('networkidle');
@@ -1103,8 +1124,11 @@ async function main() {
       await first.getByText('AI不推荐 82', {exact:true}).waitFor();
       await tools.click();
       await page.getByRole('button', {name:'搜索照片', exact:true}).click();
-      await page.getByPlaceholder('描述画面、人物或质量要求').fill('现场');
-      await page.getByText('检索完成 · 已显示 1 张', {exact:true}).waitFor();
+      const input = page.locator('.mamage-nav-search-input');
+      await page.waitForSelector('.mamage-nav-search-input:focus');
+      await input.fill('现场');
+      await input.press('Enter');
+      await page.locator('.album-search-count').filter({hasText: /^1 张$/}).waitFor();
       const badge = first.getByText('AI不推荐 82', {exact:true});
       await badge.waitFor();
       assert.match(await badge.getAttribute('title'), /主体被遮挡/);
@@ -1179,7 +1203,7 @@ async function main() {
           'Search results stay hidden until the album access response arrives');
         firstPage.resolve();
         await partial.waitFor();
-        await page.getByText('检索完成 · 已显示 1 张', { exact: true }).waitFor();
+        await page.locator('.album-search-count').filter({hasText: /^1 张$/}).waitFor();
         await page.locator('.detail-gallery .detail-photo-item[data-photo-id="103"]').waitFor();
       } finally { firstPage.resolve(); nextPage.resolve(); }
       await partial.waitFor({ state: 'detached' });
