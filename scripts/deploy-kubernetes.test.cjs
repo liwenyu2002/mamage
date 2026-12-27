@@ -25,6 +25,73 @@ test('deployment uses the school cluster, validates targets and only accepts imm
   }
   assert.equal(targetOptions({ MAMAGE_COMPAT_BASE_IMAGE: 'sha256:' + 'a'.repeat(64) }).base, 'sha256:' + 'a'.repeat(64));
 });
+
+test('SSH aliases keep the school profile and custom deployments must explicitly choose another release', () => {
+  const { assertSchoolBases } = require('./deploy-kubernetes.cjs');
+  const defaults = targetOptions({});
+  const alias = targetOptions({MAMAGE_DEPLOY_HOST:'school-jump-alias'});
+  assert.deepEqual(alias, {...defaults,host:'school-jump-alias'});
+  assert.equal(alias.profile,'school');
+  assert.throws(() => targetOptions({MAMAGE_DEPLOY_PROFILE:'custom'}), /requires MAMAGE_DEPLOY_HOST/);
+  assert.throws(() => targetOptions({MAMAGE_DEPLOY_PROFILE:'custom', MAMAGE_DEPLOY_HOST:alias.host}), /reserved for the school profile/);
+  assert.throws(() => targetOptions({MAMAGE_DEPLOY_HOST:alias.host, MAMAGE_NAMESPACE:'staging'}), /use custom/);
+  assert.throws(() => targetOptions({MAMAGE_DEPLOY_PROFILE:'unknown'}), /must be school or custom/);
+  assert.throws(() => assertSchoolBases(targetOptions({ MAMAGE_DEPLOY_HOST:alias.host, MAMAGE_COMPAT_BUILD:'0' })),
+    /require a pinned compatible API base/);
+  const custom = targetOptions({MAMAGE_DEPLOY_PROFILE:'custom', MAMAGE_DEPLOY_HOST:'staging',
+    MAMAGE_NAMESPACE:'staging', MAMAGE_COMPAT_BUILD:'0'});
+  assert.deepEqual(custom, {profile:'custom',host:'staging',namespace:'staging',release:'school',base:'',webBase:'',compatibility:false});
+});
+
+test('School API preflight checks the selected config ID, both recipes and the complete lockfile', t => {
+  const { verifySchoolApiBase } = require('./deploy-api-base.cjs');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-school-base-'));
+  t.after(() => fs.rmSync(dir,{recursive:true,force:true}));
+  const receipt = path.join(dir,'api-base.identity');
+  const id = 'sha256:' + 'a'.repeat(64);
+  const otherId = 'sha256:' + 'b'.repeat(64);
+  const revision = 'c'.repeat(40);
+  const registry = 'example.invalid/namespace/api@' + otherId;
+  fs.writeFileSync(receipt, `${id} linux/amd64 ${revision}\n`);
+  const candidate = file => fs.readFileSync(path.join(__dirname,'..',file));
+  const recipes = Object.fromEntries(['Dockerfile.api','Dockerfile.api.compat'].map(name =>
+    [name,createHash('sha256').update(candidate('deploy/docker/' + name)).digest('hex')]));
+  const lockBytes = candidate('apps/server/package-lock.json');
+  const evidence = {compatible:true,recipes,lockSHA256:createHash('sha256').update(lockBytes).digest('hex')};
+  const calls = [];
+  const verify = ({reference = id, identity = [id,'linux','amd64',revision], data = evidence,
+    receiptPath = receipt, readCandidate = candidate} = {}) =>
+    verifySchoolApiBase({reference, receipt:receiptPath, readCandidate, run:(...args) => {
+      calls.push(args);
+      if (args[1] === 'image') {
+        assert.deepEqual(args.slice(0,4),['docker','image','inspect','--format']);
+        assert.equal(args.at(-1),reference);
+        return identity.map(value => JSON.stringify(value)).join('\n');
+      }
+      assert.deepEqual(args.slice(0,13), ['docker','run','--rm','--pull=never','--network=none','--read-only',
+        '--user','1000:1000','--cap-drop=ALL','--security-opt=no-new-privileges','--entrypoint','node',id]);
+      return JSON.stringify(data);
+    }});
+  assert.equal(verify(), id);
+  assert.equal(verify({reference:registry,receiptPath:''}), id);
+  assert.throws(() => verify({identity:[otherId,'linux','amd64',revision]}), /config ID mismatch/);
+  assert.throws(() => verify({identity:[id,'linux','arm64',revision]}), /linux\/amd64/);
+  assert.throws(() => verify({identity:[id,'linux','amd64','d'.repeat(40)]}), /receipt does not match/);
+  assert.throws(() => verify({data:{...evidence,compatible:false}}), /compatible runtime profile/);
+  assert.throws(() => verify({data:{...evidence,recipes:{}}}), /no verifiable Dockerfile.api recipe/);
+  assert.throws(() => verify({data:{...evidence,recipes:{...recipes,'Dockerfile.api':'d'.repeat(64)}}}), /Dockerfile.api changed/);
+  const changedLock = JSON.parse(lockBytes);
+  changedLock.packages[''].dependencies['new-pure-js-fixture'] = '1.0.0';
+  changedLock.packages['node_modules/new-pure-js-fixture'] = {version:'1.0.0'};
+  const { checkLock } = require('../deploy/docker/check-api-base.cjs');
+  assert.doesNotThrow(() => checkLock(JSON.parse(lockBytes),changedLock));
+  const readCandidate = file => file === 'apps/server/package-lock.json'
+    ? Buffer.from(JSON.stringify(changedLock,null,2) + '\n') : candidate(file);
+  assert.throws(() => verify({readCandidate}), /lockfile differs from the candidate/);
+  assert.throws(() => verify({ data:{...evidence,lockSHA256:undefined} }), /lockfile differs from the candidate/);
+  assert.ok(calls.every(args => args[1] === 'image' || args.includes('--pull=never')));
+});
+
 test('shell quoting preserves literal arguments without expansion and release values merge without mutation', () => {
   const value = "a'$(echo untrusted); b";
   assert.equal(execFileSync('sh', ['-c', `printf %s ${quote(value)}`], { encoding: 'utf8' }), value);
@@ -751,7 +818,7 @@ test('release preflight blocks a previous guard already labeled for traffic befo
     assert.deepEqual(args, ['k3s','kubectl','-n','fixture','get','pods','-o','json']);
     return JSON.stringify({items:[oldGuard]});
   });
-  await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
+  await assert.rejects(main('a'.repeat(40), {profile:'custom',namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
     /Unresolved transition guards: school-mamage-web-release-bbbbbbbb/);
   assert.equal(execute.mock.callCount(), 1);
 });
@@ -779,7 +846,7 @@ test('remote main blocks a pre-014 worker before ledger, Docker, Helm or guard c
     assert.equal(resource,'deployment');
     return JSON.stringify(deployment);
   });
-  await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
+  await assert.rejects(main('a'.repeat(40), {profile:'custom',namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
     /Ordinary release requires compatible API replicas.*Incompatible API code in api-a/);
   assert.equal(calls.filter(([command])=>command==='exec').length,1);
 });
@@ -818,7 +885,7 @@ test('remote main rejects a redirected candidate database before building or sta
     assert.equal(resource,'deployment');
     return JSON.stringify(deployment);
   });
-  await assert.rejects(main('a'.repeat(40), {namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
+  await assert.rejects(main('a'.repeat(40), {profile:'custom',namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}),
     /cannot change the database endpoint or schema/);
   assert.deepEqual(calls.filter(([,resource])=>resource==='secret').map(([, , name])=>name), ['baseline','candidate']);
 });
@@ -924,6 +991,29 @@ test('full, full-compatible, and refresh API builds all stamp the current OCI re
   }
 });
 
+test('offline API build refuses to fall back and forces strict offline refresh', () => {
+  const sha = 'a'.repeat(40), tag = candidateTag(sha);
+  const run = () => assert.fail('Unexpected image mutation');
+  const builds = [];
+  const build = options => buildReleaseApi(run, (log, file, args) => builds.push(args), {sha,tag,offline:true,...options});
+  assert.throws(() => build({ compatibility:true }), /requires a verified local base/);
+  assert.deepEqual(builds,[]);
+  build({ apiBase:'mamage-api:verified-base' });
+  assert.deepEqual(builds[0].slice(2,8), ['--pull=false','--network=none','--build-arg','API_REFRESH_OFFLINE=1',
+    '--build-arg','API_IMAGE=mamage-api:verified-base']);
+  assert.equal(builds[0][builds[0].indexOf('-f')+1], 'deploy/docker/Dockerfile.api.refresh');
+});
+
+test('School remote entry refuses unchecked or mutable base references before starting deployment', async () => {
+  const options = {...targetOptions({MAMAGE_DEPLOY_HOST:'school-jump-alias'}), runId:1, webSHA256:'a'.repeat(64)};
+  const sha = 'b'.repeat(40);
+  await assert.rejects(main(sha,{...options,base:''}), /require a pinned compatible API base/);
+  await assert.rejects(main(sha,{...options,webBase:'nginx:latest'}), /require a pinned compatible API base/);
+  await assert.rejects(main(sha,{...options,base:'example.invalid/api@'+options.base}), /must be the preflight Docker config ID/);
+  await assert.rejects(main(sha,{...options,profile:'custom'}), /reserved for the school profile/);
+  await assert.rejects(main(sha,{...options,profile:undefined}), /must be school or custom/);
+});
+
 test('same-commit retries use different image and intermediate tags even in the same millisecond', t => {
   t.mock.method(Date, 'now', () => 1700000000000);
   const sha = 'a'.repeat(40);
@@ -944,7 +1034,7 @@ test('an archive timestamp collision preserves the prior evidence and releases t
   fs.mkdirSync(archive,{recursive:true});
   fs.writeFileSync(path.join(archive,'receipt.json'),'prior-receipt');
   const execute = t.mock.method(require('node:child_process'), 'execFileSync', () => assert.fail('No external commands expected'));
-  await assert.rejects(main(sha,{namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}), {code:'EEXIST'});
+  await assert.rejects(main(sha,{profile:'custom',namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}), {code:'EEXIST'});
   assert.equal(execute.mock.callCount(),0);
   assert.deepEqual(fs.readdirSync(archive),['receipt.json']);
   assert.equal(fs.readFileSync(path.join(archive,'receipt.json'),'utf8'),'prior-receipt');

@@ -38,18 +38,41 @@ function releaseCapacity(json, release) {
     return [component, { replicas, guards }];
   }));
 }
+const isSchoolTarget = ({profile}) => profile === 'school';
+const pinnedImage = /^(?:[a-zA-Z0-9._/:@-]+@)?sha256:[a-f0-9]{64}$/;
+
+function assertDeployProfile({profile, namespace, release}) {
+  if (!['school', 'custom'].includes(profile)) throw Error('MAMAGE_DEPLOY_PROFILE must be school or custom');
+  const schoolRelease = namespace === 'mamage' && release === 'school';
+  if ((profile === 'school') !== schoolRelease) {
+    throw Error('The mamage/school release is reserved for the school profile; use custom with a different namespace or release');
+  }
+}
+
+function assertSchoolBases(target) {
+  assertDeployProfile(target);
+  if (isSchoolTarget(target) && (!pinnedImage.test(target.base) || !pinnedImage.test(target.webBase) ||
+      target.compatibility !== true)) {
+    throw Error('School releases require a pinned compatible API base and a pinned Web base for offline builds');
+  }
+}
+
 function targetOptions(env = process.env) {
+  const profile = env.MAMAGE_DEPLOY_PROFILE ?? 'school';
+  if (profile === 'custom' && !env.MAMAGE_DEPLOY_HOST) throw Error('The custom deployment profile requires MAMAGE_DEPLOY_HOST');
   const host = env.MAMAGE_DEPLOY_HOST || 'ubuntu@10.1.131.37';
   const namespace = env.MAMAGE_NAMESPACE || 'mamage';
   const release = env.MAMAGE_RELEASE || 'school';
   if (!/^[a-zA-Z0-9_.@-]+$/.test(host) || ![namespace, release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid deployment target');
-  const school = host === 'ubuntu@10.1.131.37' && namespace === 'mamage' && release === 'school';
+  const school = isSchoolTarget({profile});
   const base = env.MAMAGE_COMPAT_BASE_IMAGE || (school && env.MAMAGE_COMPAT_BUILD !== '0'
     ? 'sha256:4c64656c06931319333d604dc08640d01121a38ba5be66b045c7ec5fbca9bfca' : '');
   const webBase = env.MAMAGE_WEB_BASE_IMAGE || (school
     ? 'sha256:8540b614e2762c815863424829d8b1953e19f5ad68647e946ed3cf7c2150752f' : '');
-  if ([base, webBase].some(value => value && !/^(?:[a-zA-Z0-9._/:@-]+@)?sha256:[a-f0-9]{64}$/.test(value))) throw Error('Build base must be digest-pinned');
-  return { host, namespace, release, base, webBase, compatibility: env.MAMAGE_COMPAT_BUILD !== '0' };
+  if ([base, webBase].some(value => value && !pinnedImage.test(value))) throw Error('Build base must be digest-pinned');
+  const target = { profile, host, namespace, release, base, webBase, compatibility: env.MAMAGE_COMPAT_BUILD !== '0' };
+  assertDeployProfile(target);
+  return target;
 }
 const repository = 'liwenyu2002/mamage';
 const releaseProofStep = 'Require Verify suites and release container compatibility';
@@ -156,10 +179,20 @@ async function deploy() {
   const sshArgs = ['-o','BatchMode=yes','-o','ConnectTimeout=10',target.host];
   const ssh = (command,input) => run('ssh',[...sshArgs,command],
     input===undefined ? {} : {input,stdio:['pipe','inherit','inherit']});
-  const preflight = () => releasePreflight(target, ssh, command => run('ssh',[...sshArgs,command],
-    {encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:32*1024**2,timeout:60000}));
+  const read = command => run('ssh',[...sshArgs,command],
+    {encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:32*1024**2,timeout:60000});
+  assertSchoolBases(target);
+  const preflight = (revision = 'HEAD') => {
+    const guardCapacity = releasePreflight(target, ssh, read);
+    const apiBase = isSchoolTarget(target) ? require('./deploy-api-base.cjs').verifySchoolApiBase({
+      reference:target.base, receipt:process.env.MAMAGE_API_BASE_IDENTITY_FILE,
+      readCandidate: file => execFileSync('git', ['show', revision + ':' + file], {cwd:root}),
+      run: (...args) => read('sudo -n ' + args.map(quote).join(' ')),
+    }) : undefined;
+    return {guardCapacity, ...(apiBase ? {apiBase} : {})};
+  };
   if (process.argv.includes('--preflight')) {
-    console.log(JSON.stringify({guardCapacity: preflight()}));
+    console.log(JSON.stringify(preflight()));
     return;
   }
   if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
@@ -169,7 +202,7 @@ async function deploy() {
   checkPublish(root);
   const values = process.env.MAMAGE_HELM_VALUES && fs.readFileSync(process.env.MAMAGE_HELM_VALUES);
   if (values) JSON.parse(values);
-  preflight();
+  const initial = preflight(sha);
   const mirrors = ['origin','gitee'];
   const verifyTips = () => checkTips(sha,mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]));
   if (!process.argv.includes('--skip-push') && !process.argv.includes('--verify-only')) for (const remote of mirrors) run('git',['push',remote,sha+':refs/heads/main']);
@@ -178,15 +211,16 @@ async function deploy() {
   const web = webArtifact(sha,runId);
   const archive = execFileSync('git',['archive',sha],{cwd:root,maxBuffer:128*1024**2});
   verifyTips();
-  preflight();
+  const checked = preflight(sha);
+  if (checked.apiBase !== initial.apiBase) throw Error('Selected School API base changed during preflight');
   console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
   if (process.argv.includes('--verify-only')) return;
   const budget = await require('./release-build-budget.cjs').uploadBudget(archive, web.bytes, values);
-  const image = target.base || 'mamage-api:bootstrap';
-  ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
+  const image = checked.apiBase || target.base || 'mamage-api:bootstrap';
+  ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${checked.apiBase ? '--pull=never ' : ''}${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
   const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
   uploadReleaseStage(ssh, {stageId, archive, web, values, budget});
-  const options = {...target,values:Boolean(values),runId,webSHA256:web.hash,stageId};
+  const options = {...target,base:checked.apiBase || target.base,values:Boolean(values),runId,webSHA256:web.hash,stageId};
   ssh(`~/.local/bin/node "$HOME/mamage-releases/${stageId}/source/scripts/deploy-kubernetes-remote.cjs" ${quote(sha)} ${quote(JSON.stringify(options))}`);
 }
 function main() {
@@ -194,4 +228,4 @@ function main() {
 }
 if (require.main === module) main();
 module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
-  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage };
+  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases };

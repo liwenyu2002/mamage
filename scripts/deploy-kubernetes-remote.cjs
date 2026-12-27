@@ -11,7 +11,8 @@ const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./r
 const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
 const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
 const { buildOutput, recordImportStart, failedAttempts, claimUploadStage } = require('./release-attempts.cjs');
-const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName } = require('./deploy-kubernetes.cjs');
+const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName,
+  isSchoolTarget, assertSchoolBases } = require('./deploy-kubernetes.cjs');
 
 const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
 const { videoPublications015, videoPublicationsState } = require('../apps/server/scripts/video-publications-schema.cjs');
@@ -370,15 +371,18 @@ function scheduleGuardOnNode(spec, nodeName) {
   delete spec.nodeName;
 }
 
-function buildReleaseApi(run, logRun, { apiBase, compatibility, sha, tag, onBuilt = () => {} }) {
+function buildReleaseApi(run, logRun, { apiBase, compatibility, offline = false, sha, tag, onBuilt = () => {} }) {
   const image = 'mamage-api:' + tag;
   const build = (log, dockerfile, target, args = []) => {
     logRun(log, 'sudo', ['docker', 'build', ...args,
       '--label', 'org.opencontainers.image.revision=' + sha, '-f', 'deploy/docker/Dockerfile.api' + dockerfile, '-t', target, '.']);
     onBuilt(target === image ? 'api' : 'api-base');
   };
+  assert.ok(!offline || apiBase, 'Offline API build requires a verified local base');
   if (apiBase) {
-    build('api-build', '.refresh', image, ['--pull=false', '--build-arg', 'API_IMAGE=' + apiBase]);
+    build('api-build', '.refresh', image, ['--pull=false',
+      ...(offline ? ['--network=none', '--build-arg', 'API_REFRESH_OFFLINE=1'] : []),
+      '--build-arg', 'API_IMAGE=' + apiBase]);
     return;
   }
   if (!compatibility) {
@@ -690,6 +694,9 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   if (!/^[a-f0-9]{40}$/.test(sha) || ![options.namespace, options.release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid release');
   assert.ok(Number.isSafeInteger(options.runId) && options.runId > 0 && /^[a-f0-9]{64}$/.test(options.webSHA256),
     'A verified CI build is required');
+  assertSchoolBases(options);
+  const offline = isSchoolTarget(options);
+  if (offline) assert.match(options.base, /^sha256:[a-f0-9]{64}$/, 'School API base must be the preflight Docker config ID');
   const root = path.resolve(__dirname, '..'), home = os.homedir();
   const stageId = options.stageId;
   const valuesDirectory = stageId === undefined ? root : stagedSourceParent({ root, home, sha, stageId });
@@ -802,14 +809,15 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const onBuilt = kind => save('build-output-' + kind + '.json', buildOutput(storage, kind, sha, tag));
     const localBase = (id, component) => {
       if (!id) return null;
-      const alias = `mamage-${component}:verified-base-${id.slice(7, 19)}`;
+      const alias = `mamage-${component}:verified-base-${id.slice(7)}`;
       run('sudo', ['docker', 'tag', id, alias]);
+      if (offline) assert.equal(resolveBaseId(alias), id, 'Offline build base changed before use');
       return alias;
     };
     const apiBase = localBase(budget.apiBaseId, 'api');
     const webBase = localBase(budget.webBaseId, 'web');
     console.log('Building API and checking the actual native runtime');
-    buildReleaseApi(run, logRun, { apiBase, compatibility: options.compatibility, sha, tag, onBuilt });
+    buildReleaseApi(run, logRun, { apiBase, compatibility: options.compatibility, offline, sha, tag, onBuilt });
     for (const script of ['verify_container_runtime.js', 'test_compatible_image_runtime.js']) {
       logRun('api-native-' + script, 'sudo', ['docker', 'run', '--rm', '--network=none', '--read-only', '--tmpfs', '/tmp', '--cap-drop', 'ALL',
         '-e', 'EXPECT_LEGACY_CPU=' + (options.compatibility ? '1' : '0'), 'mamage-api:' + tag, 'node', 'scripts/' + script]);
@@ -818,6 +826,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     logRun('api-migrations', 'sudo', ['docker', 'run', '--rm', '--network=none', 'mamage-api:' + tag, 'node', 'scripts/test_migration_files.js']);
     console.log('Packaging the browser-tested web artifact from CI run ' + options.runId);
     logRun('web-build', 'sudo', ['docker', 'build', '--pull=false',
+      ...(offline ? ['--network=none'] : []),
       ...(webBase ? ['--build-arg', 'NGINX_IMAGE=' + webBase] : []), '--label', 'org.opencontainers.image.revision=' + sha,
       '-f', 'deploy/docker/Dockerfile.web.release', '-t', 'mamage-web:' + tag, '.']);
     onBuilt('web');

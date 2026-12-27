@@ -28,6 +28,13 @@ function checkRecipes(candidate, base, compatible) {
   }
 }
 
+function checkRecordedRecipes(candidate, recorded) {
+  for (const name of ['Dockerfile.api', 'Dockerfile.api.compat']) {
+    assert.ok(/^[a-f0-9]{64}$/.test(recorded?.[name]), 'Base has no verifiable ' + name + ' recipe');
+    assert.ok(recorded[name] === hash(candidate(name)), name + ' changed');
+  }
+}
+
 function checkLock(before, after) {
   const base = before.packages;
   const next = after.packages;
@@ -118,4 +125,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { checkRecipes, checkLock, runtimeVersions, checkHardSubtitles };
+module.exports = { checkRecipes, checkRecordedRecipes, checkLock, runtimeVersions, checkHardSubtitles };
