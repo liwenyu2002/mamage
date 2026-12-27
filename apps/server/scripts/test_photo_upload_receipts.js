@@ -24,7 +24,7 @@ class WorkspaceAccessError extends Error {
 
 function fixture() {
   const receipts = new Map(), photos = new Map(), objects = new Set(), writes = [];
-  let serial = 0, nextPhotoId = 0, now = 0, permissions = true, put, failCommit;
+  let serial = 0, nextPhotoId = 0, now = 0, permissions = true, disabled = false, put, failCommit;
   const pool = {
     query: (sql, params) => query(sql, params),
     async getConnection() {
@@ -41,6 +41,15 @@ function fixture() {
     },
   };
   async function query(sql, params, commits) {
+    if (sql.startsWith('SELECT id, student_no FROM users')) {
+      assert.ok(commits, 'the account lock must be part of the photo transaction');
+      assert.match(sql, /FOR SHARE$/);
+      return [[{ id: params[0], student_no: 'fixture' }]];
+    }
+    if (sql.startsWith('SELECT disabled FROM iam_user_state')) {
+      assert.ok(commits, 'retirement state must be read on the locked connection');
+      return [[{ disabled: Number(disabled) }]];
+    }
     if (sql.includes('INSERT INTO photo_upload_receipts')) {
       const [key, requestHash] = params;
       if (!receipts.has(key)) receipts.set(key, { requestHash });
@@ -131,9 +140,22 @@ function fixture() {
       }, response());
     },
     deny() { permissions = false; }, expire() { now += 300001; },
+    disableAccount() { disabled = true; },
     onPut(fn) { put = fn; }, failCommit(mode) { failCommit = mode; },
   };
 }
+
+test('retirement during object transfer rolls back keyed and unkeyed photo registration', async () => {
+  for (const requestId of ['retired-upload', null]) {
+    const f = fixture();
+    f.onPut(() => f.disableAccount());
+    const result = await f.upload({ requestId });
+    assert.equal(result.code, 401);
+    assert.equal(result.body.error, 'ACCOUNT_SESSION_REVOKED');
+    assert.equal(f.photos.size, 0);
+    assert.equal(f.objects.size, 0);
+  }
+});
 
 test('lost HTTP or DB commit acknowledgement replays the receipt, while a changed request conflicts', async () => {
   const f = fixture();

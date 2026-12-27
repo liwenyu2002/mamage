@@ -850,6 +850,9 @@ async function createPhotoRecord(payload) {
   try {
     await conn.beginTransaction();
     let req = payload.req;
+    if (req?.user?.id && !await uploadDao.lockActiveUploadAccount(conn, req.user.id)) {
+      throw new WorkspaceAccessError('ACCOUNT_SESSION_REVOKED', 401);
+    }
     if (payload.uploadReceipt) {
       // Ignore the workspace memoized before potentially slow storage writes.
       req = Object.assign(Object.create(req), { workspace: null });
@@ -1402,6 +1405,7 @@ async function storePhotoUpload(req, res, uploadReceipt) {
     } catch (err) {
       if (err.code === 'UPLOAD_REQUEST_BUSY') throw err;
       if (uploadReceipt && err instanceof WorkspaceAccessError) throw err;
+      if (err.code === 'ACCOUNT_SESSION_REVOKED') return res.status(401).json({ error: err.code });
       const status = err.status || 500;
       const message = err.publicMessage || err.message || 'DB_INSERT_FAILED';
       console.error('[upload] photo registration failed:', message);
@@ -1535,6 +1539,7 @@ async function processVideoUpload(req, res) {
       const status = err.status || 500;
       const message = err.publicMessage || err.message || 'DB_INSERT_FAILED';
       console.error('[upload.video] video registration failed:', message);
+      if (err.code === 'ACCOUNT_SESSION_REVOKED') return res.status(401).json({ error: err.code });
       return res.status(status).json({ error: status === 404 ? 'PROJECT_NOT_FOUND' : 'DB_INSERT_FAILED', message });
     }
 

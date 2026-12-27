@@ -1,5 +1,22 @@
 // 上传落库相关 dao（photos 插入后的读取/回写、相册 photo_ids 追加、语义分析开关）。
 // 权限与文件系统操作留在 routes/upload.js。
+const { requested: iamGuardEnabled } = require('../iam_config');
+
+async function lockActiveUploadAccount(conn, userId) {
+  // Account merge and IAM retirement both take the users row before changing
+  // IAM state. Hold it through the photo transaction and any receipt write.
+  const [[user]] = await conn.query('SELECT id, student_no FROM users WHERE id = ? FOR SHARE', [userId]);
+  if (!user || user.student_no === `merged-${user.id}`) return false;
+  try {
+    // This is the first consistent read, after waiting for any retirement.
+    const [[state]] = await conn.query('SELECT disabled FROM iam_user_state WHERE user_id = ?', [userId]);
+    return !Number(state?.disabled);
+  } catch (error) {
+    if (error.code === 'ER_NO_SUCH_TABLE' && !iamGuardEnabled()) return true;
+    throw error;
+  }
+}
+
 async function findProjectPhotoIdsForUpdate(conn, projectId, photoId) {
   const [rows] = await conn.query(
     'SELECT p.photo_ids FROM photos ph JOIN projects p ON p.id = ph.project_id WHERE ph.id = ? AND p.id = ? FOR UPDATE',
@@ -265,3 +282,4 @@ module.exports.claimPhotoUpload = claimPhotoUpload;
 module.exports.findPhotoUploadReceipt = findPhotoUploadReceipt;
 module.exports.finishPhotoUpload = finishPhotoUpload;
 module.exports.releasePhotoUpload = releasePhotoUpload;
+module.exports.lockActiveUploadAccount = lockActiveUploadAccount;
