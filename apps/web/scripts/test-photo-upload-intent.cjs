@@ -9,6 +9,7 @@ const loadPhotoService = require('./fixtures/photo-service.cjs');
 const { createClientRequestId } = require('../src/utils/clientRequestId.js');
 const { readErrorBody } = require('../src/services/httpError.mjs');
 const receiptHelpers = require('../src/services/uploadReceipt.js');
+const { isDuplicateStagedFile } = require('../src/utils/stagedFileDedup.js');
 const { createInitialUploadProgress, reduceUploadProgress, getUploadFileKey, getUploadFileMetadataKey } = require('../src/utils/uploadProgress.js');
 
 // The browser fixture also exercises real IndexedDB. This mock makes the
@@ -80,8 +81,8 @@ const success = id => ({ status: 200, responseText: JSON.stringify({ id }) });
 
 function harness({ manualClock = false } = {}) {
   let directPhoto = false, token = 'fixture', workspace = '1';
-  const posts = [], direct = [], timers = new Map(), previews = new Set();
-  let rows = [], nextPreview = 0;
+  const posts = [], direct = [], timers = new Map();
+  let rows = [];
   let now = Date.UTC(2026, 11, 26), timerId = 0;
   function advance(ms) {
     now += ms;
@@ -103,12 +104,7 @@ function harness({ manualClock = false } = {}) {
     clearTimeout: id => timers.delete(id),
     React: { useState: initial => [initial, value => { rows = value; }], useRef: current => ({ current }),
       useMemo: compute => compute(), useEffect() {} },
-    URL: { createObjectURL() {
-      const preview = 'blob:fixture-' + ++nextPreview;
-      previews.add(preview);
-      return preview;
-    }, revokeObjectURL: preview => previews.delete(preview) },
-    getUploadFileKey, getUploadFileMetadataKey, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
+    getUploadFileKey, getUploadFileMetadataKey, isDuplicateStagedFile, isNeverBrowserPreviewable: () => false, Toast: { warning() {} },
     DEFAULT_UPLOAD_CONCURRENCY: 1,
     MAX_VIDEO_API_FALLBACK_BYTES: 5 * 1024 ** 3,
     mapConcurrent: require('../../server/lib/editor_shared/mapConcurrent.mjs').mapConcurrent,
@@ -137,7 +133,7 @@ function harness({ manualClock = false } = {}) {
   ]);
   const staging = fs.readFileSync(require.resolve('../src/useUploadStaging.js'), 'utf8');
   vm.runInNewContext(staging.slice(staging.indexOf('export function stagedFilesBySection(')).replace(/export (?:default )?/g, ''), ctx);
-  return { ctx, posts, direct, timers, advance, previews, rows: () => rows, allowDirect: () => { directPhoto = true; },
+  return { ctx, posts, direct, timers, advance, rows: () => rows, allowDirect: () => { directPhoto = true; },
     setWorkspace: value => { workspace = value; }, setToken: value => { token = value; } };
 }
 
@@ -385,7 +381,7 @@ function fakePhotoReceiptRoute() {
 }
 
 test('54 photos across 18 sections recover two lost receipts and move only the definite failure', async () => {
-  const { ctx, posts, previews, rows } = harness();
+  const { ctx, posts, rows } = harness();
   const { request, writes } = fakePhotoReceiptRoute();
   const staging = ctx.useUploadStaging();
   const bytes = new Uint8Array(1024 * 1024);
@@ -411,7 +407,7 @@ test('54 photos across 18 sections recover two lost receipts and move only the d
   assert.equal(first.filter(row => row.status === 'fulfilled').length, 51);
   assert.equal(writes.length, 53);
   assert.equal(posts.length, 56);
-  assert.equal(previews.size, 1, 'pending receipts release their previews');
+  assert.deepEqual(Array.from(rows(), row => row.previewable), [false, false, true], 'pending receipts release their previews');
   assert.deepEqual(Array.from(rows(), row => Boolean(row.needsReceipt)), [true, true, false]);
   staging.assign(getUploadFileKey(files[51]), 301);
   assert.equal(rows()[0].sectionId, '318');
@@ -434,7 +430,6 @@ test('54 photos across 18 sections recover two lost receipts and move only the d
   assert.equal(keysFor('53.jpg').size, 1);
   assert.equal(keysFor('54.jpg').size, 2);
   assert.equal(rows().length, 0);
-  assert.equal(previews.size, 0);
 });
 
 test('same name, size and modification time do not merge files with different bytes', async () => {
@@ -449,6 +444,60 @@ test('same name, size and modification time do not merge files with different by
   assert.notEqual(posts[0].id, posts[1].id);
   staging.applyResults(results.slice(0, 1));
   assert.equal(rows()[0].file, different);
+});
+
+test('picker collisions read each distinct file once and verify a true duplicate by bytes', async () => {
+  const { ctx, rows } = harness();
+  const staging = ctx.useUploadStaging();
+  const size = 512 * 1024;
+  let read = 0;
+  class MeasuredFile extends File {
+    arrayBuffer() { read += this.size; return super.arrayBuffer(); }
+    slice(...range) {
+      const slice = super.slice(...range);
+      const arrayBuffer = slice.arrayBuffer.bind(slice);
+      slice.arrayBuffer = () => { read += slice.size; return arrayBuffer(); };
+      return slice;
+    }
+  }
+  const makeFile = index => new MeasuredFile([new Uint8Array(size - 1), Uint8Array.of(index)], 'same.jpg',
+    { type: 'image/jpeg', lastModified: 1 });
+  const files = Array.from({ length: 12 }, (_, index) => makeFile(index));
+  assert.equal(await staging.add(files, '3'), 12);
+  assert.equal(read, 12 * size, 'tail-only differences must avoid pairwise file reads');
+  assert.equal(await staging.add([makeFile(11)], '3'), 0);
+  assert.equal(read, 15 * size, 'read the new duplicate once, then compare it with its one matching candidate');
+  assert.deepEqual(Array.from(rows(), row => row.file), files);
+});
+
+test('clearing while a collision is being read cannot stage photos into the next batch', async () => {
+  const { ctx, rows } = harness();
+  const staging = ctx.useUploadStaging();
+  const started = Promise.withResolvers(), resume = Promise.withResolvers();
+  const first = newPhoto(), delayed = newPhoto();
+  const read = delayed.arrayBuffer.bind(delayed);
+  delayed.arrayBuffer = async () => { started.resolve(); await resume.promise; return read(); };
+  await staging.add([first], '3');
+  const pending = staging.add([delayed], '3');
+  await started.promise;
+  staging.clear();
+  const next = newPhoto();
+  await staging.add([next], '4');
+  resume.resolve();
+  assert.equal(await pending, 0);
+  assert.equal(rows()[0].file, next);
+  assert.equal(rows()[0].sectionId, '4');
+});
+
+test('without Web Crypto, staged files still compare complete bytes', async t => {
+  t.mock.getter(globalThis.crypto, 'subtle', () => undefined);
+  const { ctx, rows } = harness();
+  const staging = ctx.useUploadStaging();
+  const tail = value => new File([new Uint8Array(512 * 1024), Uint8Array.of(value)], 'same.jpg',
+    { type:'image/jpeg', lastModified:1 });
+  const original = tail(1), different = tail(2);
+  assert.equal(await staging.add([original, different, tail(1)], '3'), 2);
+  assert.deepEqual(Array.from(rows(), row => row.file), [original, different]);
 });
 
 test('a confirmed decode rejection unlocks a pending file, while a permission rejection does not', async () => {

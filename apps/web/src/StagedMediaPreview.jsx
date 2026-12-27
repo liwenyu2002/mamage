@@ -1,9 +1,12 @@
 import React from 'react';
 import { isBrowserUndisplayableImage, isVideoFile, undisplayableFormatLabel } from './services/photoService';
 import { getUploadPhaseLabel } from './utils/uploadProgress';
+import useStagedPhotoThumbnail from './useStagedPhotoThumbnail';
 
-export default function StagedMediaPreview({ item, prefix, sections, unassignedLabel, disabled, progress, onRemove, onAssign, onPreviewError }) {
-  const { file, preview, key, sectionId, needsReceipt } = item;
+export default function StagedMediaPreview({ item, prefix, sections, unassignedLabel, disabled, progress, onRemove, onAssign }) {
+  const { file, previewable, key, sectionId, needsReceipt } = item;
+  const tile = React.useRef(null);
+  const thumbnail = useStagedPhotoThumbnail(tile, previewable ? file : null);
   const video = isVideoFile(file);
   const showStatus = progress && progress.phase !== 'queued';
   const failed = progress?.status === 'rejected';
@@ -11,9 +14,10 @@ export default function StagedMediaPreview({ item, prefix, sections, unassignedL
   const placeholder = video ? 'VIDEO' : undisplayableFormatLabel(file);
   const badge = video ? '视频' : isBrowserUndisplayableImage(file) ? '转JPEG' : '预览失败';
 
-  return <div role="group" aria-label={file.name} title={file.name}
+  return <div ref={tile} role="group" aria-label={file.name} title={file.name}
     className={`${prefix}-item${video ? ' is-video' : ''}${sections?.length ? ' has-section-select' : ''}`}>
-    {preview && !video ? <img className={`${prefix}-media`} src={preview} alt={file.name} onError={() => onPreviewError(preview)} /> : <>
+    {thumbnail.url ? <img className={`${prefix}-media`} src={thumbnail.url} alt={file.name} decoding="async" onError={thumbnail.onError} />
+      : (!previewable || thumbnail.failed) && <>
       <span className={`${prefix}-video-placeholder`}><span>{placeholder}</span></span>
       {!showStatus && <span className={`${prefix}-video-badge`}>{badge}</span>}
     </>}

@@ -11,7 +11,7 @@ export default function DetailUploadBody({
   recoveryScope, recoveryCount: initialRecoveryCount, manualRecoveryCount: initialManualCount,
   recoveryHint, selectingRecovery, onRecover, onDiscardRecovery,
 }) {
-  const { rows, review, assign, previewFailed } = staging;
+  const { rows, review, assign } = staging;
   const recoveryInput = React.useRef(null);
   const [liveRecovery, setLiveRecovery] = React.useState(null);
   React.useEffect(() => {
@@ -150,7 +150,7 @@ export default function DetailUploadBody({
               <div key={item.key} className="detail-upload-preview-entry">
                 <StagedMediaPreview item={item} prefix="detail-upload-preview"
                   sections={options} unassignedLabel="未选择环节" disabled={uploading}
-                  progress={progress?.items?.[item.key]} onRemove={onRemove} onAssign={assign} onPreviewError={previewFailed} />
+                  progress={progress?.items?.[item.key]} onRemove={onRemove} onAssign={assign} />
                 {isMobile && <p className="detail-upload-preview-filename">{item.file.name}</p>}
               </div>
             ))}

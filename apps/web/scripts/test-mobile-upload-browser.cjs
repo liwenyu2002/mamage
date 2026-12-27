@@ -5,6 +5,7 @@ const { createHash } = require('node:crypto');
 const { createRequire } = require('node:module');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright');
+const sharp = runtime('sharp');
 const root = path.resolve(__dirname, '..');
 const { fixtureArtifacts, fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
 const dist = fixtureDist('MAMAGE_MOBILE_UPLOAD_DIST');
@@ -74,6 +75,9 @@ async function checkSectionList(modal, mobile) {
 async function main() {
   const index = fs.readFileSync(path.join(dist, 'index.html'));
   const { base, browser, close } = await openOfflineWeb(chromium, dist);
+  const rotatedPhoto = { name: 'rotated-exif.jpg', mimeType: 'image/jpeg',
+    buffer: await sharp({ create: { width: 900, height: 600, channels: 3, background: '#62877f' } })
+      .jpeg().withMetadata({ orientation: 6 }).toBuffer() };
   const results = [];
   try {
     const widths = process.env.MAMAGE_MOBILE_UPLOAD_WIDTH ? [Number(process.env.MAMAGE_MOBILE_UPLOAD_WIDTH)] : [390, 320, 1440];
@@ -437,13 +441,18 @@ async function main() {
           if (timeline) assert.deepEqual(uploaded.map(item => [item.name, item.timelineSectionId]).sort(), [['fixture.mp4', '22'], ['fixture.png', '21']]);
           if (timeline && dark) {
             if (mobile) await page.setViewportSize({ width, height: 568 });
+            if (width === 320) await page.evaluate(() => { window.createImageBitmap = undefined; });
             await dock.getByRole('button', { name: '上传照片或视频', exact: true }).click();
             await radios.last().click();
             const longFilename = '活动合影' + 'InternationalPhotographyWorkshop'.repeat(4) + '.png';
-            await chooseFiles(picker, Array.from({ length: 24 }, (_, i) =>
-              ({ ...media[0], name: i === 0 ? longFilename : `queue-${i}.png` })));
+            await chooseFiles(picker, [...Array.from({ length: 53 }, (_, i) =>
+              ({ ...media[0], name: i === 0 ? longFilename : `queue-${i}.png` })), rotatedPhoto]);
             const grid = modal.locator('.detail-upload-preview-grid');
-            assert.equal(await grid.getByRole('group').count(), 24);
+            assert.equal(await grid.getByRole('group').count(), 54);
+            const firstPreview = grid.getByRole('group', { name: longFilename, exact: true }).locator('img');
+            const retainedThumb = await firstPreview.getAttribute('src');
+            const lastPreview = grid.getByRole('group', { name: rotatedPhoto.name, exact: true }).locator('img');
+            assert.equal(await lastPreview.count(), 0, 'The offscreen photo has no eagerly decoded preview');
             await assertUploadLayout(modal, mobile);
             const destination = modal.locator('.detail-upload-destination strong');
             assert.equal(await destination.textContent(), lastSection.name);
@@ -465,6 +474,11 @@ async function main() {
             }), 'A full preview grid scrolls without shrinking or overlapping rows');
             const finalSelect = grid.locator('.detail-upload-preview-section').last();
             await finalSelect.scrollIntoViewIfNeeded();
+            assert.deepEqual(await lastPreview.evaluate(async img => {
+              await img.decode();
+              return [img.naturalWidth, img.naturalHeight];
+            }), [256, 384], 'A scrolled-in preview is resized and uses the EXIF orientation');
+            const lastThumb = await lastPreview.getAttribute('src');
             assert.equal(await finalSelect.inputValue(), String(lastSection.id));
             assert.ok(await radios.last().evaluate(input => {
               const list = input.closest('[role=radiogroup]').getBoundingClientRect();
@@ -473,6 +487,8 @@ async function main() {
             }), 'The last selected section still fits after the staged count changes');
             await modal.getByRole('button', { name: '取消', exact: true }).click();
             await modal.waitFor({ state: 'detached' });
+            assert.ok(await page.evaluate(urls => urls.every(url => window.releasedPreviews.includes(url)),
+              [retainedThumb, lastThumb]), 'Closing the batch releases previews from both ends of the grid');
             assert.equal(uploads.length, before + 2, 'Cancelling the queue must not upload it');
             if (mobile) await page.setViewportSize({ width, height: 900 });
           }

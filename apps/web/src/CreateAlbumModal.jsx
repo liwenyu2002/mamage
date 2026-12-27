@@ -55,7 +55,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
   const createRequest = React.useRef(null);
   const [unconfirmedSections, setUnconfirmedSections] = React.useState([]);
   const [createdAlbum, setCreatedAlbum] = React.useState(null);
-  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, previewFailed, unassignSection, applyResults } = useUploadStaging();
+  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, unassignSection, applyResults } = useUploadStaging();
   const filePickerRef = React.useRef(null);
   const pendingSectionKeyRef = React.useRef('');
   const [uploadProgress, setUploadProgress] = React.useState(null);
@@ -433,7 +433,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
                   <div className="cam-preview-row">
                     {group.items.map(item => <StagedMediaPreview key={item.key} item={item} prefix="cam-preview"
                       sections={stagedSectionOptions} unassignedLabel="未归类" disabled={submitting}
-                      onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} onPreviewError={previewFailed} />)}
+                      onRemove={key => { remove(key); setUploadProgress(null); }} onAssign={assign} />)}
                   </div>
                 ) : (
                   compact || isMobileLayout ? <AlbumMediaPicker className="cam-media-add" disabled={submitting} onClick={() => openFilePicker(group.key)}>添加照片或视频</AlbumMediaPicker> : <div className="cam-upload-group-empty">未选择照片或视频</div>
