@@ -1011,7 +1011,7 @@ async function main() {
       await page.getByText('该项目暂无图片',{exact:true}).waitFor();
       assert.equal(random, 0, 'The demo does not use the signed-in random photo endpoint');
       await page.goto(base);
-      await page.locator('.acp-sidebar').waitFor();
+      await page.locator('.acp-sidebar .acp-folder-link').filter({ hasText: 'Campus Folder' }).waitFor();
       assert.equal(catalogs, 1, 'The workspace loads its album catalog once');
       assert.equal(lists, 0, 'The workspace catalog does not duplicate the general preview list');
       const demoRead = page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/list');
@@ -1889,8 +1889,15 @@ async function main() {
       await page.route('**/qa-signed', route => { calls.push('bytes'); return route.fulfill({ status: 204 }); });
       await page.goto(base + '/function/video');
       await page.locator('[data-source-id="legacy-shot"]').waitFor();
-      await page.locator('input[type=file][accept^="video"]').setInputFiles({ name: old.name, mimeType: 'video/webm',
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser'),
+        page.getByRole('button', { name: '＋ 本地', exact: true }).click(),
+      ]);
+      await chooser.setFiles({ name: old.name, mimeType: 'video/webm',
         buffer: fs.readFileSync(path.join(__dirname, 'fixtures/video-1s.webm')) });
+      const reconnect = page.getByRole('dialog', { name: '选择如何导入视频' });
+      await reconnect.getByLabel('缺失素材').selectOption(old.id);
+      await reconnect.getByRole('button', { name: '重连缺失素材', exact: true }).click();
       const retry = page.getByRole('button', { name: '核对上传 采访.webm' });
       await retry.waitFor();
       await page.reload();
@@ -2350,6 +2357,7 @@ async function main() {
       file.doc.push({ uid: 'html-photo', kind: 'raw', html: '<figure><img src="/qa-6.jpg"></figure>' });
       let saved, fail = true;
       const requests = [];
+      const confirmedPhotos = [];
       await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
       await page.route('**/api/wechat-compositions/82', route => {
         if (route.request().method() === 'PUT') saved = route.request().postDataJSON();
@@ -2364,6 +2372,18 @@ async function main() {
         return route.fulfill({ json: { list: [{ id: 89, url: '/clip.mov', thumbUrl:'/clip.jpg' },
           ...ids.map(id => ({ id, selectionKey: 'source-' + ({41:1,45:5}[id] || id),
             url: id === 5 ? '/api/image/uploads/campus.jpg?ma=refreshed' : '/qa-' + id + '.jpg', title: '活动照片 ' + id, projectId:1, ...(id === 2 ? {description:longCaption, descriptionSource:'editor'} : {}) }))] } });
+      });
+      await page.route('**/api/photos/station-items', route => {
+        const request = route.request();
+        const { photoIds } = request.postDataJSON();
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        assert.deepEqual(photoIds, [1, 2]);
+        confirmedPhotos.push(photoIds);
+        return route.fulfill({ json: { items: [
+          { id: 1, url: '/qa-1.jpg', projectId: 1 },
+          { id: 2, url: '/qa-2.jpg', projectId: 1, description: longCaption, descriptionSource: 'editor' },
+        ] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访配图」').click();
@@ -2415,8 +2435,10 @@ async function main() {
         await page.waitForFunction(() => [...document.querySelectorAll('.aif-cands img')].every(img => img.complete && img.naturalWidth));
         await dialog.screenshot({path:path.join(screenshotDir,'wechat-used-photos.png'),animations:'disabled'});
       }
+      assert.deepEqual(confirmedPhotos, []);
       await dialog.getByRole('button', { name: '替换 2 张占位图' }).click();
       await page.getByRole('button', { name: '为 1 张占位图配图' }).waitFor();
+      assert.deepEqual(confirmedPhotos, [[1, 2]]);
       await page.locator('.wxc-editor-bar').getByRole('button', { name: '保存', exact: true }).click();
       await page.getByText('已保存', { exact: true }).first().waitFor();
       assert.deepEqual(saved.doc.filter(block => block.type === 'imageCard').map(({src}) => src), [cropped,'/qa-1.jpg','','/qa-2.jpg']);
@@ -2456,6 +2478,7 @@ async function main() {
       await page.route('**/api/wechat-compositions', route => route.fulfill({ json: { items: [file] } }));
       await page.route('**/api/wechat-compositions/82', route => route.fulfill({ json: file }));
       const queries = [];
+      const confirmedPhotos = [];
       let secondPageCalls = 0;
       const photo = id => ({ id, title: '现场 ' + id, url: '/api/image/test.jpg?photo=' + id });
       await page.route('**/api/photos/search?**', route => {
@@ -2469,6 +2492,15 @@ async function main() {
           return route.fulfill({ contentType: 'application/x-ndjson', body: JSON.stringify(partial) + '\n{"type":"error"}\n' });
         }
         return route.fulfill({ json: { list: (page === 1 ? [1, 2] : [2, 3]).map(photo), total: 3, hasMore: page === 1 } });
+      });
+      await page.route('**/api/photos/station-items', route => {
+        const request = route.request();
+        const { photoIds } = request.postDataJSON();
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        assert.deepEqual(photoIds, [3]);
+        confirmedPhotos.push(photoIds);
+        return route.fulfill({ json: { items: [{ ...photo(3), url: photo(3).url + '&verified=1' }] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「采访选图」').click();
@@ -2492,17 +2524,21 @@ async function main() {
       assert.deepEqual(await dialog.locator('.wxc-photopick-label').allTextContents(), ['现场 1','现场 2','现场 3']);
       assert.deepEqual(queries, [['采访', 1], ['活动', 1], ['活动', 2], ['活动', 2]]);
       await dialog.screenshot({ path: path.join(screenshotDir, 'wechat-picker-search-page-two.png'), animations: 'disabled' });
+      assert.deepEqual(confirmedPhotos, []);
       await dialog.getByRole('button', { name: '现场 3' }).click();
+      await dialog.waitFor({ state: 'hidden' });
       const updated = page.locator('.cve-canvas [data-cve-uid="cover"]');
-      assert.match(await updated.locator('img').getAttribute('src'), /photo=3/);
+      assert.equal(new URL(await updated.locator('img').getAttribute('src'), base).search, '?photo=3&verified=1');
       assert.equal(await updated.locator('[data-cve-slot="caption"]').innerText(), '原始图题');
+      assert.deepEqual(confirmedPhotos, [[3]]);
     },
     async favoriteKeyboardActions(page) {
       const file = {id:83, name:'收藏选材', revision:1, draftKind:'layout', doc:[{uid:'start',kind:'para',html:'编辑原稿'}]};
       const rows = [1, 2].map(id => ({id, kind:'photo', refKey:String(id), payload:{id, url:'/api/image/' + id + '.jpg', description:'收藏照片' + id}}));
+      const authorizedUrl = '/api/image/authorized/2.jpg?ma=fixture';
       await page.route('**/api/wechat-compositions', r => r.fulfill({json:{items:[file]}}));
       await page.route('**/api/wechat-compositions/83', r => r.fulfill({json:file}));
-      const reads = [];
+      const reads = [], confirmations = [];
       let deleted = false;
       await page.route('**/api/favorites?**', route => {
         const kind = new URL(route.request().url()).searchParams.get('kind');
@@ -2512,6 +2548,13 @@ async function main() {
       await page.route('**/api/favorites/1', r => {
         if (!deleted) { deleted = true; return r.fulfill({status:503, json:{message:'稍后再试'}}); }
         return r.fulfill({status:404,json:{code:4041,message:'favorite not found'}});
+      });
+      await page.route('**/api/photos/station-items', route => {
+        const request = route.request();
+        const { photoIds } = request.postDataJSON();
+        confirmations.push({ method: request.method(), unit: request.headers()['x-mamage-unit-id'], photoIds });
+        return route.fulfill({ json: { items: photoIds.includes(2)
+          ? [{ ...rows[1].payload, projectId: 1, url: authorizedUrl }] : [] } });
       });
       await page.goto(base + '/function/wechat-composer');
       await page.getByTitle('打开「收藏选材」').click();
@@ -2529,7 +2572,8 @@ async function main() {
       assert.equal(await blocks.count(), before, 'removing a favorite must leave the manuscript untouched');
       await cards.first().getByRole('button', {name:'插入收藏照片2',exact:true}).press('Space');
       await page.waitForFunction(count => document.querySelectorAll('.cve-block').length === count + 1, before);
-      assert.match(await blocks.last().locator('img').getAttribute('src'), /2[.]jpg/);
+      assert.deepEqual(confirmations, [{ method: 'POST', unit: '1', photoIds: [2] }]);
+      assert.match(await blocks.last().locator('img').getAttribute('src'), /\/authorized\/2[.]jpg\?ma=fixture/);
     },
     async pagedLayoutFavorites(page) {
       const file = { id: 86, revision: 1, name: '排版取材', draftKind: 'layout', doc: [] };
@@ -3031,6 +3075,15 @@ async function main() {
       } finally { await peer.close(); }
     },
     async draftRecovery(page) {
+      const photoChecks = [];
+      await page.route(base + '/api/photos/station-items', route => {
+        const request = route.request();
+        if (request.method() !== 'POST') return route.fallback();
+        photoChecks.push([request.headers()['x-mamage-unit-id'], request.postDataJSON()]);
+        return route.fulfill({ json: { items: [{
+          id: 101, projectId: 1, mediaType: 'image', url: '/api/image/test.jpg', thumbUrl: '/api/image/test.jpg',
+        }] } });
+      });
       await page.goto(base + '/function/wechat-composer');
       const grid = page.locator('.wxc-manager-grid');
       const card = name => grid.locator('.wxc-manager-card').filter({ has: page.getByText(name, { exact: true }) });
@@ -3084,6 +3137,9 @@ async function main() {
       await open(recoveredName);
       await title.waitFor();
       assert.equal((await title.innerText()).trim(), '从线上找回的稿件');
+      await page.locator('.news-edit-photo img').waitFor();
+      assert.equal(await page.locator('.news-edit-photo img').count(), 1);
+      assert.deepEqual(photoChecks, [['1', { photoIds: [101], projection: 'editor' }]]);
       await page.getByRole('button', { name: '回到草稿库', exact: true }).click();
       await page.setViewportSize({ width: 390, height: 860 });
       assert.equal(await grid.evaluate(node => node.scrollWidth <= node.clientWidth), true);
@@ -3770,6 +3826,8 @@ async function main() {
       const cover = details.getByRole('button', { name: '更换大图封面', exact: true });
       assert.equal(await smallCard.locator('img').getAttribute('src'), await bigCard.locator('img').getAttribute('src'));
       const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）', exact: true });
+      const albumCover = { id: 2, projectId: 765, url: '/api/image/exhibition-original.jpg',
+        thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' };
       await page.route('**/api/projects/list?**', route => {
         const params = new URL(route.request().url()).searchParams;
         return route.fulfill({ json: { page: Number(params.get('page')), hasMore: false,
@@ -3778,16 +3836,21 @@ async function main() {
       await page.route('**/api/photos/station-items', route => {
         const request = route.request();
         const ids = request.postDataJSON().photoIds;
-        assert.deepEqual(ids, [801]);
+        assert.equal(request.method(), 'POST');
         assert.equal(request.headers()['x-mamage-unit-id'], '1');
         stationReads.push(ids);
+        if (ids[0] === albumCover.id) {
+          assert.deepEqual(ids, [albumCover.id]);
+          return route.fulfill({ json: { items: [{ ...albumCover, url: albumCover.url + '?verified=1' }] } });
+        }
+        assert.deepEqual(ids, [801]);
         return route.fulfill({ json: { items: [{ id: 801, url: '/api/image/test.jpg?replacement&verified=1',
           description: '中转站封面' }] } });
       });
       await page.route('**/api/photos?**', route => {
         return route.fulfill({ json: { hasMore:false, list: [
           { id: 1, mediaType: 'video', url: '/video.mp4', thumbUrl: '/api/image/clip.jpg', description: '活动视频' },
-          { id: 2, url: '/api/image/exhibition-original.jpg', thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' },
+          albumCover,
         ] } });
       });
       await cover.click();
@@ -3799,8 +3862,12 @@ async function main() {
       await photo.waitFor();
       assert.equal(await picker.getByRole('button', { name: '活动视频' }).count(), 0);
       await picker.screenshot({ path: path.join(screenshotDir, 'wechat-cover-album-picker.png') });
+      assert.ok(stationReads.every(ids => ids[0] === 801), 'Browsing the album does not confirm its photos');
       await photo.press('Enter');
-      assert.match(await bigCard.locator('img').getAttribute('src'), /exhibition-original/);
+      await picker.waitFor({ state: 'hidden' });
+      assert.deepEqual(stationReads.filter(ids => ids[0] === albumCover.id), [[albumCover.id]]);
+      assert.equal(new URL(await bigCard.locator('img').getAttribute('src'), base).href,
+        new URL(albumCover.url + '?verified=1#mamage-photo=2', base).href);
       await cover.click();
       await page.keyboard.press('Escape');
       await picker.waitFor({ state: 'hidden' });
@@ -3812,7 +3879,7 @@ async function main() {
       const readsBeforePick = stationReads.length;
       await stationCover.click();
       await picker.waitFor({ state: 'hidden' });
-      assert.equal(stationReads.length, readsBeforePick + 1, 'Choosing the cover rechecks its workspace access');
+      assert.deepEqual(stationReads.slice(readsBeforePick), [[801]], 'Choosing the cover rechecks its workspace access');
       const replacement = await bigCard.locator('img').getAttribute('src');
       assert.equal(new URL(replacement, base).search, '?replacement&verified=1');
       assert.equal(await smallCard.locator('img').getAttribute('src'), replacement);
