@@ -356,6 +356,12 @@ for (const [channel, name, width] of [['xiaohongshu', '小红书笔记', 1400], 
     const page = await setup(t, { drafts: [[draftBase + ':' + channel, source]] });
     await page.setViewportSize({ width, height: 800 });
     const reads = [];
+    const imageReads = [];
+    page.on('response', response => {
+      if (new URL(response.url()).pathname === first.url && response.request().resourceType() === 'fetch' && response.ok()) {
+        imageReads.push(response.url());
+      }
+    });
     await page.route('**/api/photos/station-items', route => {
       const request = route.request();
       assert.equal(request.method(), 'POST');
@@ -402,14 +408,22 @@ for (const [channel, name, width] of [['xiaohongshu', '小红书笔记', 1400], 
       : '来稿首图已移至其他相册，请重新选图', { exact: true }).waitFor();
     assert.equal(await share.count(), 0);
     await big.click();
-    await share.waitFor();
-    const bigUrl = await share.getAttribute('src');
-    assert.match(bigUrl, /\/test-image\/8\?verified=2#mamage-photo=8$/);
+    const loaded = locator => locator.and(page.locator('img')).evaluate(img => img.decode().then(() => img.naturalWidth > 0));
+    assert.equal(await loaded(share), true);
+    const wideImageReads = imageReads.length;
+    assert.ok(wideImageReads > 0);
     assert.equal(await big.count(), 0);
     await small.click();
     await small.waitFor({ state: 'detached' });
-    assert.match(await list.getAttribute('src'), /\/test-image\/8\?verified=3#mamage-photo=8$/);
-    assert.equal(await share.getAttribute('src'), bigUrl, 'setting the small cover preserves the existing wide cover');
+    assert.equal(await loaded(button(preview, '更换小图封面').locator('img')), true);
+    assert.equal(await loaded(list), true);
+    assert.equal(await loaded(share), true);
+    assert.ok(imageReads.length > wideImageReads);
+    await page.waitForFunction(workflow => {
+      const id = JSON.parse(localStorage.getItem(workflow + ':active-article'));
+      const meta = JSON.parse(localStorage.getItem('wechat-composer-draft.v2:7:11:ai:article:' + id))?.meta;
+      return meta?.coverBigPhotoId === '8' && meta.coverSmallPhotoId === '8' && Boolean(meta.coverBig && meta.coverSmall);
+    }, workflowBase);
     assert.deepEqual(reads, [[8], [8], [8]]);
   });
 }
@@ -1202,16 +1216,18 @@ test('封面和正文图库编号相同但版本不同时停留在选择框，�
   const drafts = layoutDrafts([{ uid: 'p', kind: 'para', html: '保留正文。' },
     { uid: 'picture', kind: 'styled', type: 'imageCard', photoId: 7, src: '/test-image/7?v=1', caption: '正文图题' }]);
   drafts.at(-1)[1].meta = { coverBig: '/test-image/7?v=2#mamage-photo=7' };
-  const page = await setup(t, { drafts, routeFixture: url => {
-    if (url.pathname === '/api/photos' && url.searchParams.get('ids') === '7') {
-      return { json: { list: [{ ...testImage(7), url: '/test-image/7?v=2' }] } };
-    }
-  } });
+  const page = await setup(t, { drafts, deliverySources: ids => ids.map(id => ({
+    id, url: '/api/image/uploads/7.jpg?ma=fixture&original=1',
+  })) });
+  await page.route('**/api/photos/station-items', route => {
+    assert.deepEqual(route.request().postDataJSON(), { photoIds: [7], projection: 'editor' });
+    return route.fulfill({ json: { items: [{ ...testImage(7), projectId: 71, url: '/test-image/7?v=2' }] } });
+  });
   await page.goto(origin + '/function/wechat-composer');
   await button(page, '转到其他平台').click();
   await button(page.getByRole('dialog', { name: '选一个编辑台' }), '小红书笔记').click();
   const covers = page.getByRole('dialog', { name: '是否带入公众号独立封面？' });
-  await button(covers, '带入大图封面').click();
+  await button(covers, '用大图封面原片作首图').click();
   await covers.getByRole('alert').filter({ hasText: /封面和正文.*不同版本/ }).waitFor();
   assert.equal(await page.evaluate(key => localStorage.getItem(key), noteKey), null);
   await button(covers, '仅转正文').click();

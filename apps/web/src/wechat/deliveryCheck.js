@@ -52,14 +52,14 @@ export function inspectClipboardOutput({ html, imageCount, diagnostics, imageSou
   };
 }
 
-async function probeCover(src, headers, signal) {
+async function probeCover(src, photoId, headers, signal) {
   const request = new AbortController();
   const abort = () => request.abort();
   signal?.addEventListener('abort', abort, { once: true });
   const timer = setTimeout(abort, 5000);
   try {
     if (signal?.aborted) return null;
-    const cover = await openCoverImage(src, headers, request.signal);
+    const cover = await openCoverImage(src, headers, request.signal, photoId);
     cover.release();
     return null;
   } catch {
@@ -77,9 +77,11 @@ export async function checkDeliveryCovers(meta, headers, signal) {
   const results = await Promise.all(covers.map(async ([target, label]) => {
     const src = meta[target]?.trim();
     if (!src) return null;
-    if (!probes.has(src)) probes.set(src, probeCover(src, headers, signal));
-    const problem = await probes.get(src);
-    return problem ? { target, label, coverSource: src, problems: [problem] } : null;
+    const coverPhotoId = meta[`${target}PhotoId`];
+    const key = JSON.stringify([src, coverPhotoId]);
+    if (!probes.has(key)) probes.set(key, probeCover(src, coverPhotoId, headers, signal));
+    const problem = await probes.get(key);
+    return problem ? { target, label, coverSource: src, coverPhotoId, problems: [problem] } : null;
   }));
   return results.filter(Boolean);
 }

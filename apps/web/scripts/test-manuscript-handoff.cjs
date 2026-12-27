@@ -23,7 +23,8 @@ function load(filename) {
 }
 
 const { manuscriptAvailability, manuscriptTopics, normalizeManuscriptHandoff } = load('src/utils/manuscriptHandoff.js');
-const { includeLayoutCover, layoutManuscriptSource } = load('src/wechat/layoutManuscriptTransfer.js');
+const { includeLayoutCover, layoutCoverChoices, layoutManuscriptSource, matchesLayoutCover } = load('src/wechat/layoutManuscriptTransfer.js');
+const { coverIdentity, setCoverSlot } = load('src/wechat/coverIdentity.js');
 const { freezeContent } = load('src/utils/wechatWorkflow.js');
 const { editorDocument, editorPhotoGroups } = load('src/utils/newsEditorModel.js');
 const photo = (id, fields = {}) => ({ id, url: `/api/image/${id}.jpg`, ...fields });
@@ -249,14 +250,15 @@ test('封面复用正文图时不伪造空图题冲突，也不覆盖正文图�
   t.mock.method(load('src/utils/newsPlainText.js'), 'newsPlainText', () => '正文');
   const article = normalizeManuscriptHandoff({ markdown: '![发言](PHOTO:2)\n\n![会场](PHOTO:1)',
     photos: [photo(1, { fullUrl: '/original', altText: '现场说明' }), photo(2)] });
-  const covered = includeLayoutCover(article, photo(1, { caption: '旧题', altText: '旧说明' }));
-  const review = manuscriptAvailability({ ...covered, target: 'social' });
+  const originalUrl = '/api/image/1.jpg?ma=renewed&original=1';
+  const covered = includeLayoutCover(article, photo(1, { caption: '旧题', altText: '旧说明' }), { originalUrl });
+  const review = manuscriptAvailability({ ...covered, markdown: '正文', plain: true, target: 'social' });
   assert.equal(review.edit, true);
   assert.equal(covered.photos[0].caption, '会场');
-  assert.equal(covered.photos[0].fullUrl, '/original');
+  assert.equal(covered.photos[0].fullUrl, originalUrl + '#mamage-photo=1');
   assert.equal(covered.photos[0].altText, '现场说明');
   assert.ok(covered.markdown.endsWith(article.markdown));
-  for (const replacement of [photo(1, { url: '/other' }), photo(1, { fullUrl: '/different' })]) {
+  for (const replacement of [photo(1, { url: '/other' }), photo(1, { url: '/api/image/1.jpg?v=2' })]) {
     const conflict = includeLayoutCover(article, replacement);
     assert.equal(conflict.ok, false);
     assert.equal(conflict.code, 'PHOTO_VERSION_CONFLICT');
@@ -265,6 +267,26 @@ test('封面复用正文图时不伪造空图题冲突，也不覆盖正文图�
     assert.equal(conflict.markdown, article.markdown);
   }
   assert.deepEqual(article.photos.map(p => p.id), [2, 1]);
+});
+
+test('封面身份独立于裁切和短签名，拒绝冲突标记并保持大小槽独立', () => {
+  const origin = 'https://fixture.invalid';
+  const src = '/api/image/7.jpg?v=1&ma=old#mamage-photo=7';
+  const crop = 'data:image/png;base64,Y3JvcA==';
+  assert.deepEqual(coverIdentity(src, '8'), { id: null, conflict: true });
+  assert.deepEqual(coverIdentity(src + '&mamage-photo=7', '7'), { id: null, conflict: true });
+  assert.equal(coverIdentity(crop, '9007199254740992').id, null);
+  assert.equal(coverIdentity(crop, '1e2').id, null);
+  const meta = setCoverSlot(setCoverSlot({}, 'coverBig', crop, 7), 'coverSmall', src, 7);
+  const [big, small] = layoutCoverChoices({ doc: [], meta });
+  assert.equal(big.id, 7);
+  assert.equal(big.cropped, true);
+  assert.equal(matchesLayoutCover(big, photo(7), origin), true);
+  assert.equal(matchesLayoutCover(big, photo(8), origin), false);
+  assert.equal(matchesLayoutCover(small, photo(7, { url: '/api/image/7.jpg?v=1&ma=new' }), origin), true);
+  assert.equal(matchesLayoutCover(small, photo(7, { url: '/api/image/7.jpg?v=2&ma=new' }), origin), false);
+  assert.deepEqual(setCoverSlot(meta, 'coverBig', '', 7), { coverBig: '', coverSmall: src, coverSmallPhotoId: '7' });
+  assert.equal(layoutCoverChoices({ doc: [], meta: { coverBig: crop } })[0].id, null);
 });
 
 test('排版稿同图有多份历史说明时保留各处说明，以画布上实际填写的内容为准', () => {

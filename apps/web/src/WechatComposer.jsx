@@ -19,12 +19,14 @@ import { manuscriptSourceCheck } from './utils/manuscriptHandoff';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { newsPlainText } from './utils/newsPlainText';
 import { includeLayoutCover, layoutCoverChoices, layoutCoverUrl, layoutManuscriptSource, matchesLayoutCover } from './wechat/layoutManuscriptTransfer';
+import { coverIdentity, sameCoverRendition, setCoverSlot } from './wechat/coverIdentity';
 import { NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import { getPhotoId } from './utils/photoMedia';
-import { loadRecoveryPhotos } from './services/wechatRecoveryPhotosService';
+import { recheckDraftPhotos } from './services/wechatRecoveryPhotosService';
+import { requestOriginalBatch } from './utils/galleryOriginals';
 import useComposerStationPhotos from './wechat/useComposerStationPhotos';
 import { request } from './services/request';
-import { assertCurrentSession, getToken, tabWorkspaceHeaders } from './services/sessionToken';
+import { assertCurrentSession, getToken, sessionHeaders, tabWorkspaceHeaders } from './services/sessionToken';
 import {
   listCompositions, saveComposition, getComposition, updateComposition, deleteComposition,
   isArchiveChangedError, isArchiveLimitError, getArchiveLimitFromError,
@@ -40,7 +42,7 @@ import ComposerToolRail from './wechat/ComposerToolRail';
 import AlbumPanel from './wechat/AlbumPanel';
 import FavoritesPanel from './wechat/FavoritesPanel';
 import ImportPreviewModal from './wechat/ImportPreviewModal';
-import ImageEditorModal from './wechat/ImageEditorModal';
+import deferredDialog from './ui/deferredDialog';
 import ArticlePreviewModal from './wechat/ArticlePreviewModal';
 import RawImagesModal from './wechat/RawImagesModal';
 import useComposerFavorites from './wechat/useComposerFavorites';
@@ -69,6 +71,8 @@ import './wechat/canvas.css';
 
 const { Header, Content } = Layout;
 const { Text } = Typography;
+const ImageEditorModal = deferredDialog(
+  () => import(/* webpackChunkName: "wechat-image-editor" */ './wechat/ImageEditorModal'), '图片编辑');
 
 const DEFAULT_THEME_KEY = 'minimal';
 const EMPTY_STYLES = [];
@@ -130,7 +134,15 @@ function defaultFileName() {
 
 function restorePreviewMeta(meta) {
   const fields = ['wxName', 'author', 'publishTime', 'coverBig', 'coverSmall'];
-  return Object.fromEntries(fields.map(field => [field, typeof meta?.[field] === 'string' ? meta[field] : '']));
+  const restored = Object.fromEntries(fields.map(field => [field, typeof meta?.[field] === 'string' ? meta[field] : '']));
+  for (const field of ['coverBig', 'coverSmall']) {
+    if (!restored[field].trim()) continue;
+    const key = `${field}PhotoId`;
+    const storedId = typeof meta?.[key] === 'string' ? parseRecordId(meta[key]) : null;
+    const id = storedId || coverIdentity(restored[field]).id;
+    if (id) restored[key] = String(id);
+  }
+  return restored;
 }
 
 // The workspace confirms imports before mounting; reading initial state has no side effects.
@@ -205,7 +217,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   const [deliveryReview, setDeliveryReview] = React.useState(null);
   const deliveryCoverRequest = React.useRef(null);
   const [rawImagesUid, setRawImagesUid] = React.useState(null); // 「本块图片」列表弹层目标块 uid
-  const setMetaField = React.useCallback((field, val) => setPreviewMeta((m) => ({ ...m, [field]: val })), []);
+  const setMetaField = React.useCallback((field, val, photoId) => setPreviewMeta(meta =>
+    field === 'coverBig' || field === 'coverSmall' ? setCoverSlot(meta, field, val, photoId) : { ...meta, [field]: val }), []);
   // 主题模板 UI 已移除：themeKey 仅作为 blockConfig 未自定义时的预设兜底键保留（草稿兼容）。
   // setThemeKey 平时不用（没有主题选择 UI），仅供"载入存档"时按存档记录的 themeKey 恢复兜底预设。
   const [themeKey, setThemeKey] = React.useState(initial.themeKey);
@@ -535,8 +548,12 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         Toast.warning('来稿首图已移至其他相册，请重新选图');
         return false;
       }
+      if (coverIdentity(photo.url, String(coverCandidateId)).conflict) {
+        Toast.warning('封面图库编号不一致，请重新选图');
+        return false;
+      }
       const url = layoutCoverUrl(photo.url, coverCandidateId);
-      setPreviewMeta(meta => meta[field] ? meta : { ...meta, [field]: url });
+      setPreviewMeta(meta => meta[field] ? meta : setCoverSlot(meta, field, url, coverCandidateId));
       return true;
     }, () => candidatePreview.current === visit && currentContent.current === draft);
   };
@@ -800,7 +817,9 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const url = source.src;
     if (!url) { Toast.warning('该照片缺少可用地址'); return; }
     if (pickerTarget && typeof pickerTarget === 'object' && pickerTarget.cover) {
-      setMetaField(pickerTarget.cover === 'small' ? 'coverSmall' : 'coverBig', layoutCoverUrl(url, source.photoId));
+      const identity = coverIdentity(url, String(source.photoId));
+      if (identity.conflict) { Toast.warning('封面图库编号不一致，请重新选图'); return false; }
+      setMetaField(pickerTarget.cover === 'small' ? 'coverSmall' : 'coverBig', layoutCoverUrl(url, source.photoId), source.photoId);
       Toast.success('已设置封面');
     } else if (pickerTarget?.insertStyle) {
       const blockId = pickerTarget.insertStyle;
@@ -1117,9 +1136,12 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
 
   // 封面编辑：打开图片编辑器裁剪当前大/小封面
   const handleRequestCoverEdit = React.useCallback((which) => {
-    const src = which === 'small' ? previewMeta.coverSmall : previewMeta.coverBig;
+    const field = which === 'small' ? 'coverSmall' : 'coverBig';
+    const src = previewMeta[field];
     if (!src) { Toast.warning('先设置封面图再裁剪'); return; }
-    setImgEditTarget({ cover: which, src });
+    const storedId = previewMeta[`${field}PhotoId`];
+    if (coverIdentity(src, storedId).conflict) { Toast.warning('封面图库编号不一致，请重新选图'); return; }
+    setImgEditTarget({ cover: which, src, storedId });
   }, [previewMeta]);
 
   // 图片编辑完成：把编辑后的 data URL 写回目标图片（封面 / imageCard 换 src / raw 换第 N img 的 src）
@@ -1127,8 +1149,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     if (!imgEditTarget || !dataUrl) { setImgEditTarget(null); return; }
     const { uid, imgIndex, cover } = imgEditTarget;
     if (cover) {
-      setMetaField(cover === 'small' ? 'coverSmall' : 'coverBig', dataUrl);
+      const field = cover === 'small' ? 'coverSmall' : 'coverBig';
+      const { src, storedId } = imgEditTarget;
       setImgEditTarget(null);
+      const current = currentContent.current.meta;
+      if (current[field] !== src || current[`${field}PhotoId`] !== storedId) {
+        Toast.warning('封面已变化，请重新打开裁剪');
+        return;
+      }
+      setMetaField(field, dataUrl, coverIdentity(src, storedId).id);
       Toast.success('已应用封面编辑');
       return;
     }
@@ -1231,11 +1260,13 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   }
 
   function clearDeliveryCover(issue) {
-    if (previewMeta[issue.target]?.trim() !== issue.coverSource) {
+    const matches = meta => meta[issue.target]?.trim() === issue.coverSource &&
+      meta[`${issue.target}PhotoId`] === issue.coverPhotoId;
+    if (!matches(previewMeta)) {
       runDeliveryCheck();
       return;
     }
-    setPreviewMeta(meta => meta[issue.target]?.trim() === issue.coverSource ? { ...meta, [issue.target]: '' } : meta);
+    setPreviewMeta(meta => matches(meta) ? setCoverSlot(meta, issue.target, '') : meta);
     setDeliveryReview(review => review && { ...review, issues: review.issues.filter(item => item !== issue) });
   }
 
@@ -1692,7 +1723,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     const state = (guidedDraftState || localDraftState).current;
     const saved = manualEditor ? (manualEditor.initial || (dirty && state))
       : state.blocked ? state.conflict : { key: DRAFT_KEY, raw: state.raw };
-    const payload = { ...article, text: newsPlainText(article.markdown),
+    const payload = { ...article, text: article.plain ? article.markdown : newsPlainText(article.markdown),
       ...(saved?.key && { checkSource: manuscriptSourceCheck(saved, currentUser?.id, workspaceId) }) };
     return onTransfer(destination, payload);
   }
@@ -1755,24 +1786,48 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     setCheckingCover(true);
     setCoverTransferError('');
     try {
-      const [photo] = await loadRecoveryPhotos([choice.id], controller.signal, scopeHeaders);
+      const galleryPhoto = Array.isArray(layout.sourceDocument?.photos)
+        ? layout.sourceDocument.photos.find(photo => getPhotoId(photo) === choice.id) : null;
+      const projectId = parseRecordId(galleryPhoto?.projectId);
+      const { photos: [photo] } = await recheckDraftPhotos([
+        { id: choice.id, ...(projectId && { projectId }) },
+      ], controller.signal, scopeHeaders);
+      if (!isCurrent()) {
+        setCoverTransferError('稿件或工作空间已变化，请关闭后重新转稿。');
+        return;
+      }
+      const [originalUrl] = photo ? await requestOriginalBatch([choice.id], sessionHeaders(token, scopeHeaders), controller.signal) : [];
       if (controller.signal.aborted) return;
       if (!isCurrent()) {
         setCoverTransferError('稿件或工作空间已变化，请关闭后重新转稿。');
         return;
       }
-      if (!matchesLayoutCover(choice, photo, window.location.origin)) {
+      if (!originalUrl || !matchesLayoutCover(choice, photo, window.location.origin, originalUrl)) {
         setCoverTransferError('当前小组无法读取或核对这张封面。可仅转正文，或重新选择图库封面。');
         return;
       }
-      const covered = includeLayoutCover(article, photo);
+      const covered = includeLayoutCover(article, photo, { originalUrl, origin: window.location.origin });
       if (covered.ok === false) {
         setCoverTransferError(covered.message);
         return;
       }
       const payload = {
         ...covered,
+        markdown: newsPlainText(covered.markdown), plain: true,
         layoutCover: { photoId: choice.id, label: choice.label },
+        async refreshLayoutCover(signal) {
+          const { photos: [current] } = await recheckDraftPhotos([
+            { id: choice.id, projectId: photo.projectId },
+          ], signal, scopeHeaders);
+          if (!current || !isCurrent()) throw Error('封面原片已不可用，请返回来源稿重新选择。');
+          const [fresh] = await requestOriginalBatch([choice.id], sessionHeaders(token, scopeHeaders), signal);
+          if (!isCurrent() || !sameCoverRendition(originalUrl, fresh)) {
+            throw Error('封面原片已变化，请返回来源稿重新选择。');
+          }
+          const url = layoutCoverUrl(fresh, choice.id);
+          return [{ ...current, caption: covered.photos[0].caption, altText: covered.photos[0].altText,
+            url, src: url, fullUrl: url, thumbUrl: url }, ...covered.photos.slice(1)];
+        },
       };
       if (sendLayout(destination, payload)) setCoverTransfer(null);
     } catch {
@@ -2248,14 +2303,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       </Modal>
 
       {/* 图片编辑器：裁切/旋转/翻转/比例/滤镜，输出 data URL 写回图片 */}
-      <ImageEditorModal
-        visible={!!imgEditTarget}
-        src={imgEditTarget ? imgEditTarget.src : ''}
-        coverRatio={imgEditTarget?.cover ? imgEditTarget.cover === 'small' ? '1:1' : '2.35:1' : undefined}
+      {imgEditTarget && <ImageEditorModal
+        key={imgEditTarget.cover || `${imgEditTarget.uid}-${imgEditTarget.imgIndex}`}
+        src={imgEditTarget.src}
+        coverRatio={imgEditTarget.cover ? imgEditTarget.cover === 'small' ? '1:1' : '2.35:1' : undefined}
         coverHeaders={scopeHeaders}
-        onCancel={() => setImgEditTarget(null)}
+        coverPhotoId={imgEditTarget.storedId}
+        onClose={() => setImgEditTarget(null)}
         onApply={applyImageEdit}
-      />
+      />}
 
       {/* 推文预览：公众号文章页样式(标题/公众号名·作者·时间/正文) + 大小图封面编辑 + 两张卡片预览 */}
       <ArticlePreviewModal
@@ -2271,6 +2327,8 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
         onOutputChange={setPreviewOutput}
         coverBig={previewMeta.coverBig}
         coverSmall={previewMeta.coverSmall}
+        coverBigPhotoId={previewMeta.coverBigPhotoId}
+        coverSmallPhotoId={previewMeta.coverSmallPhotoId}
         coverHeaders={scopeHeaders}
         onUseCoverCandidate={coverCandidateId ? useCoverCandidate : undefined}
         onChangeMeta={setMetaField}
@@ -2307,15 +2365,15 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
       {coverTransfer && <Modal visible title="是否带入公众号独立封面？" onCancel={() => {
         if (!checkingCover) setCoverTransfer(null);
       }} footer={null}>
-        <p>带入后，该图将成为目标稿首图及图文包封面。仅转正文时，保留正文原有图序。</p>
+        <p>确认后，图库原片将成为目标稿首图及图文包封面，公众号裁剪效果留在原稿。仅转正文会保留正文图序。</p>
         {coverTransfer.choices.map(choice => {
           const withinLimit = coverWithinLimit(choice);
           const enabled = choice.id && withinLimit && workspaceId !== undefined && coverTransfer.token;
           return <div key={choice.key}>
             <Button disabled={!enabled || checkingCover} onClick={() => { void confirmCoverTransfer(choice); }}>
-              带入{choice.label}
+              用{choice.label}原片作首图
             </Button>
-            {!choice.id ? <small>无法核对图库编号，请重新选择未裁剪的图库封面。</small>
+            {!choice.id ? <small>{choice.conflict ? '封面图库编号不一致，请重新选图。' : '无法核对图库编号，请重新选择未裁剪的图库封面。'}</small>
               : !withinLimit ? <small>正文已有 {NEWS_PHOTO_LIMIT} 张图，无法再加入封面。</small> : null}
           </div>;
         })}

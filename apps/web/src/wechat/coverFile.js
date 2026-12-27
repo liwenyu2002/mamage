@@ -3,6 +3,7 @@ import { readImageFile } from '../utils/imageFile';
 import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken';
 import { loadRecoveryPhotos } from '../services/wechatRecoveryPhotosService';
 import { isPlaceholderImage } from './imagePlaceholders';
+import { coverIdentity } from './coverIdentity';
 
 const maxCoverBytes = 32 * 1024 * 1024;
 
@@ -27,7 +28,7 @@ function decodeCover(url, signal) {
 }
 
 // The renewed address and the decoded blob are for this read only. Drafts keep their existing cover reference.
-export async function openCoverImage(value, headers, signal) {
+export async function openCoverImage(value, headers, signal, storedId) {
   const controller = new AbortController();
   const token = getToken();
   const binding = tabWorkspaceHeaders(token);
@@ -44,12 +45,14 @@ export async function openCoverImage(value, headers, signal) {
     if (signal?.aborted) abort();
     check();
     const src = typeof value === 'string' ? value.trim() : '';
+    const identity = coverIdentity(src, storedId);
+    if (identity.conflict) throw new Error('封面图库编号不一致，请重新选图');
     let address = photoAddress(src);
     if (isPlaceholderImage(src) || (!address && !/^data:image\//i.test(src) &&
       (!src.startsWith('blob:') || new URL(src).origin !== window.location.origin))) {
       throw new Error('封面地址不可用，请重新选图');
     }
-    const photoId = address && galleryOriginalId(src);
+    const photoId = address && galleryOriginalId(src, identity.id);
     if (photoId) {
       const [original] = await requestOriginalBatch([photoId], sessionHeaders(token, headers), controller.signal);
       check();
@@ -62,7 +65,8 @@ export async function openCoverImage(value, headers, signal) {
         const [photo] = await loadRecoveryPhotos([photoId], controller.signal, sessionHeaders(token, headers));
         check();
         const match = [photo?.url, photo?.thumbUrl].find(candidate => galleryRenditionKey(candidate) === rendition);
-        if (match) address = photoAddress(match);
+        if (!match) throw new Error('无法核对当前封面版本，请重新选图');
+        address = photoAddress(match);
       }
     }
     const external = address && address.origin !== window.location.origin;

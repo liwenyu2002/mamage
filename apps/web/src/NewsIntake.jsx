@@ -138,18 +138,42 @@ function ManuscriptPreview({ body }) {
 export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '', onUse, close, selectedPhotos, userId, workspaceId, saveError }) {
   const [matches, setMatches] = React.useState(() => new Map());
   const [sourceError, setSourceError] = React.useState('');
+  const [checkingCover, setCheckingCover] = React.useState(false);
+  const coverCheck = React.useRef(null);
+  React.useEffect(() => () => coverCheck.current?.abort(), [incoming]);
   const Review = draft.review?.Review;
   const availability = React.useMemo(() => manuscriptAvailability(draft), [draft]);
   const canEdit = availability.edit || matches.size > 0;
   const hashtags = manuscriptTopics(draft);
   const omitted = (draft.omittedImages || 0) - matches.size;
-  const take = mode => {
-    if (busy || !(mode === 'material' ? availability.material : canEdit)) return;
+  const take = async mode => {
+    if (busy || coverCheck.current || !(mode === 'material' ? availability.material : canEdit)) return;
     const error = incoming?.checkSource?.(userId, workspaceId);
     setSourceError(error || '');
     if (error) return;
     if (!Review) {
-      if (onUse(draft, mode) !== false) close();
+      let finalDraft = draft;
+      if (mode === 'edit' && incoming?.refreshLayoutCover) {
+        const controller = new AbortController();
+        coverCheck.current = controller;
+        setCheckingCover(true);
+        try {
+          const photos = await incoming.refreshLayoutCover(controller.signal);
+          if (controller.signal.aborted) return;
+          const changed = incoming.checkSource?.(userId, workspaceId);
+          if (changed) { setSourceError(changed); return; }
+          finalDraft = { ...draft, photos };
+        } catch (error) {
+          if (!controller.signal.aborted) setSourceError(error.message || '暂时无法复核封面原片，请重试。');
+          return;
+        } finally {
+          if (coverCheck.current === controller) {
+            coverCheck.current = null;
+            if (!controller.signal.aborted) setCheckingCover(false);
+          }
+        }
+      }
+      if (onUse(finalDraft, mode, { fromIncoming: draft === incoming }) !== false) close();
       return;
     }
     const ids = new Map(Array.from(matches, ([n, photo]) => [n, photo.id]));
@@ -165,8 +189,9 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
   return <Modal visible title={incoming ? `取用${incoming.name}稿件` : '导入文稿'} width={528} onCancel={close}
       footer={<div className="news-import-actions">
         <Button theme="borderless" onClick={close}>取消</Button>
-        <Button disabled={busy || !availability.material} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
-        <Button type="primary" disabled={busy || !canEdit} onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
+        <Button disabled={busy || checkingCover || !availability.material} onClick={() => take('material')}>{material.trim() ? '追加为材料' : '用作材料'}</Button>
+        <Button type="primary" loading={checkingCover} disabled={busy || checkingCover || !canEdit}
+          onClick={() => take('edit')}>{hasDraft ? '替换本稿' : '直接编辑'}</Button>
       </div>}>
       <div className="news-import-preview">
         <strong>{draft.title || draft.name}</strong>

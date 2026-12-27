@@ -13,7 +13,7 @@
 // 5) 裁切：crop*orientedW/H 取整后从离屏 canvas 抠图；宽超 1280 等比缩到 1280；按扩展名选 png/jpeg
 //    （jpeg 先填白底防透明区变黑）。
 // 6) 跨域：<img crossOrigin="anonymous">；toDataURL 若抛 SecurityError（无 CORS 授权，如 mmbiz 图）
-//    在弹层内示错，不静默失败、不外抛、不自动 onCancel。
+//    在弹层内示错，不静默失败、不外抛、不自动关闭。
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import NativeDialog from '../ui/NativeDialog';
 import { openCoverImage } from './coverFile';
@@ -292,10 +292,10 @@ function CropOverlay({ stageRef, displayW, displayH, crop, ratioValue, onCropCha
   );
 }
 
-function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, onApply }) {
+function ImageEditorModal({ src, coverRatio, coverHeaders, coverPhotoId, onClose, onApply }) {
   const defaultRatio = coverRatio || 'free';
-  const [loadStatus, setLoadStatus] = useState('loading'); // loading | ready | error
-  const [loadErrorMsg, setLoadErrorMsg] = useState('');
+  const [loadStatus, setLoadStatus] = useState(src ? 'loading' : 'error'); // loading | ready | error
+  const [loadErrorMsg, setLoadErrorMsg] = useState(src ? '' : '未提供图片来源');
   const [imgSize, setImgSize] = useState({ w: 0, h: 0 });
   const [rotation, setRotation] = useState(0); // 0/90/180/270，顺时针
   const [flipH, setFlipH] = useState(false);
@@ -312,37 +312,10 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
   const canvasAreaRef = useRef(null);
   const stageRef = useRef(null);
   const imgElRef = useRef(null);
-  const prevVisibleRef = useRef(false);
-  const lastSrcRef = useRef(null);
   const coverExport = useRef(null);
 
-  // 每次"从关到开"，或开着时 src 变了，重置全部编辑状态——避免上一张图的裁切框/滤镜串到下一张。
   useEffect(() => {
-    const justOpened = visible && !prevVisibleRef.current;
-    prevVisibleRef.current = visible;
-    if (!visible) return;
-    if (justOpened || lastSrcRef.current !== src) {
-      lastSrcRef.current = src;
-      setRotation(0);
-      setFlipH(false);
-      setFlipV(false);
-      setFilters(DEFAULT_FILTERS);
-      setRatioKey(defaultRatio);
-      setCrop({ x: 0.1, y: 0.1, w: 0.8, h: 0.8 });
-      setExportError(null);
-      setImgSize({ w: 0, h: 0 });
-      if (!src) {
-        setLoadStatus('error');
-        setLoadErrorMsg('未提供图片来源');
-      } else {
-        setLoadStatus('loading');
-        setLoadErrorMsg('');
-      }
-    }
-  }, [visible, src, defaultRatio]);
-
-  useEffect(() => {
-    if (!visible || !coverRatio || !src) return;
+    if (!coverRatio || !src) return;
     const controller = new AbortController();
     let resource;
     setCoverFile(null);
@@ -350,7 +323,7 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
     setExporting(false);
     setRatioKey(defaultRatio);
     setLoadStatus('loading');
-    openCoverImage(src, coverHeaders, controller.signal).then(image => {
+    openCoverImage(src, coverHeaders, controller.signal, coverPhotoId).then(image => {
       if (controller.signal.aborted) { image.release(); return; }
       resource = image;
       setCoverFile({ src, ratio: coverRatio, format: image.format, url: image.url });
@@ -365,16 +338,16 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
       coverExport.current?.abort();
       coverExport.current = null;
     };
-  }, [visible, src, coverRatio, coverHeaders, defaultRatio]);
+  }, [src, coverRatio, coverHeaders, coverPhotoId, defaultRatio]);
 
   useEffect(() => {
-    if (!visible || !coverRatio || !canvasAreaRef.current) return;
+    if (!coverRatio || !canvasAreaRef.current) return;
     const observer = new ResizeObserver(([entry]) => {
       if (entry.contentRect.width > 0) setCoverStageWidth(entry.contentRect.width);
     });
     observer.observe(canvasAreaRef.current);
     return () => observer.disconnect();
-  }, [visible, coverRatio]);
+  }, [coverRatio]);
 
   const cover = coverFile && coverFile.src === src && coverFile.ratio === coverRatio ? coverFile : null;
   const renderedSrc = coverRatio ? cover?.url : src;
@@ -387,8 +360,6 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
     () => fitContain(orientedW, orientedH, stageMaxWidth, STAGE_MAX_H, !coverRatio),
     [orientedW, orientedH, stageMaxWidth, coverRatio],
   );
-
-  if (!visible) return null;
 
   function handleImgLoad(e) {
     const w = e.target.naturalWidth;
@@ -467,7 +438,7 @@ function ImageEditorModal({ visible, src, coverRatio, coverHeaders, onCancel, on
 
   function handleCancel() {
     coverExport.current?.abort();
-    onCancel();
+    onClose();
   }
 
   async function handleApply() {

@@ -170,6 +170,7 @@ async function verify(browser, app, width, png, highTexture, transparentGif) {
     await apply.click();
     await editor.waitFor({ state: 'hidden' });
     const croppedBig = await saveCover(page, bigDownload, '样稿-大图封面.png');
+    assert.equal(await page.evaluate(() => window.snapshot.meta.coverBigPhotoId), '11');
     const wide = await sharp(croppedBig).metadata();
     assert.equal(wide.format, 'png');
     assert.equal(wide.hasAlpha, true);
@@ -222,16 +223,18 @@ async function verify(browser, app, width, png, highTexture, transparentGif) {
     assert.deepEqual([free.width, free.height], [800, 480]);
 
     await page.evaluate(({ coverBig, coverSmall }) => window.renderArticle({
-      ...window.fixtureDraft, title: '封面压缩', meta: { coverBig, coverSmall },
+      ...window.fixtureDraft, title: '封面压缩', meta: { coverBig, coverBigPhotoId: '12', coverSmall },
       sourceDocument: { extra: { socialCoverCandidate: { photoId: 11, projectId: 12 } } },
     }, 'compression'), { coverBig: missingPath, coverSmall: highTexturePath });
     await openPreview();
     await preview.getByText('封面无法加载', { exact: true }).waitFor();
     assert.equal(await bigDownload.count(), 0);
     await previewAction('清除大图封面').click();
+    assert.equal(await page.evaluate(() => window.snapshot.meta.coverBigPhotoId), undefined);
     await previewAction('用来稿首图作大图封面').click();
     await bigDownload.waitFor();
     assert.equal(await page.evaluate(() => window.snapshot.meta.coverBig), widePath + '?ma=fresh#mamage-photo=11');
+    assert.equal(await page.evaluate(() => window.snapshot.meta.coverBigPhotoId), '11');
 
     await previewAction('裁剪小图封面').click();
     await editor.getByText('保留 PNG 透明区域', { exact: false }).waitFor();

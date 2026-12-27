@@ -4,7 +4,8 @@ import {
 } from '../utils/manuscriptHandoff';
 import { tablePlainText } from '../utils/newsPlainText';
 import { indexArticlePhotoReferences } from '../utils/newsPhotoSelection';
-import { getMediaKind, getPhotoId, parsePhotoId } from '../utils/photoMedia';
+import { getMediaKind, getPhotoId } from '../utils/photoMedia';
+import { coverIdentity, sameCoverRendition } from './coverIdentity';
 import { semanticLayoutExport, semanticUrl } from './layoutSemanticExport';
 import { isPlaceholderImage, layoutPhotoCropRecovery } from './imagePlaceholders';
 
@@ -190,36 +191,31 @@ export function layoutCoverChoices(layout) {
     const url = String(layout.meta?.[key] || '').trim();
     if (!url) return [];
     const safe = /^(?:https?:\/\/|\/[^/])[^\s]+$/i.test(url) && !isPlaceholderImage(url);
-    const id = safe ? parsePhotoId(new URLSearchParams(url.split('#', 2)[1]).get(coverMarker)) || idFor(url) : null;
-    return [{ key, label, url, id }];
+    const cropped = /^data:image\/(?:jpeg|png|webp|gif);base64,/i.test(url);
+    const { id, conflict } = coverIdentity(url, layout.meta[`${key}PhotoId`]);
+    return [{ key, label, url, cropped, conflict,
+      id: conflict ? null : safe ? id || idFor(url) : cropped ? id : null }];
   });
 }
 
-export function matchesLayoutCover(choice, photo, origin) {
+export function matchesLayoutCover(choice, photo, origin, originalUrl) {
   if (!choice.id || getPhotoId(photo) !== choice.id) return false;
-  const path = value => {
-    try {
-      const url = new URL(value, origin);
-      return url.origin === origin ? url.pathname : null;
-    } catch { return null; }
-  };
-  const original = path(choice.url);
-  const fresh = path(photo.url);
-  return Boolean(original && fresh && (original === fresh || (photo.thumbUrl && path(photo.thumbUrl) === original)));
+  if (choice.cropped) return true;
+  if (new URL(choice.url, origin).origin !== origin) return false;
+  return [photo.url, photo.thumbUrl, originalUrl].some(url => sameCoverRendition(choice.url, url, origin));
 }
 
-export function includeLayoutCover(article, photo) {
+export function includeLayoutCover(article, photo, { originalUrl, origin } = {}) {
   const id = getPhotoId(photo);
   const existing = article.photos.find(item => getPhotoId(item) === id);
-  if (existing) {
-    const review = reviewManuscriptPhotos([{ ...existing, id }, { ...photo, id }]);
-    if (review?.code === 'PHOTO_VERSION_CONFLICT') {
-      const message = '封面和正文用了同一图库照片的不同版本，请核对原片后再转稿。';
-      return { ...article, ok: false, code: review.code, message, photoReview: { ...review, message } };
-    }
+  if (existing && ![photo.url, originalUrl].some(url => sameCoverRendition(existing.url, url, origin))) {
+    const message = '封面和正文用了同一图库照片的不同版本，请核对原片后再转稿。';
+    const code = 'PHOTO_VERSION_CONFLICT';
+    return { ...article, ok: false, code, message, photoReview: { code, message } };
   }
-  const url = layoutCoverUrl(photo.url, id);
-  const cover = existing ? { ...existing, src: url } : { ...photo, url, src: url, fullUrl: url, thumbUrl: url };
+  const url = layoutCoverUrl(originalUrl || photo.url, id);
+  const cover = { ...photo, ...(existing && { caption: existing.caption, altText: existing.altText }),
+    url, src: url, fullUrl: url, thumbUrl: url };
   // This ordering marker is not an authored blank caption.
   const image = changeArticleBlock({ type: 'image', href: url }, String(existing?.caption ?? '')).raw;
   return {

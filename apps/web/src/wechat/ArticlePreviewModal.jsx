@@ -12,7 +12,7 @@ const modes = [
   { value: 'night', label: <><Moon size={14} aria-hidden="true" />夜间</> },
 ];
 
-function useCoverPreview(src, headers, enabled) {
+function useCoverPreview(src, photoId, headers, enabled) {
   const [result, setResult] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   React.useEffect(() => {
@@ -27,25 +27,26 @@ function useCoverPreview(src, headers, enabled) {
     };
     const unsubscribe = subscribeSessionChange(() => {
       cancel();
-      setResult({ src, headers, attempt, failed: true });
+      setResult({ src, photoId, headers, attempt, failed: true });
     });
-    openCoverImage(src, headers, controller.signal).then(image => {
+    openCoverImage(src, headers, controller.signal, photoId).then(image => {
       if (controller.signal.aborted) { image.release(); return; }
       cover = image;
-      setResult({ src, headers, attempt, url: image.url });
+      setResult({ src, photoId, headers, attempt, url: image.url });
     }).catch(() => {
-      if (!controller.signal.aborted) setResult({ src, headers, attempt, failed: true });
+      if (!controller.signal.aborted) setResult({ src, photoId, headers, attempt, failed: true });
     });
     return () => {
       unsubscribe();
       cancel();
     };
-  }, [src, headers, enabled, attempt]);
-  const current = enabled && result?.src === src && result?.headers === headers && result?.attempt === attempt ? result : null;
+  }, [src, photoId, headers, enabled, attempt]);
+  const current = enabled && result?.src === src && result?.photoId === photoId &&
+    result?.headers === headers && result?.attempt === attempt ? result : null;
   return { url: current?.url, failed: current?.failed, retry: () => setAttempt(value => value + 1) };
 }
 
-function CoverBox({ url, preview, square = false, title, headers, onPick, onEdit, onClear, onUseCandidate, applyingCandidate }) {
+function CoverBox({ url, photoId, preview, square = false, title, headers, onPick, onEdit, onClear, onUseCandidate, applyingCandidate }) {
   const label = square ? '小图封面' : '大图封面';
   const pickLabel = `${url ? '更换' : '设置'}${label}`;
   const cropLabel = `裁剪${label}`;
@@ -58,7 +59,7 @@ function CoverBox({ url, preview, square = false, title, headers, onPick, onEdit
       downloadRequest.current?.abort();
       downloadRequest.current = null;
     };
-  }, [url, headers]);
+  }, [url, photoId, headers]);
   async function download() {
     if (!url || downloadRequest.current) return;
     const controller = new AbortController();
@@ -66,7 +67,7 @@ function CoverBox({ url, preview, square = false, title, headers, onPick, onEdit
     setDownloading(true);
     let cover;
     try {
-      cover = await openCoverImage(url, headers, controller.signal);
+      cover = await openCoverImage(url, headers, controller.signal, photoId);
       if (!controller.signal.aborted) downloadBlob(cover.blob, coverFilename(title, square, cover.format));
     } catch (error) {
       if (!controller.signal.aborted) {
@@ -116,7 +117,7 @@ const metaFields = [
 export default function ArticlePreviewModal({
   visible, onClose, isMobile,
   title = '', wxName = '', author = '', publishTime = '', body = null,
-  coverBig = '', coverSmall = '', coverHeaders, output = 'article', onOutputChange,
+  coverBig = '', coverSmall = '', coverBigPhotoId, coverSmallPhotoId, coverHeaders, output = 'article', onOutputChange,
   onChangeMeta = () => {}, onPickCover = () => {}, onEditCover = () => {}, onUseCoverCandidate,
 }) {
   const panelId = React.useId();
@@ -125,8 +126,8 @@ export default function ArticlePreviewModal({
   const [applyingCandidate, setApplyingCandidate] = React.useState(null);
   React.useEffect(() => { if (!visible) setDetailsOpen(false); }, [visible]);
   const detailsVisible = visible && (isMobile || detailsOpen);
-  const bigPreview = useCoverPreview(coverBig, coverHeaders, detailsVisible);
-  const smallPreview = useCoverPreview(coverSmall, coverHeaders, detailsVisible);
+  const bigPreview = useCoverPreview(coverBig, coverBigPhotoId, coverHeaders, detailsVisible);
+  const smallPreview = useCoverPreview(coverSmall, coverSmallPhotoId, coverHeaders, detailsVisible);
   const titleText = title || '（未填标题）';
   const meta = { wxName, author, publishTime };
   // When no square cover is selected, WeChat takes the center of the wide cover.
@@ -166,10 +167,10 @@ export default function ArticlePreviewModal({
         <section>
           <h2>封面</h2>
           <div className="wx-preview-covers">
-            <CoverBox url={coverBig} preview={bigPreview} title={title} headers={coverHeaders} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')}
+            <CoverBox url={coverBig} photoId={coverBigPhotoId} preview={bigPreview} title={title} headers={coverHeaders} onPick={() => onPickCover('big')} onEdit={() => onEditCover('big')}
               onClear={() => onChangeMeta('coverBig', '')}
               onUseCandidate={onUseCoverCandidate && (() => applyCandidate('big'))} applyingCandidate={applyingCandidate} />
-            <CoverBox url={coverSmall} preview={smallPreview} title={title} headers={coverHeaders} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')}
+            <CoverBox url={coverSmall} photoId={coverSmallPhotoId} preview={smallPreview} title={title} headers={coverHeaders} square onPick={() => onPickCover('small')} onEdit={() => onEditCover('small')}
               onClear={() => onChangeMeta('coverSmall', '')}
               onUseCandidate={onUseCoverCandidate && (() => applyCandidate('small'))} applyingCandidate={applyingCandidate} />
           </div>
