@@ -453,6 +453,17 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 当前正在处理的行内操作，形如 "<id>:open" | "<id>:dup" | "<id>:delete"；
   // 用来单独给该行按钮加 loading，同时把该行其余按钮禁用，防止同一条文件并发操作
   const [archiveBusyKey, setArchiveBusyKey] = React.useState(null);
+  const archiveOpenRef = React.useRef(null);
+  const cancelArchiveOpen = React.useCallback(() => {
+    const pending = archiveOpenRef.current;
+    if (!pending) return;
+    archiveOpenRef.current = null;
+    setArchiveBusyKey(key => key === pending.key ? null : key);
+  }, []);
+  React.useLayoutEffect(() => {
+    setArchiveBusyKey(key => key?.endsWith(':open') ? null : key);
+    return () => { archiveOpenRef.current = null; };
+  }, [scopeHeaders, currentUser?.id, currentUser?.organization_id, active]);
 
   // ── 推文文件管理器 ────────────────────────────────────────────
   // view=manager：文件列表（新建/打开/重命名/复制/删除）；view=editor：画布编辑当前文件。
@@ -1454,9 +1465,10 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
   // 有未保存改动时拦截"离开当前文件"的动作（返回管理器/打开别的文件/新建），弹三选一确认。
   const guardLeave = React.useCallback((proceed) => {
     if (saveLock.current) { Toast.info('推文正在保存，请稍候'); return; }
+    cancelArchiveOpen();
     if (!dirty && !parkedManual) { proceed(); return; }
     setLeavePrompt({ proceed });
-  }, [dirty, parkedManual]);
+  }, [cancelArchiveOpen, dirty, parkedManual]);
 
   // 返回文件管理器 = 关闭当前文件：清空编辑器并复位 openId，草稿随之清空 → reload 仍落管理器；
   // 需要那份内容时从列表重新打开（拉服务端干净版本）。
@@ -1510,28 +1522,41 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
     },
   });
 
+  const resumeManualDraft = React.useCallback(() => {
+    cancelArchiveOpen();
+    setParkedManual(false);
+    setDirty(true);
+    setView('editor');
+  }, [cancelArchiveOpen]);
+
   const openFileById = React.useCallback((item) => {
     if (parkedManual && openId === parseRecordId(item.id)) {
-      setParkedManual(false); setDirty(true); setView('editor');
+      resumeManualDraft();
       return;
     }
     guardLeave(async () => {
-      setArchiveBusyKey(`${item.id}:open`);
+      const operation = { key: `${item.id}:open`, token: getToken() };
+      archiveOpenRef.current = operation;
+      setArchiveBusyKey(operation.key);
+      const isCurrent = () => archiveOpenRef.current === operation && getToken() === operation.token;
       try {
         const full = await getComposition(item.id, scopeHeaders);
+        // Replacing the editor also clears its recovery file, so only the current open may apply a response.
+        if (!isCurrent()) return;
         applyEditorState(full);
         setFile({ id: parseRecordId(item.id), name: full.name || item.name, revision: parseRecordId(full.revision) });
         setDirty(false);
         setView('editor');
       } catch (e) {
+        if (!isCurrent()) return;
         console.error('[WechatComposer] open composition failed', e);
         Toast.error(e && e.status === 404 ? '该文件不存在或已被删除' : '打开失败，请稍后重试');
         loadArchiveList();
       } finally {
-        setArchiveBusyKey(null);
+        if (archiveOpenRef.current === operation) cancelArchiveOpen();
       }
     });
-  }, [scopeHeaders, parkedManual, openId, guardLeave, applyEditorState, loadArchiveList]);
+  }, [scopeHeaders, parkedManual, openId, resumeManualDraft, guardLeave, applyEditorState, loadArchiveList, cancelArchiveOpen]);
 
   const promptForName = React.useCallback((mode, name, after = null) => {
     pendingAfterSaveRef.current = after;
@@ -1907,7 +1932,7 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
           <div className="wxc-manager">
             <div className="wxc-manager-head">
               <h2 style={{ margin: 0 }}>公众号推文</h2>
-              {parkedManual ? <Button size="small" onClick={() => { setParkedManual(false); setDirty(true); setView('editor'); }}>继续手动草稿</Button> : null}
+              {parkedManual ? <Button size="small" onClick={resumeManualDraft}>继续手动草稿</Button> : null}
               {legacyAvailable ? <Button size="small" theme="borderless" onClick={importLegacyDraft}>导入本机旧草稿</Button> : null}
             </div>
             <div className="wxc-manager-grid">
@@ -1925,7 +1950,13 @@ function WechatComposer({ currentUser, workspaceId, initialArticle = null, activ
                     <button
                       type="button"
                       className="wxc-manager-card-open"
-                      onClick={() => item.manual ? openManualDraft(item) : isDraft ? recovery.open(item) : openFileById(item)}
+                      onClick={() => {
+                        if (item.manual) openManualDraft(item);
+                        else if (isDraft) {
+                          cancelArchiveOpen();
+                          recovery.open(item);
+                        } else openFileById(item);
+                      }}
                       disabled={rowBusy}
                       title={`打开「${item.name}」`}
                     >

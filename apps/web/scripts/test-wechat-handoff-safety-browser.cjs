@@ -44,6 +44,12 @@ async function bundle() {
             currentUser={{ id: userId, permissions: ['ai.generate'] }}
             workspaceId={workspaceId} activityIntent={activityIntent} incoming={incoming}
             onDismiss={() => window.showWorkspace(activityIntent, userId, workspaceId)} />);
+          window.showComposer = async (workspaceId = 902, offerWorkflow = false) => {
+            const { default: WechatComposer } = await import('./WechatComposer');
+            app.render(<WechatComposer currentUser={{ id: 901 }} workspaceId={workspaceId}
+              onStartAiWorkflow={offerWorkflow ? () => {} : undefined} />);
+          };
+          window.hideComposer = () => app.render(null);
           window.showWorkspace();
         `;
       },
@@ -787,6 +793,90 @@ async function verifyComposerDelivery(browser, app) {
     await context.close();
   }
 }
+async function verifyArchiveOpenLifetime(browser, app) {
+  const archive = (id, name) => ({ id, name, title: name, revision: 5, doc: [
+    { uid: 'text-' + id, kind: 'para', html: name + '正文' },
+    { uid: 'heading-' + id, kind: 'styled', type: 'h2', content: name + '小标题' },
+  ] });
+  const first = archive(43, '旧稿甲');
+  const second = archive(44, '旧稿乙');
+  const other = archive(45, '另一个工作区的稿件');
+  for (const scenario of ['open another', 'new draft', 'switch workspace', 'unmount']) {
+    const context = await browser.newContext({ reducedMotion: 'reduce' });
+    const started = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    try {
+      await setup(context, app, []);
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const listReads = [];
+      await page.route(url => url.origin === origin && url.pathname.startsWith('/api/wechat-compositions'), async route => {
+        const { pathname } = new URL(route.request().url());
+        const unit = route.request().headers()['x-mamage-unit-id'];
+        if (pathname === '/api/wechat-compositions') {
+          listReads.push(unit);
+          return route.fulfill({ json: { items: unit === '902' ? [first, second] : [other] } });
+        }
+        if (pathname.endsWith('/43')) {
+          assert.equal(unit, '902');
+          started.resolve();
+          await release.promise;
+          return scenario === 'unmount'
+            ? route.fulfill({ status: 404, json: { error: 'NOT_FOUND' } })
+            : route.fulfill({ json: first });
+        }
+        return route.fulfill({ json: second });
+      });
+      await page.goto(origin + '/?view=monitor');
+      await page.evaluate(offer => window.showComposer(902, offer), scenario === 'new draft');
+      await page.getByTitle('打开「旧稿甲」').click();
+      await started.promise;
+      const title = page.locator('#wxc-title-input');
+      if (scenario === 'open another') {
+        await page.getByTitle('打开「旧稿乙」').click();
+        await page.locator('[data-cve-uid="text-44"] .cve-para').fill('乙稿修改已进入恢复副本');
+        await page.waitForFunction(() => Object.values(localStorage).some(raw => raw.includes('乙稿修改已进入恢复副本')));
+      } else if (scenario === 'new draft') {
+        await page.getByRole('button', { name: '新建推文', exact: true }).click();
+        await page.getByRole('dialog', { name: '新建推文' }).waitFor();
+      } else if (scenario === 'switch workspace') {
+        await page.evaluate(() => window.showComposer(903));
+        await page.getByTitle('打开「另一个工作区的稿件」').waitFor();
+      } else {
+        await page.evaluate(() => window.hideComposer());
+        await page.locator('.wxc-composer').waitFor({ state: 'detached' });
+      }
+      const before = listReads.length;
+      const response = page.waitForResponse(response => new URL(response.url()).pathname === '/api/wechat-compositions/43');
+      release.resolve();
+      await (await response).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(await title.count(), scenario === 'open another' ? 1 : 0, scenario);
+      assert.equal(listReads.length, before, 'stale failures cannot reload the archive list');
+      if (scenario === 'open another') {
+        assert.equal(await title.inputValue(), second.title);
+        const heading = page.locator('[data-cve-uid="heading-44"] [data-cve-slot="content"][contenteditable=true]');
+        await heading.fill('仍聚焦的新小标题');
+        await page.evaluate(() => window.hideComposer());
+        await heading.waitFor({ state: 'detached' });
+        const draft = await page.evaluate(() => Object.entries(localStorage)
+          .filter(([key]) => /^wechat-composer-draft.v2:901:902:article:[^:]+$/.test(key))
+          .map(([, raw]) => JSON.parse(raw)).find(draft => draft.openId === 44));
+        assert.match(draft?.doc[0]?.html || '', /乙稿修改已进入恢复副本/);
+        assert.equal(draft.doc[1].content, '仍聚焦的新小标题');
+      }
+      if (scenario === 'new draft') {
+        await page.getByRole('button', { name: '自定义编辑台' }).click();
+        await title.waitFor();
+        assert.equal(await title.inputValue(), '');
+      }
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }
+}
+
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch();
@@ -823,6 +913,8 @@ async function main() {
     await verifyLegacyLayoutReplay(browser, app);
     await verifyLegacyIsolation(browser, app);
     await verifyComposerDelivery(browser, app);
+    await verifyArchiveOpenLifetime(browser, app);
+    console.log('通过：旧稿请求隔离、切换与卸载、聚焦标题恢复');
     console.log('通过：双标签冲突、图文交接、离页保护、备份与账号隔离、排版历史、样稿来源、手机预览和样式请求');
   } finally {
     await browser.close();
