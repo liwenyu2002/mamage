@@ -284,7 +284,9 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
             <p className="album-reader__single-scope">相册 · {albumLabel}</p>}
           {!previewError && (matched.length > 0 || located.lookup || located.label) && <div className="album-reader__matches">
             {matched.length > 0 ? <ArticlePhotoIndex photos={matched} label={located.label} visit={visit}
-              observeImages={observeImages} preview={preview} /> : located.label && <span role="status">{located.label}</span>}
+              observeImages={observeImages} preview={preview} /> : located.label && <span role="status">
+              {located.label}{located.checkOriginal && canOpenOriginal && '，可查看原文'}
+            </span>}
             {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
           </div>}
           {!located.preparing && imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">

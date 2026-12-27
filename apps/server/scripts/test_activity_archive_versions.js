@@ -17,6 +17,35 @@ const [a, b] = ['a', 'b'].map(photo);
 const paragraph = text => ({ type: 'paragraph', text });
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+test('补齐已关联的纯文字稿时核对公众号版本，不改动其他正文、已有配图或只读请求', async () => {
+  const title = '迎新赛回顾', publishedAt = '2026-11-20';
+  const report = { url, title, publishedAt, publisher: '研究生会', blocks: [paragraph('第一届羽毛球赛'), a], layout: '<p>版式</p>' };
+  const ctx = { scope, reports: new Map([[url, report]]) };
+  const text = [paragraph('第一届“羽毛球赛”')];
+  let writes = 0;
+  const read = async (overrides = {}, blocks = text, options = {}) => {
+    const article = { id: 1, title, publishedAt, url, ...overrides };
+    const db = { async query(sql) {
+      if (sql.startsWith('SELECT')) return [[{ id: 1, blocks, partial: 1 }]];
+      writes++;
+      return [{ affectedRows: 1 }];
+    } };
+    await loadArchives(db, ctx, [article], { capture: true, ...options });
+    return article;
+  };
+  for (const item of [await read({ title: '其他标题' }), await read({ publishedAt: '2025-11-20' }),
+    await read({ url: url + '-else' }), await read({}, [paragraph('另一届比赛')]),
+    await read({}, [...text, b]), await read({}, text, { persist: false }), await read({}, text, { capture: false })]) {
+    assert.equal(item.archive.partial, true);
+  }
+  assert.equal(writes, 0);
+  const restored = await read();
+  assert.equal(writes, 1);
+  assert.equal(restored.archive.layout, report.layout);
+  assert.deepEqual(restored.capture.blocks, report.blocks);
+  assert.equal(restored.capture.unverified, false);
+});
+
 function fixture() {
   const assets = new Map(), images = new Map();
   const conn = {

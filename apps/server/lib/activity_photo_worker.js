@@ -22,7 +22,7 @@ async function targets(db, after) {
   return rows;
 }
 
-function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, reports = configuredReports() }) {
+function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, reports = configuredReports(), replenish }) {
   const prepared = preparedStore(db);
   const lookup = createArticlePhotoLookup({ db, matcher, prepared });
   const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
@@ -31,6 +31,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
   const warn = error => console.warn('[activity-photo-worker]', error.code || error.name);
 
   async function sweep() {
+    if (active() && replenish) await replenish(active).catch(warn);
     let cursor = 0;
     while (active()) {
       const page = await targets(db, cursor);
@@ -74,7 +75,13 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
 
 let instance;
 function start(isLeader) {
-  instance ??= createWorker({ db: require('../db').pool, isLeader });
+  if (!instance) {
+    const db = require('../db').pool;
+    const enabled = !process.env.MAMAGE_DEV_SOCKET && process.env.ACTIVITY_INTEL_ENABLED === '1' &&
+      process.env.ACTIVITY_WECHAT_ARCHIVE_ENABLED === '1';
+    const replenish = enabled ? require('./activity_wechat_worker').createReplenisher({ db }) : null;
+    instance = createWorker({ db, isLeader, replenish });
+  }
   instance.start();
 }
 

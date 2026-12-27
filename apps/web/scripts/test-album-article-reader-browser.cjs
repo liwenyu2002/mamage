@@ -77,6 +77,8 @@ function setup(page, { html, files }) {
   detail[8] = detail[2];
   detail[9] = detail[2];
   detail[10] = detail[2];
+  const lookupStates = { 15: 'unavailable', 16: 'empty', 17: 'available', 18: 'partial' };
+  for (const id of Object.keys(lookupStates)) detail[id] = detail[2];
   const banner = { type: 'image', key: headerKey, imageStatus: 'saved' };
   const strip = '<section style="margin-bottom: 24px"><img style="width: 100%" data-article-image="' + banner.key + '"></section>';
   for (const id of [12, 13, 14]) {
@@ -150,6 +152,12 @@ function setup(page, { html, files }) {
       if (asset === 11) {
         assert.equal(url.searchParams.get('cached'), '1');
         return route.fulfill({ json: { matches: [{ id: 11, state: 'ready', imageMatches: photoIds }] } });
+      }
+      if (lookupStates[asset]) {
+        assert.equal(url.searchParams.get('cached'), '1');
+        return route.fulfill({ json: { state: 'ready', matches: [
+          { id: asset, state: lookupStates[asset], imageMatches: { [kept]: 57 } },
+        ] } });
       }
       if (asset >= 7) {
         const cached = url.searchParams.get('cached') === '1';
@@ -243,8 +251,26 @@ async function verify(page, fixture, width) {
   assert.deepEqual(api.lookups.slice(3), [[8, true], [8, false], [9, true], [9, false]]);
   await page.evaluate(() => window.openReader(10));
   await find.click();
-  await reader.getByText('暂时无法读取配图').waitFor();
+  await reader.getByText('配图暂无法比对，可查看原文', { exact: true }).waitFor();
+  await reader.getByRole('img', { name: '开幕照片' }).waitFor();
+  assert.equal(await reader.getByRole('link').getAttribute('href'), source);
   assert.equal(await find.count(), 0);
+  for (const [id, label] of [[15, '配图暂无法比对'], [16, '暂无可比对的配图']]) {
+    await page.evaluate(id => window.openReader(id, { link: '' }), id);
+    await reader.getByText(label, { exact: true }).waitFor();
+    assert.equal(await reader.getByRole('link').count(), 0);
+    assert.equal(await locate.count(), 0, 'stale matches must not mark a photo when comparison is unavailable or empty');
+    assert.equal(await find.count(), 0);
+  }
+  for (const [id, label] of [[17, '本册匹配 1 张'], [18, '本册匹配 1 张（部分）']]) {
+    await page.evaluate(id => window.openReader(id), id);
+    await reader.getByRole('button', { name: label, exact: true }).waitFor();
+    await locate.waitFor();
+  }
+  await page.evaluate(() => window.openReader(15, { local: true }));
+  await reader.getByRole('button', { name: '预览本册照片：开幕照片' }).click();
+  await reader.getByText('本册照片已不可用，请刷新相册后再试。').waitFor();
+  assert.equal(await page.evaluate(() => window.localPreviews), 0, 'the same photo ID is insufficient after comparison becomes unavailable');
   for (const id of [12, 13, 14]) {
     await page.evaluate(value => window.openReader(value, { local: true }), id);
     const banner = reader.locator('.album-reader__layout img[data-article-image^="dddd"][src]');

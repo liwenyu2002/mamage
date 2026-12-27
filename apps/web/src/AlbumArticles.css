@@ -152,6 +152,7 @@
 .album-articles article p span:first-child { min-width: 0; word-break: keep-all; overflow-wrap: anywhere; }
 .album-articles article time { white-space: nowrap; }
 .album-articles article [role="status"] { flex: none; }
+.album-articles article [role="status"] a { color: var(--glass-ink); text-underline-offset: 2px; }
 .album-articles__photos {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

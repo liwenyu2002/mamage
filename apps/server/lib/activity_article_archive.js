@@ -72,6 +72,23 @@ async function restoreLayout(db, article, current, snapshot, persist) {
   return result.affectedRows ? { blocks, layout, partial } : current;
 }
 
+// A feed can arrive before the editor verifies the illustrated edition. Upgrade
+// only matching text, never a pinned revision or an archive that already has images.
+async function completeTextArchive(db, article, current, report) {
+  if (!current.partial || article.revisionId || article.webId || report?.partial || !report?.publisher ||
+      report.url !== article.url || report.title !== article.title || report.publishedAt !== article.publishedAt ||
+      !report.blocks?.some(b => b.type === 'image') || current.blocks.some(b => b.type !== 'paragraph')) return current;
+  const comparable = blocks => plainText(blocks.filter(b => b.text)).normalize('NFKC').replace(/[\s“”"‘’\u200b\ufeff]/g, '');
+  const text = comparable(current.blocks);
+  if (!text || text !== comparable(report.blocks)) return current;
+  const { blocks, layout } = report;
+  const [result] = await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
+    SET c.wechat_layout=?,c.blocks=?,c.plain_text=?,c.partial=0,c.saved_at=CURRENT_TIMESTAMP
+    WHERE c.asset_id=? AND a.state='linked' AND c.partial=1 AND c.blocks=CAST(? AS JSON)`,
+  [layout || null, JSON.stringify(blocks), plainText(blocks), article.id, JSON.stringify(current.blocks)]);
+  return result.affectedRows ? { blocks, layout, partial: false } : current;
+}
+
 // The caller has already checked every album binding and the linked state.
 // No external reads inside this transaction, including during confirmation.
 async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true, capture = false, approvedReport, matchVersion = false } = {}) {
@@ -119,6 +136,9 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     else if (row.feedText && row.feedText !== article.summary) content = { blocks: paragraphs(row.feedText), partial: true };
     if (!content?.blocks.length) continue;
     if (!row.blocks && persist) await save(db, article.id, content);
+    if (row.blocks && capture && persist && content.partial) {
+      content = await completeTextArchive(db, article, content, report || ctx.reports?.get(article.url));
+    }
     if (!content.layout && needsLayout(article)) {
       content = await restoreLayout(db, article, content, row.blocks ? snapshot : null, persist);
     }

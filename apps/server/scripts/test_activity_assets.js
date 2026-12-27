@@ -98,13 +98,14 @@ test('直接排除全网报道时按报道键重新核对并记录来源', async
 
 test('按链接选中情报候选后仍锁定来源并拒绝过期版本', async () => {
   const version = 'c'.repeat(64);
+  // The editor provided the exact link. A generic album name cannot establish the match by itself.
   const intel = { intelId: 9, version, title, url, channel: '其他', publishedAt: date, plainText };
   const db = runQueries([
     lockProject, lockEvent, byUrl, ...reviewSources.slice(0, 3),
     [/LEFT JOIN activity_intel_matches/, [
-      { projectId: 1, eventId: 2, eventName: name, eventDate: date, albumTitle: name, albumDate: date },
+      { projectId: 1, eventId: 2, eventName: '第三期', eventDate: date, albumTitle: '第三期', albumDate: date },
     ]],
-    [/FROM activity_intel_articles WHERE .*published_at BETWEEN/, [intel]],
+    [/FROM activity_intel_articles WHERE .*url_hash=\? AND source_url=\?/, [intel], ['10:20', ['news'], hash(url), url]],
     [/FROM activity_intel_articles WHERE .*id IN/, [intel]],
     [/FROM activity_assets a LEFT JOIN activity_article_archives r/, []],
     [/^SELECT version FROM activity_intel_articles .* FOR UPDATE$/, [{ version: 'd'.repeat(64) }], ['10:20', 9]],

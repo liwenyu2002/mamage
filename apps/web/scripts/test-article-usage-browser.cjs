@@ -319,24 +319,33 @@ async function main() {
       assert.equal(await usage.getByRole('group').count(), 1);
       assert.doesNotMatch(await usage.innerText(), /嘉宾访谈|IMG_102/);
     });
-    await scenario(browser, app, { items: [first], replies: [{ pending: true, matches: [ready] }, { matches: [ready] }] },
+    const empty = { id: 2, state: 'empty', photoIds: [] };
+    await scenario(browser, app, { items: [first, second], replies: [{ pending: true, matches: [ready, empty] }, { matches: [ready, empty] }] },
       async ({ rail, usage, summary, calls }) => {
         await rail.getByText('加载中…').waitFor();
         assert.equal(await rail.locator('article, .article-usage:visible').count(), 0);
         await summary.getByText('匹配 1 张', { exact: true }).waitFor();
+        assert.equal(await rail.getByRole('article').count(), 2);
+        assert.equal(await rail.getByText('未收录配图，查看原文', { exact: true }).count(), 1);
         await summary.click();
         await usage.getByRole('group', { name: 'IMG_101.jpg' }).waitFor();
         assert.deepEqual(calls, ['articles', 'article-photos', 'article-photos']);
       });
-    for (const [state, photoIds, status] of [
-      ['ready', [], '未匹配到同图'], ['empty', [], '未匹配到同图'],
-      ['partial', [], '比对不完整'], ['ready', [9999], '比对不完整'],
-      ['unavailable', [101], '比对暂不可用'],
+    for (const [state, photoIds, status, cardText] of [
+      ['ready', [], '未匹配到同图', '本册未找到同图'],
+      ['available', [], '未匹配到同图', '本册未找到同图'],
+      ['empty', [], '未匹配到同图', '未收录配图'],
+      ['partial', [], '比对不完整', '部分图片暂无法比对'],
+      ['ready', [9999], '比对不完整', '部分图片暂无法比对'],
+      ['unavailable', [101], '比对暂不可用', '配图暂无法比对'],
     ]) {
       const result = [{ id: 1, state, photoIds }];
-      await scenario(browser, app, { items: [first], replies: [{ matches: result }] },
-        async ({ summary, usage, calls }) => {
+      await scenario(browser, app, { items: [{ ...first, url: '' }], replies: [{ matches: result }] },
+        async ({ rail, summary, usage, calls }) => {
           await summary.getByText(status).waitFor();
+          const card = rail.getByRole('article');
+          assert.equal(await card.getByRole('status').innerText(), cardText);
+          assert.equal(await card.getByRole('link').count(), 0);
           await summary.click();
           assert.equal(await usage.getByRole('group').count(), 0);
           assert.deepEqual(calls, ['articles', 'article-photos']);

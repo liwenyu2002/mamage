@@ -99,15 +99,23 @@ const copyColumn = `LEFT(COALESCE(NULLIF(original_text,''),
 // Keep the two sides of the event date separate so notices cannot crowd out follow-ups.
 async function recommend(db, scope, keys, target, { manualUrl, excluded } = {}) {
   const { event, from, to } = target;
+  // An editor selected this exact URL. Don't discard its scoped reading copy
+  // just because the album's name or date is too vague for automatic ranking.
+  if (manualUrl) {
+    const [selected] = await db.query(`SELECT id AS intelId, version
+      FROM activity_intel_articles WHERE scope_key=? AND feed_key IN (?) AND url_hash=? AND source_url=?
+      ORDER BY CHAR_LENGTH(plain_text) DESC, (original_text IS NOT NULL) DESC, id DESC LIMIT 1`,
+    [scope, keys, hash(manualUrl), manualUrl]);
+    return selected;
+  }
   const columns = `SELECT id AS intelId,version,channel,title,source_url AS url,
     DATE_FORMAT(published_at,'%Y-%m-%d') AS publishedAt,summary,SUBSTR(plain_text, 1, ${TEXT_LIMIT}) AS plainText
     ${excluded?.size ? ', ' + copyColumn : ''}
     FROM activity_intel_articles`;
-  const filters = `scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?
-    ${manualUrl ? 'AND source_url=?' : ''}`;
-  const params = (start, end) => [scope, keys, start, end, ...(manualUrl ? [manualUrl] : [])];
+  const filters = 'scope_key=? AND feed_key IN (?) AND published_at BETWEEN ? AND ?';
+  const params = (start, end) => [scope, keys, start, end];
   let rows;
-  if (keys.length > 1 && !manualUrl) {
+  if (keys.length > 1) {
     // Ingestion hashes the normalized source URL. Pick one concrete feed row
     // across the entire window before dividing the limits by publication date.
     const editions = `WITH editions AS (

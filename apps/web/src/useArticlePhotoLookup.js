@@ -5,7 +5,11 @@ import { pollWhileVisible } from './services/visiblePolling';
 export const articlePhotoPath = (albumId, articleId, cached = true) =>
   `/albums/${albumId}/article-photos?${cached ? 'cached=1&' : ''}assetId=${encodeURIComponent(articleId)}`;
 const rowFor = (data, id) => data?.matches?.find?.(row => String(row.id) === String(id));
-export const imageMatches = (data, id) => rowFor(data, id)?.imageMatches;
+const noComparison = state => state === 'unavailable' || state === 'empty';
+export function imageMatches(data, id) {
+  const row = rowFor(data, id);
+  return noComparison(row?.state ?? data?.state) ? undefined : row?.imageMatches;
+}
 
 // Searching or opening an article must not start comparing a large album.
 // One explicit request can start a job. Subsequent polls are read-only, even
@@ -41,30 +45,33 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
       start = false;
       const data = await activityRequest(path, { signal });
       if (signal.aborted) return null;
-      if (data?.pending || data?.state === 'pending' || rowFor(data, articleId)?.state === 'pending') {
+      const row = rowFor(data, articleId);
+      if (data?.pending || data?.state === 'pending' || row?.state === 'pending') {
         if (!pending) show(explicit ? { label: '正在查找本册照片…' } : { preparing: true });
         pending = true;
         const wait = Math.max(delay, Math.min(15000, Number(data.retryAfterMs) || 0));
         delay = Math.min(delay + 1000, 8000);
         return wait;
       }
-      const row = rowFor(data, articleId);
-      if (row) {
+      const state = row?.state ?? data?.state;
+      if (noComparison(state)) {
+        // The reader can already be displaying archived images. Only the comparison is missing.
+        const label = state === 'empty' ? '暂无可比对的配图' : '配图暂无法比对';
+        show(row || explicit || pending ? { label, checkOriginal: true } : {});
+      } else if (row) {
         const images = Object.fromEntries(detail.blocks
           .filter(b => b.type === 'image' && b.imageStatus !== 'missing' && row.imageMatches?.[b.key])
           .map(b => [b.key, row.imageMatches[b.key]]));
         const count = new Set(Object.values(images).map(String)).size;
-        const partial = row.state === 'partial';
+        const partial = state === 'partial';
         const label = count ? `本册匹配 ${count} 张${partial ? '（部分）' : ''}`
-          : row.state === 'ready' ? '未找到相同照片' : '部分配图暂时无法比对';
+          : ['ready', 'available'].includes(state) ? '未找到相同照片' : '部分配图暂时无法比对';
         show({ label, images, retry: !count || partial });
       } else if (data?.state === 'failed') {
         const label = { MATCH_TIMEOUT: '查找超时', MATCH_BUSY: '配图匹配繁忙', MATCH_CHANGED: '相册或报道已更新' }[data.error];
         show({ label: label || '暂时无法比对配图', retry: true, retryAfterMs: data.retryAfterMs });
       } else if (data?.state === 'miss') {
         show({ retry: true });
-      } else if (data?.state === 'unavailable' && (explicit || pending)) {
-        show({ label: '暂时无法读取配图' });
       } else {
         show({});
       }
@@ -84,6 +91,6 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
 
   if (!active) return {};
   if (result?.detail !== detail || result.preparing) return { preparing: true };
-  return { images: result.images, label: result.label, recheck: lookup,
+  return { images: result.images, label: result.label, checkOriginal: result.checkOriginal, recheck: lookup,
     lookup: result.retry && !result.retryAfterMs ? lookup : null };
 }

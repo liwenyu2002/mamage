@@ -391,7 +391,13 @@ async function verifyArticles(page, data, { width, articles }) {
   }
   const list = page.getByRole('region', { name: '相关文章' });
   await list.getByText(many ? '本册匹配 5 张' : '本册匹配 2 张').waitFor();
-  await list.getByText('暂时无法读取配图').waitFor();
+  const unavailable = list.getByRole('article').filter({ hasText: hint.title });
+  const status = unavailable.getByRole('status');
+  assert.equal(await status.innerText(), '配图暂无法比对，查看原文');
+  const original = status.getByRole('link', { name: '查看原文' });
+  assert.equal(await original.getAttribute('href'), hint.url);
+  assert.equal(await original.getAttribute('target'), '_blank');
+  assert.equal(await original.getAttribute('rel'), 'noopener noreferrer');
   assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
   const [sidebar, grid] = await Promise.all([list.boundingBox(), gallery.boundingBox()]);
   if (mobile) {
@@ -704,7 +710,9 @@ async function verifyRelatedPolling(page, data) {
   await rail.getByText('新相册的报道').waitFor();
   await aborted;
   data.related.hold.resolve();
-  await rail.getByText('原文没有配图').waitFor();
+  const status = rail.getByRole('article').getByRole('status');
+  assert.equal(await status.innerText(), '未收录配图，查看原文');
+  assert.equal(await status.getByRole('link', { name: '查看原文' }).getAttribute('href'), hint.url);
   assert.equal(await rail.locator('.article-albums').count(), 0);
   assert.ok(!data.calls.some(item => item.path === '/albums/9/article-albums'));
 }

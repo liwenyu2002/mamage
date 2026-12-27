@@ -17,8 +17,8 @@ import './AlbumArticles.css';
 
 function matchText(result) {
   const count = result.matched.length;
-  if (result.state === 'unavailable') return '暂时无法读取配图';
-  if (result.state === 'empty') return '原文没有配图';
+  if (result.state === 'unavailable') return '配图暂无法比对';
+  if (result.state === 'empty') return '未收录配图';
   if (result.state === 'error') return '暂时无法匹配';
   if (count) return `本册匹配 ${count} 张${result.state === 'partial' ? '（部分）' : ''}`;
   if (result.state === 'partial' || result.missingPhotos) return '部分图片暂无法比对';
@@ -32,7 +32,7 @@ function resolveMatch(list, article, indexes) {
   if (!result) return { state: 'error', matched: [] };
   const { state, photoIds, imageMatches } = result;
   if (['empty', 'unavailable'].includes(state)) return { state, matched: [] };
-  if (!['ready', 'partial'].includes(state) || !Array.isArray(photoIds)) return { state: 'error', matched: [] };
+  if (!['ready', 'available', 'partial'].includes(state) || !Array.isArray(photoIds)) return { state: 'error', matched: [] };
   const ids = new Set(photoIds.map(String));
   const matched = Array.from(ids, id => indexes.get(id)).filter(i => i != null);
   return { state, matched, imageMatches, missingPhotos: matched.length < ids.size };
@@ -63,7 +63,10 @@ function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemo
       <span id={metaId} title={meta}>{source}
         {article.publishedAt && <>{source && ' · '}<time>{article.publishedAt}</time></>}
         {article.sectionName && ` · ${article.sectionName}`}</span>
-      {!query && <span role="status">{matchText(result)}</span>}
+      {!query && <span role="status">{matchText(result)}
+        {link && ['unavailable', 'empty'].includes(result.state) && <>，<a href={link} target="_blank"
+          rel="noopener noreferrer">查看原文</a></>}
+      </span>}
     </p>
     {query && <ReportSnippet article={article} query={query} />}
     {matched.length > 0 && <div className="album-articles__photos">

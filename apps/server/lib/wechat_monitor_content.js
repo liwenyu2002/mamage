@@ -141,4 +141,4 @@ function similarity(left, right) {
   for (const value of Object.values(right)) b += value * value;
   return a && b ? dot / Math.sqrt(a * b) : 0;
 }
-module.exports = { PROTOCOL_VERSION, PRESETS, SCENES, hash, parsed, invalid, canonicalUrl, dateTimestamp, parseArticle, relatedArticleUrls, visualFeatures, lexicalFeatures, similarity };
+module.exports = { PROTOCOL_VERSION, PRESETS, SCENES, hash, parsed, invalid, canonicalUrl, dateTimestamp, scriptValue, parseArticle, relatedArticleUrls, visualFeatures, lexicalFeatures, similarity };
