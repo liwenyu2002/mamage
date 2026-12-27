@@ -4,10 +4,11 @@ import { flushSync } from 'react-dom';
 import { getNavigation, navigate } from './utils/navigation';
 import { Button, Modal, Toast } from './ui';
 import { IconListView, IconDownload } from './ui/icons';
-import { wechatAiDraftKey, wechatDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, compositionName, readDraftSnapshot } from './utils/wechatDraftState';
+import { wechatAiDraftKey, wechatDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, readDraftSnapshot } from './utils/wechatDraftState';
 import { hasNewsDraft, isNewsBatchDone, newsDraftKey } from './utils/newsWriterState';
 import { workflowKey, workflowDraftForStorage, hasLargeInlineImage, contentSignature, freezeContent, mergeContentIntoLayout, writeLayoutToContent } from './utils/wechatWorkflow';
-import { getComposition, saveComposition } from './services/wechatCompositionService';
+import { getComposition } from './services/wechatCompositionService';
+import { saveWechatBackup } from './services/wechatBackupService';
 import './newsWriter.css';
 import WechatLayoutPanel from './WechatLayoutPanel';
 import { ManuscriptChoice, materialText } from './NewsIntake';
@@ -17,6 +18,7 @@ import { indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 import WechatDraftBackups from './WechatDraftBackups';
 import Writer from './LazyAiNewsWriter';
 import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
+import { THEME_PRESETS } from './wechat/themes';
 
 const Composer = React.lazy(() => import('./WechatComposer'));
 const read = key => readDraftSnapshot(key).draft;
@@ -48,9 +50,10 @@ const draftName = draft => `「${String(draft?.title || draft?.name || '').trim(
 function layoutBackupFields(layout) {
   const sourceDocument = { ...layout.sourceDocument };
   delete sourceDocument.workspaceLayoutRevision;
+  const themeKey = layout.themeKey || 'minimal';
   return {
     title: layout.title || '', digest: layout.digest || '', doc: layout.doc || [],
-    blockConfig: layout.blockConfig ?? null, themeKey: layout.themeKey || '',
+    blockConfig: layout.blockConfig ?? THEME_PRESETS[themeKey] ?? THEME_PRESETS.minimal, themeKey,
     meta: Object.fromEntries(Object.entries(layout.meta || {}).filter(([, value]) => value)),
     sourceDocument: Object.keys(sourceDocument).length ? sourceDocument : null,
   };
@@ -555,7 +558,9 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       let payload;
       if (kind === 'content') {
         const source = freezeContent(latest.current.article);
-        payload = { title: source.source.title, doc: source.source.doc, sourceDocument: source.article, blockConfig: null };
+        // Markdown parsing assigns fresh node IDs. A backup of the same content needs stable IDs on replay.
+        const doc = source.source.doc.map((block, index) => ({ ...block, uid: `backup-${index + 1}` }));
+        payload = { title: source.source.title, doc, sourceDocument: source.article, blockConfig: null };
       } else {
         commitFocusedText();
         payload = currentLayout();
@@ -563,17 +568,17 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
         if (!payload.doc?.length && payload.markdown?.trim()) throw Error('请先打开当前排版稿，再保存备份');
       }
       const label = kind === 'content' ? '内容稿' : '排版稿';
-      const suffix = ` · ${label} · ${new Date().toLocaleString('zh-CN')}`;
       const archive = kind === 'layout' ? layoutBackupFields(payload) : payload;
-      const saved = await saveComposition({ ...archive,
-        draftKind: kind, isBackup: true, name: compositionName(payload.title || '未命名图文', suffix) }, scopeHeaders);
-      if (verifyReplacement) {
-        const stored = await getComposition(saved.id, scopeHeaders);
-        if (compareBackupFields(stored) !== compareBackupFields(payload)) {
-          throw Error('备份与当前排版稿有差异，替换仍未进行');
-        }
-        savedLayoutBackup.current = payload;
-      }
+      await saveWechatBackup({
+        scopeKey: stateKey, kind, archive, headers: scopeHeaders, isCurrent: () => Boolean(latest.current),
+        verify: verifyReplacement ? async (saved, headers) => {
+          const stored = await getComposition(saved.id, headers);
+          if (compareBackupFields(stored) !== compareBackupFields(payload)) {
+            throw Error('备份与当前排版稿有差异，替换仍未进行');
+          }
+          savedLayoutBackup.current = payload;
+        } : undefined,
+      });
       Toast.success(`${label}已备份`);
     } catch (error) { Toast.error(error.message || '备份失败，当前稿件未改变'); }
     finally { savingRef.current = false; setSaving(false); }

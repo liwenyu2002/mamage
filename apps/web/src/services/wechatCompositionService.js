@@ -14,8 +14,8 @@ function listCompositions(headers) {
 }
 
 // 新建一条存档；payload: { name, title, digest, doc, blockConfig, themeKey }
-function saveComposition(payload, headers) {
-  return request(BASE, { method: 'POST', data: payload, headers });
+function saveComposition(payload, headers, { timeoutMs } = {}) {
+  return request(BASE, { method: 'POST', data: payload, headers, timeoutMs });
 }
 
 // 存档详情：doc/blockConfig 已由服务端解析为 JSON 值，载入画布直接用

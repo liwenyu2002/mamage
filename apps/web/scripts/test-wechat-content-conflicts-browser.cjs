@@ -39,7 +39,7 @@ before(async () => {
         import './global.css';
         import './ui/liquidGlassKit.css';
         const app = createAppRoot();
-        window.openWorkspace = () => app.render(<WechatWorkspace currentUser={{ id: 7 }} workspaceId={1}/>);
+        window.openWorkspace = (id = 7) => app.render(<WechatWorkspace key={id} currentUser={{ id }} workspaceId={1}/>);
       ` : null,
     }],
     build: { write: false, minify: false, cssCodeSplit: false, rolldownOptions: { input } },
@@ -175,4 +175,86 @@ test('打开载入确认后另一个标签页保存时，旧正文不会应用�
   await a.getByRole('alert').filter({ hasText: '内容稿已有更新或旧回写缺少版本记录' }).waitFor();
   assert.equal(await title(a).inputValue(), 'A 打开的内容稿');
   assert.equal((await read(b, content)).channelContent.wechat_article.markdownText, 'B 的新版正文。');
+});
+
+
+test('备份写入后丢回执时，原请求跨刷新重放，改稿、切账号和再次备份另建记录', { timeout: 25000 }, async t => {
+  const stored = new Map(), posts = [];
+  const dropped = new Set();
+  const tab = await fixture(t, (route, url) => {
+    const req = route.request();
+    if (url.pathname !== '/api/wechat-compositions' || req.method() !== 'POST') return;
+    const body = req.postDataJSON(), account = req.headers().authorization;
+    const slot = account + ':' + body.draftKind;
+    const key = slot + ':' + (body.clientRequestId || 'missing-' + posts.length);
+    posts.push({ account, body });
+    const previous = stored.get(key);
+    if (previous) {
+      if (JSON.stringify(previous.body) !== JSON.stringify(body)) {
+        return route.fulfill({ status: 409, json: { error: 'CREATE_REQUEST_CHANGED', receipt: { id: previous.id } } });
+      }
+      return route.fulfill({ status: 201, json: { id: previous.id } });
+    }
+    const id = stored.size + 1;
+    stored.set(key, { id, body });
+    if (account === 'Bearer fixture-7' && !dropped.has(slot)) {
+      dropped.add(slot);
+      return route.abort('connectionreset');
+    }
+    return route.fulfill({ status: 201, json: { id } });
+  });
+  const a = await tab();
+  const other = key => key.replace(':7:1', ':8:1');
+  const original = writer('备份原标题', '用于备份的两段正文。\n\n第二段。', 'backup-original');
+  const seed = { [active]: 'fixture', [state]: { mode: 'ai', stage: 'content' },
+    [content]: original, [layout]: { ...canvas('独立排版正文。'), title: '排版稿标题' } };
+  await save(a, { ...seed, ...Object.fromEntries(Object.entries(seed).map(([key, value]) => [other(key), value])) });
+  const show = async (page, account) => {
+    await page.waitForFunction(() => window.openWorkspace);
+    await page.evaluate(id => {
+      localStorage.setItem('mamage_jwt_token', 'fixture-' + id);
+      window.openWorkspace(id);
+    }, account);
+  };
+  const backup = async (page, label, lost = false) => {
+    const completed = page.waitForRequest(req => req.method() === 'POST' &&
+      new URL(req.url()).pathname === '/api/wechat-compositions');
+    await page.getByRole('button', { name: '保存' + label + '备份', exact: true }).click();
+    await completed;
+    const notice = lost ? page.locator('.mamage-toast.is-error').filter({ hasText: 'Failed to fetch' })
+      : page.locator('.mamage-toast.is-success').filter({ hasText: label + '已备份' });
+    await notice.waitFor();
+    return posts.at(-1);
+  };
+
+  await show(a, 7);
+  const first = await backup(a, '内容稿', true);
+  assert.match(first.body.clientRequestId, /^[a-zA-Z0-9_-]{1,64}$/);
+  const b = await tab();
+  await show(b, 8);
+  const otherAccount = await backup(b, '内容稿');
+  assert.equal(otherAccount.account, 'Bearer fixture-8');
+  assert.notEqual(otherAccount.body.clientRequestId, first.body.clientRequestId);
+
+  await a.reload();
+  await show(a, 7);
+  await title(a).fill('备份修改版');
+  const changed = await backup(a, '内容稿');
+  assert.equal(changed.body.title, '备份修改版');
+  assert.notEqual(changed.body.clientRequestId, first.body.clientRequestId);
+  await title(a).fill('备份原标题');
+  const resumed = await backup(a, '内容稿');
+  assert.deepEqual(resumed, first, '旧版本仍用提交时的名称、正文节点与请求号核对回执');
+  const repeated = await backup(a, '内容稿');
+  assert.notEqual(repeated.body.clientRequestId, first.body.clientRequestId);
+
+  await a.getByRole('navigation', { name: '公众号制作进度' }).getByRole('button', { name: /排版稿/ }).click();
+  const layoutFirst = await backup(a, '排版稿', true);
+  assert.notEqual(layoutFirst.body.clientRequestId, first.body.clientRequestId);
+  await a.reload();
+  await show(a, 7);
+  const resumedLayout = await backup(a, '排版稿');
+  assert.deepEqual(resumedLayout, layoutFirst);
+  assert.equal(posts.length, 7);
+  assert.equal(stored.size, 5);
 });
