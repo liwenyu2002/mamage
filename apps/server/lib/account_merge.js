@@ -1,6 +1,7 @@
 // 账号合并：把「重复/临时账号」上的数据与身份链路并入保留账号，并退役来源账号。
 // 只在超级管理员后台使用；整个过程在一个事务里完成，来源账号保留行以便审计与追溯。
 const { isMergeReviewNumber, mergeReviewNumber } = require('./iam_profile_links');
+const { transferNewsOwnership } = require('./account_ownership');
 const fail = (code, message, status = 400) => Object.assign(new Error(message), { code, status });
 
 const positiveId = value => (typeof value === 'number' || (typeof value === 'string' && /^[1-9]\d*$/.test(value)))
@@ -20,12 +21,11 @@ const OWNED = [
   ['wechat_monitor_accounts', 'created_by'],
   ['wechat_previews', 'created_by'],
   ['wechat_style_blocks', 'created_by'],
-  ['ai_jobs', 'user_id'],
-  ['ai_job_batches', 'user_id'],
   ['face_persons', 'created_by'],
   ['face_feedback_events', 'user_id'],
   ['projects', 'restricted_to_user_id'],
 ];
+const NEWS_OWNED = [['ai_jobs', 'user_id'], ['ai_job_batches', 'user_id'], ['ai_news_job_receipts', 'user_id']];
 // 收件人 / 授权目标
 const RECIPIENTS = [
   ['internal_shares', 'target_user_id'],
@@ -67,7 +67,7 @@ async function mergeBlock(db, from, to, lock = false) {
 
 async function summary(db, userId) {
   const counts = {};
-  for (const [table, column] of [...OWNED, ...RECIPIENTS, ...UNIQUE_OWNED, ...MEMBERSHIPS]) {
+  for (const [table, column] of [...OWNED, ...NEWS_OWNED, ...RECIPIENTS, ...UNIQUE_OWNED, ...MEMBERSHIPS]) {
     const key = `${table}.${column}`;
     if (counts[key] !== undefined) continue;
     const [[row]] = await db.query(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`, [userId]);
@@ -110,6 +110,9 @@ async function mergeAccounts(db, actorId, sourceId, targetId) {
     const blocked = await mergeBlock(conn, from, to, true);
     if (blocked) throw blocked;
 
+    const newsMoved = await transferNewsOwnership(conn, { sourceId: source, targetId: target, organizationId: to.organization_id });
+    for (const [key, count] of Object.entries(newsMoved)) if (count) moved[key] = count;
+    // Photo ownership moves without rekeying upload receipts, which still belong to the original caller.
     for (const [table, column] of OWNED) {
       const [result] = await conn.query(`UPDATE ${table} SET ${column} = ? WHERE ${column} = ?`, [target, source]);
       if (result.affectedRows) moved[`${table}.${column}`] = result.affectedRows;
@@ -146,13 +149,15 @@ async function mergeAccounts(db, actorId, sourceId, targetId) {
     }
     if (identities.affectedRows) moved['iam_login_identities.user_id'] = identities.affectedRows;
     await conn.query('UPDATE IGNORE iam_accounts SET user_id = ? WHERE user_id = ?', [target, source]).catch(() => null);
-    await conn.query('DELETE FROM iam_user_state WHERE user_id = ?', [source]).catch(() => null);
 
     // 退役来源账号：保留行做审计，但登录凭据与身份信息全部失效
     await conn.query(`UPDATE users SET student_no = CONCAT('merged-', id), email = NULL, password_hash = NULL,
       nickname = NULL, wechat_openid = NULL, dingtalk_union_id = NULL, role = 'visitor', updated_at = NOW() WHERE id = ?`, [source]);
-    await conn.query('INSERT INTO iam_user_state (user_id, disabled, session_version) VALUES (?, 1, 1) ON DUPLICATE KEY UPDATE disabled = 1'
-      , [source]).catch(() => null);
+    const revokedBefore = Date.now();
+    await conn.query(`INSERT INTO iam_user_state (user_id, disabled, session_version, media_revoked_before)
+      VALUES (?, 1, 1, ?) ON DUPLICATE KEY UPDATE
+      session_version = session_version + IF(disabled = 0, 1, 0),
+      media_revoked_before = GREATEST(media_revoked_before, ?), disabled = 1`, [source, revokedBefore, revokedBefore]);
 
     await conn.commit();
     console.log('[account-merge]', JSON.stringify({ actorId, source, target, moved }));

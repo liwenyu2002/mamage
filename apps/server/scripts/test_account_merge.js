@@ -6,7 +6,7 @@ const { mergeReviewNumber } = require('../lib/iam_profile_links');
 const user = (id, extra = {}) => ({ id, name: '用户' + id, email: `u${id}@example.edu`, student_no: 'v-' + id,
   role: 'admin', organization_id: 2, active_unit_id: null, password_hash: 'hash', ...extra });
 
-function fake({ users = {}, faces = [], dedupe = 0, identityConflict = false, reviewSource = '', disabled = false } = {}) {
+function fake({ users = {}, faces = [], dedupe = 0, identityConflict = false, reviewSource = '', disabled = false, retireError } = {}) {
   const calls = [];
   const query = async (sql, params = []) => {
     calls.push({ sql, params });
@@ -14,6 +14,7 @@ function fake({ users = {}, faces = [], dedupe = 0, identityConflict = false, re
     if (/FROM users WHERE id = \?/.test(sql)) { const row = users[params[0]]; return [row ? [row] : []]; }
     if (sql.startsWith('SELECT source_key FROM iam_login_identities')) return [reviewSource ? [{ source_key: reviewSource }] : []];
     if (sql.startsWith('SELECT disabled FROM iam_user_state')) return [[{ disabled: Number(disabled) }]];
+    if (retireError && sql.startsWith('INSERT INTO iam_user_state')) throw retireError;
     if (/FROM face_search_grants WHERE user_id = \?$/.test(sql)) return [faces.filter(f => f.user_id === params[0])];
     if (/FROM face_search_grants WHERE user_id = \? AND organization_id = \?/.test(sql)) {
       return [faces.filter(f => f.user_id === params[0] && f.organization_id === params[1])];
@@ -80,4 +81,12 @@ test('预览返回转移条数并标出被阻止的原因', async () => {
   assert.equal(info.source.id, 1);
   assert.equal(info.target.id, 2);
   assert.match(info.blocked, /超级管理员/);
+});
+
+test('来源账号停用失败时回滚归并', async () => {
+  const retireError = Error('fixture retirement failure');
+  const { db, calls } = fake({ users: { 1: user(1), 2: user(2) }, retireError });
+  await assert.rejects(mergeAccounts(db, 9, 1, 2), retireError);
+  assert.ok(calls.some(c => c.sql === 'ROLLBACK'));
+  assert.ok(!calls.some(c => c.sql === 'COMMIT'));
 });

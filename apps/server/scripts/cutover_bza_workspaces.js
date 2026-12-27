@@ -1,6 +1,7 @@
 const fs = require('fs');
 const { pool } = require('../db');
 const keys = require('../config/keys');
+const { transferNewsOwnership, deleteUserNewsReceipts } = require('../lib/account_ownership');
 
 const APPLY = process.argv.includes('--apply');
 const DELETE_EMAILS = ['lwy@zgca.com', 'bza-admin-test@mamage.test'];
@@ -15,8 +16,6 @@ const EXPECTED_VISITOR_IDS = [26, 39, 40];
 const TRANSFER_REFERENCES = [
   ['photos', 'photographer_id'],
   ['projects', 'admin_id'],
-  ['ai_jobs', 'user_id'],
-  ['ai_job_batches', 'user_id'],
   ['face_persons', 'created_by'],
   ['video_projects', 'user_id'],
   ['wechat_previews', 'created_by'],
@@ -90,6 +89,7 @@ async function prepare(conn) {
     'share_links.created_by', 'organization_unit_memberships.user_id',
     'organization_admin_grants.user_id', 'face_search_grants.user_id',
     'organization_access_audit.user_id',
+    'ai_jobs.user_id', 'ai_job_batches.user_id', 'ai_news_job_receipts.user_id',
   ]);
   const quote = (name) => `\`${name}\``;
   const checked = new Set();
@@ -114,6 +114,12 @@ async function prepare(conn) {
 }
 
 async function apply(conn, plan) {
+  await conn.query('SELECT id FROM users WHERE id IN (?) ORDER BY id FOR UPDATE', [plan.deleteIds]);
+  for (const sourceId of plan.deleteIds) {
+    await transferNewsOwnership(conn, { sourceId, targetId: plan.ownerId, organizationId: plan.orgId });
+  }
+  await deleteUserNewsReceipts(conn, plan.deleteIds);
+  // 010 receipts intentionally remain tombstones under the original caller's scope key.
   for (const [table, column] of TRANSFER_REFERENCES) {
     await conn.query(`UPDATE \`${table}\` SET \`${column}\` = ? WHERE \`${column}\` IN (?)`,
       [plan.ownerId, plan.deleteIds]);
