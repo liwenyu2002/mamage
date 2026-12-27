@@ -6,7 +6,7 @@ const { createPodImageVerifier } = require('./deploy-kubernetes-image.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { quote, targetOptions, releasePreflight, trafficLabel, verifiedApiLabel } = require('./deploy-kubernetes.cjs');
+const { quote, targetOptions, releasePreflight, releaseSpacePreflight, trafficLabel, verifiedApiLabel } = require('./deploy-kubernetes.cjs');
 const {
   main, merge, assertReleaseMigrations, importReleaseImage, switchRelease, releaseStageValues, verifyWebHandoff, endpointsReady,
   buildReleaseApi, guardedHelmFlags, assertCandidateCapacity, cleanStagedSource, candidateTag,
@@ -965,6 +965,108 @@ test('standalone preflight rejects a serving guard, a lingering EndpointSlice, a
   assert.throws(() => run('selector'), /Unresolved transition Service selector/);
   assert.deepEqual(run('replicas'), {api:{replicas:2,guards:2},web:{replicas:2,guards:2}});
   assert.deepEqual(run(), {api:{replicas:1,guards:1},web:{replicas:1,guards:1}});
+});
+
+test('pre-upload space probes combine actual device identities and check split archives independently', t => {
+  const { GiB } = require('./release-capacity.cjs');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-space-'));
+  t.after(() => fs.rmSync(home,{recursive:true,force:true}));
+  const archive = path.join(home,'mamage-deploy','releases');
+  const stage = path.join(home,'mamage-releases');
+  fs.mkdirSync(archive,{recursive:true});
+  fs.mkdirSync(stage);
+  const target = targetOptions({});
+  const docker = '/fixture/docker';
+  const snapshots = '/fixture/containerd/io.containerd.snapshotter.v1.overlayfs';
+  const content = '/fixture/containerd/io.containerd.content.v1.content';
+  const probe = path.join(home,'sudo');
+  // Execute the actual shell commands with only the host-specific tools stubbed.
+  fs.writeFileSync(probe, `#!${process.execPath}
+    const assert = require('node:assert/strict');
+    const fs = require('node:fs');
+    const [sudoFlag, bin, ...args] = process.argv.slice(2);
+    assert.equal(sudoFlag, '-n');
+    const fixture = JSON.parse(process.env.RELEASE_SPACE_FIXTURE);
+    if (bin === 'k3s' && args[0] === 'kubectl') {
+      if (args[3] === 'get') {
+        assert.equal(args[2], 'fixture');
+        console.log(JSON.stringify({items:[],spec:{replicas:1,selector:{app:'fixture'}}}));
+      } else {
+        const namespace = fixture.cli ? 'fixture' : 'mamage';
+        assert.deepEqual(args, ['kubectl','-n',namespace,'exec','-i','deployment/school-mamage-api','-c','api','--','node']);
+        assert.ok(fs.readFileSync(0,'utf8').includes('information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()'));
+        console.log(JSON.stringify(fixture.db));
+      }
+    } else if (bin === 'k3s') {
+      assert.deepEqual(args, ['crictl','imagefsinfo']);
+      console.log(JSON.stringify({status:{imageFilesystems:[{fsId:{mountpoint:fixture.snapshots}}]}}));
+    } else if (bin === 'docker' && args[0] === 'info') {
+      assert.deepEqual(args, ['info','--format','{{.DockerRootDir}}']);
+      console.log(fixture.docker);
+    } else if (bin === 'docker' && args[0] === 'image') {
+      assert.equal(args[1], 'inspect');
+      const ref = args[2] === '--format' ? args[4] : args[2];
+      assert.ok(Object.hasOwn(fixture.bases, ref));
+      console.log(args.includes('{{.Id}}') ? ref : fixture.bases[ref]);
+    } else {
+      const file = args.at(-1);
+      assert.ok(Object.hasOwn(fixture.disks,file), file);
+      const [device, free] = fixture.disks[file];
+      if (bin === 'df') {
+        assert.deepEqual(args.slice(0,-1), ['-B1','--output=avail','--']);
+        console.log('Avail\\n' + free);
+      } else {
+        assert.equal(bin,'stat');
+        assert.deepEqual(args.slice(0,-1), args[0] === '-f' ? ['-f','-c','%S','--'] : ['-Lc','%d','--']);
+        console.log(args[0] === '-f' ? 4096 : device);
+      }
+    }
+  `,{mode:0o700});
+  const run = (disks, { db = 0, webBytes = 1024 } = {}) => releaseSpacePreflight(target, command =>
+    execFileSync('sh',['-ec',command],{encoding:'utf8',env:{...process.env,HOME:home,PATH:home+path.delimiter+process.env.PATH,
+      RELEASE_SPACE_FIXTURE:JSON.stringify({db,docker,snapshots,disks,bases:{[target.base]:4*GiB,[target.webBase]:GiB/2}})}}),
+  {sourceBytes:1024,webBytes,compressedWebBytes:512,upload:{payload:1536+webBytes,entries:5}});
+  const shared = free => Object.fromEntries([docker,snapshots,content,archive,stage].map(dir => [dir,['1',free]]));
+  assert.throws(() => run(shared(12*GiB)), /Docker refresh build.*K3s image content.*unpacked layers.*release archive.*staged source and Web/);
+  const common = run(shared(17*GiB));
+  assert.equal(common.devices.length,1);
+  assert.ok(common.devices[0].need > 16.5*GiB && common.devices[0].need < 17*GiB);
+
+  const split = {[docker]:['1',7*GiB],[snapshots]:['2',6*GiB],[content]:['2',11*GiB],[archive]:['3',2*GiB],[stage]:['4',128*1024**2]};
+  assert.throws(() => run(split), /K3s image content.*unpacked layers/);
+  split[snapshots][1] = 10*GiB + 8192;
+  const separate = run(split);
+  assert.equal(separate.devices.length,3);
+  assert.equal(separate.devices.find(d => d.device === '3').need,2*GiB);
+  assert.throws(() => run(split,{db:GiB}), /release archive.*need 3221225472 bytes, have 2147483648/);
+  assert.throws(() => run(split,{webBytes:96*1024**2}), /Source and Web staging/);
+  fs.rmdirSync(stage);
+  assert.equal(run({...split,[home]:['4',128*1024**2]}).staging.device, '4');
+
+  const executable = (name, script) => fs.writeFileSync(path.join(home,name), '#!/bin/sh\n' + script, {mode:0o700});
+  fs.writeFileSync(path.join(home,'fixture.txt'),'fixture');
+  executable('git', `case "$1" in
+    branch) echo main ;;
+    status|rev-list) ;;
+    remote) echo git@github.com:liwenyu2002/mamage.git ;;
+    rev-parse) echo ${'a'.repeat(40)} ;;
+    archive) tar -cf - -C "$HOME" fixture.txt ;;
+    *) echo "unexpected git operation: $1" >&2; exit 99 ;;
+  esac`);
+  executable('ssh', 'test "$5" = offline-fixture || exit 99\nexec sh -ec "$6"');
+  executable('gh', 'echo "unexpected gh operation" >&2; exit 99');
+  const env = {...process.env,HOME:home,PATH:home+path.delimiter+process.env.PATH,
+    MAMAGE_DEPLOY_PROFILE:'custom',MAMAGE_DEPLOY_HOST:'offline-fixture',MAMAGE_NAMESPACE:'fixture',MAMAGE_RELEASE:'school',
+    MAMAGE_COMPAT_BUILD:'0',MAMAGE_COMPAT_BASE_IMAGE:'',MAMAGE_WEB_BASE_IMAGE:'',MAMAGE_HELM_VALUES:'',
+    RELEASE_SPACE_FIXTURE:JSON.stringify({db:0,docker,snapshots,cli:true,disks:{...shared(12*GiB),[home]:['1',12*GiB]}})};
+  for (const flags of [[],['--preflight']]) {
+    const result = require('node:child_process').spawnSync(process.execPath,[path.join(__dirname,'deploy.cjs'),...flags],{env,encoding:'utf8'});
+    assert.equal(result.status,1);
+    assert.match(result.stderr,/Docker cold build.*K3s image content.*release archive/);
+    assert.doesNotMatch(result.stderr,/unexpected (git|gh) operation/);
+  }
+  assert.ok(!fs.existsSync(stage));
+  assert.deepEqual(fs.readdirSync(archive),[]);
 });
 
 test('Helm 4 selects client-side merging to preserve the temporary selector key and Helm 3 keeps its default', () => {

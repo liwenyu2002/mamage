@@ -139,9 +139,6 @@ function webArtifact(sha, runId) {
 function releasePreflight(target, ssh, read) {
   ssh(`set -eu
     test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
-    free=$(df -B1 --output=avail ~/mamage-deploy | tail -1)
-    echo "Available release space: $free bytes"
-    test "$free" -ge ${64*1024**2} || { echo "Need 64 MiB staging reserve before the full build budget check"; exit 1; }
     sudo -n k3s kubectl -n ${target.namespace} get deployment ${releaseName(target.release)}-api ${releaseName(target.release)}-web
     ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
   `);
@@ -151,8 +148,24 @@ function releasePreflight(target, ssh, read) {
   return releaseCapacity(json, target.release);
 }
 
+function releaseSpacePreflight(target, read, input) {
+  const { snapshotReservation, preflightBuildSpace } = require('./deploy-kubernetes-capacity.cjs');
+  const [archive, stage] = read(`set -eu
+    for dir in "$HOME/mamage-deploy/releases" "$HOME/mamage-releases"; do
+      while [ ! -d "$dir" ]; do dir=$(dirname -- "$dir"); done
+      printf '%s\n' "$dir"
+    done`).trimEnd().split('\n');
+  const run = (...args) => read('sudo -n ' + args.map(quote).join(' '));
+  const kubeNode = ['k3s','kubectl','-n',target.namespace,'exec','-i',
+    'deployment/' + releaseName(target.release) + '-api','-c','api','--','node'];
+  const snapshotBytes = snapshotReservation(source => read('printf %s ' + quote(source) +
+    ' | sudo -n ' + kubeNode.map(quote).join(' ')));
+  return preflightBuildSpace(run, {...input, target, archive, stage, snapshotBytes});
+}
+
 function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
   const { registerUploadStage } = require('./release-attempts.cjs');
+  const { stagingReserve } = require('./deploy-kubernetes-capacity.cjs');
   if (!/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/.test(stageId) || !/^[a-f0-9]{64}$/.test(web.hash) ||
       ![budget.payload, budget.entries].every(n => Number.isSafeInteger(n) && n > 0)) throw Error('Invalid source upload');
   const location = `stage="$HOME/mamage-releases/${stageId}"; source="$stage/source"`;
@@ -161,7 +174,7 @@ function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
       ${location}
       block=$(stat -f -c '%S' -- "$source")
       free=$(df -B1 --output=avail -- "$source" | tail -1)
-      need=$((${budget.payload} + 2 * block * ${budget.entries} + 64 * 1024 * 1024))
+      need=$((${budget.payload} + 2 * block * ${budget.entries} + ${stagingReserve}))
       test "$free" -ge "$need" || { echo "Source and Web staging peak: need $need bytes, have $free" >&2; exit 1; }`);
     ssh(`set -eu; umask 077; ${location}; tar -xf - -C "$source"`,archive);
     ssh(`set -eu; umask 077; ${location}; cd "$source"; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
@@ -182,45 +195,60 @@ async function deploy() {
   const read = command => run('ssh',[...sshArgs,command],
     {encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:32*1024**2,timeout:60000});
   assertSchoolBases(target);
-  const preflight = (revision = 'HEAD') => {
+  const preflight = (revision, spaceInput) => {
     const guardCapacity = releasePreflight(target, ssh, read);
     const apiBase = isSchoolTarget(target) ? require('./deploy-api-base.cjs').verifySchoolApiBase({
       reference:target.base, receipt:process.env.MAMAGE_API_BASE_IDENTITY_FILE,
       readCandidate: file => execFileSync('git', ['show', revision + ':' + file], {cwd:root}),
       run: (...args) => read('sudo -n ' + args.map(quote).join(' ')),
     }) : undefined;
-    return {guardCapacity, ...(apiBase ? {apiBase} : {})};
+    const space = releaseSpacePreflight({...target, base:apiBase || target.base}, read, spaceInput);
+    return {guardCapacity, ...(apiBase ? {apiBase} : {}), space:{...space, estimatedWeb:spaceInput.estimatedWeb}};
   };
-  if (process.argv.includes('--preflight')) {
-    console.log(JSON.stringify(preflight()));
-    return;
+  const preflightOnly = process.argv.includes('--preflight');
+  if (!preflightOnly) {
+    if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
+    if (!/github\.com[:/]liwenyu2002\/mamage(?:\.git)?$/.test(git('remote','get-url','origin'))) throw Error('Unexpected repository');
+    checkPublish(root);
   }
-  if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
   const sha = git('rev-parse','HEAD');
   if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
-  if (!/github\.com[:/]liwenyu2002\/mamage(?:\.git)?$/.test(git('remote','get-url','origin'))) throw Error('Unexpected repository');
-  checkPublish(root);
-  const values = process.env.MAMAGE_HELM_VALUES && fs.readFileSync(process.env.MAMAGE_HELM_VALUES);
+  const archive = execFileSync('git',['archive',sha],{cwd:root,maxBuffer:128*1024**2});
+  const sourceEntries = execFileSync('tar',['-tf','-'],{input:archive,encoding:'utf8',maxBuffer:16*1024**2}).split('\n').length;
+  const valuesPath = process.env.MAMAGE_HELM_VALUES;
+  const values = !preflightOnly && valuesPath ? fs.readFileSync(valuesPath) : null;
   if (values) JSON.parse(values);
-  const initial = preflight(sha);
+  const valuesBytes = values?.length ?? (valuesPath ? fs.statSync(valuesPath).size : 0);
+  // CI has not produced this revision's Web artifact yet. Replace this allowance
+  // with the verified compressed and expanded sizes before any upload.
+  const webAllowance = 64 * 1024 ** 2;
+  const initial = preflight(sha, {sourceBytes:archive.length, webBytes:webAllowance, compressedWebBytes:webAllowance,
+    upload:{payload:archive.length + 2 * webAllowance + valuesBytes, entries:sourceEntries + 4096}, estimatedWeb:true});
+  if (preflightOnly) {
+    console.log(JSON.stringify(initial));
+    return;
+  }
   const mirrors = ['origin','gitee'];
   const verifyTips = () => checkTips(sha,mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]));
   if (!process.argv.includes('--skip-push') && !process.argv.includes('--verify-only')) for (const remote of mirrors) run('git',['push',remote,sha+':refs/heads/main']);
   verifyTips();
   const runId = waitForCI(sha);
   const web = webArtifact(sha,runId);
-  const archive = execFileSync('git',['archive',sha],{cwd:root,maxBuffer:128*1024**2});
   verifyTips();
-  const checked = preflight(sha);
-  if (checked.apiBase !== initial.apiBase) throw Error('Selected School API base changed during preflight');
+  const budget = await require('./release-build-budget.cjs').uploadBudget(archive, web.bytes, values);
+  const checked = preflight(sha, {sourceBytes:archive.length, webBytes:budget.payload - archive.length - web.bytes.length - valuesBytes,
+    compressedWebBytes:web.bytes.length, upload:budget, estimatedWeb:false});
+  if (checked.space.apiBaseId !== initial.space.apiBaseId || checked.space.webBaseId !== initial.space.webBaseId) {
+    throw Error('Selected build base changed during preflight');
+  }
   console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
   if (process.argv.includes('--verify-only')) return;
-  const budget = await require('./release-build-budget.cjs').uploadBudget(archive, web.bytes, values);
   const image = checked.apiBase || target.base || 'mamage-api:bootstrap';
   ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${checked.apiBase ? '--pull=never ' : ''}${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
   const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
   uploadReleaseStage(ssh, {stageId, archive, web, values, budget});
-  const options = {...target,base:checked.apiBase || target.base,values:Boolean(values),runId,webSHA256:web.hash,stageId};
+  const options = {...target,base:checked.space.apiBaseId || target.base,webBase:checked.space.webBaseId || target.webBase,
+    values:Boolean(values),runId,webSHA256:web.hash,stageId};
   ssh(`~/.local/bin/node "$HOME/mamage-releases/${stageId}/source/scripts/deploy-kubernetes-remote.cjs" ${quote(sha)} ${quote(JSON.stringify(options))}`);
 }
 function main() {
@@ -228,4 +256,5 @@ function main() {
 }
 if (require.main === module) main();
 module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
-  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases };
+  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases,
+  releaseSpacePreflight };

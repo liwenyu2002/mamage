@@ -8,8 +8,9 @@ const { isDeepStrictEqual } = require('node:util');
 const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
 const { guardSensitiveMigrations, news009, upload010, news011, archive012 } = require('./maintenance-release-preflight.cjs');
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
-const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
+const { imageStorage, checkImageImport, checkWebAssets, storageBudget, assertStorageBudget } = require('./release-capacity.cjs');
 const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
+const { resolveBuildBase, snapshotReservation } = require('./deploy-kubernetes-capacity.cjs');
 const { buildOutput, recordImportStart, failedAttempts, claimUploadStage } = require('./release-attempts.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName,
   isSchoolTarget, assertSchoolBases } = require('./deploy-kubernetes.cjs');
@@ -788,21 +789,12 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const tag = candidateTag(sha);
     save('candidate-tag.json', {tag});
     save('build-attempt.json', {sha, tag, phase:'build'});
-    const measureDatabaseBytes = () => bytes(JSON.parse(node(`const {pool}=require('./db');
-      pool.query(${JSON.stringify(databaseSizeSQL)}).then(([[row]])=>console.log(JSON.stringify(row.bytes)))
-        .catch(e=>{console.error(e.code||e.name);process.exitCode=1}).finally(()=>pool.end());`)), 'current database size');
     // Measure and tag the same immutable base even if a local reference moves.
-    const resolveBaseId = reference => {
-      if (!reference) return null;
-      const id = storage('docker', 'image', 'inspect', reference, '--format', '{{.Id}}').trim();
-      assert.match(id, /^sha256:[a-f0-9]{64}$/);
-      if (reference.startsWith('sha256:')) assert.equal(id, reference);
-      return id;
-    };
+    const resolveBaseId = reference => resolveBuildBase(storage, reference);
     const budget = planBuildBudget(storage, {
       dockerRoot, storage:imagePaths, archive, sources:{api:path.join(root,'apps/server'), web:assetDirectory},
       apiBase:resolveBaseId(options.base), webBase:resolveBaseId(options.webBase), compatibility:options.compatibility,
-      snapshotBytes:Math.max(GiB, 2 * measureDatabaseBytes()), attempts:failedAttempts(path.join(home,'mamage-deploy'), sha),
+      snapshotBytes:snapshotReservation(node), attempts:failedAttempts(path.join(home,'mamage-deploy'), sha),
     });
     save('build-budget.json', budget);
     assertBuildBudget(budget);
@@ -838,7 +830,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const imageFiles = manifest(run('sudo', ['docker', 'run', '--rm', '--network=none', '--read-only',
       '-w', '/usr/share/nginx/html', '--entrypoint', listFiles[0], 'mamage-web:' + tag, ...listFiles.slice(1)]));
     assert.equal(imageFiles, artifactFiles, 'Web image file list or content differs from CI');
-    checkImageImport(storage, imagePaths, archive, tag, Math.max(GiB, 2 * measureDatabaseBytes()));
+    checkImageImport(storage, imagePaths, archive, tag, snapshotReservation(node));
     recordImportStart(archive, sha, tag);
     const images = {};
     for (const component of ['api', 'web']) {
@@ -852,6 +844,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     const backupServerUuid = kube('exec', databasePod.metadata.name, '--', 'sh', '-ec',
       'export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; mysql -uroot --batch --skip-column-names -e "SELECT @@server_uuid"').trim();
     assert.equal(backupServerUuid, database.serverUuid, 'Backup pod does not serve the database verified by the API');
+    assertStorageBudget(storageBudget(storage, [{directory:archive, amount:snapshotReservation(node), label:'release archive before database dump'}]));
     console.log('Backing up the live database before switch');
     const dumpFd = fs.openSync(path.join(archive, 'database-before.sql.gz'), 'w', 0o600);
     try {
