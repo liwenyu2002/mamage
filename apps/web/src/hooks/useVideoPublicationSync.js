@@ -3,25 +3,16 @@ import { getToken, subscribeSessionChange } from '../services/sessionToken';
 import { listVideoPublications, saveVideoPublication } from '../services/videoPublications';
 import { mergePublicationVersions } from '../utils/videoPublicationDraft.mjs';
 import { videoPublicationPlatforms } from '../utils/videoPublication.mjs';
+import { pendingPublicationWrites, publicationCheckpoint as checkpoint, trackPublicationClose } from '../utils/videoPublicationReceipt.mjs';
 import { cloudPublicationDraft } from './videoPublicationPayload';
 
 const platforms = Object.keys(videoPublicationPlatforms);
 const debounceMs = 700;
 const draftLimit = 256 * 1024;
 const comparable = draft => JSON.stringify(cloudPublicationDraft(draft));
-const closingWrites = new Map();
 
 function validItem(item, platform) {
   return item?.platform === platform && Number.isSafeInteger(item.revision) && item.revision > 0 && cloudPublicationDraft(item.draft);
-}
-
-function checkpoint(storageKey, platform, next) {
-  const key = `${storageKey}:cloud:${platform}`;
-  try {
-    const previous = JSON.parse(localStorage.getItem(key));
-    if (next && (previous?.revision ?? 0) <= next.revision) localStorage.setItem(key, JSON.stringify(next));
-    return previous;
-  } catch { return null; }
 }
 
 function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit, token }) {
@@ -161,7 +152,7 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
     });
     try {
       // A panel reopened in this tab should read after its earlier close-time PUTs.
-      const preceding = closingWrites.get(storageKey);
+      const preceding = pendingPublicationWrites(storageKey);
       if (preceding && !closing) await preceding;
       if (!currentSession() || closed) return;
       const { items } = await listVideoPublications(projectId, headers, { signal: controller.signal });
@@ -222,13 +213,7 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
       if (closing) return;
       closing = true;
       if (loaded && platforms.some(platform => slots[platform].request || slots[platform].queued)) {
-        let resolve;
-        const settled = new Promise(done => { resolve = done; });
-        closingWrites.set(storageKey, settled);
-        releaseClosing = () => {
-          if (closingWrites.get(storageKey) === settled) closingWrites.delete(storageKey);
-          resolve();
-        };
+        releaseClosing = trackPublicationClose(storageKey);
       }
       for (const platform of platforms) {
         clearTimeout(slots[platform].timer);

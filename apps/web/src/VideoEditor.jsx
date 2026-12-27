@@ -1184,7 +1184,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         expectedVersion: receipt.version, publicationCutFingerprint: fingerprint,
         aspectRatio: project.aspectRatio, preset: 'veryfast', crf: 23,
         burnCaptions: canBurnCaptions && burnCaptions,
-      }, scopeHeaders, signal);
+      }, scopeHeaders, signal, videoPublicationKey(userId, workspaceId, receipt.id));
       if (!response || signal.aborted || projectIdRef.current !== receipt.id) return;
       const entry = { id: response.job.id, version: receipt.version, fingerprint };
       const stored = rememberVideoRender(historyKey, entry, localRenderEntries);
@@ -1484,7 +1484,7 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
       {trackEdit && <VideoTrackEditor {...trackEdit} duration={duration} onClose={() => setTrackEdit(null)}
         onApply={changeTrackItem} onRemove={() => changeTrackItem(null)} />}
       {pendingRender && !cloudBusy && <p role="status" className="ve-limit-notice">
-        未收到导出回执。{sameRender ? '再次点击导出会核对上次的任务。' : '剪辑或导出设置已变化，再次导出将新建任务。'}
+        未收到导出回执。{sameRender ? '再次点击导出会核对上次的任务和文案版本。' : '剪辑或导出设置已变化，再次导出将新建任务。'}
       </p>}
       {renderLimit && <p role="status" className="ve-limit-notice">{renderLimit}</p>}
       {conflict && <div className="ve-save-conflict" role="alert">

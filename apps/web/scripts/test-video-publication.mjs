@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildOffsets, transcriptCaptions, videoCaptionSegments } from '../../server/lib/editor_shared/videoTimeline.mjs';
 import { collectVideoPublicationEvidence, initialVideoPublicationDraft, videoPublicationText } from '../src/utils/videoPublication.mjs';
-import { promoteVideoPublicationDraft, readVideoPublicationDrafts, videoPublicationKey, writeVideoPublicationDraft } from '../src/utils/videoPublicationDraft.mjs';
+import { editVideoPublicationDraft, promoteVideoPublicationDraft, readVideoPublicationDrafts, videoPublicationKey, writeVideoPublicationDraft } from '../src/utils/videoPublicationDraft.mjs';
 
 test('publication uses only used titles and chosen speech, with source and final timecodes', () => {
   const sources = [
@@ -67,4 +67,25 @@ test('local and saved drafts isolate user, workspace, project and platform', () 
       assert.deepEqual(readVideoPublicationDrafts(key), {});
     }
   } finally { delete globalThis.localStorage; }
+});
+
+
+test('review is tied to the original content and cut, including references', () => {
+  const reviewedCut = { version: 1, fingerprint: 'ab' };
+  const approved = { body: '原文', topics: '#活动', references: [{ kind: 'quote', text: '引文' }], reviewedCut };
+  assert.equal(editVideoPublicationDraft(approved, { title: '', references: [{ text: '引文', kind: 'quote' }] }, reviewedCut), approved);
+  const edited = editVideoPublicationDraft(approved, { body: '原文 ' }, reviewedCut);
+  assert.equal(edited.reviewedCut, undefined);
+  assert.deepEqual(edited.previousVersions, [approved]);
+  assert.equal(editVideoPublicationDraft(edited, { body: '原文' }, { version: 2, fingerprint: 'bc' }).reviewedCut, undefined);
+  assert.deepEqual(editVideoPublicationDraft(edited, { body: '原文' }, { version: 2, fingerprint: 'ab' }).reviewedCut, reviewedCut);
+});
+
+test('剪辑版本不受浏览器的区域排序规则影响', async t => {
+  const { videoCutFingerprint } = await import('../src/utils/videoDeliveryVersion.mjs');
+  const sources = [{ id: '图2' }, { id: 'clip-a' }, { id: 'Á' }];
+  const cut = { aspectRatio: '9:16', clips: sources.map(s => ({ sourceId: s.id })), captions: [], audioClips: [], sources };
+  const expected = videoCutFingerprint(cut);
+  t.mock.method(String.prototype, 'localeCompare', () => { throw Error('unexpected locale sort'); });
+  assert.equal(videoCutFingerprint({ ...cut, sources: sources.toReversed() }), expected);
 });

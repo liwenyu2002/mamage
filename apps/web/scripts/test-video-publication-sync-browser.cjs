@@ -32,12 +32,16 @@ before(async () => {
           const headers = { 'x-mamage-unit-id': '11' };
           const projectId = new URL(location.href).searchParams.has('local') ? null : '42';
           const storageKey = 'mamage_video_publication_v1:' + JSON.stringify(['7', '11', projectId ? 'project' : 'local', projectId || 'draft-1']);
+          const withExcerpt = new URL(location.href).searchParams.has('excerpt');
+          function FixtureExcerpt({ onAppend }) {
+            return <button onClick={() => onAppend({ text: '已确认的采访原话', sourceTitle: '活动报道' })}>追加夹具引文</button>;
+          }
           function App() {
             const [open, setOpen] = React.useState(false);
             return <><button onClick={() => setOpen(true)}>打开文案</button>{open &&
               <VideoPublication storageKey={storageKey} currentCut={{version: 1, fingerprint:'ab'}}
                 currentCutLabel="剪辑 v1" offsets={[{clip:{id:'one', title:'成片提示'}, start:0, end:1}]}
-                sources={[]} spokenCaptions={[]} previewCaptions={[]} IncomingPublication={null}
+                sources={[]} spokenCaptions={[]} previewCaptions={[]} IncomingPublication={withExcerpt ? FixtureExcerpt : null}
                 publicationContext={{projectId,userId:7,workspaceId:11,scopeHeaders:headers}}
                 onClose={() => setOpen(false)} />}</>;
           }
@@ -56,7 +60,7 @@ before(async () => {
 });
 after(async () => { await browser?.close(); });
 
-async function device(t, server, { seed, width = 1440, local = false } = {}) {
+async function device(t, server, { seed, width = 1440, local = false, excerpt = false, token = true } = {}) {
   const context = await browser.newContext({ viewport: { width, height: 800 }, isMobile: width === 390,
     hasTouch: width === 390, serviceWorkers: 'block', reducedMotion: 'reduce' });
   const external = [], errors = [];
@@ -68,13 +72,13 @@ async function device(t, server, { seed, width = 1440, local = false } = {}) {
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   page.on('pageerror', error => errors.push(error.message));
-  await context.addInitScript(({ seed, storageKey }) => {
-    localStorage.setItem('mamage_jwt_token', 'publication-fixture');
+  await context.addInitScript(({ seed, storageKey, token }) => {
+    if (token) localStorage.setItem('mamage_jwt_token', 'publication-fixture');
     if (seed && !sessionStorage.getItem('fixture-seeded')) {
       localStorage.setItem(storageKey, JSON.stringify(seed));
       sessionStorage.setItem('fixture-seeded', '1');
     }
-  }, { seed, storageKey });
+  }, { seed, storageKey, token });
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) { external.push(url.origin); return route.abort(); }
@@ -111,7 +115,10 @@ async function device(t, server, { seed, width = 1440, local = false } = {}) {
     server.items.set(platform, saved);
     return route.fulfill({ json: { item: saved } });
   });
-  await page.goto(origin + (local ? '/?local' : '/'));
+  const options = new URLSearchParams();
+  if (local) options.set('local', '1');
+  if (excerpt) options.set('excerpt', '1');
+  await page.goto(origin + '/?' + options);
   const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
   return {
     page, panel, open: () => button(page, '打开文案').click(), close: () => button(panel, '取消').click(),
@@ -294,4 +301,74 @@ test('其他标签页的本机写入仍走原冲突保护，未保存稿不会�
   await button(second, '打开文案').click();
   assert.equal(await text.inputValue(), '乙标签保留待解决');
   assert.equal(server.items.get('wechat').draft.body, '甲标签写入');
+});
+
+
+test('已核对稿件载入保留审核，标题、正文、话题和追加引文各自使审核失效', { timeout: 25000 }, async t => {
+  const reviewedCut = { version: 1, fingerprint: 'ab' };
+  const approved = item('wechat', 1, '已核对正文', { title: '已核对标题', reviewedCut });
+  approved.draft.topics = '#原话题';
+  const server = cloud(approved);
+  const a = await device(t, server, { excerpt: true });
+  await a.open();
+  await a.status('与当前剪辑一致');
+  assert.equal(server.writes.length, 0);
+
+  const savedWith = async (change, matches) => {
+    const receipt = a.page.waitForResponse(response => {
+      const req = response.request();
+      return req.method() === 'PUT' && req.url().endsWith('/publications/wechat') && matches(req.postDataJSON().draft);
+    });
+    await change();
+    assert.ok((await receipt).ok());
+    await a.status('文案已同步到云端');
+    return server.items.get('wechat').draft;
+  };
+  const topics = a.panel.getByRole('textbox', { name: '话题', exact: true });
+  for (const [field, control, replacement] of [
+    ['title', a.title, '改过的标题'], ['body', a.body, '改过的正文'], ['topics', topics, '#改过的话题'],
+  ]) {
+    const edited = await savedWith(() => control.fill(replacement), draft => draft[field] === replacement);
+    assert.equal(edited.reviewedCut, undefined, field + ' 变化后必须清除审核');
+    await a.status('文案未核对剪辑版本');
+    assert.equal(await a.page.getByRole('dialog').count(), 1);
+    const restored = await savedWith(() => control.fill(approved.draft[field]), draft => draft[field] === approved.draft[field]);
+    assert.deepEqual(restored.reviewedCut, reviewedCut, field + ' 完全改回时恢复原审核');
+    await a.status('与当前剪辑一致');
+  }
+  const appended = await savedWith(() => button(a.panel, '追加夹具引文').click(),
+    draft => draft.body.includes('已确认的采访原话'));
+  assert.equal(appended.reviewedCut, undefined);
+  assert.equal(appended.references[0].sourceTitle, '活动报道');
+
+  // Restoring only the text cannot revive approval when its evidence changed.
+  const textOnly = await savedWith(() => a.body.fill(approved.draft.body), draft => draft.body === approved.draft.body);
+  assert.equal(textOnly.reviewedCut, undefined);
+  await button(a.panel, '按当前片段重新核对').click();
+  const reviewed = await savedWith(() => button(a.panel, '确认已核对当前剪辑').click(), draft => draft.reviewedCut?.fingerprint === 'ab');
+  assert.deepEqual(reviewed.reviewedCut, reviewedCut);
+  await a.close();
+  await a.open();
+  await a.status('与当前剪辑一致');
+  assert.deepEqual(server.items.get('wechat').draft.reviewedCut, reviewedCut);
+});
+
+test('首次打开或输入本机新稿不授予审核，旧本机审核稿原样载入', { timeout: 25000 }, async t => {
+  const server = cloud();
+  const local = await device(t, server, { local: true, token: false });
+  await local.open();
+  await local.status('文案未核对剪辑版本');
+  await local.body.fill('首次输入本机新稿');
+  await local.close();
+  await local.open();
+  assert.equal(await local.body.inputValue(), '首次输入本机新稿');
+  await local.status('文案未核对剪辑版本');
+  assert.equal(server.writes.length, 0);
+
+  const reviewedCut = { version: 1, fingerprint: 'ab' };
+  const old = await device(t, server, { seed: { wechat: { title: '已确认本机旧稿', body: '本机旧正文', topics: '', reviewedCut } } });
+  await old.open();
+  await old.status('与当前剪辑一致');
+  assert.equal(await old.body.inputValue(), '本机旧正文');
+  assert.equal(server.writes.length, 0);
 });

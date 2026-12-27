@@ -7,11 +7,10 @@ import { collectVideoPublicationEvidence, initialVideoPublicationDraft, videoPub
   videoPublicationText, videoPublicationTopics } from './utils/videoPublication.mjs';
 import {
   readVideoPublicationState, publicationHeadIds, samePublicationHeads, saveVideoPublicationDraft,
-  readVideoPublicationRecovery, writeVideoPublicationRecovery, mergePublicationVersions,
+  readVideoPublicationRecovery, writeVideoPublicationRecovery, mergePublicationVersions, editVideoPublicationDraft,
 } from './utils/videoPublicationDraft.mjs';
 import { createClientRequestId } from './utils/clientRequestId';
 import { downloadBlob } from './utils/downloadBlob';
-import { getToken } from './services/sessionToken';
 import VideoManuscriptSource from './VideoManuscriptSource';
 import useVideoPublicationSync from './hooks/useVideoPublicationSync';
 import './VideoPublication.css';
@@ -72,13 +71,11 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   const [showEvidence, setShowEvidence] = React.useState(false);
   const [reviewing, setReviewing] = React.useState(false);
   const saved = drafts[platform];
-  const hasCloudContext = Boolean(publicationContext?.scopeHeaders && getToken());
-  const draft = typeof saved?.body === 'string' && typeof saved.topics === 'string'
-    ? saved : { ...initialDraft, ...(!hasCloudContext && { reviewedCut: currentCut }) };
+  const draft = typeof saved?.body === 'string' && typeof saved.topics === 'string' ? saved : initialDraft;
   const title = typeof draft.title === 'string' ? draft.title : '';
   const references = Array.isArray(draft.references) ? draft.references : [];
   const previousVersions = Array.isArray(draft.previousVersions) ? draft.previousVersions : [];
-  const onCurrentCut = draft.reviewedCut?.fingerprint === currentCut.fingerprint;
+  const onCurrentCut = Boolean(draft.reviewedCut?.fingerprint && draft.reviewedCut.fingerprint === currentCut.fingerprint);
   const output = videoPublicationText(draft);
   const topicCount = videoPublicationTopics(draft.topics).length;
 
@@ -145,10 +142,14 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
     return false;
   }
 
-  function update(patch, options) {
-    const next = { ...draft, ...patch };
+  function saveDraft(next, options) {
     setDrafts(current => ({ ...current, [platform]: next }));
     persist(platform, next, options);
+  }
+
+  function update(patch) {
+    const next = editVideoPublicationDraft(draft, patch, currentCut);
+    if (next !== draft) saveDraft(next);
   }
 
   function resolve(chosen) {
@@ -201,7 +202,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
 
   function confirmCurrentCut() {
     const { previousVersions: _history, ...previous } = draft;
-    update({ reviewedCut: currentCut, previousVersions: [...previousVersions, previous] });
+    saveDraft({ ...draft, reviewedCut: currentCut, previousVersions: [...previousVersions, previous] });
     setReviewing(false);
   }
 
@@ -215,7 +216,7 @@ export default function VideoPublication({ storageKey, offsets, sources, spokenC
   }
 
   function copyDraft(value, message) {
-    if (!saved) update({}, { syncEdit: false });
+    if (!saved) saveDraft(draft, { syncEdit: false });
     return copy(value, message);
   }
 

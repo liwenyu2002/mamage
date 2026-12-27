@@ -121,10 +121,10 @@ function workingScopes(key) {
   return [...new Set([...linked, ...sessionAliases(key), key])];
 }
 
-export function readVideoPublicationRecovery(key) {
+export function readVideoPublicationRecovery(key, fallback = {}) {
   try {
     return Object.assign({}, ...workingScopes(key).map(scope => storedObject(sessionStorage, recoveryKey(scope))));
-  } catch { return {}; }
+  } catch { return fallback; }
 }
 
 export function writeVideoPublicationRecovery(key, platform, entry) {
@@ -153,6 +153,35 @@ export function mergePublicationVersions(draft, otherDrafts) {
     if (id !== current) versions.set(id, value);
   }
   return { ...draft, previousVersions: [...versions.values()] };
+}
+
+function referenceContents(references) {
+  return JSON.stringify(references || [], (_key, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+      : value);
+}
+
+function samePublicationContent(left, right) {
+  return (left.title ?? '') === (right.title ?? '') && left.body === right.body && left.topics === right.topics &&
+    (left.references === right.references || referenceContents(left.references) === referenceContents(right.references));
+}
+
+export function editVideoPublicationDraft(draft, patch, currentCut) {
+  const { reviewedCut, ...unreviewed } = draft;
+  const next = { ...unreviewed, ...patch };
+  if (samePublicationContent(draft, next)) return draft;
+  // Retain an approved copy so an exact revert can recover its review on the same cut.
+  const withHistory = reviewedCut?.fingerprint ? mergePublicationVersions(next, [draft]) : next;
+  if (!currentCut?.fingerprint) return withHistory;
+  const history = withHistory.previousVersions || [];
+  for (let index = history.length - 1; index >= 0; index--) {
+    const approved = history[index];
+    if (approved.reviewedCut?.fingerprint === currentCut.fingerprint && samePublicationContent(approved, next)) {
+      return mergePublicationVersions({ ...withHistory, reviewedCut: approved.reviewedCut }, []);
+    }
+  }
+  return withHistory;
 }
 
 // Kept for older callers and legacy fixtures. The editor uses revision slots.

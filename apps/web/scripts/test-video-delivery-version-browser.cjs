@@ -10,6 +10,13 @@ const { chromium } = createRequire(path.resolve(__dirname, '../../server/package
 const origin = 'http://video-delivery.test';
 const draftKey = 'mamage_video_editor_project_v2:7:11';
 
+let dir;
+test.before(async () => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-delivery-version-'));
+  await bundle(dir);
+});
+test.after(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
+
 async function bundle(dir) {
   const entry = path.join(dir, 'fixture.jsx');
   const editor = path.resolve(__dirname, '../src/VideoEditor.jsx');
@@ -48,10 +55,7 @@ async function bundle(dir) {
   })));
 }
 
-test('edits distinguish delivery versions, preserve old copies and MP4s, and allow an explicit article excerpt', { timeout: 30000 }, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-delivery-version-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  await bundle(dir);
+test('edits distinguish delivery versions, preserve old copies and MP4s, and allow an explicit article excerpt', { timeout: 30000 }, async () => {
   const browser = await chromium.launch();
   try {
     const context = await browser.newContext();
@@ -140,6 +144,10 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     assert.equal(await body.inputValue(), original);
     await panel.getByText('文案出处（1）').click();
     await panel.getByText('稿件 · 现场报道 · 修订 3').waitFor();
+    await panel.getByText('文案未核对剪辑版本', { exact: true }).waitFor();
+    await button('按当前片段重新核对').click();
+    await button('确认已核对当前剪辑').click();
+    await panel.getByText('文案对应剪辑 v1 · 与当前剪辑一致').waitFor();
     await button('取消').click();
 
     await button('＋ 留白').click();
@@ -154,8 +162,11 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     assert.equal(await body.inputValue(), original);
     await panel.getByText('文案对应剪辑 v2 · 与当前剪辑一致').waitFor();
     await body.fill('改为第二版简介');
+    await panel.getByText('文案未核对剪辑版本', { exact: true }).waitFor();
+    const copyFirstVersion = panel.locator('li').filter({ has: page.getByText('剪辑 v1', { exact: true }) })
+      .getByRole('button', { name: '复制旧版文案' });
     await panel.getByText('历史文案').click();
-    await button('复制旧版文案').click();
+    await copyFirstVersion.click();
     assert.equal(await page.evaluate(() => window.copied), original);
     await button('取消').click();
     await button('FFmpeg 导出').click();
@@ -173,7 +184,7 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     await button('发布文案').click();
     assert.equal(await body.inputValue(), '改为第二版简介');
     await panel.getByText('历史文案').click();
-    await button('复制旧版文案').click();
+    await copyFirstVersion.click();
     assert.equal(await page.evaluate(() => window.copied), original);
     assert.deepEqual(renderedVersions, [1, 2]);
     assert.notEqual(renderRequests[2].clientRequestId, renderRequests[0].clientRequestId);
@@ -241,9 +252,6 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
 
 
 test('云端导出历史按当前工程恢复，支持分页、撤权和迟到响应隔离', { timeout: 30000 }, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-cloud-render-history-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  await bundle(dir);
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const context = await browser.newContext({ serviceWorkers: 'block' });
@@ -398,10 +406,7 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   assert.deepEqual(unexpected, []);
 });
 
-test('视频号和抖音分别采用或编辑标题，旧稿和正文复制兼容桌面与手机', { timeout: 30000 }, async t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-publication-title-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  await bundle(dir);
+test('视频号和抖音分别采用或编辑标题，旧稿和正文复制兼容桌面与手机', { timeout: 30000 }, async () => {
   const browser = await chromium.launch();
   try {
     for (const width of [1440, 390]) {
@@ -526,4 +531,102 @@ test('视频号和抖音分别采用或编辑标题，旧稿和正文复制兼�
       } finally { await context.close(); }
     }
   } finally { await browser.close(); }
+});
+
+test('导出等待已核对版本的回执，断线按原请求重试，冲突须先确认只导出视频', { timeout: 30000 }, async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const context = await browser.newContext({ serviceWorkers: 'block' });
+  const page = await context.newPage();
+  page.setDefaultTimeout(5000);
+  const publicationKey = 'mamage_video_publication_v1:' + JSON.stringify(['7', '11', 'project', '42']);
+  const errors = [], submissions = [], writes = [];
+  const putStarted = Promise.withResolvers(), releasePut = Promise.withResolvers();
+  let remote;
+  page.on('pageerror', error => errors.push(error.message));
+  await context.addInitScript(key => {
+    localStorage.setItem('mamage_jwt_token', 'offline-video-publication');
+    if (localStorage.getItem(key)) return;
+    localStorage.setItem(key, JSON.stringify({
+      serverProjectId: '42', cloudVersion: 1, cloudSynced: true, name: '发布交接',
+      aspectRatio: '9:16', clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+    }));
+  }, draftKey);
+  await page.route('**/*', async route => {
+    const req = route.request();
+    const { pathname, origin: host } = new URL(req.url());
+    if (host !== origin) return route.abort();
+    if (pathname === '/') return route.fulfill({ contentType: 'text/html',
+      body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/fixture.js"></script>' });
+    if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(pathname)) {
+      return route.fulfill({ path: path.join(dir, path.basename(pathname)), contentType: 'text/javascript' });
+    }
+    if (pathname === '/api/video-projects') return route.fulfill({ json: { projects: [] } });
+    if (pathname === '/api/video-projects/42') return route.fulfill({ json: { project: { id: '42', version: 1 } } });
+    if (pathname === '/api/video-projects/42/publications') return route.fulfill({ json: { items: remote ? [remote] : [] } });
+    if (pathname === '/api/video-projects/42/publications/wechat') {
+      const data = req.postDataJSON();
+      writes.push(data);
+      if (writes.length === 1) {
+        putStarted.resolve();
+        await releasePut.promise;
+      }
+      remote = { platform: 'wechat', draft: data.draft, revision: data.expectedRevision + 1 };
+      return route.fulfill({ json: { item: remote } });
+    }
+    if (pathname === '/api/video-projects/42/render') {
+      submissions.push(req.postDataJSON());
+      if (submissions.length === 1) return route.abort();
+      if (submissions.length === 3) return route.fulfill({ status: 409, json: { error: 'VIDEO_PUBLICATION_CHANGED' } });
+      const id = String(submissions.length);
+      return route.fulfill({ status: 202, json: { job: { id, projectId: '42', status: 'completed', progress: 100,
+        options: { projectVersion: 1 }, outputUrl: '/delivery-' + id + '.mp4' } } });
+    }
+    return route.abort();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const panel = page.getByRole('dialog', { name: '发布文案' });
+  await page.goto(origin);
+  await button('发布文案').click();
+  await panel.getByText('当前平台尚无云端文案').waitFor();
+  await panel.getByRole('textbox', { name: '正文', exact: true }).fill('仅本次视频使用的第一版文案');
+  await button('按当前片段重新核对').click();
+  await button('确认已核对当前剪辑').click();
+  await button('取消').click();
+  await putStarted.promise;
+  await button('FFmpeg 导出').click();
+  await page.getByRole('button', { name: '处理中…' }).waitFor();
+  assert.equal(submissions.length, 0, 'must wait for the closing PUT to acknowledge the draft');
+  releasePut.resolve();
+  await page.getByText(/未收到导出回执/).waitFor();
+  assert.deepEqual(submissions[0].publicationRevisions, { wechat: 1 });
+  assert.equal(JSON.stringify(submissions).includes('第一版文案'), false);
+  assert.equal(await page.evaluate(() => JSON.stringify(sessionStorage).includes('第一版文案')), false);
+  // A different device has edited the same text while the response was missing.
+  await page.evaluate(key => {
+    const checkpoint = JSON.parse(localStorage.getItem(key));
+    localStorage.setItem(key, JSON.stringify({ ...checkpoint, revision: 2 }));
+  }, publicationKey + ':cloud:wechat');
+  await page.reload();
+  await page.getByText(/未收到导出回执/).waitFor();
+  await button('FFmpeg 导出').click();
+  await page.getByRole('link', { name: '下载 MP4' }).waitFor();
+  assert.deepEqual(submissions[1], submissions[0]);
+  await button('FFmpeg 导出').click();
+  await page.getByText(/云端文案已更新/).waitFor();
+  assert.deepEqual(submissions[2].publicationRevisions, { wechat: 2 });
+  assert.equal(submissions.length, 3);
+  await button('仅导出 MP4').click();
+  await page.locator('a[href$="/delivery-4.mp4"]').waitFor();
+  assert.deepEqual(submissions[3].publicationRevisions, {});
+  assert.notEqual(submissions[3].clientRequestId, submissions[2].clientRequestId);
+  await page.evaluate(key => sessionStorage.setItem(key + ':working', JSON.stringify({
+    wechat: { draft: { body: '未保存的本机修订', topics: '' } },
+  })), publicationKey);
+  await button('FFmpeg 导出').click();
+  await page.getByText(/视频号有未保存的修改/).waitFor();
+  await button('取消').click();
+  await button('立即保存').waitFor();
+  assert.equal(submissions.length, 4);
+  assert.deepEqual(errors, []);
 });
