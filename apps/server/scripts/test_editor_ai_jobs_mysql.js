@@ -43,8 +43,8 @@ test('editor jobs atomically claim request IDs and quota, including replay acros
       CREATE TABLE ai_results (id BIGINT AUTO_INCREMENT PRIMARY KEY, job_id BIGINT, markdown TEXT, extra JSON);
       CREATE TABLE ai_usage_quota (org_id INT, period CHAR(7), tokens_used BIGINT, jobs_used INT,
         PRIMARY KEY (org_id, period)) ENGINE=InnoDB;`);
-    const receipts = readFileSync(join(__dirname, 'migrations/20261226_011_ai_news_dispatch_and_receipts.sql'), 'utf8');
-    await pool.query(receipts.split(';')[0]);
+    const dispatchMigration = readFileSync(join(__dirname, 'migrations/20261226_011_ai_news_dispatch_and_receipts.sql'), 'utf8');
+    await pool.query(dispatchMigration);
     let wakes = 0;
     const deps = { pool, checkAndReserveQuota, requirePermission: () => (_req, _res, next) => next(),
       resolveWorkspace: req => req.workspace, hydratePhotoContext: async () => ({ photoContext: null }),
@@ -63,9 +63,15 @@ test('editor jobs atomically claim request IDs and quota, including replay acros
     const recovered = await submit(layout, '/revision', retry);
     assert.equal(recovered.statusCode, 202);
     assert.deepEqual((await submit(layout, '/revision', retry)).body, recovered.body);
+    const lookup = (scope = {}) => call(layout, 'get', '/revision/:clientRequestId', { ...scope, id: retry.clientRequestId });
+    const owned = await lookup();
+    assert.equal(owned.statusCode, 200);
+    assert.equal(owned.body.jobId, recovered.body.jobId);
     for (const scope of [{ organizationId: 3 }, { unitId: 9 }]) {
       assert.equal((await call(layout, 'post', '/revision', { ...scope, body: retry })).statusCode, 409);
-      assert.equal((await call(layout, 'get', '/revision/:clientRequestId', { ...scope, id: retry.clientRequestId })).statusCode, 404);
+      const denied = await lookup(scope);
+      assert.equal(denied.statusCode, 404);
+      assert.deepEqual(denied.body, { error: 'JOB_NOT_FOUND' });
     }
     assert.equal(await usage(), 1);
 
