@@ -17,6 +17,13 @@ const router = require('../routes/video_projects');
 async function verifyRenderRecovery(userId, projectId) {
   const dao = require('../lib/queries/video_projects');
   const { coordinator } = require('../lib/distributed_runtime');
+  const liveProject = await dao.findProjectById(pool, projectId);
+  const snapshot = {
+    ...liveProject,
+    version: 1,
+    project_json: { clips: [{ kind: 'blank', inPoint: 0, outPoint: 0.5 }], sources: [] },
+  };
+  assert.ok(Number(liveProject.version) > snapshot.version, 'recovery must use the original queued cut');
   const rows = Array.from({ length: 105 }, () => [projectId, userId, 'queued', JSON.stringify({ projectVersion: 999 })]);
   await pool.query('INSERT INTO video_render_jobs (project_id,user_id,status,render_options) VALUES ?', [rows]);
   await router.recoverInterruptedRenders();
@@ -35,22 +42,22 @@ async function verifyRenderRecovery(userId, projectId) {
     for (const status of ['done', 'failed']) {
       const [job] = await pool.query("INSERT INTO video_render_jobs (project_id,user_id,status) VALUES (?,?,'running')", [projectId,userId]);
       tasks.push(String(job.insertId));
-      const task = { jobId: job.insertId, userId, options: { projectVersion: 1, width: 320, height: 320, fps: 12 },
-        projectRow: { id: projectId, user_id: userId, version: 1, project_json: {
-          clips: [{ kind: 'blank', inPoint: 0, outPoint: 0.5 }], sources: [],
-        } } };
+      const task = { jobId: job.insertId, userId, options: { projectVersion: snapshot.version, width: 320, height: 320, fps: 12 },
+        projectRow: snapshot };
       await pool.query("INSERT INTO runtime_tasks (kind,dedupe_key,lane,payload,status,available_at) VALUES ('video-render',?,'render',?,?,0)",
         [tasks.at(-1), JSON.stringify(task), status]);
     }
-    let polls = 0, uploaded = false;
+    let polls = 0, recoveredPoll = false, uploaded = false;
     dao.findRenderJobStatus = async (...args) => {
       polls++;
       if (polls === 1) throw Object.assign(new Error('fixture interrupted read'), { code: 'ECONNRESET' });
-      return originalProbe(...args);
+      const status = await originalProbe(...args);
+      recoveredPoll = status === 'running';
+      return status;
     };
     storage.createJobWorkDir = async jobId => {
-      for (let i = 0; i < 120 && polls < 2; i++) await new Promise(resolve => setTimeout(resolve, 25));
-      assert.ok(polls >= 2);
+      for (let i = 0; i < 120 && !recoveredPoll; i++) await new Promise(resolve => setTimeout(resolve, 25));
+      assert.ok(recoveredPoll, 'cancellation polling must recover and see the running job');
       return originalDir(jobId);
     };
     storage.uploadRender = async output => {
@@ -62,7 +69,8 @@ async function verifyRenderRecovery(userId, projectId) {
     assert.equal(await originalProbe(pool, tasks[1]), 'failed');
     await coordinator.tick();
     for (let i = 0; i < 200 && !coordinator.isIdle(); i++) await new Promise(resolve => setTimeout(resolve, 35));
-    assert.equal(await originalProbe(pool, tasks[0]), 'completed', 'poll outage must not cancel the original snapshot');
+    const [[recovered]] = await pool.query('SELECT status, error_text FROM video_render_jobs WHERE id = ?', [tasks[0]]);
+    assert.equal(recovered?.status, 'completed', 'poll outage must not cancel the original snapshot: ' + (recovered?.error_text || ''));
     assert.ok(uploaded);
   } finally {
     await coordinator.stop();
