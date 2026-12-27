@@ -25,11 +25,16 @@ test('stream frames and media links honor the live recipient workspace', async t
   sqlite.function('SUBSTRING_INDEX', (value, delimiter, count) => value.split(delimiter).slice(0, count).join(delimiter));
   sqlite.function('CHAR_LENGTH', value => value?.length ?? null);
   sqlite.function('LOCATE', (needle, value) => value?.indexOf(needle) + 1 || 0);
-  sqlite.function('REGEXP_REPLACE', (value, _pattern, replacement) => value?.replace(/\s+/gu, replacement) ?? null);
+  sqlite.function('REGEXP_REPLACE', (value, pattern, replacement) =>
+    value?.replace(new RegExp(pattern.replace('[:space:]', '\\s'), 'giu'), replacement) ?? null);
+  sqlite.function('CONCAT_WS', { varargs: true }, (separator, ...values) => values.filter(v => v != null).join(separator));
   sqlite.function('regexp', (pattern, value) => Number(new RegExp(pattern).test(value)));
   sqlite.function('IF', (condition, yes, no) => condition ? yes : no);
   sqlite.function('JSON_CONTAINS', (json, value) => Number(JSON.parse(json).includes(JSON.parse(value))));
+  sqlite.function('JSON_UNQUOTE', value => value);
+  sqlite.function('JSON_SEARCH', { varargs: true }, () => null);
   sqlite.exec(`
+    CREATE TABLE photo_video_semantics (photo_id INTEGER, analysis_json TEXT);
     CREATE TABLE users (id INTEGER, role TEXT, organization_id INTEGER, active_unit_id INTEGER,
       view_organization_photos INTEGER, name TEXT, nickname TEXT, student_no TEXT);
     INSERT INTO users VALUES (7,'viewer',1,24,1,'viewer',NULL,NULL);
@@ -177,6 +182,79 @@ test('stream frames and media links honor the live recipient workspace', async t
   const privateOnly = await (await get('/photos/search?mediaType=image&q=' + encodeURIComponent('周晓 青舟社活动'))).json();
   assert.equal(privateOnly.total, 0);
   assert.deepEqual(privateOnly.search.matchedPeople, []);
+
+  await t.test('an activity and an explicit media type intersect before paging and counting', async () => {
+    sqlite.exec(`SAVEPOINT media_words;
+      UPDATE projects SET name='春季运动会' WHERE id=1;
+      UPDATE photos SET type='video' WHERE id IN (3,5,17);
+      UPDATE photos SET url='/uploads/units/29/recording.mov' WHERE id=4;`);
+    try {
+      const q = encodeURIComponent('运动会 视频');
+      const frames = await stream('smart=1&q=' + q);
+      assert.deepEqual(resultIds(frames).flat().sort(), [3, 4, 5]);
+      assert.equal(frames.at(-1).data.total, 3);
+      assert.equal((await (await get('/photos/search?mediaType=image&q=' + q)).json()).total, 0);
+      const images = await (await get('/photos/search?pageSize=2&q=' + encodeURIComponent('运动会 照片'))).json();
+      assert.equal(images.total, 13);
+      assert.ok(images.hasMore && images.list.every(row => row.mediaType === 'image'));
+    } finally {
+      sqlite.exec('ROLLBACK TO media_words; RELEASE media_words');
+    }
+  });
+
+  await t.test('names require scoped per-photo evidence while activity keywords may match the album', async () => {
+    sqlite.exec(`SAVEPOINT photo_names;
+      INSERT INTO users(id,name) VALUES (8,'陈思远');
+      UPDATE projects SET name='陈思远',description='学生组织招新，林岚、陈思远出席。撰稿：苏小雨',tags='["陈思远"]';
+      INSERT INTO project_timeline_sections(id,project_id,name) VALUES (1,1,'陈思远开场');
+      UPDATE photos SET timeline_section_id=1 WHERE project_id=1;
+      UPDATE photos SET title='林岚、陈思远发言' WHERE id IN (3,17);
+      UPDATE photos SET tags='["陈思远"]' WHERE id=4;
+      UPDATE photos SET detailed_description='陈思远上台领奖' WHERE id=5;
+      UPDATE photos SET description='主持人陈思远' WHERE id IN (6,18);
+      UPDATE photos SET ocr_text='陈思远' WHERE id=7;
+      UPDATE photos SET description='摄影：陈思远',title='陈思远摄',ocr_text='撰稿：苏小雨' WHERE id=8;
+      UPDATE photos SET tags='["供图：陈思远"]',detailed_description='图文 | 苏小雨、陈思远' WHERE id=9;`);
+    const find = async (q, flags = '') => (await get('/photos/search?mediaType=image&q=' + encodeURIComponent(q) + flags)).json();
+    const ids = result => result.list.map(photo => photo.id).sort((a, b) => a - b);
+    try {
+      assert.equal((await find('招新')).total, 16);
+      assert.equal((await find('摄影师陈思远')).total, 16);
+      assert.equal((await find('苏小雨')).total, 0);
+      assert.equal((await find('陈思远 单人照')).total, 0);
+      assert.equal((await find('陈思远 春游')).total, 0);
+      const registered = await find('林岚 招新', '&related=1');
+      assert.deepEqual(ids(registered), [1, 2], 'rejected face plus matching caption never overrides the profile');
+      assert.ok(registered.list.every(row => row.matchEvidence.source === 'person'));
+      const result = await find('陈思远 招新', '&smart=1&related=1');
+      assert.deepEqual(ids(result), [3, 4, 5, 6, 7]);
+      assert.equal(result.total, 5);
+      assert.equal(result.search.relaxed, false);
+      assert.deepEqual(result.search.matchedPeople, []);
+      assert.deepEqual(result.search.unknownPeople, []);
+      assert.deepEqual(result.search.plan.people, []);
+      assert.deepEqual(result.list.map(row => row.matchEvidence.source).sort(), ['description', 'description', 'ocr', 'tag', 'title']);
+      assert.ok(result.list.every(row => row.matchEvidence.text === '陈思远' && !row.faceNames.length));
+      const page = await find('陈思远', '&pageSize=2&page=2&projectId=1');
+      assert.equal(page.total, 5);
+      assert.equal(page.hasMore, true);
+      assert.equal(page.list.length, 2);
+      const streamed = await stream('snapshot=1&mediaType=image&q=' + encodeURIComponent('招新 陈思远'));
+      assert.deepEqual(resultIds(streamed).flat().sort((a, b) => a - b), ids(result));
+      assert.equal(streamed.at(-1).data.total, result.total);
+      sqlite.exec('DELETE FROM face_search_grants WHERE user_id=7');
+      queries.length = 0;
+      const withoutFaces = await find('陈思远 招新', '&smart=1');
+      assert.deepEqual(ids(withoutFaces), ids(result));
+      assert.deepEqual(ids(await find('林岚 招新')), [3], 'only the readable caption can be used without a grant');
+      assert.equal((await find('苏小雨')).total, 0);
+      assert.ok(queries.every(({ sql }) => !/photo_faces|face_persons/.test(sql)));
+      sqlite.exec("UPDATE internal_shares SET revoked_at='2026-01-02' WHERE id=1");
+      assert.equal((await find('陈思远')).total, 0);
+    } finally {
+      sqlite.exec('ROLLBACK TO photo_names; RELEASE photo_names');
+    }
+  });
 
   queries.length = 0;
   onBatch = () => sqlite.exec("UPDATE internal_shares SET revoked_at='2026-01-02' WHERE id=1");

@@ -63,6 +63,79 @@ test('bounded anonymous clothing is local, while backgrounds and unfamiliar cond
   for (const q of ['白色背景', '适合做封面的照片', '浅色衣服']) assert.equal(canResolvePhotoSearchLocally(q, []), false, q);
 });
 
+test('standalone media words constrain the activity in local and model plans without consuming compound topics', () => {
+  for (const [q, mediaType] of [
+    ['校园艺术节 视频', 'video'], ['录像，校园艺术节', 'video'], ['校园艺术节的视频', 'video'],
+    ['校园艺术节 图片', 'image'], ['校园艺术节照片', 'image'], ['相片 校园艺术节', 'image'],
+    ['视频：校园艺术节', 'video'], ['校园艺术节 不要录像', 'image'],
+  ]) {
+    assert.ok(canResolvePhotoSearchLocally(q, []), q);
+    for (const raw of [heuristicPhotoSearchPlan(q), { mustTerms: ['视频'], mediaType: 'all' }]) {
+      const plan = resolveSearchIntent(q, raw);
+      assert.equal(plan.mediaType, mediaType, q);
+      assert.deepEqual(plan.mustTerms, ['校园艺术节'], q);
+    }
+  }
+  const mixed = heuristicPhotoSearchPlan('校园艺术节 照片和视频');
+  assert.equal(mixed.mediaType, 'all');
+  assert.deepEqual(mixed.mustTerms, ['校园艺术节']);
+  for (const q of ['视频会议', '视频号', '照片墙', '图片展']) {
+    const plan = resolveSearchIntent(q, heuristicPhotoSearchPlan(q));
+    assert.equal(plan.mediaType, 'all', q);
+    assert.deepEqual(plan.mustTerms, [q]);
+  }
+});
+
+test('possible names without a visible profile stay literal and cannot be reassigned to metadata by the model', () => {
+  for (const q of ['赵星河 招新', '快速：赵星河，招新', '智能：招新 赵星河', '赵星河在招新的照片']) {
+    for (const faceSearchAllowed of [true, false]) {
+      for (const raw of [
+        heuristicPhotoSearchPlan(q),
+        { people: ['赵星河'], projects: ['招新'], shouldTerms: ['讲座'] },
+        { photographers: ['赵星河'], timelineSections: ['招新'], mustTerms: ['赵星河'] },
+        { projects: ['赵星河'], mustTerms: ['招新'], termGroups: [['招新', '赵星河']] },
+      ]) {
+        const plan = resolveSearchIntent(q, raw, [], { faceSearchAllowed });
+        assert.deepEqual(plan.people, [], q);
+        assert.deepEqual(plan.unknownPeople, []);
+        assert.equal(plan.faceSearchUnavailable, false);
+        assert.equal(plan.photoTextTerm, '赵星河');
+        assert.deepEqual(plan.termGroups, [['赵星河'], ['招新']]);
+        assert.deepEqual(plan.photographers, []);
+        assert.deepEqual(plan.timelineSections, []);
+        assert.deepEqual(plan.projects, []);
+      }
+    }
+  }
+  const registry = [{ name: '赵星河', id: 19 }];
+  const exact = resolveSearchIntent('赵星河 招新', { photographers: ['赵星河'], projects: ['招新'] }, registry);
+  assert.deepEqual(exact.people, ['赵星河']);
+  assert.deepEqual(exact.contextTerms, ['招新']);
+  assert.equal(exact.photoTextTerm, null);
+  const prefix = resolveSearchIntent('陈思远 招新', { people: ['陈思'] }, [{ name: '陈思', id: 20 }]);
+  assert.equal(prefix.photoTextTerm, '陈思远');
+  assert.deepEqual(prefix.people, []);
+  const shot = '赵星河拍的陈思远的照片';
+  const photographer = resolveSearchIntent(shot, heuristicPhotoSearchPlan(shot), registry, { localTerms: true });
+  assert.deepEqual(photographer.photographers, ['赵星河']);
+  assert.deepEqual(photographer.mustTerms, ['陈思远']);
+});
+
+test('campus topics remain searchable in album metadata and ambiguous handles never imply face access', () => {
+  for (const q of ['运动会', '学生会', '夏令营', '马拉松', '田径赛', '文化节', '文艺', '体育馆', '校融媒体中心', '白衣服']) {
+    const plan = resolveSearchIntent(q, heuristicPhotoSearchPlan(q), [], { faceSearchAllowed: false });
+    assert.deepEqual(plan.mustTerms, [q], q);
+    assert.equal(plan.photoTextTerm, null, q);
+    assert.deepEqual(plan.people, [], q);
+  }
+  for (const q of ['顾小宣', '欧阳思远', '林岚']) {
+    const plan = resolveSearchIntent(q, { people: [q] }, [], { faceSearchAllowed: false });
+    assert.deepEqual(plan.mustTerms, [q]);
+    assert.deepEqual(plan.people, []);
+    assert.equal(plan.faceSearchUnavailable, false);
+  }
+});
+
 test('identical concurrent queries share a request and successful plans are cached', async () => {
   responder = async () => response({ people: ['甲老师'], mustTerms: ['发言'], termGroups: [['发言', '演讲']] });
   const before = requests.length;

@@ -64,18 +64,19 @@ function evidenceExcerpt(value, index, length) {
   return (start ? '…' : '') + value.slice(start, end).replace(/\s+/g, ' ').trim() + (end < value.length ? '…' : '');
 }
 
-function findTextEvidence(photo, tags, patterns, includeExcerpt) {
+function findTextEvidence(photo, tags, patterns, includeExcerpt, credits) {
   if (!patterns.length) return null;
   const fields = [
     ['filename', photo.originalFilename], ['title', photo.title],
     ...tags.filter(tag => typeof tag === 'string').map(tag => ['tag', tag]),
     ['ocr', photo.ocrText], ['description', photo.description], ['description', photo.evidenceDescription],
-    ['album', photo.projectName], ['section', photo.timelineSectionName],
-    ['albumDescription', photo.evidenceAlbumDescription],
-    ...readPhotoTags(photo.evidenceAlbumTags).map(tag => ['albumTag', tag]),
   ];
-  for (const [source, value] of fields) {
-    if (typeof value !== 'string' || !value) continue;
+  if (!credits) fields.push(['album', photo.projectName], ['section', photo.timelineSectionName],
+    ['albumDescription', photo.evidenceAlbumDescription],
+    ...readPhotoTags(photo.evidenceAlbumTags).map(tag => ['albumTag', tag]));
+  for (const [source, raw] of fields) {
+    if (typeof raw !== 'string' || !raw) continue;
+    const value = credits ? raw.replace(credits, ' ') : raw;
     for (const { term, pattern } of patterns) {
       const hit = pattern.exec(value);
       if (hit) {
@@ -106,8 +107,24 @@ const substringScores = [
   ['pr.description', 8], ['CAST(pr.tags AS CHAR)', 12],
 ];
 const contains = column => `LOWER(COALESCE(${column}, '')) LIKE ? ESCAPE '#'`;
-const textColumns = [...prefixScores, ...substringScores].map(([column]) => column).concat('u.name', 'u.nickname', 'u.student_no');
+const textColumns = [...prefixScores, ...substringScores].map(([column]) => column);
 const textFieldsSql = textColumns.map(contains).join(' OR ');
+
+// Without a visible profile, a literal name must occur on the asset itself.
+// Keep credits out of both the SQL predicate and the excerpt shown to the user.
+function photoNameMatch(term) {
+  const literal = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const role = '(?:摄影师?|拍摄者?|供图|图文|撰稿|文字|作者|通讯员|记者|编辑|审核|署名)';
+  const credit = `(?:(?:${role}\\s*[:：|｜/ ]?|[图文]\\s*[:：|｜/])[^。；;\\r\\n"，,]{0,48}${literal}|${literal}\\s*[（(]?\\s*(?:${role}|摄)[）)]?)`;
+  const like = `%${escapeLikeToken(term.toLowerCase())}%`;
+  const columns = ['p.title', 'p.original_filename', 'p.description', 'p.detailed_description', 'CAST(p.tags AS CHAR)', 'p.ocr_text'];
+  const clauses = columns.map(column =>
+    `(${contains(column)} AND ${contains(`REGEXP_REPLACE(${column}, ?, ' ')`)})`);
+  return {
+    sql: `(${clauses.join(' OR ')})`, params: columns.flatMap(() => [like, credit, like]),
+    credits: new RegExp(credit, 'giu'),
+  };
+}
 
 function textMatch(term, includeFaces = true, includeTranscript = true) {
   const like = `%${escapeLikeToken(String(term || '').toLowerCase())}%`;
@@ -257,8 +274,6 @@ function buildScoreParts(terms, matchedPeople, includeTranscript) {
       sql.push(`CASE WHEN ${transcriptMatchSql} THEN ${Math.round(14 * weight)} ELSE 0 END`);
       params.push(contain, contain);
     }
-    sql.push(`CASE WHEN LOWER(CONCAT_WS(' ', u.name, u.nickname, u.student_no)) LIKE ? ESCAPE '#' THEN ${Math.round(12 * weight)} ELSE 0 END`);
-    params.push(contain);
   });
   if (matchedPeople.length) {
     const ids = matchedPeople.map((row) => Number(row.id)).filter(Boolean);
@@ -266,6 +281,7 @@ function buildScoreParts(terms, matchedPeople, includeTranscript) {
       sql.push(`CASE WHEN EXISTS (
         SELECT 1 FROM photo_faces pf_score
         WHERE pf_score.photo_id = p.id AND pf_score.person_id IN (?)
+          AND pf_score.organization_id <=> p.organization_id
           AND ${usableFaceSql('pf_score')}
       ) THEN 48 ELSE 0 END`);
       params.push(ids);
@@ -288,7 +304,7 @@ async function loadFaceNamesForPhotos(photoIds, orgId) {
     const [rows] = await pool.query(
       `SELECT DISTINCT pf.photo_id AS photoId, fp.id AS personId, fp.name
        FROM photo_faces pf
-       INNER JOIN face_persons fp ON fp.id = pf.person_id
+       INNER JOIN face_persons fp ON fp.id = pf.person_id AND fp.organization_id <=> pf.organization_id
        WHERE pf.photo_id IN (?) AND ${orgSql} AND COALESCE(fp.name, '') <> '' AND ${usableFaceSql('pf')}
        ORDER BY pf.photo_id ASC, fp.name ASC`,
       params
@@ -374,12 +390,15 @@ async function searchPhotos(options = {}) {
     && !(options.collegeWindow && interpreted.aiUsed)) {
     mustTerms = literalTokens.length ? literalTokens : [query];
   }
+  const textSubject = plan.photoTextTerm ? photoNameMatch(plan.photoTextTerm) : null;
+  const contextTerms = mustTerms.filter(term => plan.contextTerms?.includes(term));
+  const visualTerms = mustTerms.filter(term => term !== plan.photoTextTerm && !contextTerms.includes(term));
   const relatedEligible = faceSearchAllowed && matchedPeople.length > 0 && !plan.unknownPeople.length
-    && !plan.identityUncertain && mustTerms.length > 0;
+    && !plan.identityUncertain && visualTerms.length > 0;
   const showingUnconfirmed = options.unconfirmed === true;
   const showingRelated = !showingUnconfirmed && options.related === true && relatedEligible;
-  const visualRequest = !options.collegeWindow && !filenameQuery && canReviewVisual && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
-    && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : mustTerms }, matchedPeople,
+  const visualRequest = !options.collegeWindow && !filenameQuery && !textSubject && canReviewVisual && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
+    && !plan.unknownPeople.length ? compileVisualConditions({ ...plan, mustTerms: showingRelated ? [] : visualTerms }, matchedPeople,
       { semantic: process.env.SEARCH_VISUAL_SEMANTIC_ENABLED === '1', anonymous: process.env.PHOTO_PERSON_OBSERVATIONS_ENABLED === '1' }) : null;
   if (options.visualPollPersonId && visualRequest?.personId !== options.visualPollPersonId) {
     throw new WorkspaceAccessError('SEARCH_SCOPE_CHANGED', 403);
@@ -421,7 +440,8 @@ async function searchPhotos(options = {}) {
 
   const includeTranscript = options.mediaType !== 'image' && plan.mediaType !== 'image';
   const matchText = value => textMatch(value, false, includeTranscript);
-  const textGroups = (showingRelated ? [] : visualRequest ? visualRequest.remainingMustTerms : mustTerms)
+  const remainingTerms = showingRelated ? [] : visualRequest ? visualRequest.remainingMustTerms : visualTerms;
+  const textGroups = [...contextTerms, ...remainingTerms]
     .map(term => plan.termGroups.find(values => values[0] === term) || equivalents(term));
   textGroups.forEach((group) => {
     const matches = group.map(matchText);
@@ -463,6 +483,10 @@ async function searchPhotos(options = {}) {
     }
   }
 
+  if (textSubject) {
+    where.push(textSubject.sql);
+    whereParams.push(...textSubject.params);
+  }
   if (faceSearchAllowed && explicitPersonTerms.length) {
     if (!matchedPeople.length || (plan.peopleMode === 'all' && personGroups.some((group) => group.length === 0))) {
       where.push('1 = 0');
@@ -495,12 +519,12 @@ async function searchPhotos(options = {}) {
     LEFT JOIN projects pr ON p.project_id = pr.id
     LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id
   `;
-  const evidenceTerms = [...new Set([...textGroups.flat(), ...(showingRelated ? [] : shouldTerms)])];
+  const evidenceTerms = textSubject ? [plan.photoTextTerm] : [...new Set([...textGroups.flat(), ...(showingRelated ? [] : shouldTerms)])];
   const evidencePatterns = evidenceTerms.map(term => ({
     term, pattern: new RegExp(term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'iu'),
   }));
   const includeEvidenceExcerpt = Boolean(options.userId && evidencePatterns.length);
-  const visualTerm = visualRequest && mustTerms.find(term => !visualRequest.remainingMustTerms.includes(term));
+  const visualTerm = visualRequest && visualTerms.find(term => !visualRequest.remainingMustTerms.includes(term));
   if (visualRequest) {
     await notify({ type: 'status', phase: 'verifying' });
     where.push(`NOT ${VIDEO_MEDIA_SQL}`);
@@ -553,7 +577,7 @@ async function searchPhotos(options = {}) {
       total = Number(countRows?.[0]?.total) || 0;
     }
     if (!showingUnconfirmed && !total && options.readAlbumAnalysisProgress && projectId && options.userId && page === 1
-      && rawQuery && !filenameQuery && !editorPick && !visualRequest && !options.collegeWindow
+      && rawQuery && !filenameQuery && !textSubject && !editorPick && !visualRequest && !options.collegeWindow
       && !hasMetadataFilter && !plan.personCount && !plan.peopleOnly
       && !videoOnly && !plan.faceSearchUnavailable && !plan.identityUncertain
       && !explicitPersonTerms.length && !plan.excludePeople.length && !plan.unknownPeople.length && !matchedPeople.length
@@ -565,7 +589,7 @@ async function searchPhotos(options = {}) {
   };
 
   const scoreTerms = uniqueStrings([...mustTerms, ...shouldTerms, ...plan.termGroups.flat(), ...plan.projects, ...plan.timelineSections, ...plan.photographers], 18);
-  const score = buildScoreParts(scoreTerms, matchedPeople, includeTranscript);
+  const score = buildScoreParts(scoreTerms.filter(term => term !== plan.photoTextTerm), matchedPeople, includeTranscript);
   const requestedSort = String(options.sort || '').toLowerCase();
   const sort = plan.sort !== 'relevance' ? plan.sort : (requestedSort === 'newest' ? 'newest' : 'relevance');
   const orderBy = sort === 'newest'
@@ -581,8 +605,8 @@ async function searchPhotos(options = {}) {
     ${selectingImages ? 'p.copy_origin_id, p.source_attribution, p.organization_id,' : ''}
     p.playback_url AS playbackUrl, p.title, p.original_filename AS originalFilename, p.description, p.adjustments, p.tags,
     p.description_source AS descriptionSource, p.tags_source AS tagsSource,
-    ${includeEvidenceExcerpt ? `p.detailed_description AS evidenceDescription,
-      pr.description AS evidenceAlbumDescription, pr.tags AS evidenceAlbumTags,` : ''}
+    ${includeEvidenceExcerpt ? 'p.detailed_description AS evidenceDescription,' : ''}
+    ${includeEvidenceExcerpt && !textSubject ? 'pr.description AS evidenceAlbumDescription, pr.tags AS evidenceAlbumTags,' : ''}
     p.ocr_text AS ocrText, p.ai_status AS aiStatus, p.ai_error AS aiError,
     p.ai_started_at AS aiStartedAt, p.ai_finished_at AS aiFinishedAt,
     p.ai_score AS aiScore, p.ai_quality AS aiQuality, p.type,
@@ -621,7 +645,8 @@ async function searchPhotos(options = {}) {
       // Only positive, applied conditions can be cited as the reason for a particular result.
       const matchEvidence = !showingRelated && !showingUnconfirmed && visualTerm
         ? { source: 'visual', text: visualTerm, ...(person && !visualRequest.anonymous ? { person: person.name } : {}) }
-        : findTextEvidence(row, tags, evidencePatterns, includeEvidenceExcerpt) || (person ? { source: 'person', text: person.name } : null);
+        : person ? { source: 'person', text: person.name }
+          : findTextEvidence(row, tags, evidencePatterns, includeEvidenceExcerpt, textSubject?.credits);
       return {
         id: row.id,
         uuid: row.uuid,
@@ -659,7 +684,7 @@ async function searchPhotos(options = {}) {
         people,
       };
     });
-    if (includeEvidenceExcerpt) {
+    if (includeEvidenceExcerpt && !textSubject) {
       await addTranscriptEvidence(list, evidencePatterns);
       checkActive();
     }
@@ -687,6 +712,7 @@ async function searchPhotos(options = {}) {
         excludeTerms: plan.excludeTerms,
         termGroups: plan.termGroups,
         people: explicitPersonTerms,
+        ...(textSubject ? { photoTextTerm: plan.photoTextTerm } : {}),
         excludePeople: plan.excludePeople,
         peopleMode: plan.peopleMode,
         peopleOnly: plan.peopleOnly,
@@ -712,8 +738,9 @@ async function searchPhotos(options = {}) {
       ...(analysisProgress ? { analysisProgress } : {}),
       matchType: showingUnconfirmed ? 'unconfirmed' : showingRelated ? 'related' : 'strict',
       relaxed: showingRelated,
-      relaxedHint: showingRelated ? `以下仅匹配人物与其他筛选条件，尚未确认「${mustTerms.join('、')}」` : null,
+      relaxedHint: showingRelated ? `以下仅匹配人物与其他筛选条件，尚未确认「${visualTerms.join('、')}」` : null,
       notice: plan.faceSearchUnavailable ? '当前账号未获授权使用人脸检索。'
+        : textSubject && list.length ? `「${plan.photoTextTerm}」仅匹配单张素材中的文字。`
         : plan.unknownPeople.length && (!matchedPeople.length || plan.peopleMode === 'all') ? `人物库中未找到：${plan.unknownPeople.join('、')}`
           : plan.identityUncertain ? '多人同框条件尚未完整识别，未自动放宽人物范围。'
             : visual ? (visual.unavailable ? '视觉核验暂不可用，未将未知条件作为匹配结果。'
@@ -722,7 +749,7 @@ async function searchPhotos(options = {}) {
                   ? '衣着按目标人物核验' : '动作、持物等条件按目标人物核验'}；${visual.pending || 0} 张待核验，${visual.uncertain || 0} 张暂不能确认。${visualRequest.remainingMustTerms.length || visualRequest.remainingExcludeTerms.length ? '其他内容条件仍参考已有描述。' : ''}${visual.truncated ? '当前仅核验部分候选，请缩小相册或日期范围。' : ''}`)
             : matchedPeople.length && extractNegatedClothing(query).excludeTerms.length
               ? '衣着排除基于已有照片描述；同框人物或描述缺失时仍需核对。'
-            : matchedPeople.length && mustTerms.length && list.length > 0 ? '人物与画面描述已匹配；同框时衣着、动作的归属仍需核对。' : null,
+            : matchedPeople.length && visualTerms.length && list.length > 0 ? '人物与画面描述已匹配；同框时衣着、动作的归属仍需核对。' : null,
     },
   });
 

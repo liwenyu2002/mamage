@@ -1,6 +1,13 @@
 import React from 'react';
+import { ScanFace, ZoomIn } from 'lucide-react';
 import { activityRequest } from './activityAssetsApi';
 import collectRelatedReports from './collectRelatedReports';
+import SearchMatchText from './SearchMatchText';
+import { parseRecordId } from './utils/recordId';
+import './RelatedReports.css';
+
+const MATCH_LABELS = { photo: '配图出镜', text: '正文提及', credit: '署名' };
+const PREVIEW_LENGTH = 48;
 
 export async function searchReports(query, signal, projectId) {
   if (!query || query.length > 8192) return [];
@@ -9,15 +16,51 @@ export async function searchReports(query, signal, projectId) {
   return collectRelatedReports(data.events || [], query);
 }
 
-export function ReportSnippet({ query, article }) {
+export function ReportSnippet({ query, article, compact = false, onOpenPhoto }) {
+  // Only the search service knows whether a person appears in a matched photo.
+  const kinds = Array.isArray(article.matchKinds)
+    ? Object.keys(MATCH_LABELS).filter(kind => article.matchKinds.includes(kind)) : [];
+  // For a single-term credit match show the actual byline around the name.
+  // In multi-term queries a snippet may contain only the activity, not the credit.
+  const showCredit = kinds.includes('credit') && !/\s/.test(query) &&
+    article.excerpt?.toLowerCase().includes(query.toLowerCase());
+  return <>
+    {kinds.length > 0 && <span className="report-match-kinds">
+      {kinds.map(kind => {
+        if (kind === 'photo' && typeof onOpenPhoto === 'function' && parseRecordId(article.matchedPhotoId)) {
+          return <button key={kind} type="button" data-kind={kind} title="预览出镜照片"
+            aria-label={`配图出镜，预览《${article.title || '报道'}》的匹配照片`}
+            onClick={() => onOpenPhoto(article.matchedPhotoId)}>
+            <ZoomIn size={14} aria-hidden="true" />{MATCH_LABELS[kind]}
+          </button>;
+        }
+        return <span key={kind} data-kind={kind}>
+          {kind === 'photo' && <ScanFace size={13} aria-hidden="true" />}
+          {MATCH_LABELS[kind]}
+        </span>;
+      })}
+    </span>}
+    {(!compact || !kinds.length || kinds.includes('text') || showCredit) &&
+      <ReportExcerpt query={query} article={article} compact={compact} />}
+  </>;
+}
+
+// Keep the hit near the start of the row and the button's spoken description short.
+function compactExcerpt(text, index, beforeCount) {
+  const prefix = Array.from(text.slice(0, index));
+  const rest = Array.from(text.slice(index));
+  const before = prefix.length > beforeCount + 1 ? '…' + prefix.slice(-beforeCount).join('') : prefix.join('');
+  return before + (rest.length > PREVIEW_LENGTH ? rest.slice(0, PREVIEW_LENGTH).join('') + '…' : rest.join(''));
+}
+
+function ReportExcerpt({ query, article, compact }) {
   const { excerpt, summary } = article;
-  const terms = /^https?:\/\//i.test(query) ? [] : query.toLowerCase().split(/\s+/).slice(0, 6);
-  const fields = [excerpt, summary].filter(Boolean).map(s => s.replace(/\s+/g, ' ').trim());
+  const terms = /^https?:\/\//i.test(query) ? [] : query.toLowerCase().split(/\s+/).filter(Boolean).slice(0, 6);
+  const fields = [excerpt, summary].map(s => s?.replace(/\s+/g, ' ').trim()).filter(Boolean);
   const text = fields.find(value => terms.some(word => value.toLowerCase().includes(word))) || fields[0];
   if (!text) return null;
   const lower = text.toLowerCase();
   const term = terms.find(word => lower.includes(word));
-  const index = term ? lower.indexOf(term) : -1;
-  return <p className="report-snippet">{index < 0 ? text : <>{text.slice(0, index)}<mark>{text.slice(index, index + term.length)}</mark>
-    {text.slice(index + term.length)}</>}</p>;
+  const preview = compact ? compactExcerpt(text, term ? lower.indexOf(term) : 0, article.matchKinds?.[0] === 'credit' ? 10 : 2) : text;
+  return <p className="report-snippet"><SearchMatchText text={preview} term={term} /></p>;
 }

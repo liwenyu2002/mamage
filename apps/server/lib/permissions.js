@@ -89,7 +89,10 @@ function requirePermission(permission) {
   };
 }
 
-module.exports = { getRoleByUserId, hasPermissionForUserId, requirePermission, getPermissionsForRole, getPermissionsForUserId };
+module.exports = {
+  getRoleByUserId, hasPermissionForRole, hasPermissionForUserId, requirePermission,
+  getPermissionsForRole, getPermissionsForUserId,
+};
 // Middleware: 只允许 admin 角色访问
 function requireAdmin() {
   return async function (req, res, next) {

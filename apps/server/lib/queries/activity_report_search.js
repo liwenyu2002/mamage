@@ -1,0 +1,76 @@
+const { projectListScope } = require('../workspace_access');
+const { PROTECTED_FEEDBACK_KINDS_SQL } = require('../face_result_policy');
+const { mediaTypeWhere } = require('./photos');
+
+// Same human-decision boundary as activity_person. Start at the indexed
+// organization/name pair, before looking up any prepared album.
+async function personPhotos(db, { workspace, scope }, terms, projectId) {
+  const visible = projectListScope(workspace, 'pr');
+  const [rows] = await db.query(`SELECT DISTINCT fp.name, p.id AS photoId, p.project_id AS projectId
+    FROM face_persons fp
+    JOIN photo_faces pf ON pf.person_id=fp.id AND pf.organization_id=fp.organization_id
+    JOIN face_identity_feedback f ON f.face_id=pf.id AND f.person_id=fp.id
+      AND f.photo_id=pf.photo_id AND f.organization_id=pf.organization_id
+    JOIN photos p ON p.id=pf.photo_id AND p.organization_id=pf.organization_id
+    WHERE fp.organization_id=? AND fp.name IN (?) AND fp.status='active' AND fp.merged_into IS NULL
+      AND pf.status='confirmed' AND f.sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL}
+      AND (pf.project_id IS NULL OR pf.project_id=p.project_id)
+      AND p.unit_id <=> ? AND ${mediaTypeWhere('image')}
+      ${projectId == null ? '' : 'AND p.project_id=?'}
+      AND EXISTS (
+        SELECT 1 FROM activity_albums b JOIN activity_events e ON e.id=b.event_id
+        LEFT JOIN project_timeline_sections s ON s.id=b.section_id AND s.project_id=b.project_id
+        WHERE b.project_id=p.project_id AND b.detached=0 AND e.scope_key=?
+          AND (b.section_id IS NULL OR s.id=p.timeline_section_id)
+          AND NOT EXISTS (
+            SELECT 1 FROM activity_albums other LEFT JOIN projects pr
+              ON pr.id=other.project_id AND pr.organization_id=? AND ${visible.sql}
+            WHERE other.event_id=e.id AND other.detached=0 AND pr.id IS NULL
+          )
+      )`, [workspace.orgId, terms, workspace.unitId, ...(projectId == null ? [] : [projectId]),
+    scope, workspace.orgId, ...visible.params]);
+  return rows;
+}
+
+async function preparedPhotos(db, keys) {
+  const [rows] = await db.query(`SELECT state_key AS stateKey, payload, expires_at AS expiresAt
+    FROM runtime_state WHERE namespace='activity-prepared-photos' AND state_key IN (?) AND expires_at>?`,
+  [keys, Date.now()]);
+  return rows;
+}
+
+// Some WeChat copies flatten adjacent credit blocks onto a single line.
+// Require an explicit role delimiter, and stop at a line or sentence boundary.
+const role = '(?:文稿|文字|文案|撰稿|供稿|采写|作者|记者|图文|图片|供图|摄影|摄像|视频|剪辑|编辑|排版|校对|责编|责任编辑|' +
+  '初审|复审|终审|一审|二审|三审|审核|审校|审定|监制|来源|(?:^|[[:space:]。！；])[文图])';
+const credit = role + '[[:blank:]]*[:：|｜][[:blank:]]*(?:\\r?\\n)?[^\\r\\n。！？；;!?]{0,160}';
+
+// Return only flags for the selected 24 editions. Neither the entire body
+// nor a 120-character snippet alone is suitable as the evidence payload.
+function bodyMatches(body, terms) {
+  const params = [];
+  const fields = terms.map(term => {
+    if (term.length > 120 || /^https?:\/\//i.test(term)) {
+      params.push(term);
+      return `JSON_ARRAY(LOCATE(?,${body})>0,0)`;
+    }
+    const literal = [...term].map(char => '\\x{' + char.codePointAt(0).toString(16) + '}').join('');
+    params.push(term, credit, credit + literal);
+    return `JSON_ARRAY(LOCATE(?,REGEXP_REPLACE(${body},?,' '))>0,REGEXP_LIKE(${body},?,'i'))`;
+  });
+  return {
+    sql: `JSON_ARRAY(${fields.join(',')})`, params,
+    kinds(flags, names) {
+      // For a mixed search, an activity word in the body does not mean the
+      // credited name also appears there. Prefer the terms with direct evidence.
+      const hasCredit = flags.some(([, credit]) => credit);
+      const relevant = flags.filter(([, credit], index) => names ? names.has(terms[index]) : !hasCredit || credit);
+      const kinds = [];
+      if (relevant.some(([text]) => text)) kinds.push('text');
+      if (relevant.some(([, credit]) => credit)) kinds.push('credit');
+      return kinds;
+    },
+  };
+}
+
+module.exports = { personPhotos, preparedPhotos, bodyMatches };

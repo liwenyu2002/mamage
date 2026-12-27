@@ -103,6 +103,52 @@ test('ordinary content search includes detailed descriptions without altering an
   assert.match(count.sql, /restricted_to_user_id/);
 });
 
+test('asset-only literals cannot expand to a photographer, album, transcript, or hidden faces in selection mode', async () => {
+  const q = '赵星河';
+  reset({ people: [q], photographers: [q], projects: [q], termGroups: [[q, '活动']] });
+  const result = await searchPhotos({ ...options, q, ownPhotosOnly: true, related: true,
+    collegeWindow: { scope: { orgId: 2, unitId: 7 }, workspace: { userId: 47, ownPhotosOnly: true }, excluded: [] } });
+  assert.deepEqual(result.search.plan.termGroups, [[q]]);
+  assert.equal(result.search.notice, null);
+  assert.equal(result.search.matchType, 'strict');
+  assert.deepEqual(result.search.matchedPeople, []);
+  const count = queries.find(({ sql }) => sql.startsWith('SELECT COUNT(*) AS total'));
+  assert.match(count.sql, /p\.photographer_id = \?/);
+  assert.match(count.sql, /p\.detailed_description/);
+  assert.ok(count.params.includes('%赵星河%'));
+  assert.doesNotMatch(count.sql, /1 = 0|pr\.description|pr\.name|pts\.name|u\.name|photo_video_semantics|photo_faces|face_persons/);
+});
+
+test('activity scope survives related candidates and semantic verification of a registered subject', async () => {
+  const q = '甲老师 招新 红衣服';
+  const model = { people: ['甲老师'], mustTerms: ['红衣服'], shouldTerms: ['招新'], projects: ['招新'] };
+  const checkActivity = ({ sql, params }) => {
+    assert.match(sql, /pf_person\.person_id IN/);
+    assert.match(sql, /pr\.description/);
+    assert.ok(params.includes('%招新%'));
+    assert.ok(!params.includes('%红衣服%'));
+  };
+  reset(model);
+  const related = await searchPhotos({ ...options, q, related: true });
+  checkActivity(queries.find(({ sql }) => sql.startsWith('SELECT COUNT(*) AS total')));
+  assert.equal(related.search.relaxed, true);
+  assert.doesNotMatch(related.search.relaxedHint, /招新/);
+  process.env.SEARCH_VISUAL_ENABLED = '1';
+  process.env.SEARCH_VISUAL_SEMANTIC_ENABLED = '1';
+  try {
+    reset(model);
+    let reviewed;
+    visualReview = async ({ request }) => { reviewed = request; return { matchedIds: [], unknownIds: [101] }; };
+    await searchPhotos({ ...options, q, unconfirmed: true });
+    assert.deepEqual(reviewed.positive, [{ kind: 'color', value: 'red' }]);
+    checkActivity(queries.find(({ sql }) => sql.includes('AS visualCandidateId')));
+    checkActivity(queries.find(({ sql }) => sql.startsWith('SELECT COUNT(*) AS total')));
+  } finally {
+    delete process.env.SEARCH_VISUAL_ENABLED;
+    delete process.env.SEARCH_VISUAL_SEMANTIC_ENABLED;
+  }
+});
+
 test('analysis coverage is requested only on the first empty album content search', async () => {
   let reads = 0;
   const progress = {visiblePhotos:4, pendingPhotos:2};

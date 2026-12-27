@@ -523,15 +523,63 @@ async function main() {
       await page.goBack();
       await cards.first().waitFor();
     },
+    async searchEvidenceCards(page) {
+      const query = '林岚';
+      const article = { id: 81, title: '开放日纪实', channel: '公众号', url: 'https://example.org/news/81',
+        publishedAt: '2026-05-02', excerpt: '林岚在会上发言', matchKinds: ['text'] };
+      await page.route('**/api/projects/search?**', route => route.fulfill({ json: {
+        albums: [{ id: 1, name: '开放日', matchLabel: '相册描述', snippet: '林岚在会上发言', photoCount: 120 }],
+      } }));
+      await page.route('**/api/activity-assets/search?**', route => route.fulfill({ json: { events: [{
+        id: 80, albums: [{ projectId: 1, title: '开放日' }], reports: [
+          { ...article, id: 82, channel: '其他', url: 'https://example.org/repost/82' }, article,
+          { ...article, id: 83, title: '校园动态', url: 'https://example.org/news/83', excerpt: '摄影 | 林岚', matchKinds: ['credit'] },
+        ],
+      }] } }));
+      await page.route('**/api/photos/search?**', route => route.fulfill({ json: {
+        list: [], total: 0, search: { chips: ['内容：' + query], plan: { photoTextTerm: query } },
+      } }));
+      await page.goto(base + '/?q=' + encodeURIComponent(query));
+      const search = page.locator('.app-search-page');
+      const album = search.locator('.related-albums__item');
+      const cards = search.locator('.related-reports__item');
+      const feedback = search.locator('.search-feedback');
+      await search.getByText('没有匹配的照片或视频', { exact: true }).waitFor();
+      assert.equal(await search.locator('.app-photo-search-card,.app-search-insight').count(), 0);
+      await album.waitFor();
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 840 });
+        await cards.nth(1).waitFor({ state: width > 660 ? 'visible' : 'detached' });
+        await cards.first().waitFor();
+        assert.equal(await cards.first().locator('.related-reports__meta').innerText(), '公众号 · 2026-05-02');
+        assert.equal(await cards.first().locator('mark').innerText(), query);
+        assert.ok((await feedback.boundingBox()).height < 140);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+        if (width > 660) {
+          const boxes = await Promise.all([album, cards.first(), cards.nth(1)].map(item => item.boundingBox()));
+          assert.ok(boxes.every(box => Math.abs(box.y - boxes[0].y) <= 1 && box.height < 165));
+          assert.ok(boxes[0].x < boxes[1].x && boxes[1].x < boxes[2].x);
+          assert.equal(await cards.nth(1).locator('mark').innerText(), query);
+        } else {
+          assert.equal(await cards.count(), 1);
+        }
+        const group = search.getByRole('region', { name: '相关报道' });
+        await group.getByRole('button', { name: '展开更多' }).click();
+        await cards.nth(2).waitFor();
+        await group.getByRole('button', { name: '收起' }).click();
+        await cards.nth(2).waitFor({ state: 'detached' });
+      }
+    },
     async searchAlbumThumbnail(page) {
       const previews = photos.slice(0, 3).map(photo => {
         const path = '/api/image/preview-' + photo.id + '.jpg';
         return { ...photo, url: path, thumbUrl: path };
       });
       const result = { ...album, images: previews, coverThumbUrl: previews[0].thumbUrl };
-      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: [result], total: 1 } }));
+      await page.route('**/api/projects/search?**', route => route.fulfill({ json: { albums: [{...result, name: result.title, photoCount: 3}], hasMore: false } }));
       await page.route('**/api/projects/1/previews*', route => route.fulfill({ json: { list: previews } }));
       await page.goto(base + '/?q=Campus');
+      await page.getByRole('button', { name: '预览相册', exact: true }).click();
       const card = page.locator('.app-search-project-results');
       await card.getByRole('button', { name: '打开 Campus Album 第 2 张照片', exact: true }).click();
       await page.waitForURL('**projectId=1*');
@@ -551,21 +599,22 @@ async function main() {
       const pages = [];
       let photoSearches = 0;
       page.on('request', req => { if (new URL(req.url()).pathname === '/api/photos/search') photoSearches++; });
-      await page.route('**/api/projects/list?**', route => {
+      await page.route('**/api/projects/search?**', route => {
         const query = new URL(route.request().url()).searchParams;
-        const n = Number(query.get('page'));
+        const n = Number(query.get('offset') || 0) + 1;
         pages.push(n);
         if (n === 2 && pages.filter(page => page === 2).length === 1) {
           return route.fulfill({ status: 503, json: { error: '相册列表暂时不可用' } });
         }
-        return route.fulfill({ json: { list: [{ ...album, title: '相册结果 ' + n }], page: n, total: 25, hasMore: n === 1 } });
+        return route.fulfill({ json: { albums: [{ id: n, name: '相册结果 ' + n }], hasMore: n === 1 } });
       });
       await page.goto(base + '/?q=Campus');
-      const albums = page.getByRole('region', { name: '相册结果' });
-      await albums.getByRole('button', { name: '下一页' }).click();
+      const albums = page.getByRole('region', { name: '相关相册' });
+      await albums.getByRole('button', { name: '展开更多相关相册' }).click();
+      await albums.getByRole('button', { name: '加载更多相册' }).click();
       await albums.getByRole('alert').waitFor();
       assert.ok(await page.locator('.app-photo-search-card').first().isVisible());
-      await albums.getByRole('button', { name: '重试' }).click();
+      await albums.getByRole('button', { name: '重试加载更多相册' }).click();
       await albums.getByText('相册结果 2', { exact: true }).waitFor();
       assert.deepEqual(pages, [1, 2, 2]);
       assert.equal(photoSearches, 1);
@@ -579,7 +628,7 @@ async function main() {
         { id: 4, title: '空相册', count: 0 },
       ];
       const requests = [];
-      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: albums, total: 4 } }));
+      await page.route('**/api/projects/search?**', route => route.fulfill({ json: { albums: albums.map(a => ({...a, name:a.title, photoCount:a.count})), hasMore: false } }));
       await page.route('**/api/projects/*/previews*', route => {
         const id = new URL(route.request().url()).pathname.split('/')[3];
         requests.push('预览' + id);
@@ -594,6 +643,7 @@ async function main() {
         return route.fulfill({ json: [{ id: 301, url: '/api/image/old-video.MOV' }, { id: 302, url: '/api/image/old-backend.jpg' }] });
       });
       await page.goto(base + '/?q=Campus');
+      await page.getByRole('button', { name: '预览相册', exact: true }).click();
       const grid = page.locator('.app-search-project-results');
       await grid.scrollIntoViewIfNeeded();
       const card = title => grid.getByRole('article', { name: title, exact: true });
@@ -613,11 +663,12 @@ async function main() {
       }));
       const statuses = Object.fromEntries(albums.map(a => [a.id, { status: a.status, scanStatus: 'completed', doneCount: 50, selectedCount: 100 }]));
       await page.route('**/api/photos/search?**', route => route.fulfill({ json: { list: [], total: 0 } }));
-      await page.route('**/api/projects/list?**', route => route.fulfill({ json: { list: albums, total: albums.length } }));
+      await page.route('**/api/projects/search?**', route => route.fulfill({ json: { albums: albums.map(a => ({...a, name:a.title, photoCount:a.count})), hasMore: false } }));
       await page.route('**/api/projects/*/previews*', route => route.fulfill({ json: { list: images } }));
       await page.route('**/api/projects/import-status?**', route => route.fulfill({ json: { statuses } }));
       await page.route('**/api/image/broken-cover.jpg', route => route.fulfill({ status: 404 }));
       await page.goto(base + '/?q=开学');
+      await page.getByRole('button', { name: '预览相册', exact: true }).click();
       const cards = page.locator('.app-search-project-results .project-card');
       const card = cards.first(), cover = card.locator('.project-card__cover-image'), thumbs = card.locator('.project-card__thumb');
       await cover.locator('img.is-ready.is-active[src*="frame-101"]').waitFor();
@@ -815,7 +866,7 @@ async function main() {
         const paths = [];
         const capture = request => {
           const url = new URL(request.url());
-          if (url.pathname === '/api/photos/search' || url.pathname === '/api/projects/list') {
+          if (url.pathname === '/api/photos/search' || url.pathname === '/api/projects/search') {
             paths.push(url.pathname);
             assert.equal(request.headers()['x-mamage-unit-id'], mode === 'workspace-unavailable' ? 'legacy' : '1');
           }
@@ -839,7 +890,7 @@ async function main() {
           await page.locator('.app-photo-search-card').first().waitFor();
           await page.waitForLoadState('networkidle');
           assert.equal(paths.filter(p=>p==='/api/photos/search').length,1,mode+' photo searches');
-          assert.equal(paths.filter(p=>p==='/api/projects/list').length,1,mode+' album searches');
+          assert.equal(paths.filter(p=>p==='/api/projects/search').length,1,mode+' album searches');
         } finally {
           releaseLookup(); page.off('request',capture);
           await page.unroute('**/api/users/me');
@@ -4306,6 +4357,7 @@ async function main() {
             sharedFolders: name === 'sentFolderSummary' ? [sharedSummary] : [],
             preferences: { pins: name === 'pinCatalog' ? ['album:1'] : name === 'pinnedSort' ? ['album:1', 'album:9999', 'group:campus'] : name === 'smartFolderLayouts' ? ['group:term'] : name === 'sentFolderSummary' ? ['shared-folder:7'] : name === 'rootAlbumSelection' ? ['album:2'] : [], sharedRootAlbums:name === 'rootAlbumSelection' ? [2] : [], recentItems: [], colors: {} }, scope: { userId: 7, unitId: 1 },
             workspaceRevision: 1, userRevision: 1, canOrganize: true, canDeleteFolders: true };
+          else if (p === '/api/projects/search') data = { albums: [], hasMore: false };
           else if (p === '/api/projects/list') data = { list: [album], total: 1, hasMore: false };
           else if (p === '/api/projects/1') data = testAlbum;
           else if (p === '/api/folder-shares/5') data = { share: { id: 5, folderId: 'campus', originLabel: 'Another Workspace', mode: 'readonly' }, groups, albums: [album] };

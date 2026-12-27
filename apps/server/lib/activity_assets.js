@@ -8,6 +8,7 @@ const { albumClues, findCandidates, readCandidate, rankCandidates } = require('.
 const { suggestions } = require('./activity_intel_matches');
 const { loadExclusions, wasExcluded } = require('./activity_candidate_feedback');
 const { loadArchives, archiveLinked, legacySearchText } = require('./activity_article_archive');
+const { reportPhotoHits } = require('./activity_report_search');
 
 const missing = () => invalid('ACTIVITY_NOT_FOUND', '找不到对应活动或相册', 404);
 const denied = () => invalid('ACTIVITY_READ_ONLY', '需要所有关联相册的信息编辑权限', 403);
@@ -270,7 +271,8 @@ async function search(db, ctx, value, { reports = false, attachMode = false, pre
     });
   }
   if (reports && preview) {
-    return { events: await dao.previewReports(db, ctx, query, legacyBodies, projectId) };
+    const photos = await reportPhotoHits(db, ctx, query, legacyBodies, projectId);
+    return { events: await dao.previewReports(db, ctx, query, legacyBodies, projectId, photos) };
   }
   const events = await list(db, ctx, { query, reports, recovery: attachMode, legacyBodies });
   return { events: attachMode ? events.filter(e => e.canEdit) : events };

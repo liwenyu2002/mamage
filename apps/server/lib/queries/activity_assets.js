@@ -6,6 +6,7 @@ const { unitRoleAllows } = require('../access_policy');
 const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 const { mediaTypeWhere } = require('./photos');
 const { parsed } = require('../wechat_monitor_content');
+const { bodyMatches } = require('./activity_report_search');
 
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
@@ -47,8 +48,9 @@ function reportQuery(query) {
 
 // Keep pasted links and long quotations intact. Short terms must agree on
 // one linked report and one eligible album.
-function reportFilter(query, searchableBody = body, workspace, projectId) {
-  const { terms, titles, dates, exact, url, invalidDate } = reportQuery(query);
+function reportFilter(query, searchableBody = body, workspace, projectId, photoNames) {
+  const { terms: words, titles, dates, exact, url, invalidDate } = reportQuery(query);
+  const terms = photoNames ? words.filter(word => !photoNames.has(word)) : words;
   if (invalidDate) return { terms, exact, sql: '0=1', params: [] };
   // Check short metadata before reading the normalized archive body.
   const fields = ['a.title', 'a.summary', 'a.source_url', 'e.name', searchableBody];
@@ -56,14 +58,17 @@ function reportFilter(query, searchableBody = body, workspace, projectId) {
   const album = visible && `SELECT 1 FROM activity_albums binding
     JOIN projects named_album ON named_album.id=binding.project_id
     WHERE binding.event_id=e.id AND binding.detached=0 AND named_album.organization_id=? AND ${visible.sql}
-      ${projectId == null ? '' : 'AND binding.project_id=?'}`;
+      ${projectId == null ? '' : 'AND binding.project_id=?'}
+      ${photoNames ? 'AND binding.project_id=hit.projectId' : ''}`;
   const albumParams = visible ? [workspace.orgId, ...visible.params, ...(projectId == null ? [] : [projectId])] : [];
-  if (album && terms.length === 1 && !titles.length && !dates) {
+  if (album && !photoNames && terms.length === 1 && !titles.length && !dates) {
     const [term] = terms;
     return { terms, exact, sql: '(' + fields.map(column => `LOCATE(?,${column})>0`).join(' OR ') +
       ` OR EXISTS (${album} AND LOCATE(?,named_album.name)>0))`, params: [...fields.map(() => term), ...albumParams, term] };
   }
   const textFields = visible ? [...fields, 'named_album.name'] : fields;
+  // Only the remaining activity terms may use the illustrated album's context.
+  if (photoNames) textFields.push('named_album.description', 'section.name');
   const conditions = terms.map(() => '(' + textFields.map(column => `LOCATE(?,${column})>0`).join(' OR ') + ')');
   const params = terms.flatMap(term => textFields.map(() => term));
   for (const title of titles) {
@@ -321,18 +326,50 @@ function groupReports(rows) {
   return result;
 }
 
-async function previewReports(db, { scope, workspace }, query, legacyBodies, projectId) {
+// The prepared store nominates pairs, never editions or grants. Recheck the
+// exact live binding before reading its archive or loading a gallery manifest.
+async function illustratedReports(db, { scope, workspace }, query, legacyBodies, projectId, names, pairs) {
+  const prepared = reportBody(legacyBodies);
+  const filter = reportFilter(query, prepared.text, workspace, projectId, names);
+  const visible = visibleEvents(workspace, null, projectId, filter.dates);
+  const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql})
+    SELECT a.id, a.title, a.source_url AS url, r.id AS revisionId, ir.intel_id AS intelId,
+      hit.projectId, hit.photoId, b.section_id AS sectionId
+    FROM JSON_TABLE(?, '$[*]' COLUMNS (
+      assetId BIGINT PATH '$.assetId', projectId INT UNSIGNED PATH '$.projectId', photoId INT UNSIGNED PATH '$.photoId'
+    )) AS hit
+    JOIN activity_assets a ON a.id=hit.assetId
+    JOIN visible_events v ON v.id=a.event_id JOIN activity_events e ON e.id=v.id
+    JOIN activity_albums b ON b.event_id=e.id AND b.project_id=hit.projectId AND b.detached=0
+    JOIN photos p ON p.id=hit.photoId AND p.project_id=b.project_id
+    LEFT JOIN project_timeline_sections section ON section.id=b.section_id AND section.project_id=b.project_id
+    LEFT JOIN activity_intel_reviews ir ON ir.asset_id=a.id
+    ${prepared.joins}
+    WHERE a.state='linked' AND archive.asset_id IS NOT NULL
+      AND ((a.article_id IS NULL AND a.revision_id IS NULL) OR r.id IS NOT NULL)
+      AND (b.section_id IS NULL OR section.id=p.timeline_section_id) AND ${filter.sql}
+    ORDER BY hit.projectId, hit.photoId, a.id`,
+  [...prepared.params, scope, ...visible.params, JSON.stringify(pairs), scope, ...filter.params]);
+  return rows;
+}
+
+async function previewReports(db, { scope, workspace }, query, legacyBodies, projectId, photos = new Map()) {
   const prepared = reportBody(legacyBodies);
   const filter = reportFilter(query, prepared.text, workspace, projectId);
   const visible = visibleEvents(workspace, null, projectId, filter.dates);
   // Rank exact titles before applying the cap, then project authorized destinations.
-  const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
+  const terms = filter.terms.slice().reverse();
+  const positions = terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
+  const evidence = bodyMatches(prepared.text, terms);
+  const photoMatch = photos.size ? 'a.id IN (?)' : '0';
+  const photoParams = photos.size ? [[...photos.keys()]] : [];
   const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), matches AS (
-    SELECT a.id,a.event_id,TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title
+    SELECT a.id,a.event_id,TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title,
+      ${photoMatch} AS has_photo
     FROM visible_events v JOIN activity_events e ON e.id=v.id
     JOIN activity_assets a ON a.event_id=e.id ${prepared.joins}
-    WHERE a.state='linked' AND ${available} AND ${filter.sql}
-    ORDER BY exact_title DESC,a.published_at DESC,a.id DESC LIMIT 24
+    WHERE a.state='linked' AND ${available} AND (${photoMatch} OR ${filter.sql})
+    ORDER BY exact_title DESC,has_photo DESC,a.published_at DESC,a.id DESC LIMIT 24
   ), album_destinations AS (
     SELECT b.event_id, JSON_ARRAYAGG(JSON_OBJECT('projectId',p.id,'title',p.name,
       'sectionId',b.section_id,'sectionName',s.name)) AS albums
@@ -344,21 +381,22 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
     GROUP BY b.event_id
   )
   SELECT a.event_id, e.name AS eventName, DATE_FORMAT(e.event_date,'%Y-%m-%d') AS eventDate,
-    IF(ROW_NUMBER() OVER (PARTITION BY a.event_id ORDER BY matches.exact_title DESC,a.published_at DESC,a.id DESC)=1,
+    IF(ROW_NUMBER() OVER (PARTITION BY a.event_id ORDER BY matches.exact_title DESC,matches.has_photo DESC,a.published_at DESC,a.id DESC)=1,
       destinations.albums,NULL) AS albums,
     a.id, a.title, a.source_url AS url, a.channel,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
     SUBSTRING(${prepared.text},${positions ? `GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35)` : '1'},120) AS excerpt,
-    LEFT(a.summary,120) AS summary
+    LEFT(a.summary,120) AS summary, ${evidence.sql} AS evidence
   FROM matches JOIN activity_assets a ON a.id=matches.id
   JOIN activity_events e ON e.id=matches.event_id
   JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
   ORDER BY MAX(matches.exact_title) OVER (PARTITION BY a.event_id) DESC,
-    e.event_date DESC,e.id DESC,matches.exact_title DESC,a.published_at DESC,a.id DESC`,
-  [...prepared.params, scope, ...visible.params, filter.exact, scope, ...filter.params,
-    ...(projectId == null ? [] : [projectId]), ...filter.terms.slice().reverse(), scope]);
+    MAX(matches.has_photo) OVER (PARTITION BY a.event_id) DESC,
+    e.event_date DESC,e.id DESC,matches.exact_title DESC,matches.has_photo DESC,a.published_at DESC,a.id DESC`,
+  [...prepared.params, scope, ...visible.params, filter.exact, ...photoParams, scope, ...photoParams, ...filter.params,
+    ...(projectId == null ? [] : [projectId]), ...terms, ...evidence.params, scope]);
   const events = new Map();
-  for (const { event_id, eventName, eventDate, albums, ...report } of rows) {
+  for (const { event_id, eventName, eventDate, albums, evidence: flags, ...report } of rows) {
     const id = Number(event_id);
     if (!events.has(id)) events.set(id, { id, name: eventName, date: eventDate, reports: [],
       albums: parsed(albums, []).sort((a, b) => a.projectId - b.projectId).map(album => {
@@ -366,7 +404,13 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
         return { ...album, needsReview, sectionName: needsReview ? '原环节已删除，待重新选定' : album.sectionName };
       }),
     });
-    events.get(id).reports.push(report);
+    const photo = photos.get(report.id);
+    const matchKinds = evidence.kinds(parsed(flags, []), photo?.names);
+    if (photo) {
+      matchKinds.unshift('photo');
+      report.matchedPhotoId = photo.photoId;
+    }
+    events.get(id).reports.push({ ...report, matchKinds });
   }
   return [...events.values()];
 }
@@ -570,5 +614,5 @@ async function record(db, ctx, eventId, action, { projectId = null, sectionId = 
 
 module.exports = { visibleEvents, project, hasBinding, lockSection, hasDifferentVisibility, createEventIfAbsent, bindAlbum, detachAlbum,
   byUrl, lockIntelVersion, createAsset, recordIntelReview, setAssetState,
-  eventRows, counts, reportsByEvent, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, authorizedArticleImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
+  eventRows, counts, reportsByEvent, reportQuery, illustratedReports, previewReports, legacyReportCandidates, linkedArticleEvent, archivedImage, authorizedArticleImage, lockArchiveCapture, archiveApprovalId, archivedImageInventory, insertArchivedImages,
   assets, record, excludedCandidateSources, linkedArticles, articleSnapshots, albumPhotoRevision, albumThumbnails };

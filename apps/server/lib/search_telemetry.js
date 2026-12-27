@@ -57,7 +57,7 @@ function resultPlan(search) {
 
 function searchRequestLogTarget(req) {
   const rootCallback = req.path === '/' && Object.keys(req.query || {}).some(key => ['code', 'state', 'error'].includes(key));
-  return rootCallback || /^(?:\/api\/photos\/search\/?$|\/api\/photos\/zip(?:-ticket)?\/?$|\/api\/activity-assets\/|\/api\/auth\/)/i.test(req.path || '') ? req.path : req.url;
+  return rootCallback || /^(?:\/api\/(?:photos\/search|projects\/(?:search|list))\/?$|\/api\/photos\/zip(?:-ticket)?\/?$|\/api\/activity-assets\/|\/api\/auth\/)/i.test(req.path || '') ? req.path : req.url;
 }
 
 function buildSearchEvent(input, { now = Date.now(), retentionDays = 30 } = {}) {

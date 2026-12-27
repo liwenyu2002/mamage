@@ -6,9 +6,28 @@
   min-width: 0;
   margin: 8px auto 0;
   display: grid;
+  align-content: start;
+  grid-template-columns: minmax(0, 1fr);
   gap: 18px;
   color: var(--glass-ink);
   font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+.app-search-related {
+  display: grid;
+  min-width: 0;
+  gap: 16px 12px;
+  grid-template-columns: minmax(0, 1fr);
+}
+.app-search-related:empty { display: none; }
+@media (min-width: 720px) {
+  .app-search-related:has(.related-albums[data-single="true"]):has(.related-reports[data-expanded="false"]) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (min-width: 1000px) {
+  .app-search-related:has(.related-albums[data-single="true"]):has(.related-reports[data-expanded="false"][data-single="false"]) {
+    grid-template-columns: minmax(0, 1fr) minmax(0, calc((100% - 12px) * 2 / 3 + 4px));
+  }
 }
 .app-search-page__header { display: flex; align-items: start; justify-content: space-between; gap: 12px; }
 .app-search-page__header h1 {
@@ -123,6 +142,6 @@
   font-size: 15px;
   text-align: center;
 }
-.photo-search-empty > svg { width: 24px; height: 24px; color: var(--glass-muted); }
+.search-feedback > svg, .photo-search-empty > svg { flex: none; width: 22px; height: 22px; color: var(--glass-muted); }
 .photo-search-empty .search-feedback__copy { flex: none; }
 .photo-search-empty .search-feedback__copy > span { font-size: 13px; }

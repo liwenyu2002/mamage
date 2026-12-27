@@ -84,7 +84,7 @@ test('exact title chooses its own archived edition; source warnings keep the man
     if (url.pathname === '/fixture.js') return route.fulfill({ contentType: 'text/javascript', body: code });
     if (url.pathname === '/api/activity-assets/search') {
       const sharedUrl = 'https://edition.invalid/article';
-      const exact = { id: 33, title: '精确报道标题', url: sharedUrl };
+      const exact = { id: 33, title: '精确报道标题', url: sharedUrl, matchKinds: ['photo'], matchedPhotoId: 101 };
       return route.fulfill({ json: { events: [
         { id: 27, name: '另一场活动', albums: [{ projectId: 73, title: '精确报道标题' }],
           reports: [{ id: 37, title: '另一版报道', url: sharedUrl, excerpt: '正文提及精确报道标题' }] },
@@ -95,6 +95,9 @@ test('exact title chooses its own archived edition; source warnings keep the man
     }
     if (url.pathname === '/api/activity-assets/albums/71/articles/33') {
       return route.fulfill({ json: { blocks: [{ type: 'paragraph', text: '精确版本归档正文' }] } });
+    }
+    if (url.pathname === '/api/activity-assets/albums/74/articles/38') {
+      return route.fulfill({ json: { blocks: [{ type: 'paragraph', text: '分会场归档正文' }] } });
     }
     if (url.pathname === '/api/ai/news/generate/batch') {
       const { testCase } = route.request().postDataJSON();
@@ -108,9 +111,15 @@ test('exact title chooses its own archived edition; source warnings keep the man
   const results = page.getByRole('region', { name: '相关报道' });
   const first = results.locator('.related-reports__item').first();
   await first.getByRole('button', { name: '主会场相册', exact: true }).waitFor();
-  await results.getByRole('group', { name: '精确报道标题 分会场相册', exact: true }).waitFor();
+  assert.equal(await results.locator('.related-reports__item').count(), 1);
+  await first.getByText('配图出镜').waitFor();
+  assert.equal(await first.getByRole('button', { name: /配图出镜/ }).count(), 0, 'no preview without a callback');
+  await results.getByRole('button', { name: '展开更多' }).press('Enter');
+  assert.equal(await results.locator('.related-reports__item').count(), 3);
+  const alternate = results.getByRole('group', { name: '精确报道标题 分会场相册', exact: true });
+  await alternate.waitFor();
   assert.equal(await first.getByRole('button', { name: '分会场相册', exact: true }).count(), 0);
-  await first.locator('h3 button').click();
+  await first.locator('h3 button').press('Enter');
   const reader = page.getByRole('dialog');
   await reader.getByText('精确版本归档正文').waitFor();
   await reader.getByRole('button', { name: '用于写稿' }).click();
@@ -118,6 +127,15 @@ test('exact title chooses its own archived edition; source warnings keep the man
   await page.keyboard.press('Escape');
   await reader.waitFor({ state: 'detached' });
   assert.equal(await results.locator('h3 button', { hasText: '精确报道标题' }).count(), 2);
+
+  const readAlternate = alternate.getByRole('button', { name: '精确报道标题', exact: true });
+  await readAlternate.press('Enter');
+  await reader.getByText('分会场归档正文').waitFor();
+  await reader.getByRole('button', { name: '用于写稿' }).click();
+  assert.deepEqual(await page.evaluate(() => window.selection), [28, 38, undefined]);
+  await page.keyboard.press('Escape');
+  await reader.waitFor({ state: 'detached' });
+  assert.ok(await readAlternate.evaluate(el => document.activeElement === el));
 
   const other = results.locator('.related-reports__item').filter({ has: page.getByRole('heading', { name: '另一版报道' }) });
   await other.getByRole('button', { name: '选择写稿平台' }).click();

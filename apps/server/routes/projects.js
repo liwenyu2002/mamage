@@ -4,6 +4,7 @@ const { readPhotoTags: parseTags } = require('../lib/photo_tags');
 const { getScopedOrgIdFromReq, isDemoRequest } = require('../lib/gallery_scope');
 // routes/projects.js
 const projectsDao = require('../lib/queries/projects');
+const { searchProjects } = require('../lib/queries/project_search');
 const { getMediaKind } = require('../lib/editor_shared/mediaKind.mjs');
 const express = require('express');
 const { attachVideoProcessingState } = require('../lib/video_processing_state');
@@ -316,6 +317,44 @@ router.get('/scenery', async (req, res) => {
   }
 });
 
+// Search and compact cards share the same read gate, including explicit demo access.
+async function authorizeProjectCards(req, res) {
+  res.set('Cache-Control', 'private, no-store');
+  if (!req.user && (req.get('authorization') || !isDemoRequest(req))) {
+    throw new WorkspaceAccessError('Invalid token', 401);
+  }
+  if (req.user && !await hasPermissionForRole(req.user.role, 'photos.view')) {
+    throw new WorkspaceAccessError('forbidden');
+  }
+}
+
+// GET /api/projects/search?q=...&limit=6&offset=0 — register before /:id.
+router.get('/search', async (req, res) => {
+  try {
+    await populateReqUserFromAuthIfPresent(req);
+    await authorizeProjectCards(req, res);
+    const orgId = getScopedOrgIdFromReq(req);
+    const workspace = await resolveWorkspace(req);
+    const { q = '', offset: rawOffset = '0' } = req.query;
+    const limit = parseRecordId(req.query.limit ?? '6');
+    const offset = typeof rawOffset === 'string' && /^\d+$/.test(rawOffset) ? Number(rawOffset) : NaN;
+    if (typeof q !== 'string' || q.trim().length > 160 || !limit || limit > 20 || !Number.isSafeInteger(offset)) {
+      return res.status(400).json({ error: 'INVALID_PROJECT_SEARCH' });
+    }
+    const { albums, hasMore } = await searchProjects(pool, { orgId, workspace, q, limit, offset });
+    return res.json({
+      albums: albums.map(({ coverId, coverPath, ...album }) => ({
+        ...album, coverUrl: mediaUrl(req, coverPath, coverId, workspace.unitId),
+      })),
+      hasMore,
+    });
+  } catch (err) {
+    if (sendWorkspaceError(res, err)) return;
+    console.error('[GET /api/projects/search]', err.code || err.name);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
 // ==============================
 // 2. 项目列表：GET /api/projects/list
 //    支持分页 + keyword 搜索
@@ -342,13 +381,7 @@ router.get('/list', async (req, res) => {
     const dateFrom = DATE_RE.test(dateFromRaw) ? dateFromRaw : null;
     const dateTo = DATE_RE.test(dateToRaw) ? dateToRaw : null;
     await populateReqUserFromAuthIfPresent(req);
-    if (compact) {
-      res.set('Cache-Control', 'private, no-store');
-      if (!req.user && (req.get('authorization') || !isDemoRequest(req))) {
-        return res.status(401).json({ error: 'Invalid token' });
-      }
-      if (req.user && !await hasPermissionForRole(req.user.role, 'photos.view')) return res.status(403).json({ error: 'forbidden' });
-    }
+    if (compact) await authorizeProjectCards(req, res);
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
     const { rows, total } = await projectsDao.listProjectsPage(pool, {

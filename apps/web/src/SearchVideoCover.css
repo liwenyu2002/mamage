@@ -1,0 +1,29 @@
+.search-video-cover {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: #eff8ff;
+  background: radial-gradient(ellipse at top left, #517a86, transparent 80%),
+    linear-gradient(130deg, #364b68, #202c44);
+}
+
+:root[data-glass-theme='dark'] .search-video-cover {
+  background: radial-gradient(ellipse at top left, #345964, transparent 80%),
+    linear-gradient(130deg, #25374a, #151b29);
+}
+
+.search-video-cover svg {
+  width: clamp(24px, 19%, 44px);
+  height: auto;
+  margin-bottom: 8px;
+}
+
+.search-video-cover :is(img, canvas) {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}

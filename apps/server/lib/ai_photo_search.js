@@ -157,14 +157,26 @@ function extractSinglePersonQuery(query) {
     ? remaining.replace(/(?:画面|照片|图片|相片)(?:里|中)(?:面)?(?=\s|$)/g, ' ') : remaining };
 }
 
+// Media words can be standalone filters or suffixes (e.g. 典礼的录像).
+// Keep them in compound topics such as 视频会议、照片墙.
+const MEDIA_WORDS = /[:：]?(?:(不要|排除|不含|去掉)\s*)?(视频|录像|照片|图片|相片|\b(?:videos?|images?|photos?)\b)(?:[:：]|[和或与](?=视频|录像|照片|图片|相片)|(?=$|[\s，。！？；、,!?;|]))/gi;
+
+function extractMediaWords(query) {
+  const types = new Set();
+  const remaining = query.replace(MEDIA_WORDS, (_, negative, word) => {
+    const video = /^(?:视频|录像|video)/i.test(word);
+    types.add(video !== Boolean(negative) ? 'video' : 'image');
+    return ' ';
+  });
+  return { mediaType: types.size === 1 ? [...types][0] : 'all', remaining };
+}
+
 function heuristicPhotoSearchPlan(query) {
-  const original = String(query || '').replace(/^\s*(?:ai|智能)\s*[:：]\s*/i, '').trim().slice(0, 160);
+  const original = String(query || '').replace(/^\s*(?:ai|智能|快速|普通)\s*[:：]\s*/i, '').trim().slice(0, 160);
   const clothing = extractNegatedClothing(original);
   const dates = photoSearchDates(clothing.remaining);
   const single = extractSinglePersonQuery(dates.remaining);
-  let mediaType = 'all';
-  if (/(?:只要|只看|仅看|搜索|找).{0,4}(?:视频|录像)|\bvideo\b/i.test(original)) mediaType = 'video';
-  else if (/(?:只要|只看|仅看).{0,4}(?:照片|图片|相片)|\bimage\b|\bphoto\b/i.test(original)) mediaType = 'image';
+  const { mediaType, remaining } = extractMediaWords(single.remaining);
 
   let quality = 'any';
   if (/(?:不推荐|废片|淘汰|拒绝|较差)/.test(original)) quality = 'rejected';
@@ -178,16 +190,16 @@ function heuristicPhotoSearchPlan(query) {
   const peopleMode = /(?:一起|同框|同时出现|和|与|跟)/.test(original) ? 'all' : 'any';
   const peopleOnly = /(?:只有|仅有|只出现|单独|独自|单人照|单人照片|不要其他人|没有其他人)/.test(original);
   const excludeTerms = [...clothing.excludeTerms];
-  clothing.remaining.replace(/(?:不要|排除|不含|去掉)([\u4e00-\u9fffA-Za-z0-9_-]{1,12})/g, (_, term) => {
+  remaining.replace(/(?:不要|排除|不含|去掉)([\u4e00-\u9fffA-Za-z0-9_-]{1,12})/g, (_, term) => {
     excludeTerms.push(term.replace(/(?:的)?(?:照片|图片|视频)$/g, ''));
     return _;
   });
-  const cleaned = single.remaining
+  const cleaned = remaining
     .replace(/\bAI\s*(?=不推荐|推荐|中等)/gi, ' ')
     .replace(/(?:帮我|请|麻烦)?(?:找|搜索|检索|查找|看看|看一下|给我)/g, ' ')
     .replace(/(?:(?:画面|照片|图片|相片)(?:里|中)?)?(?:只有|仅有|只出现|单独|独自)/g, ' ')
     .replace(/(?:不要|没有)其他人|单人(?:照|照片)?/g, ' ')
-    .replace(/(?:只要|只看|仅看|一些|一张|几张|所有|相关|里面|画面中|照片|图片|相片|视频|录像)/g, ' ')
+    .replace(/(?:只要|只看|仅看|一些|一张|几张|所有|相关|里面|画面中)/g, ' ')
     .replace(/(?:推荐|精选|最好|最佳|高质量|中等|普通|一般|尚可|不推荐|废片|淘汰|拒绝|较差|最新|最近|刚上传)/g, ' ')
     .replace(/(?:不要|排除|不含|去掉)[\u4e00-\u9fffA-Za-z0-9_-]{1,12}/g, ' ')
     .replace(/[，。！？；、,!?;|]+/g, ' ')
@@ -252,7 +264,7 @@ async function callSearchModel(query, selection, config) {
     'peopleOnly 是布尔值。用户说“只有某人、仅某人、某人单独、不要其他人”时必须为 true，表示画面不能出现目标以外的人脸；其他情况为 false。',
     'mediaType 只能是 all/image/video；quality 只能是 any/recommended/medium/rejected；sort 只能是 relevance/newest/quality。',
     'dateFrom/dateTo 只能是 YYYY-MM-DD 或 null。没有信息的数组给 []，枚举字段使用默认 all/any/relevance。',
-  ]).join('\n');
+  ]).concat('姓名和活动主题是独立的必要条件。被摄者放 people，普通活动主题放 mustTerms。只有明确指定摄影者、相册或环节时才使用 photographers、projects 或 timelineSections。').join('\n');
   const timeout = selection ? Math.max(REQUEST_TIMEOUT_MS, 25_000) : REQUEST_TIMEOUT_MS;
   const parsed = await requestTextObject(config, {
     messages: [
@@ -339,5 +351,6 @@ module.exports = {
   interpretPhotoSearch,
   normalizePhotoSearchPlan,
   photoSearchDates,
+  extractMediaWords,
   shouldUseAiPhotoSearch,
 };

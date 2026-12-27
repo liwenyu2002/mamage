@@ -53,6 +53,7 @@ const lazyWithPreload = (loader) => {
 
 const AlbumDesktop = lazyWithPreload(() => import(/* webpackChunkName: "album-desktop" */'./AlbumDesktop'));
 const ActivityLookup = lazyWithPreload(() => import(/* webpackChunkName: "activity-lookup" */'./ActivityLookup'));
+const RelatedAlbums = lazyWithPreload(() => import(/* webpackChunkName: "related-albums" */'./RelatedAlbums'));
 const RelatedReports = lazyWithPreload(() => import(/* webpackChunkName: "related-reports" */'./RelatedReports'));
 const MediaStudioNav = lazyWithPreload(() => import(/* webpackChunkName: "media-studio-nav" */'./MediaStudioNav'));
 const ProjectDetail = lazyWithPreload(() => import(/* webpackChunkName: "project-detail" */'./ProjectDetail'));
@@ -90,6 +91,14 @@ function mediaPlatformFromPath(pathname) {
   return null;
 }
 
+function mediaCountLabel(items, total) {
+  const count = total || items.length;
+  if (count > items.length && items.some(item => item.mediaType === 'video')) return count + ' 项影像';
+  if (items.every(item => item.mediaType === 'video')) return count + ' 个视频';
+  if (items.some(item => item.mediaType === 'video')) return count + ' 项影像';
+  return count + ' 张照片';
+}
+
 function LazyPanel({ children, title = '正在加载功能' }) {
   return (
     <React.Suspense
@@ -102,6 +111,63 @@ function LazyPanel({ children, title = '正在加载功能' }) {
       {children}
     </React.Suspense>);
 
+}
+
+function normalizeProjectCards(projectResult) {
+  return projectResult.list.map((project) => {
+    const id = project?.id ?? project?.projectId ?? project?._id;
+    const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
+    const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
+    const description = project?.description ?? project?.intro ?? '';
+    const date = project?.date ?? project?.shootDate ?? project?.updatedAt ?? project?.createdAt ?? '';
+    const startDate = project?.eventDate ?? project?.startDate ?? project?.date ?? project?.shootDate ?? null;
+    const createdAt = project?.createdAt ?? project?.created_at ?? project?.updatedAt ?? null;
+    const updatedAt = project?.updatedAt ?? project?.updated_at ?? project?.modifiedAt ?? project?.modified_at ?? null;
+    const baseImages = Array.isArray(project?.previewImages) ?
+    project.previewImages :
+    Array.isArray(project?.images) ?
+    project.images :
+    [];
+    const normalizedImages = baseImages.map(pickProjectPreviewSrc).filter(Boolean).map(resolveAssetUrl);
+    const resolvedCover = [project?.coverThumbUrl, project?.coverUrl, project?.cover]
+      .map(pickProjectPreviewSrc).map(resolveAssetUrl).find(Boolean) || normalizedImages[0] || null;
+    const resolvedThumbnails = [...new Set(normalizedImages)].filter(src => src !== resolvedCover).slice(0, 6);
+    const count = project?.photoCount ?? (Array.isArray(project?.photoIds) ? project.photoIds.length : undefined) ?? project?.count ?? normalizedImages.length;
+    const shareLineage = Array.isArray(project?.meta?.shareLineage) ? project.meta.shareLineage : [];
+    const lastShare = shareLineage[shareLineage.length - 1];
+    const originLabel = [lastShare?.organizationName, lastShare?.unitName].filter(Boolean).join(' / ');
+
+    return {
+      id,
+      title,
+      subtitle,
+      description,
+      originLabel,
+      date,
+      startDate,
+      createdAt,
+      updatedAt,
+      count,
+      images: normalizedImages,
+      cover: resolvedCover,
+      coverSrc: resolvedCover,
+      thumbnails: resolvedThumbnails,
+      previewPhotos: baseImages,
+      ...(projectResult.compact && {
+        previewSeeded: Array.isArray(project?.previewImages), allowLegacyPreviewFallback: false,
+        previewVersion: projectResult.version,
+      }),
+    };
+  }).filter((project) => project.id != null);
+}
+
+function ProjectCards({ items, previewScope, onOpen, onHoverIntent, demo = false }) {
+  const projectImportStatuses = useProjectImportStatuses(items, {
+    userId: previewScope?.userId, unitId: previewScope?.unitId, demo,
+  });
+  return items.map(project => <ProjectCard key={project.id} {...project}
+    previewScope={previewScope} importStatus={projectImportStatuses[project.id]} onHoverIntent={onHoverIntent}
+    onClick={() => onOpen(project.id)} onPreviewOpen={photo => onOpen(project.id, photo)} />);
 }
 
 function LazySilent({ children }) {
@@ -147,8 +213,10 @@ function AppSession() {
   const listRoute = libraryRoute && !routeUrl.searchParams.get('projectId') && !routeUrl.searchParams.has('sharedFolder');
   const globalQuery = libraryRoute && !routeUrl.searchParams.has('projectId') &&
   !routeUrl.searchParams.has('folder') && !routeUrl.searchParams.has('sharedFolder') ? routeQuery : '';
-  const photoSearchMode = Boolean(globalQuery);
-  const shouldLoadProjectList = listRoute && (isDemoPath || photoSearchMode);
+  const photoSearchMode = Boolean(globalQuery.trim());
+  // Global search loads compact, permission-scoped album hits. Keep the
+  // public demo on its own catalog instead of loading both result sets.
+  const shouldLoadProjectList = listRoute && isDemoPath;
   const displaySettings = useViewerAppearance();
 
   const [projectResult, setProjectResult] = React.useState(null);
@@ -743,60 +811,10 @@ function AppSession() {
 
   const normalizedProjects = React.useMemo(() => {
     if (!projectResult || projectResult.scope !== listScope) return [];
-    return projectResult.list.map((project) => {
-      const id = project?.id ?? project?.projectId ?? project?._id;
-      const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
-      const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
-      const description = project?.description ?? project?.intro ?? '';
-      const date = project?.date ?? project?.shootDate ?? project?.updatedAt ?? project?.createdAt ?? '';
-      const startDate = project?.eventDate ?? project?.startDate ?? project?.date ?? project?.shootDate ?? null;
-      const createdAt = project?.createdAt ?? project?.created_at ?? project?.updatedAt ?? null;
-      const updatedAt = project?.updatedAt ?? project?.updated_at ?? project?.modifiedAt ?? project?.modified_at ?? null;
-      const baseImages = Array.isArray(project?.previewImages) ?
-      project.previewImages :
-      Array.isArray(project?.images) ?
-      project.images :
-      [];
-      const normalizedImages = baseImages.map(pickProjectPreviewSrc).filter(Boolean).map(resolveAssetUrl);
-      const resolvedCover = [project?.coverThumbUrl, project?.coverUrl, project?.cover]
-        .map(pickProjectPreviewSrc).map(resolveAssetUrl).find(Boolean) || normalizedImages[0] || null;
-      const resolvedThumbnails = [...new Set(normalizedImages)].filter(src => src !== resolvedCover).slice(0, 6);
-      const count = project?.photoCount ?? (Array.isArray(project?.photoIds) ? project.photoIds.length : undefined) ?? project?.count ?? normalizedImages.length;
-      const shareLineage = Array.isArray(project?.meta?.shareLineage) ? project.meta.shareLineage : [];
-      const lastShare = shareLineage[shareLineage.length - 1];
-      const originLabel = [lastShare?.organizationName, lastShare?.unitName].filter(Boolean).join(' / ');
-
-      return {
-        id,
-        title,
-        subtitle,
-        description,
-        originLabel,
-        date,
-        startDate,
-        createdAt,
-        updatedAt,
-        count,
-        images: normalizedImages,
-        cover: resolvedCover,
-        coverSrc: resolvedCover,
-        thumbnails: resolvedThumbnails,
-        previewPhotos: baseImages,
-        ...(projectResult.compact && {
-          previewSeeded: Array.isArray(project?.previewImages), allowLegacyPreviewFallback: false,
-          previewVersion: projectResult.version,
-        }),
-      };
-    }).filter((project) => project.id != null);
-
+    return normalizeProjectCards(projectResult);
   }, [projectResult, listScope]);
 
-  const showLibraryCards = selectedNav === 'projects' && !personalView && !currentProjectId &&
-    (isDemoPath || currentUser && photoSearchMode);
-  const projectImportStatuses = useProjectImportStatuses(showLibraryCards ? normalizedProjects : [], {
-    userId: currentUser?.id, unitId: pageWorkspaceId, demo: isDemoPath,
-  });
-
+  const showLibraryCards = isDemoPath && selectedNav === 'projects' && !personalView && !currentProjectId;
   const currentProject = React.useMemo(() => {
     if (!currentProjectId || reviewingAlbumTransfer) return null;
     const sid = String(currentProjectId);
@@ -987,9 +1005,8 @@ function AppSession() {
       {loading ? <div className="mamage-grid-state"><AppLoadingState title="正在加载相册" compact /></div>
         : error ? <div className="mamage-grid-state"><SearchFailure error={error}
           onRetry={() => loadProjects(projectQuery, error.page)} /></div>
-        : normalizedProjects.length ? normalizedProjects.map(project => <ProjectCard key={project.id} {...project}
-          previewScope={previewScope} importStatus={projectImportStatuses[project.id]} onHoverIntent={preloadProjectDetail}
-          onClick={() => handleSelectProject(project.id)} onPreviewOpen={photo => handleSelectProject(project.id, photo)} />)
+        : normalizedProjects.length ? <ProjectCards items={normalizedProjects} demo
+          onOpen={handleSelectProject} onHoverIntent={preloadProjectDetail} />
         : <div className="mamage-grid-state"><Empty description="暂无相册" /></div>}
     </div>
     {!loading && !error && (projectPage > 1 || projectHasMore) && <nav className="app-project-pager" aria-label="相册分页">
@@ -1301,11 +1318,20 @@ function AppSession() {
               </div>
             </header>
 
-            {openReportLookup && !photoSearch.unconfirmed && <LazySilent>
-              <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} scope={previewScope} onWrite={openWriting}
-                onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
-            </LazySilent>}
-            {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} />}
+            <div className="app-search-related">
+              {searchOptions && previewScope && !workspaceSwitching && !photoSearch.unconfirmed && <LazySilent>
+                <RelatedAlbums key={JSON.stringify([previewScope, workspaceRevision, globalQuery])}
+                  query={searchOptions.q} scope={previewScope} onOpenAlbum={id => handleSelectProject(id)}
+                  renderPreviews={list => <ProjectCards items={normalizeProjectCards({ list })} previewScope={previewScope}
+                    onOpen={handleSelectProject} onHoverIntent={preloadProjectDetail} />} />
+              </LazySilent>}
+              {openReportLookup && !photoSearch.unconfirmed && <LazySilent>
+                <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} scope={previewScope} onWrite={openWriting}
+                  onOpenPhoto={id => openMediaRoute(id, 'previewId')}
+                  onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
+              </LazySilent>}
+            </div>
+            {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} query={globalQuery} />}
             <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
               phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
               onRefresh={photoSearch.refresh}
@@ -1320,7 +1346,7 @@ function AppSession() {
 
             {photoSearchResults.length > 0 && <section aria-labelledby={photoSearch.unconfirmed ? undefined : 'search-photos-title'}
               aria-label={photoSearch.unconfirmed ? '未确认照片列表' : undefined}>
-              {!photoSearch.unconfirmed && <h2 id="search-photos-title">找到 {photoSearchTotal || photoSearchResults.length} 张照片</h2>}
+              {!photoSearch.unconfirmed && <h2 id="search-photos-title">找到 {mediaCountLabel(photoSearchResults, photoSearchTotal)}</h2>}
               <div className="app-photo-search-grid">
                 {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
                   photo={photo} index={index} demo={isDemoPath} workspaceId={pageWorkspaceId} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
@@ -1331,7 +1357,7 @@ function AppSession() {
               </div>}
             </section>}
 
-            {!photoSearch.unconfirmed && (error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
+            {isDemoPath && !photoSearch.unconfirmed && (error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
               className="app-search-project-results" aria-labelledby="search-albums-title">
               <h2 id="search-albums-title">相册结果</h2>
               {loading ? <SearchSkeleton count={4} /> : projectGrid}

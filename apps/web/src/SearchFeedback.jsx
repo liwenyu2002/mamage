@@ -1,5 +1,6 @@
 import React from 'react';
 import SearchMatchText from './SearchMatchText';
+import SearchVideoCover from './SearchVideoCover';
 import PhotoAlbumLink from './PhotoAlbumLink';
 import PhotoStationButton from './PhotoStationButton';
 import { formatVideoSemanticTime } from './utils/videoTime';
@@ -21,8 +22,10 @@ export function SearchScopeHeading({ title, description, total }) {
   </div>;
 }
 
-export function SearchCriteria({ search }) {
+export function SearchCriteria({ search, query }) {
   if (!Array.isArray(search?.chips) || !search.chips.length) return null;
+  if (query && !search.aiUsed && !search.visual && search.chips.length === 1 &&
+      search.chips[0] === '内容：' + query.trim()) return null;
   const mode = search.visual ? '视觉核验' : search.aiUsed ? 'AI 解析' : '条件匹配';
   return <div className="app-search-insight" aria-label="智能搜索理解结果">
     <span className={'app-search-insight__mode' + (search.aiUsed ? ' is-ai' : '')}><IconSparkleAI />{mode}</span>
@@ -50,6 +53,15 @@ function albumAnalysisMessage(search) {
 export function SearchEmpty({ search, scoped = false, unconfirmed = false, reports }) {
   if (reports?.inline || unconfirmed || search?.relatedAvailable || albumAnalysisMessage(search)
     || (search?.visual && !search.visual.coverageComplete)) return null;
+  if (!scoped && !reports && search?.plan?.photoTextTerm) {
+    return <div className="search-feedback" role="status">
+      <IconSearch aria-hidden="true" />
+      <div className="search-feedback__copy">
+        <strong>没有匹配的照片或视频</strong>
+        <span>已查找单张素材中的“{search.plan.photoTextTerm}”。相册介绍和报道署名不作为出镜依据。</span>
+      </div>
+    </div>;
+  }
   return <Empty className="photo-search-empty" description={<>
     <IconSearch aria-hidden="true" />
     {reports ? <>
@@ -93,7 +105,8 @@ export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, 
     <button type="button" className="search-preview-button" disabled={!canPreview} onClick={() => onPreview(photo)}
       {...dragProps}
       title={canPreview ? title : undefined} aria-label={previewLabel} aria-describedby={descriptionId}>
-      {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : !video && <IconSimilarStack />}
+      {video ? <SearchVideoCover photo={photo} /> : photo.thumbUrl
+        ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : <IconSimilarStack />}
       {video && <span className="search-media-badge" aria-hidden="true">▶ 视频</span>}
     </button>
     <div className="app-photo-search-card__foot">

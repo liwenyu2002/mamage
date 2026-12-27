@@ -1,5 +1,5 @@
 import React from 'react';
-import { Images, Newspaper } from 'lucide-react';
+import { ArrowUpRight, Images, Newspaper } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import WriteFromArticle from './WriteFromArticle';
@@ -7,18 +7,33 @@ import { AlbumArticleReader as Reader } from './activityDialogs';
 import { searchReports, ReportSnippet } from './ReportSearch';
 import { useNavigationState } from './useNavigation';
 import useReportReader from './useReportReader';
-import useMaxWidth from './useMaxWidth';
-import './RelatedReports.css';
 
-const DISPLAY = 3;
+// Search can share a row with an album. Measure the space inside this section,
+// since viewport width alone cannot tell how many cards fit beside it.
+function useReportColumns(ready) {
+  const grid = React.useRef(null);
+  const [columns, setColumns] = React.useState(1);
+  React.useLayoutEffect(() => {
+    const node = grid.current;
+    if (!node) return;
+    const measure = () => setColumns(Math.min(3, Math.max(1, Math.floor((node.clientWidth + 12) / 316))));
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [ready]);
+  return [grid, columns];
+}
+
 const ALBUMS = 2;
 
-export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
+export default function RelatedReports({ query, scope, onOpenAlbum, onOpenPhoto, onWrite }) {
   const reportListId = React.useId();
   const [results, setResults] = React.useState(null);
   const { read, controlId, reader } = useReportReader('relatedReader', scope, results);
   const [expanded, setExpanded] = useNavigationState('relatedReportsExpanded', false);
-  const limit = useMaxWidth(660) ? 1 : DISPLAY;
+  const [grid, columns] = useReportColumns(Boolean(results?.length));
   // App keys the component by query and workspace. A slow or unavailable
   // report service must never delay, replace or change photo results.
   React.useEffect(() => {
@@ -31,36 +46,47 @@ export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
   }, [query]);
 
   if (!results?.length) return null;
-  const visible = expanded ? results : results.slice(0, limit);
-  const more = results.length > limit || results.some(hit => hit.albums.length > ALBUMS);
-  return <section className="related-reports" aria-label="相关报道">
+  const distinct = results.filter(hit => !hit.additionalEdition);
+  const collapsed = distinct.slice(0, columns);
+  const visible = expanded ? results : collapsed;
+  const displayColumns = Math.min(columns, visible.length);
+  const more = expanded || results.length > collapsed.length || collapsed.some(hit => hit.albums.length > ALBUMS);
+  return <section className="related-reports" aria-label="相关报道" data-single={distinct.length === 1} data-expanded={expanded}>
     <div className="related-reports__heading">
-      <h2><Newspaper size={16} aria-hidden="true" />相关报道</h2>
-      {more && <Button size="small" theme="borderless" aria-expanded={expanded}
+      <h2><Newspaper size={15} aria-hidden="true" />相关报道</h2>
+      {more && <Button size="small" theme="borderless" aria-expanded={expanded} aria-controls={reportListId}
         onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开更多'}</Button>}
     </div>
-    <div className="related-reports__grid">
+    <div className="related-reports__grid" id={reportListId} ref={grid}
+      style={{ gridTemplateColumns: `repeat(${displayColumns}, minmax(0, 1fr))` }}>
       {visible.map(({ article, albums }) => {
         const key = `${article.eventId}:${article.id}`;
         const headingId = `${reportListId}-title-${key}`;
+        const detailId = `${reportListId}-detail-${key}`;
         const albumId = `${reportListId}-album-${key}`;
+        const title = article.title?.trim() || '阅读报道';
         return <GlassPopoverPanel key={key} className="related-reports__item" role="group"
           aria-labelledby={`${headingId} ${albumId}`}>
-          <div className="related-reports__top">
-            <small>{article.meta}</small>
-            <WriteFromArticle article={{ ...article, albums }} onWrite={onWrite} />
+          {article.meta && <small className="related-reports__meta" title={article.meta}>{article.meta}</small>}
+          <div className="related-reports__headline">
+            <h3 id={headingId}><button type="button" aria-haspopup="dialog" aria-describedby={detailId}
+              title={title} id={controlId(article, albums[0].projectId)}
+              onClick={() => read(article, albums[0].projectId)}>{title}</button></h3>
+            {article.link && <a href={article.link} title="打开原文" aria-label={`打开《${title}》原文`}
+              target="_blank" rel="noopener noreferrer"><ArrowUpRight size={16} aria-hidden="true" /></a>}
           </div>
-          <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} id={controlId(article, albums[0].projectId)}
-            onClick={() => read(article, albums[0].projectId)}>{article.title}</button></h3>
-          <ReportSnippet query={query} article={article} />
+          <div className="related-reports__detail" id={detailId}>
+            <ReportSnippet query={query} article={article} onOpenPhoto={onOpenPhoto} compact />
+          </div>
           <div className="related-reports__albums" data-expanded={expanded}>
-            {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }, index) =>
-              <button type="button" key={`${projectId}:${section}`} onClick={() => onOpenAlbum(projectId, section)}>
-                <Images size={14} aria-hidden="true" /><span id={index === 0 ? albumId : undefined}>
-                  {title}{section && sectionName ? ' · ' + sectionName : ''}
-                </span>
-              </button>)}
+            {(expanded ? albums : albums.slice(0, ALBUMS)).map(({ projectId, title, section, sectionName }, index) => {
+              const label = section && sectionName ? `${title} · ${sectionName}` : title;
+              return <button type="button" key={`${projectId}:${section}`} title={label} onClick={() => onOpenAlbum(projectId, section)}>
+                <Images size={14} aria-hidden="true" /><span id={index === 0 ? albumId : undefined}>{label}</span>
+              </button>;
+            })}
           </div>
+          <WriteFromArticle article={{ ...article, albums }} onWrite={onWrite} />
         </GlassPopoverPanel>;
       })}
     </div>

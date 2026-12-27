@@ -195,18 +195,16 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   assert.equal(await resultLookup.count(), allowed ? 1 : 0);
   const inline = page.getByRole('region', { name: '相关报道' });
   if (allowed) {
-    const mobile = page.viewportSize().width === 320;
     const read = button(inline, '春季论坛报道').first();
     await read.waitFor();
-    assert.equal(await button(inline, '春季论坛报道').count(), mobile ? 1 : 2);
+    assert.equal(await button(inline, '春季论坛报道').count(), 1);
     assert.equal(await inline.locator('.related-reports__albums button').first().innerText(), '会务相册');
-    if (mobile) {
-      assert.equal(await button(inline, '总相册').count(), 0);
-      await button(inline, '展开更多').click();
-      assert.equal(await button(inline, '春季论坛报道').count(), 2);
-    }
+    assert.equal(await button(inline, '总相册').count(), 0);
+    await button(inline, '展开更多').click();
+    assert.equal(await button(inline, '春季论坛报道').count(), 2);
     assert.equal(await button(inline, '总相册').count(), 1);
-    if (mobile) await button(inline, '收起').click();
+    await button(inline, '收起').click();
+    assert.equal(await button(inline, '春季论坛报道').count(), 1);
     assert.equal(await inline.getByRole('button', { name: /融媒体相册.*圆桌交流/ }).count(), 1);
     assert.equal(await inline.locator('mark').first().innerText(), '春季论坛报道');
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
