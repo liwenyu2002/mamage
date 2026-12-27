@@ -100,8 +100,8 @@ function ReportResult({ lookupId, controlId, article, albums, onRead, onOpenAlbu
     <h3 id={headingId} className="activity-lookup-report"><ReportLink title={article.title} url={article.link} /></h3>
     {article.meta && <span className="activity-lookup-meta">{article.meta}</span>}
     {(article.excerpt || article.summary) && <p>{article.excerpt || article.summary}</p>}
-    <WriteFromArticle article={albums.length === 1 && !albums[0].needsReview
-      ? { ...article, projectId: albums[0].projectId } : article} onWrite={onWrite} />
+    <WriteFromArticle article={{ ...article, albums,
+      projectId: albums.length === 1 && !albums[0].needsReview ? albums[0].projectId : undefined }} onWrite={onWrite} />
     <ul className="activity-lookup-destinations">
       {albums.map(({ projectId, title, section, sectionName }) => {
         return <li key={projectId}>
@@ -138,7 +138,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   const [lookupResults, setResults] = React.useState(null);
   const [selected, setSelected] = React.useState(() => direct
     ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId),
-      albums: [{ projectId: intent.projectId }] }
+      albums: intent.projectId ? [{ projectId: intent.projectId }] : intent.matchAlbums }
     : null);
   const [catalog, setCatalog] = React.useState(null);
   const [checking, setChecking] = React.useState(false);

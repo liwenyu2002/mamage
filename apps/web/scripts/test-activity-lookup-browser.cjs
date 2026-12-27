@@ -48,7 +48,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
   };
   const revisedReport = { ...videoReport, text: '复核后的春季圆桌记录。', version: 'b'.repeat(64) };
   const old = Promise.withResolvers();
-  let revokedAlbum = false;
+  let revokedAlbum = false, revokedPhoto = false;
   await page.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin !== origin) return route.abort();
@@ -56,8 +56,8 @@ async function setup(page, app, allowed, { video = false } = {}) {
       const { photoIds } = req.postDataJSON();
       photoReads.push(photoIds);
       units.push(req.headers()['x-mamage-unit-id']);
-      return route.fulfill({ json: { items: photoIds.toReversed().flatMap(id => id === 104 ? [] : [{
-        id, projectId: id === 105 ? 72 : 73, originalFilename: '主会场原片-' + id,
+      return route.fulfill({ json: { items: photoIds.toReversed().flatMap(id => id === 104 || (id === 106 && revokedPhoto) ? [] : [{
+        id, projectId: id === 106 ? 71 : id === 105 ? 72 : 73, originalFilename: '主会场原片-' + id,
         url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg',
       }]) } });
     }
@@ -98,6 +98,12 @@ async function setup(page, app, allowed, { video = false } = {}) {
       if (p.endsWith('/events') && q) return route.fulfill({ json: { events: [{ ...event, id: 26, name: q }] } });
       if (p.endsWith('/events')) return route.fulfill({ json: { events: [event,
         { ...event, id: 25, date: null, name: '秋季论坛', linkedCount: 0 }] } });
+      if (/\/albums\/(71|72)\/article-photos$/.test(p) && url.search === '?cached=1&assetId=33') {
+        if (p.includes('/72/') && revokedAlbum) return route.fulfill({
+          status: 403, json: { error: 'MATCH_FORBIDDEN', message: '本册照片权限已撤回' },
+        });
+        return route.fulfill({ json: { matches: [{ id: 33, state: 'ready', photoIds: [106] }] } });
+      }
       if (p.endsWith('/albums/73/article-photos') && url.searchParams.get('cached') === '1' &&
           url.searchParams.get('assetId') === '37') {
         handoffChecks.push('matches');
@@ -126,7 +132,8 @@ async function setup(page, app, allowed, { video = false } = {}) {
       if (p.endsWith('/events/24/material')) {
         if (url.searchParams.has('assetId')) {
           if (url.searchParams.get('assetId') !== '33') errors.push('取用了错误的文章');
-          return route.fulfill({ json: { text: '单篇圆桌记录', title: '春季论坛报道', url: reportUrl, hasOriginal: true } });
+          return route.fulfill({ json: { text: '单篇圆桌记录', title: '春季论坛报道', url: reportUrl,
+            hasOriginal: true, version: handoffVersion } });
         }
         const sources = [{ id: 33, title: '春季论坛报道', url: reportUrl }];
         return route.fulfill({ json: url.searchParams.has('catalog') ? { sources } : { text: material, sources } });
@@ -144,7 +151,8 @@ async function setup(page, app, allowed, { video = false } = {}) {
     ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  return { calls, videoChecks, videoReport, revisedReport, handoffChecks, photoReads, finishOld: old.resolve, revokeAlbum: () => { revokedAlbum = true; }, verify() {
+  return { calls, videoChecks, videoReport, revisedReport, handoffChecks, photoReads, finishOld: old.resolve,
+    revokeAlbum: () => { revokedAlbum = true; }, revokePhoto: () => { revokedPhoto = true; }, verify() {
     assert.deepEqual(errors, []);
     assert.ok(units.every(unit => unit === '11'), '活动资料请求应绑定当前空间');
     assert.deepEqual(writes, [], '查找、预览与追加均不得提交写稿任务');
@@ -564,6 +572,65 @@ async function verifySameLinkEditions(page, { calls }) {
   }
 }
 
+async function verifySearchWritingPhotos(page, { calls, photoReads, revokeAlbum, revokePhoto }) {
+  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
+  const matches = dialog.getByRole('region', { name: '本册匹配照片' });
+  const openMatches = button(matches, '同时选用本册匹配照片');
+  const album = matches.getByRole('combobox', { name: '匹配照片所在相册' });
+  const field = page.locator('#news-source-material');
+  const results = page.getByRole('region', { name: '相关报道' });
+
+  await page.goto(origin + '/?q=' + encodeURIComponent('总相册'));
+  const single = results.locator('.related-reports__item').filter({ has: button(page, '总相册') });
+  await button(single, '用于写稿').click();
+  await dialog.getByText(handoffText, { exact: true }).waitFor();
+  await openMatches.waitFor();
+  assert.deepEqual(calls.map(([route]) => route), ['/search', '/events/27/material']);
+  assert.deepEqual(photoReads, []);
+  await openMatches.click();
+  await matches.getByRole('checkbox', { name: /主会场原片-102/ }).waitFor();
+  assert.deepEqual(photoReads, [[102, 101, 103, 104, 105]]);
+  assert.equal(await album.count(), 0);
+
+  calls.length = 0;
+  photoReads.length = 0;
+  await page.goto(origin + '/?q=' + encodeURIComponent('会务相册'));
+  if (page.viewportSize().width === 320) {
+    await button(page, '按报道找相册').click();
+    const lookup = page.getByRole('dialog');
+    const multi = lookup.getByRole('article').filter({ has: page.getByRole('button', { name: /^会务相册/ }) });
+    await button(multi, '用于写稿').click();
+  } else {
+    const multi = results.locator('.related-reports__item').filter({ has: button(page, '会务相册') });
+    await button(multi, '用于写稿').click();
+  }
+  await dialog.getByText('单篇圆桌记录', { exact: true }).waitFor();
+  await openMatches.click();
+  assert.equal(await album.inputValue(), '');
+  assert.deepEqual(await album.getByRole('option').allTextContents(), ['选择相册', '会务相册', '融媒体相册']);
+  assert.ok(calls.every(([route]) => ['/search', '/events/24/material'].includes(route)));
+  assert.deepEqual(photoReads, []);
+
+  revokeAlbum();
+  await album.selectOption('72');
+  await matches.getByRole('alert').getByText('本册照片权限已撤回').waitFor();
+  assert.equal(calls.at(-1)[0], '/albums/72/article-photos');
+  assert.deepEqual(photoReads, []);
+  await album.selectOption('71');
+  await matches.getByRole('checkbox', { name: /主会场原片-106/ }).check();
+  assert.equal(calls.at(-1)[0], '/albums/71/article-photos');
+  const original = await field.inputValue();
+  revokePhoto();
+  await button(dialog, '追加到写作材料').click();
+  await dialog.getByRole('alert').getByText('部分照片已不可用，请重新选择').waitFor();
+  assert.deepEqual(photoReads, [[106], [106]]);
+  assert.equal(await field.inputValue(), original);
+  await button(dialog, '追加到写作材料').click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.match(await field.inputValue(), /单篇圆桌记录/);
+  assert.deepEqual(photoReads, [[106], [106]], '仅追加报道时不应再请求配图');
+}
+
 async function verifyVideoHandoff(page, { videoChecks, videoReport, revisedReport }) {
   await page.goto(origin + '/?q=' + encodeURIComponent('春季论坛报道'));
   const mobile = page.viewportSize().width === 320;
@@ -629,8 +696,18 @@ async function main() {
     const boundaryOnly = process.argv.includes('--material-boundary');
     const videoOnly = process.argv.includes('--video-handoff');
     const lookupOnly = process.argv.includes('--report-lookup');
-    const full = !boundaryOnly && !videoOnly && !lookupOnly;
+    const searchWritingOnly = process.argv.includes('--search-writing');
+    const full = !boundaryOnly && !videoOnly && !lookupOnly && !searchWritingOnly;
     for (const [width, allowed] of (full ? [[1280, false], [1280, true], [320, true]] : [[1280, true], [320, true]])) {
+      if (allowed && (searchWritingOnly || full)) {
+        const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
+        const fixture = await setup(page, app, allowed);
+        await verifySearchWritingPhotos(page, fixture);
+        fixture.verify();
+        await page.close();
+        console.log('搜索报道直接写稿并选择配图验证通过', { width });
+      }
+      if (searchWritingOnly) continue;
       if (allowed && (lookupOnly || full)) {
         const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
         const fixture = await setup(page, app, allowed);

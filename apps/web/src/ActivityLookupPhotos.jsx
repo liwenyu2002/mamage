@@ -80,7 +80,9 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
     }}>同时选用本册匹配照片</Button>
     {open && <>
       {albums.length > 1 && <Select className="activity-lookup-source" aria-label="匹配照片所在相册"
-        disabled={disabled} value={projectId || ''} onChange={value => { reset(); setChosenAlbum(parseRecordId(value)); }}>
+        disabled={disabled} value={projectId || ''} onChange={value => {
+          reset(); setResult(null); setChosenAlbum(parseRecordId(value));
+        }}>
         <option value="">选择相册</option>
         {albums.map(album => <option key={album.projectId} value={album.projectId}>{album.title}</option>)}
       </Select>}

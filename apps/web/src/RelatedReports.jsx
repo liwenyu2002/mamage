@@ -48,7 +48,7 @@ export default function RelatedReports({ query, scope, onOpenAlbum, onWrite }) {
           aria-labelledby={`${headingId} ${albumId}`}>
           <div className="related-reports__top">
             <small>{article.meta}</small>
-            <WriteFromArticle article={article} onWrite={onWrite} />
+            <WriteFromArticle article={{ ...article, albums }} onWrite={onWrite} />
           </div>
           <h3 id={headingId}><button type="button" aria-haspopup="dialog" title={article.title} id={controlId(article, albums[0].projectId)}
             onClick={() => read(article, albums[0].projectId)}>{article.title}</button></h3>
