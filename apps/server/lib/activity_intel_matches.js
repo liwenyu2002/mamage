@@ -63,9 +63,11 @@ async function targets(db, scope, keys, today, { projectId, eventIds } = {}) {
     const wholeConference = !!registeredDate && (!albumDate || registeredDate === albumDate) && sectionId == null &&
       (!eventName || eventName === albumTitle) && /大会|论坛|对话|主会场|峰会|年会|研讨会/.test(name);
     const evidence = [keys, event, sectionId, photoId, from, to, wholeConference];
-    const fingerprint = hash(['reports-v3', ...evidence]);
+    const fingerprint = hash(['reports-v4', ...evidence]);
     return { projectId, eventId: eventId || 0, event, from, to, fingerprint, wholeConference,
-      changed: row.previous && row.previous !== fingerprint && row.previous !== hash(['reports-v2', ...evidence]),
+      // A change in ranking invalidates matches, not the feed's historical coverage.
+      changed: row.previous && row.previous !== fingerprint &&
+        !['reports-v3', 'reports-v2'].some(version => row.previous === hash([version, ...evidence])),
       cached: row.previous === fingerprint ? parsed(row.suggestions, []) : null };
   });
 }

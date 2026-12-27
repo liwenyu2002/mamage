@@ -435,6 +435,30 @@ test('只有年份时按活动名里的年份取历史记录，允许跨年发�
   assert.deepEqual(ids(result), [2, 1]);
 });
 
+test('系列赛合集从同一句核对相册说明中的杯名、届次、赛种和举办日', () => {
+  const album = { name: '新生杯比赛', albumTitle: '新生杯比赛', date: '2026-11-07',
+    albumDescription: '【第一届“启程杯”羽毛球迎新赛】\n欢迎报名。' };
+  const section = '03 “启程杯”羽毛球 2026年11月7日下午，北京中关村学院第一届“启程杯”羽毛球赛在体育馆开拍。';
+  const story = (id, text, extra) => article(id, { title: '2026迎新系列赛圆满收官', publishedAt: '2026-11-20',
+    summary: '10月16日台球新生杯开赛。', plainText: '10月24日第三届“金石杯”足球赛开赛。' + text, ...extra });
+  const results = rankCandidates(album, [
+    story(1, section),
+    story(2, section.replace('羽毛球赛', '篮球赛')),
+    story(3, section.replace('第一届', '第二届')),
+    story(4, section.replaceAll('启程杯', '新锐杯')),
+    story(5, '11月7日举行台球赛。' + section.replace('7日', '8日')),
+    story(6, section.replace('7日下午，', '7日。')),
+    story(7, section, { title: '比赛预告' }),
+    story(8, section, { publishedAt: '2026-11-06' }),
+    story(9, '新生杯比赛于11月7日举办。'),
+  ]);
+  assert.deepEqual(ids(results), [1]);
+  assert.match(results[0].reason, /启程杯.*羽毛球.*11月7日/);
+  for (const override of [{ sectionId: 7 }, { date: null }, { albumDescription: '' }, { name: '迎新晚会' }]) {
+    assert.deepEqual(rankCandidates({ ...album, ...override }, [story(1, section)]), []);
+  }
+});
+
 test('年份和通用赛事名不够区分不同学校的比赛', () => {
   const match = article(1, { title: '2026人大新生足球赛', publishedAt: '2026-11-12' });
   assert.deepEqual(rankCandidates({ name: '2026新生足球赛' }, [match]), []);

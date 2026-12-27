@@ -19,6 +19,21 @@ const response = (html, type = 'text/html') => {
   return { url, response: stream };
 };
 
+test('阅读单段合集时按连续编号和日期恢复分节，保留每个字及原有排版', () => {
+  const text = '系列赛收官！01 台球赛2026年10月16日举行。（个人奖项）02 “启程杯”羽毛球赛2026年11月7日举行。';
+  const blocks = [{ type: 'paragraph', text }];
+  const result = forReader({ blocks, partial: true });
+  assert.deepEqual(result.blocks.filter(b => b.type === 'heading').map(b => b.text), ['01 台球赛', '02 “启程杯”羽毛球赛']);
+  assert.equal(result.blocks.map(b => b.text).join(''), text);
+  assert.equal(result.partial, true);
+  assert.deepEqual(forReader({ blocks }).blocks, blocks);
+  assert.deepEqual(forReader({ blocks, partial: true, layout: '<p>排版</p>' }).blocks, blocks);
+  for (const other of [text.replace('02 ', '03 '), text.replace('11月7日', '秋季'), text.replace('01 ', '11 ')]) {
+    const single = [{ type: 'paragraph', text: other }];
+    assert.deepEqual(forReader({ blocks: single, partial: true }).blocks, single);
+  }
+});
+
 test('a publisher article preserves the sequence of text, lazy images and captions, without executable markup', async () => {
   const html = '<article><h1>' + title + '</h1><p>' + intro + '</p><figure>' +
     '<picture><source srcset="/small.jpg 320w, /big.jpg 1280w"><img alt="波浪浮标"></picture>' +

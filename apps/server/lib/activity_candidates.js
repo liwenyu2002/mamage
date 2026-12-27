@@ -202,9 +202,38 @@ function albumEvidence(event, year) {
   return check && { check };
 }
 
+// 迎新系列赛经常共用一篇报道。整册简称没有区分度，只采信说明首行的完整赛事名。
+const tournamentName = text => letters(text).replace(/球(?:迎新|比)赛/g, '球赛');
+function tournamentClue(event, name, album, section, date) {
+  if (!date || event.dateFromDescription || section || event.sectionId != null ||
+      (album && album !== name) || typeof event.albumDescription !== 'string') return null;
+  const first = event.albumDescription.slice(0, 120).trimStart().split(/[\r\n]/, 1)[0].trim();
+  const race = tournamentName(first);
+  if (!/^第[一二三四五六七八九十\d]{1,3}届\p{Script=Han}{2,12}杯(?:羽毛球|乒乓球|足球|篮球|排球|网球|台球)赛$/u.test(race)) return null;
+  const day = dateTimestamp(date);
+  return { race, day, from: day - BEFORE * DAY, until: day + (AFTER + 1) * DAY - 1 };
+}
+
+function matchTournament({ race, day }, row, offset) {
+  if (offset == null || offset < 0 || /预告|报名|即将|将于|招募/.test(row.title)) return null;
+  // 首段往往是另一场比赛。不能借用别的场次的日期、届次或项目。
+  for (const line of bodyText(row).split(/[。！？；\n]/)) {
+    if (line.length > 200 || /往届|去年|报名|预告|将于|资料图/.test(line)) continue;
+    const text = fold(line);
+    if (text.match(DATE)?.length !== 1 || !dateEvidence([text], day) || !tournamentName(text).includes(race)) continue;
+    const [, m, d] = chinaDay(day).split('-');
+    return { fallback: true, score: 11, distance: offset,
+      reason: `正文提及“${race}”，比赛日期与相册一致（${Number(m)}月${Number(d)}日）` };
+  }
+  return null;
+}
+
 function clues(event) {
   const { date, title } = albumClues(event);
   const name = fold(event.name), section = fold(event.sectionName), album = fold(event.albumTitle);
+  if (/^(?:新生|迎新)(?:杯(?:比赛|赛)?|系列赛|比赛|赛)$/.test(letters(name))) {
+    return tournamentClue(event, name, album, section, date);
+  }
   const primary = topic(name), part = topic(section), collection = topic(album);
   const subject = primary || part || collection;
   if (!subject || (subject.needsOrganization && !title)) return null;
@@ -286,6 +315,7 @@ function match(clue, row, captureDays) {
   try { published = row.publishedAt ? dateTimestamp(row.publishedAt) : null; } catch { return null; }
   if (published != null && (published < clue.from || published > clue.until)) return null;
   const offset = day != null && published != null ? (published - day) / DAY : null;
+  if (clue.race) return matchTournament(clue, row, offset);
   const fields = [row.title, row.summary, bodyText(row)].map(fold);
   const names = fields.map(letters);
   const reasons = [];

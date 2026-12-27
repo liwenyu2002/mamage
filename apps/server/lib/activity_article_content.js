@@ -186,6 +186,23 @@ async function fetchReportBlocks(report, open = openPublicHttps) {
   return blocks;
 }
 
+// 有的订阅源把整篇合集压成一行。只在阅读时拆开连续的“编号 标题 + 完整日期”。
+function numberedSections(blocks) {
+  if (blocks.length !== 1 || blocks[0].type !== 'paragraph' || typeof blocks[0].text !== 'string') return blocks;
+  const { text } = blocks[0];
+  const headings = [...text.matchAll(/(?:^|(?<=[。！？）]))(\d{2})[ \t]+[^\d。！？；\n]{2,40}(?=(?:19|20)\d{2}年\d{1,2}月\d{1,2}日)/g)];
+  if (headings.length < 2 || headings.some((h, i) => Number(h[1]) !== i + 1)) return blocks;
+  const result = [];
+  let start = 0;
+  for (const heading of headings) {
+    if (start < heading.index) result.push({ type: 'paragraph', text: text.slice(start, heading.index) });
+    result.push({ type: 'heading', text: heading[0] });
+    start = heading.index + heading[0].length;
+  }
+  result.push({ type: 'paragraph', text: text.slice(start) });
+  return result;
+}
+
 function forReader({ blocks, partial, summary, layout, imageKeys }) {
   const saved = imageKeys && new Set(imageKeys);
   const imageCounts = new Map();
@@ -199,7 +216,8 @@ function forReader({ blocks, partial, summary, layout, imageKeys }) {
   });
   const missing = [...imageCounts.values()].filter(status => status === 'missing').length;
   const images = imageCounts.size ? { saved: imageCounts.size - missing, missing } : null;
-  return { summary, ...(layout && { layout }), blocks: output, ...(images && { images }),
+  const readingBlocks = partial && !layout ? numberedSections(output) : output;
+  return { summary, ...(layout && { layout }), blocks: readingBlocks, ...(images && { images }),
     ...((partial || missing > 0) && { partial: true }) };
 }
 
