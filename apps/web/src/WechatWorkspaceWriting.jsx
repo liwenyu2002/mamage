@@ -18,7 +18,7 @@ import WechatDraftBackups from './WechatDraftBackups';
 import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
 
 const Composer = React.lazy(() => import('./WechatComposer'));
-const Writer = React.lazy(() => import('./AiNewsWriter'));
+const Writer = React.lazy(() => import(/* webpackChunkName: "ai-news-writer" */ './AiNewsWriter'));
 const read = key => readDraftSnapshot(key).draft;
 function planArticleRemoval({ id, key, raw }, bases, activeKey) {
   const roots = bases.filter(Boolean).map(base => articleKey(base, id));

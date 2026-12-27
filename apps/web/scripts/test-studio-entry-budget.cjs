@@ -104,7 +104,9 @@ async function measure({ browser, base }, { name, route, seed, run }) {
         const body = await response.body(), code = /\.(js|css)$/.test(url);
         const bytes = code || /\.(html|svg)$/.test(url) || response.request().isNavigationRequest()
           ? gzipSync(body, { level: 5 }).length : body.length;
-        rows.push({ url, bytes, code, tags: features(url, url.endsWith('.js') ? body.toString() : '') });
+        const css = url.endsWith('.css') && body.toString();
+        if (css && rows.some(row => row.css === css)) errors.push('Duplicate stylesheet ' + url);
+        rows.push({ url, bytes, code, css, tags: features(url, url.endsWith('.js') ? body.toString() : '') });
       } catch (error) { errors.push(url + ': ' + error.message); }
       finally { pending.delete(response.request()); last = Date.now(); }
     });
@@ -353,10 +355,10 @@ scenario('hover', wx, {}, async (p, check) => {
   await check('transient', 'library', library, noCode);
   await weibo.hover();
   await delay(600);
-  await check('dwell', 'hover', library + ' writer', { delta: 99000 });
+  await check('dwell', 'library', library, noCode);
   await weibo.click();
   await social(p, 'weibo');
-  await check('selected', 'hover', library + ' writer');
+  await check('selected', 'hover', library + ' writer', { delta: 99000 });
 });
 
 scenario('transfer', 'xiaohongshu', {}, async (p, check) => {
@@ -383,17 +385,16 @@ scenario('video', 'video', {}, async (p, check) => {
   await check('video', 'video', 'video-editor', idle);
 });
 
-async function main() {
+async function runCases(cases) {
   const requested = process.argv.slice(3);
   const selected = requested.length ? requested.map(name => cases.find(item => item.name === name)) : cases;
   assert.ok(selected.length && selected.every(Boolean), 'Unknown scenario');
-  const batch = 9; // Recycle Chromium between batches, with a fresh context for every entry.
-  for (let start = 0; start < selected.length; start += batch) {
+  for (let start = 0, batch = 9; start < selected.length; start += batch) {
     const web = await openOfflineWeb(chromium, dist);
-    try {
-      for (const item of selected.slice(start, start + batch)) await measure(web, item);
-    } finally { await web.close(); }
+    try { for (const item of selected.slice(start, start + batch)) await measure(web, item); }
+    finally { await web.close(); }
   }
   console.log('Passed ' + selected.length + ' studio entry budgets');
 }
-main().catch(error => { console.error(error); process.exitCode = 1; });
+module.exports = { runCases, wx, saved, long, articleKey, denySave, expectProtected, inputArticle };
+if (require.main === module) runCases(cases).catch(error => { console.error(error); process.exitCode = 1; });

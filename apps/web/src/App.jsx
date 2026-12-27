@@ -76,6 +76,7 @@ const SEARCH_SUGGESTIONS = ['拿话筒的人', '迎新活动', '举奖杯的人'
 const SEARCH_SUGGESTION_KEY = 'mamage-search-suggestion:v1';
 
 const DEFAULT_MEDIA_PLATFORM = MEDIA_STUDIO_PLATFORMS[0];
+const WECHAT_MONITOR_PATH = DEFAULT_MEDIA_PLATFORM.path + '?view=monitor';
 
 const mediaStudioEditors = { wechat: WechatComposer, writer: AiNewsWriter, video: VideoEditor };
 const preloadMediaPlatform = (platform) => mediaStudioEditors[platform.editor]?.preload?.();
@@ -136,6 +137,9 @@ function AppSession() {
   const contentRef = React.useRef(null);
   useNavigationScroll(contentRef);
   const routeUrl = new URL(route.url, window.location.origin);
+  // Read the editor and its tabs from the same history entry, including on Back.
+  const groupRescue = /^\/function\/group-rescue\/?$/.test(routeUrl.pathname);
+  const activeMediaPlatform = groupRescue ? null : mediaPlatformFromPath(routeUrl.pathname);
   const reviewingAlbumTransfer = Boolean(route.entry.views?.albumTransferReview);
   const routeQuery = routeUrl.searchParams.get('q') || '';
   const isDemoPath = /^\/demo\/?$/i.test(routeUrl.pathname);
@@ -177,7 +181,6 @@ function AppSession() {
   const [pendingOpenPhotoSrc, setPendingOpenPhotoSrc] = React.useState(null);
   const [selectedNav, setSelectedNav] = React.useState('projects');
   const [showCreateModal, setShowCreateModal] = React.useState(false);
-  const [functionPage, setFunctionPage] = React.useState(null);
   const [currentUser, setCurrentUser] = React.useState(null);
   const collegeScope = `${currentUser?.id}:${currentUser?.activeUnitId}`;
   const collegeWindowDraft = React.useMemo(() => ({ key: collegeScope, current: null }), [collegeScope]);
@@ -657,19 +660,16 @@ function AppSession() {
     if (currentUser?.needsAssignment && !['/personal', '/account', '/privacy', '/about'].includes(url.pathname)) {
       navigate('/personal', { replace: true });return;
     }
-    const groupRescue = /^\/function\/group-rescue\/?$/.test(url.pathname);
-    const platform = groupRescue ? null : mediaPlatformFromPath(url.pathname);
     const page = { '/about': 'about', '/account': 'account', '/privacy': 'privacy', '/scenery': 'scenery', '/personal': 'personal',
       '/college-window': 'college-window' }[url.pathname] || (groupRescue ? 'group-rescue' : null);
-    setSelectedNav(page || (platform ? 'function' : 'projects'));
-    if (platform) setFunctionPage(platform.key);
-    const projectId = !page && !platform ? params.get('projectId') : null;
+    setSelectedNav(page || (activeMediaPlatform ? 'function' : 'projects'));
+    const projectId = !page && !activeMediaPlatform ? params.get('projectId') : null;
     setCurrentProjectId(projectId);
     setPendingOpenPhotoId(projectId ? params.get('photoId') : null);
     setKeyword(params.get('q') || '');
     setFolderSearchRequest(null);
     resetHeaderPanel();
-  }, [route.url, currentUser, globalQuery, resetHeaderPanel]);
+  }, [route.url, activeMediaPlatform, groupRescue, currentUser, globalQuery, resetHeaderPanel]);
   const previewId = routeUrl.searchParams.get('previewId');
   const previewPhoto = previewId && (routeUrl.pathname === '/scenery'
     ? canViewScenery && sceneryPreview?.user === currentUser?.id && sceneryPreview?.unit === pageWorkspaceId
@@ -869,23 +869,27 @@ function AppSession() {
     setHeaderPanel(current => open ? menu : current === menu ? null : current);
   };
 
-  const activeMediaPlatform = MEDIA_STUDIO_PLATFORMS.find((item) => item.key === functionPage) || DEFAULT_MEDIA_PLATFORM;
+  const wechatViewKey = canUseMediaStudio && pageWorkspaceId !== undefined
+    ? `mamage.wechat.view:${currentUser.id}:${pageWorkspaceId ?? 'legacy'}` : null;
+  const observing = routeUrl.searchParams.get('view') === 'monitor';
+  React.useEffect(() => {
+    if (!wechatViewKey || activeMediaPlatform?.editor !== 'wechat' || workspaceSwitching) return;
+    try {
+      if (observing) sessionStorage.setItem(wechatViewKey, 'monitor');
+      else sessionStorage.removeItem(wechatViewKey);
+    } catch { /* The URL remains authoritative without tab storage. */ }
+  }, [wechatViewKey, activeMediaPlatform, observing, workspaceSwitching]);
 
   const handleNavigateScenery = React.useCallback(() => {
     navigate('/scenery');
   }, []);
 
-  // 全媒体编辑台默认进入推文平台。
+  // Only the generic studio entry resumes the last WeChat tab. Explicit links and handoffs keep their target.
   const handleNavigateFunction = React.useCallback(() => {
-    navigate(DEFAULT_MEDIA_PLATFORM.path);
-  }, []);
-
-  const handleNavigateMediaPlatform = React.useCallback((platform) => {
-    if (!platform) return;
-    if (functionPage === platform.key) return;
-    navigate(platform.path);
-    preloadMediaPlatform(platform);
-  }, [functionPage]);
+    let monitor = false;
+    try { monitor = wechatViewKey && sessionStorage.getItem(wechatViewKey) === 'monitor'; } catch { /* optional */ }
+    navigate(monitor ? WECHAT_MONITOR_PATH : DEFAULT_MEDIA_PLATFORM.path);
+  }, [wechatViewKey]);
 
   const handleNavigatePrivacy = React.useCallback(() => {
     navigate('/privacy');
@@ -1360,11 +1364,11 @@ function AppSession() {
           </LazyPanel> :
           <Empty description="当前账号无权查看合影救场结果" /> :
           selectedNav === 'function' ?
-          canUseMediaStudio ?
+          !activeMediaPlatform ? null : canUseMediaStudio ?
           <section className="media-studio-shell" aria-label="全媒体编辑台">
                 <LazySilent>
-                  <MediaStudioNav platforms={MEDIA_STUDIO_PLATFORMS} active={activeMediaPlatform}
-                    onSelect={handleNavigateMediaPlatform} onPreload={preloadMediaPlatform} />
+                  <MediaStudioNav platforms={MEDIA_STUDIO_PLATFORMS} active={activeMediaPlatform} monitorPath={WECHAT_MONITOR_PATH}
+                    onSelect={preloadMediaPlatform} onPreload={preloadMediaPlatform} />
                 </LazySilent>
                 <div className="media-studio-workspace">
                   {pageWorkspaceId === undefined ? <AppLoadingState title="正在打开工作空间" compact /> : activeMediaPlatform.editor === 'wechat' ?
@@ -1457,7 +1461,7 @@ function AppSession() {
       <LazySilent>
           <TransferStation key={`${currentUser?.id}:${stationOrganization}:${pageWorkspaceId}`} workspaceId={pageWorkspaceId}
           allowPermanentPublicShare={workspaceData?.enabled === false} stationSelectionRef={stationSelectionRef} compactStudio={selectedNav === 'function' && canUseMediaStudio && compactStudio} hideLauncher={selectedNav === 'account' || personalView || (selectedNav === 'function' && !canUseMediaStudio && compactStudio) || (selectedNav === 'college-window' && (!collegeWindowActive || isNarrowViewport))}
-          enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform.editor !== 'video')}
+          enableDraftPhotoDrag={collegeWindowActive || (selectedNav === 'function' && canUseMediaStudio && activeMediaPlatform?.editor !== 'video')}
           albumCopyPending={Boolean(stationAlbumCopy)}
           albumCopyReceipt={albumCopyReceipt && albumCopyReceipt.userId === currentUser?.id &&
             (albumCopyReceipt.unitId ?? null) === pageWorkspaceId ? albumCopyReceipt : null}

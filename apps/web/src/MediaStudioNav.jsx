@@ -3,6 +3,7 @@ import { ChevronDown, Clapperboard, FileText } from 'lucide-react';
 import { GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuTrigger } from './components/liquid-glass/glass-dropdown-menu';
 import {
   GlassMenuGroup,
+  GlassMenuItem,
   GlassMenuLabel,
   GlassMenuRadioGroup,
   GlassMenuRadioItem,
@@ -14,7 +15,7 @@ import { getNavigation, navigate } from './utils/navigation';
 
 const PRELOAD_DELAY = 180;
 
-export default function MediaStudioNav({ platforms, active, onSelect, onPreload }) {
+export default function MediaStudioNav({ platforms, active, monitorPath, onSelect, onPreload }) {
   const menuLabelId = React.useId();
   const ActiveIcon = active.editor === 'video' ? Clapperboard : FileText;
   const intent = React.useRef(null);
@@ -27,7 +28,7 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
 
   const schedulePreload = platform => {
     cancelPreload();
-    if (!onPreload || platform.editor === active.editor || navigator.connection?.saveData) return;
+    if (!onPreload || platform.editor === 'writer' || platform.editor === active.editor || navigator.connection?.saveData) return;
     const route = getNavigation().getSnapshot();
     const timer = setTimeout(() => {
       intent.current = null;
@@ -51,7 +52,8 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
               onClick?.(event);
               event.preventDefault();
               // The shell preloads on selection, so notify it only after draft guards accept the route.
-              if (platform.key !== active.key && navigate(platform.path)) onSelect(platform);
+              const fromMonitor = platform.editor === 'wechat' && new URLSearchParams(location.search).get('view') === 'monitor';
+              if ((platform.key !== active.key || fromMonitor) && navigate(platform.path)) onSelect(platform);
             }} />
         )}>
         <Icon aria-hidden="true" />
@@ -76,6 +78,9 @@ export default function MediaStudioNav({ platforms, active, onSelect, onPreload 
             <GlassMenuGroup>
               <GlassMenuLabel>文本内容</GlassMenuLabel>
               {platforms.filter(platform => platform.editor !== 'video').map(option)}
+              {monitorPath && <GlassMenuItem label="推文观察" onSelect={() => { navigate(monitorPath); }}>
+                <FileText aria-hidden="true" />推文观察
+              </GlassMenuItem>}
             </GlassMenuGroup>
             <GlassMenuSeparator />
             <GlassMenuGroup aria-label="视频">

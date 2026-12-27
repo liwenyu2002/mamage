@@ -195,13 +195,15 @@ async function verifyRecoveryDownload(page, writerReads) {
   assert.equal(writerReads(), 0);
 }
 
-async function verifyDwell(page, writerReads, appWriterPath) {
+async function verifyDwell(page, writerReads) {
   await page.getByRole('button', { name: /切换编辑类型/ }).click();
-  await Promise.all([
-    page.waitForResponse(origin + appWriterPath),
-    page.locator('.media-studio-menu a[href="/function/weibo"]').hover(),
-  ]);
-  assert.equal(writerReads(), 1, 'sustained hover still warms the requested editor');
+  const weibo = page.locator('.media-studio-menu a[href="/function/weibo"]');
+  await page.clock.install();
+  await weibo.hover();
+  await page.clock.runFor(700);
+  await weibo.focus();
+  await page.clock.runFor(700);
+  assert.equal(writerReads(), 0, 'hover and keyboard focus must not fetch the writer');
   assert.equal(new URL(page.url()).pathname, '/function/wechat-composer');
 }
 
