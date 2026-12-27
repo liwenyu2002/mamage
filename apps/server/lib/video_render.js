@@ -39,19 +39,25 @@ function atempoChain(speed) {
 }
 
 function trimAudio({ inPoint, outPoint }) {
-  const start = inPoint.toFixed(3);
+  const start = inPoint.toFixed(6);
   // Keep the source clock relative to the cut, including silence before its first audio sample.
-  return `atrim=start=${start}:end=${outPoint.toFixed(3)},asetpts=PTS-${start}/TB,aresample=48000:async=1:first_pts=0`;
+  return `atrim=start=${start}:end=${outPoint.toFixed(6)},asetpts=PTS-${start}/TB,aresample=48000:async=1:first_pts=0`;
 }
 
 const normalizeProjectClips = project => trackClips(project, 'video');
 
 function xfadeTransition(transition) {
-  if (transition === 'dissolve') return 'dissolve';
   if (transition === 'fade') return 'fadeblack';
   if (transition === 'flash') return 'fadewhite';
+  // FFmpeg calls its opacity crossfade "fade". Its "dissolve" switches pixels individually.
   return 'fade';
 }
+
+function frameAtOrAfter(time, fps) {
+  return Math.ceil(time * fps - 1e-7);
+}
+
+const audioSampleAt = time => Math.round(time * 48000);
 
 function framingFilter(clip, { width, height }) {
   const { fit, x, y } = clipFraming(clip);
@@ -181,47 +187,66 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
 
   const filters = [];
   const offsets = buildOffsets(clips);
+  const frameClock = `settb=AVTB,setpts=round(N/(${canvas.fps}*TB))`;
+  const videoParts = [];
   clips.forEach((clip, index) => {
-    const renderedDuration = offsets[index].duration.toFixed(3);
-    if (clip.kind === 'blank') {
-      filters.push(`[${index}:v]trim=duration=${renderedDuration},setpts=PTS-STARTPTS,setsar=1,fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`);
-    } else {
+    const { start, end } = offsets[index];
+    // Quantize absolute boundaries so short cuts can never accumulate rounding error.
+    const startFrame = frameAtOrAfter(start, canvas.fps);
+    const endFrame = frameAtOrAfter(end, canvas.fps);
+    const frames = endFrame - startFrame;
+    if (frames > 0) {
+      const sourceStart = clip.inPoint + Math.max(0, startFrame / canvas.fps - start) * clip.speed;
+      // Keep the source frame just before the cut available to the CFR sampler.
+      // A short decode or a low-frame-rate input can otherwise underfill this slot.
+      const sourceClock = clip.kind === 'blank' ? 'setpts=PTS-STARTPTS'
+        : `trim=end=${clip.outPoint.toFixed(6)},settb=AVTB,setpts=(PTS-${sourceStart.toFixed(6)}/TB)/${clip.speed.toFixed(4)}`;
+      const framing = clip.kind === 'blank' ? 'setsar=1' : framingFilter(clip, canvas);
       filters.push(
-        `[${index}:v]trim=start=${clip.inPoint.toFixed(3)}:end=${clip.outPoint.toFixed(3)},` +
-        `setpts=(PTS-STARTPTS)/${clip.speed.toFixed(4)},` +
-        `${framingFilter(clip, canvas)},fps=${canvas.fps},format=yuv420p,settb=AVTB[v${index}]`
+        `[${index}:v]${sourceClock},fps=${canvas.fps}:start_time=0:round=up:eof_action=pass,` +
+        `tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames},${framing},format=yuv420p,${frameClock}[v${index}]`
       );
+      videoParts.push({ index, startFrame, endFrame });
     }
+    const samples = audioSampleAt(end) - audioSampleAt(start);
     if (clip.kind !== 'blank' && Number(clip.asset.has_audio)) {
       // Match the video cut length even if the source runs out of audio earlier.
       filters.push(
         `[${index}:a]${trimAudio(clip)},${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},` +
-        `apad=whole_dur=${renderedDuration},atrim=duration=${renderedDuration}[a${index}]`
+        `apad=whole_len=${samples},atrim=end_sample=${samples}[a${index}]`
       );
     } else {
-      filters.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${renderedDuration}[a${index}]`);
+      filters.push(`anullsrc=r=48000:cl=stereo,atrim=end_sample=${samples}[a${index}]`);
     }
   });
 
-  let videoLabel = 'v0';
+  let videoLabel = 'v' + videoParts[0].index;
+  for (let slot = 1; slot < videoParts.length; slot++) {
+    const { index, startFrame } = videoParts[slot];
+    const { start, overlap } = offsets[index];
+    const next = 'vjoin' + index;
+    const previous = videoParts[slot - 1];
+    const canBlend = overlap > 0 && previous.index === index - 1 && startFrame < previous.endFrame;
+    const join = canBlend
+      ? `xfade=transition=${xfadeTransition(clips[index].transition)}:duration=${overlap.toFixed(6)}:offset=${start.toFixed(6)}`
+      : 'concat=n=2:v=1:a=0';
+    // concat infers the length of single-frame inputs as zero. Reset PTS from
+    // the joined frame sequence before the next transition uses its timeline.
+    filters.push(`[${videoLabel}][v${index}]${join},${frameClock}[${next}]`);
+    videoLabel = next;
+  }
+
   let audioLabel = 'a0';
   const expectedDuration = offsets.at(-1).end;
   for (let index = 1; index < clips.length; index += 1) {
     const { start, overlap } = offsets[index];
-    const transition = normalizeTransition(clips[index].transition);
-    const nextVideoLabel = `vjoin${index}`;
     const nextAudioLabel = `ajoin${index}`;
     if (overlap > 0) {
-      filters.push(
-        `[${videoLabel}][v${index}]xfade=transition=${xfadeTransition(transition)}:` +
-        `duration=${overlap.toFixed(3)}:offset=${start.toFixed(3)}[${nextVideoLabel}]`
-      );
-      filters.push(`[${audioLabel}][a${index}]acrossfade=d=${overlap.toFixed(3)}:c1=tri:c2=tri[${nextAudioLabel}]`);
+      const samples = audioSampleAt(offsets[index - 1].end) - audioSampleAt(start);
+      filters.push(`[${audioLabel}][a${index}]acrossfade=ns=${samples}:c1=tri:c2=tri[${nextAudioLabel}]`);
     } else {
-      filters.push(`[${videoLabel}][v${index}]concat=n=2:v=1:a=0[${nextVideoLabel}]`);
       filters.push(`[${audioLabel}][a${index}]concat=n=2:v=0:a=1[${nextAudioLabel}]`);
     }
-    videoLabel = nextVideoLabel;
     audioLabel = nextAudioLabel;
   }
   filters.push(`[${videoLabel}]null[vbase]`);

@@ -48,6 +48,111 @@ test('preview fade weights follow FFmpeg black and white xfade curves across 350
   }
 });
 
+
+function solidAsset(dir, id, color, frequency) {
+  const storagePath = path.join(dir, id + '.mkv');
+  const args = ['-v', 'error', '-f', 'lavfi', '-i', 'color=c=' + color + ':s=320x320:r=25:d=2'];
+  if (frequency) args.push('-f', 'lavfi', '-i', 'sine=frequency=' + frequency + ':sample_rate=48000:duration=2', '-c:a', 'pcm_s16le');
+  execFileSync(ffmpeg, [...args, '-c:v', 'libx264', '-preset', 'ultrafast', storagePath], { timeout: 10000 });
+  return { id, storage_path: storagePath, duration_seconds: 2, has_audio: Number(Boolean(frequency)) };
+}
+
+function renderPixels(file) {
+  return execFileSync(ffmpeg, [
+    '-v', 'error', '-i', file, '-map', '0:v:0', '-vf', 'crop=8:8:10:10', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1',
+  ], { timeout: 10000 });
+}
+
+test('off-grid hard cuts keep the final picture, speech, A1 and subtitles on one timeline', async t => {
+  const dir = workDir(t);
+  const assetRows = [
+    solidAsset(dir, 'red', 'red'), solidAsset(dir, 'blue', 'blue'), solidAsset(dir, 'voice', 'lime', 790),
+  ];
+  const clips = Array.from({ length: 12 }, (_, index) => ({
+    assetId: index % 2 ? 'blue' : 'red', inPoint: 0.015, outPoint: 0.27,
+  }));
+  clips.push({
+    assetId: 'voice', inPoint: 0.2, outPoint: 1.2,
+    transcriptCue: { start: 0.2, end: 0.65, text: '最后一段旁白' },
+  });
+  const outputPath = path.join(dir, 'aligned.mp4');
+  await renderProject({
+    project: {
+      clips, audioClips: [{ assetId: 'voice', inPoint: 0, outPoint: 0.28, timelineStart: 1.5, volume: 0.6 }],
+      captions: [{ at: 4, end: 4.06, text: '片尾字幕' }],
+    },
+    assetRows, outputPath, options,
+  });
+  const video = renderPixels(outputPath);
+  const frameBytes = 8 * 8 * 3;
+  assert.equal(video.length / frameBytes, 102, '4.06 seconds occupies 102 frames at 25 fps');
+  const pixel = frame => Array.from(video.subarray(frame * frameBytes, frame * frameBytes + 3));
+  for (const [index, { start, end }] of buildOffsets(clips).entries()) {
+    const channel = index === clips.length - 1 ? 1 : index % 2 ? 2 : 0;
+    for (let frame = Math.ceil(start * 25 - 1e-7); frame < Math.ceil(end * 25 - 1e-7); frame++) {
+      assert.ok(pixel(frame)[channel] > 235, 'wrong shot on frame ' + frame);
+    }
+  }
+  const samples = execFileSync(ffmpeg, [
+    '-v', 'error', '-i', outputPath, '-map', '0:a:0', '-ac', '1', '-ar', '48000', '-f', 's16le', 'pipe:1',
+  ], { timeout: 10000 });
+  assert.ok(peakBetween(samples, 1.52, 1.65) > 1000, 'A1 starts at its scheduled position');
+  assert.ok(peakBetween(samples, 3.01, 3.04) < 500, 'last shot audio has not started');
+  assert.ok(peakBetween(samples, 3.08, 3.15) > 1000, 'last shot audio has started');
+  const srt = execFileSync(ffmpeg, ['-v', 'error', '-i', outputPath, '-map', '0:s:0', '-f', 'srt', 'pipe:1'],
+    { encoding: 'utf8', timeout: 10000 });
+  assert.match(srt, /00:00:03,060 --> 00:00:03,510\r?\n最后一段旁白/);
+  assert.match(srt, /00:00:04,000 --> 00:00:04,060\r?\n片尾字幕/);
+});
+
+test('cuts shorter than a frame do not shift later frames or a following transition', async t => {
+  const dir = workDir(t);
+  const assetRows = [
+    solidAsset(dir, 'red', 'red'), solidAsset(dir, 'blue', 'blue'), solidAsset(dir, 'green', 'lime'),
+  ];
+  const clips = [
+    { assetId: 'red', inPoint: 0.021, outPoint: 0.122, speed: 4 },
+    { assetId: 'blue', inPoint: 0.021, outPoint: 0.122, speed: 4 },
+    { assetId: 'green', inPoint: 0.021, outPoint: 0.122, speed: 4 },
+    { assetId: 'blue', inPoint: 0, outPoint: 0.42 },
+    { assetId: 'green', inPoint: 0, outPoint: 0.4, transition: 'dissolve' },
+  ];
+  const outputPath = path.join(dir, 'subframe.mp4');
+  const fps = 12;
+  await renderProject({ project: { clips }, assetRows, outputPath, options: { ...options, fps } });
+  const video = renderPixels(outputPath);
+  const frameBytes = 8 * 8 * 3;
+  const { end } = buildOffsets(clips).at(-1);
+  assert.equal(video.length / frameBytes, Math.ceil(end * fps));
+  assert.ok(video[0] > 235 && video[1] < 20, 'frame zero uses the first clip');
+  assert.ok(video[frameBytes + 2] > 235 && video[frameBytes + 1] < 20, 'the next frame uses the fourth clip');
+  assert.ok(video.at(-2) > 235 && video.at(-1) < 20, 'the last frame uses the final clip');
+});
+
+test('exported dissolve blends every pixel with the preview opacity after an off-grid cut', async t => {
+  const dir = workDir(t);
+  const assetRows = [solidAsset(dir, 'red', 'red'), solidAsset(dir, 'blue', 'blue')];
+  const clips = [
+    { kind: 'blank', duration: 0.25 },
+    { assetId: 'red', inPoint: 0, outPoint: 0.8 },
+    { assetId: 'blue', inPoint: 0, outPoint: 0.8, transition: 'dissolve' },
+  ];
+  const outputPath = path.join(dir, 'dissolve.mp4');
+  await renderProject({ project: { clips }, assetRows, outputPath, options });
+  const video = renderPixels(outputPath);
+  const frameBytes = 8 * 8 * 3;
+  const { start, overlap, end } = buildOffsets(clips).at(-1);
+  assert.equal(video.length / frameBytes, Math.ceil(end * 25 - 1e-7));
+  for (const frame of [18, 21, 25]) {
+    const { incoming } = previewTransitionOpacity('dissolve', (frame / 25 - start) / overlap);
+    const expected = [255 * (1 - incoming), 0, 255 * incoming];
+    const pixels = video.subarray(frame * frameBytes, (frame + 1) * frameBytes);
+    assert.equal(pixels.length, frameBytes);
+    assert.ok(pixels.every((value, index) => Math.abs(value - expected[index % 3]) < 7),
+      'frame ' + frame + ': got ' + Array.from(pixels.subarray(0, 3)) + ', expected ' + expected);
+  }
+});
+
 test('overlapping manual captions render the same single-cue intervals as preview', async t => {
   const outputPath = path.join(workDir(t), 'overlap.mp4');
   const captions = [
