@@ -144,6 +144,71 @@ test('layout-only style snapshots can be saved and refreshed without weakening c
   } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
 });
 
+test('layout cover photo IDs stay with their slots through saves, replacement, clearing and restore', async () => {
+  const { server, call } = await startDraftServer();
+  const coverBig = '/api/image/cover.jpg#position=center&mamage-photo=71';
+  const coverSmall = 'data:image/png;base64,AA==';
+  const doc = [{ uid: 'p1', kind: 'para', html: '合成正文' }];
+  const legacy = { coverBig, wxName: '校园融媒体' };
+  const both = { coverBig, coverBigPhotoId: '71', coverSmall, coverSmallPhotoId: '9007199254740991', author: '编辑' };
+  try {
+    const create = await call('POST', '', { doc, meta: { ...both, coverBigPhotoId: '0071', projectId: '11', photoId: '12' } });
+    assert.equal(create.status, 201);
+    const { id } = await create.json();
+    const path = '/' + id;
+    const read = () => call('GET', path).then(response => response.json());
+    const expectMeta = async (input, expected) => {
+      const saved = await call('PUT', path, { meta: input });
+      assert.equal(saved.status, 200);
+      assert.deepEqual((await read()).meta, expected);
+    };
+
+    const initial = await read();
+    assert.deepEqual(initial.meta, both);
+    assert.equal((await call('PUT', path, { title: '新标题' })).status, 200);
+    assert.deepEqual((await read()).meta, both);
+    const revision = (await read()).revision;
+
+    for (const id of ['0', '-9', '7.1', ' 71', '7e1', '0x47', '9007199254740992', 71, ['71']]) {
+      assert.equal((await call('PUT', path, { meta: { coverSmall, coverSmallPhotoId: id } })).status, 400);
+    }
+    for (const conflicting of [
+      { ...both, coverBigPhotoId: '72' },
+      { ...both, coverSmall: 'https://example.invalid/small.png#mamage-photo=82', coverSmallPhotoId: '83' },
+      { ...both, coverBig: '/api/image/cover.jpg#mamage-photo=71&mamage-photo=72' },
+      { ...both, coverBig: '/api/image/cover.jpg#mamage-photo=invalid' },
+    ]) {
+      const rejected = await call('PUT', path, { meta: conflicting });
+      assert.equal(rejected.status, 400);
+      assert.match((await rejected.json()).message, /照片编号.*不一致/);
+    }
+    const invalidCreate = await call('POST', '', { doc, meta: { ...both, coverBigPhotoId: '72' } });
+    assert.equal(invalidCreate.status, 400);
+    assert.deepEqual((await read()).meta, both);
+    assert.equal((await read()).revision, revision);
+    for (const headers of [{ 'x-role': 'viewer' }, { 'x-user': '8' }, { 'x-space': '3' }]) {
+      const status = headers['x-role'] ? 403 : 404;
+      assert.equal((await call('GET', path, undefined, headers)).status, status);
+      assert.equal((await call('PUT', path, { meta: both }, headers)).status, status);
+    }
+
+    await expectMeta({ coverBig: '', coverBigPhotoId: ['invalid'], coverSmallPhotoId: '25', author: '编辑', metadata: both },
+      { author: '编辑' });
+    await expectMeta({ coverBig: '/replacement.jpg', coverBigPhotoId: '84', coverSmall, coverSmallPhotoId: '85' },
+      { coverBig: '/replacement.jpg', coverBigPhotoId: '84', coverSmall, coverSmallPhotoId: '85' });
+    await expectMeta(legacy, legacy);
+    await expectMeta(both, both);
+    await expectMeta(null, null);
+
+    const content = await call('POST', '', { draftKind: 'content', doc,
+      sourceDocument: { title: '内容稿', markdown: '合成正文' }, meta: both });
+    assert.equal(content.status, 201);
+    const contentPath = '/' + (await content.json()).id;
+    const contentDetail = await (await call('GET', contentPath)).json();
+    assert.deepEqual(contentDetail.meta, { coverBig, coverSmall, author: '编辑' });
+  } finally { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+});
+
 test('leaving a template fill closes the upstream model response', async () => {
   const { once } = require('node:events');
   const model = require('node:http').createServer();

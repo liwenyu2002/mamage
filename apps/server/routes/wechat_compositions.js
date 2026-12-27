@@ -1,5 +1,6 @@
 const { validCreationKey } = require('../lib/queries/editor_creation');
 const { readJsonColumn } = require('../lib/json_column');
+const { parseRecordId } = require('../lib/record_id');
 const { sanitizeHtmlTemplate } = require('../lib/wechat_html_template');
 // routes/wechat_compositions.js
 // 公众号排版器"存档"：把画布编辑中的整篇 DocBlock[] 文档快照落库，供用户随时另存/续写/覆盖。
@@ -149,9 +150,9 @@ function validateAndSerializeBlockConfig(rawBlockConfig) {
   return { blockConfigJson };
 }
 
-function serializePreviewMeta(meta) {
+function serializePreviewMeta(meta, draftKind) {
   if (meta == null) return null;
-  const invalid = () => Object.assign(new Error('推文预览信息格式不正确或过大'), { status: 400 });
+  const invalid = (message = '推文预览信息格式不正确或过大') => Object.assign(new Error(message), { status: 400 });
   if (typeof meta !== 'object' || Array.isArray(meta)) throw invalid();
   const result = {};
   for (const [name, limit] of Object.entries({ wxName: 255, author: 255, publishTime: 100, coverBig: 4_000_000, coverSmall: 4_000_000 })) {
@@ -160,6 +161,23 @@ function serializePreviewMeta(meta) {
     if (typeof value !== 'string' || value.length > limit) throw invalid();
     if (name.startsWith('cover') && !/^(?:https?:\/\/|\/(?!\/)|data:image\/(?:jpeg|png|webp|gif);base64,)/i.test(value)) throw invalid();
     result[name] = value;
+  }
+  if (draftKind === 'layout') {
+    // These IDs are stored as hints. Media access remains governed by the photo routes.
+    for (const cover of ['coverBig', 'coverSmall']) {
+      const field = cover + 'PhotoId';
+      const hint = meta[field];
+      if (!result[cover] || hint == null || hint === '') continue;
+      const id = typeof hint === 'string' ? parseRecordId(hint) : null;
+      if (!id) throw invalid('封面照片编号格式不正确，请重新选图。');
+
+      const hashStart = result[cover].indexOf('#');
+      const markers = hashStart < 0 ? [] : new URLSearchParams(result[cover].slice(hashStart + 1)).getAll('mamage-photo');
+      if (markers.length && (markers.length !== 1 || parseRecordId(markers[0]) !== id)) {
+        throw invalid('封面地址中的照片编号与所选来源不一致，请重新选图。');
+      }
+      result[field] = String(id);
+    }
   }
   return JSON.stringify(result);
 }
@@ -287,7 +305,7 @@ router.post('/', requirePermission('ai.generate'), async (req, res) => {
       ? Number(req.user.organization_id)
       : null;
 
-    const previewMeta = serializePreviewMeta(body.meta);
+    const previewMeta = serializePreviewMeta(body.meta, draftKind);
     if (!validCreationKey(body.clientRequestId)) return res.status(400).json({ error: 'INVALID_CREATE_REQUEST_ID' });
     const saved = await compDao.createWithinLimit(pool, {
       userId, orgId: Number.isNaN(orgId) ? null : orgId, unitId: workspace.enabled ? workspace.unitId : null,
@@ -350,7 +368,7 @@ router.put('/:id', requirePermission('ai.generate'), async (req, res) => {
     }
     if (body.meta !== undefined) {
       sets.push('preview_meta = ?');
-      params.push(serializePreviewMeta(body.meta));
+      params.push(serializePreviewMeta(body.meta, existing.draft_kind || 'layout'));
     }
     if (body.draftKind !== undefined && body.draftKind !== (existing.draft_kind || 'layout')) {
       return res.status(400).json({ error: 'DRAFT_KIND_IMMUTABLE' });
