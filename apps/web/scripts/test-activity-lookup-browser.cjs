@@ -1,12 +1,17 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { createRequire } = require('node:module');
-const { chromium } = createRequire(path.resolve(__dirname, '../../server/package.json'))('playwright');
+const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
+const { chromium } = runtime('playwright');
+const sharp = runtime('sharp');
+const JSZip = require('jszip');
+const fs = require('node:fs/promises');
 const root = path.resolve(__dirname, '..');
 const origin = 'http://activity.test';
 const reportUrl = 'https://news.example.org/post?id=123&source=资料+整理#正文';
 const archiveQuery = '档案专属词';
-const material = '活动要点\n来源：官网新闻 · 春季论坛报道\n' + reportUrl + 'a'.repeat(160);
+const matchedMaterial = '来源：官网新闻 · 春季论坛报道\n' + reportUrl + '\n' + 'a'.repeat(160);
+const material = '活动要点\n\n' + matchedMaterial;
 const handoffVersion = 'c'.repeat(64);
 const handoffParagraphs = ['主会场开场记录。', '记者选用的原文。', '主会场闭幕记录。'];
 const handoffText = ['单篇总相册材料', reportUrl, '', '存档原文', ...handoffParagraphs].join('\n');
@@ -26,7 +31,8 @@ async function bundle() {
 }
 
 async function setup(page, app, allowed, { video = false } = {}) {
-  const errors = [], writes = [];
+  const errors = [], writes = [], deliveryReads = [], photoChecks = [];
+  const deliveredPhoto = await sharp({ create: { width: 42, height: 26, channels: 3, background: '#6b625a' } }).jpeg().toBuffer();
   page.on('pageerror', error => errors.push(error.message));
   page.setDefaultTimeout(6000);
   // Simulate the presence of a session without reading or persisting one.
@@ -53,14 +59,25 @@ async function setup(page, app, allowed, { video = false } = {}) {
     const req = route.request(), url = new URL(req.url()), p = url.pathname;
     if (url.origin !== origin) return route.abort();
     if (p === '/api/photos/station-items' && req.method() === 'POST') {
-      const { photoIds } = req.postDataJSON();
+      const { photoIds, projection } = req.postDataJSON();
       photoReads.push(photoIds);
+      if (projection) photoChecks.push({ photoIds, projection });
       units.push(req.headers()['x-mamage-unit-id']);
       return route.fulfill({ json: { items: photoIds.toReversed().flatMap(id => id === 104 || (id === 106 && revokedPhoto) ? [] : [{
         id, projectId: id === 106 ? 71 : id === 105 ? 72 : 73, originalFilename: '主会场原片-' + id,
-        url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg',
+        url: projection === 'editor' ? '/api/image/fixture-' + id + '.jpg?ma=editor' : '/original-' + id + '.jpg',
+        thumbUrl: '/thumb-' + id + '.jpg',
       }]) } });
     }
+    if (p === '/api/photos/delivery-sources' && req.method() === 'POST') {
+      const { photoIds } = req.postDataJSON();
+      deliveryReads.push(photoIds);
+      units.push(req.headers()['x-mamage-unit-id']);
+      return route.fulfill({ json: { items: photoIds.map(id => ({
+        id, url: '/api/image/fixture-' + id + '.jpg?ma=delivery&original=1',
+      })) } });
+    }
+    if (/^\/api\/image\/fixture-\d+\.jpg$/.test(p)) return route.fulfill({ contentType: 'image/jpeg', body: deliveredPhoto });
     if (req.method() !== 'GET') writes.push(p);
     if (/^\/thumb-\d+\.jpg$/.test(p)) return route.fulfill({
       contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"/>',
@@ -136,7 +153,12 @@ async function setup(page, app, allowed, { video = false } = {}) {
             hasOriginal: true, version: handoffVersion } });
         }
         const sources = [{ id: 33, title: '春季论坛报道', url: reportUrl }];
-        return route.fulfill({ json: url.searchParams.has('catalog') ? { sources } : { text: material, sources } });
+        if (url.searchParams.has('catalog')) return route.fulfill({ json: { sources } });
+        const version = handoffVersion;
+        if (url.searchParams.get('attribute') === '1') {
+          Object.assign(sources[0], { start: material.indexOf(matchedMaterial), end: material.length, version });
+        }
+        return route.fulfill({ json: { text: material, sources, version } });
       }
       if (p.endsWith('/events/26/material')) return route.fulfill({ json: { text: '' } });
       errors.push('未预期的调用 ' + p);
@@ -151,7 +173,7 @@ async function setup(page, app, allowed, { video = false } = {}) {
     ] } });
     return route.fulfill({ json: { list: [], total: 0 } });
   });
-  return { calls, videoChecks, videoReport, revisedReport, handoffChecks, photoReads, finishOld: old.resolve,
+  return { calls, videoChecks, videoReport, revisedReport, handoffChecks, photoReads, photoChecks, deliveryReads, deliveredPhoto, finishOld: old.resolve,
     revokeAlbum: () => { revokedAlbum = true; }, revokePhoto: () => { revokedPhoto = true; }, verify() {
     assert.deepEqual(errors, []);
     assert.ok(units.every(unit => unit === '11'), '活动资料请求应绑定当前空间');
@@ -274,7 +296,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
 }
 
-async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, photoReads }) {
+async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, photoReads, photoChecks, deliveryReads, deliveredPhoto }) {
   calls.length = 0;
   const original = '未提交的采访草稿';
   const field = page.getByRole('textbox', { name: '写作材料', exact: true });
@@ -320,6 +342,7 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
 
   await button(lookup, '阅读正文：总相册').click();
   await reader.getByText('已确认的总相册记录').waitFor();
+  await reader.getByText('相册 · 总相册', { exact: true }).waitFor();
   await button(reader, '用于写稿').click();
   await page.waitForURL(origin + '/function/news');
   const preview = page.getByRole('dialog', { name: '预览活动资料' });
@@ -335,6 +358,8 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   await button(preview, '同时选用本册匹配照片').click();
   const matches = preview.getByRole('region', { name: '本册匹配照片' });
   await matches.getByText('本册可用 3 张 · 已在写作材料 0 张 · 本次选用 0 张').waitFor();
+  await matches.getByText(/匹配不代表已获刊用授权/).waitFor();
+  await checkWidth(preview);
   assert.deepEqual(await matches.getByRole('listitem').allTextContents(), [
     '1. 主会场原片-102', '2. 主会场原片-101', '3. 主会场原片-103',
   ]);
@@ -361,6 +386,49 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   assert.deepEqual(saved.formValues.activitySources, [{
     eventId: 27, assetId: 37, url: reportUrl, title: '春季论坛报道', version: handoffVersion, excerpts: [handoffParagraphs[1]],
   }]);
+
+  await button(page, '直接编辑原文').click();
+  const editor = page.locator('.news-edit-document');
+  await editor.waitFor();
+  await page.getByText('已选素材 2 张 · 正文 0 张图', { exact: true }).waitFor();
+  assert.equal(await editor.locator('img').count(), 0);
+  const exportWord = async () => {
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 6000 }),
+      button(page, '导出 Word 文档').click(),
+    ]);
+    const archive = await JSZip.loadAsync(await fs.readFile(await download.path()));
+    const xml = await archive.file('word/document.xml').async('string');
+    assert.match(xml, new RegExp(handoffParagraphs[1]));
+    const images = archive.file(/^word\/media\//);
+    return { xml, images };
+  };
+  const before = await exportWord();
+  assert.equal(before.images.length, 0);
+  assert.doesNotMatch(before.xml, /<w:drawing>/);
+  assert.deepEqual(deliveryReads, []);
+
+  await editor.locator('[data-news-index="0"]').click();
+  const handle = page.locator('[data-news-block-handle="0"]');
+  if (page.viewportSize().width <= 390) await handle.tap();
+  else { await handle.hover(); await handle.click(); }
+  await button(page.getByRole('dialog', { name: '段落操作' }), '在下方插入图片').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByText('本稿配图', { exact: true }).waitFor();
+  assert.equal(await picker.getByRole('button', { name: /^选择照片/ }).count(), 2);
+  assert.equal(await picker.getByRole('button', { name: /^选择照片/, pressed: true }).count(), 0);
+  await button(picker, '选择照片 102').click();
+  await button(picker, '使用所选照片').click();
+  await picker.waitFor({ state: 'detached' });
+  assert.deepEqual(photoChecks, [{ photoIds: [102], projection: 'editor' }]);
+  await page.getByText('已选素材 2 张 · 正文 1 张图', { exact: true }).waitFor();
+  assert.equal(await editor.locator('img').count(), 1);
+  assert.match(await editor.locator('img').getAttribute('src'), /fixture-102\.jpg/);
+  const after = await exportWord();
+  assert.equal((after.xml.match(/<w:drawing>/g) || []).length, 1);
+  assert.equal(after.images.length, 1);
+  assert.deepEqual(await after.images[0].async('nodebuffer'), deliveredPhoto);
+  assert.deepEqual(deliveryReads, [[102]]);
 }
 
 async function verifyReportReturn(page, { calls }) {
@@ -434,13 +502,14 @@ async function verifyWriter(page, { calls }) {
   const byReport = page.getByRole('textbox', { name: '报道标题、正文、要点或链接' });
   await byReport.fill('圆桌交流');
   await byReport.press('Enter');
-  await preview.first().click();
-  const showAll = button(page, '预览全部要点');
+  const reportHit = page.getByRole('article', { name: '春季论坛报道', exact: true });
+  await button(reportHit, '预览资料').click();
+  const showAll = button(page, '预览命中报道要点');
   await showAll.waitFor();
   assert.deepEqual(calls.slice(-2), [['/search', '圆桌交流'], ['/events/24/material', null]]);
   assert.equal(await page.getByText(material, { exact: true }).count(), 0);
   await showAll.click();
-  await page.getByText(material, { exact: true }).waitFor();
+  await page.getByText(matchedMaterial, { exact: true }).waitFor();
   await checkWidth(page.getByRole('dialog', { name: '预览活动资料' }));
   assert.equal(await field.inputValue(), original);
   await page.keyboard.press('Escape');

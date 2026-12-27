@@ -89,6 +89,7 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
       {projectId && (!current ? <p role="status">正在核对本册匹配照片…</p>
         : current.error ? <p role="alert">{current.error}</p>
         : photos.length ? <>
+          <p className="activity-lookup-meta">匹配不代表已获刊用授权，发布前请核实。选用照片会加入写作材料，可在稿件中另行插入。</p>
           <p role="status">本册可用 {photos.length} 张{current.partial ? '（部分匹配）' : ''} · 已在写作材料 {already} 张 · 本次选用 {picked.size} 张</p>
           <ol className="activity-lookup-photo-picks">
             {photos.map((photo, index) => {
@@ -100,7 +101,7 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
                   disabled={disabled || added || (!picked.has(id) && picked.size >= remaining)}
                   onChange={() => toggle(id, photos)} />
                 <img src={photo.thumbUrl} alt="" loading="lazy" />
-                <span>{index + 1}. {label}{added && '（已选用）'}</span>
+                <span>{index + 1}. {label}{added && '（已在写作材料）'}</span>
               </label></li>;
             })}
           </ol>

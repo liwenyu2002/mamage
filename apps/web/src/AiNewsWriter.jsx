@@ -40,7 +40,7 @@ import NewsDocumentToolbar from './NewsDocumentToolbar';
 import useNewsCapabilities from './useNewsCapabilities';
 import useNewsDraftStorage from './useNewsDraftStorage';
 import { downloadBlob } from './utils/downloadBlob';
-import { NewsPhotoPicker, NewsResultComparison } from './newsDialogs';
+import { NewsPhotoMaterials, NewsPhotoPicker, NewsResultComparison } from './newsDialogs';
 import { ActivityLookup } from './activityDialogs';
 import NewsFactReview from './NewsFactReview';
 import NewsPreviewDownload from './NewsPreviewDownload';
@@ -57,9 +57,11 @@ import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
 const loadArticleEditor = () => import(/* webpackChunkName: "news-article-editor" */ './NewsArticleEditor');
 
-function NewsArticleEditor(props) {
+function NewsArticleEditor({ materialPhotos, ...props }) {
   const { Component, loading, failed, retry } = useDeferredComponent(loadArticleEditor);
-  if (Component) return <Component {...props} />;
+  if (Component) return <NewsPhotoMaterials.Provider value={materialPhotos}>
+    <Component {...props} />
+  </NewsPhotoMaterials.Provider>;
   if (failed) return <div role="alert">编辑器加载失败，可先在下方编辑源码。
     <Button size="small" onClick={retry}>重试加载编辑器</Button>
   </div>;
@@ -223,8 +225,8 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const hasOtherResult = resultChannels.some(({ key }) => key !== activeChannelKey);
   const manuscriptHeading = React.useMemo(() => articleTitle(activeContent.markdownText), [activeContent.markdownText]);
   const hasManuscript = Boolean(activeContent.manual || activeContent.title || activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
-  const inlineDocImages = React.useMemo(() => selectedPhotos.length ? 0 : articleImageSources(activeContent.markdownText).length,
-    [activeContent.markdownText, selectedPhotos.length]);
+  const inlineDocImages = React.useMemo(() => articleImageSources(activeContent.markdownText).length,
+    [activeContent.markdownText]);
   const setActiveMarkdownText = React.useCallback((v, options) => {
     if (activeChannelKey) updateChannelContent(activeChannelKey, (base) => ({ ...base,
       markdownText: v, generatedHtml: '', factCheck: null,
@@ -1090,7 +1092,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
             <div className="news-source-pane" {...station.dropProps}>
               {station.checking && <p className="news-ai-status" role="status">正在核对中转站照片…</p>}
               {hasManuscript ? <div className="news-source-summary">
-                <div><strong>写作材料</strong><span>{selectedPhotos.length} 张配图{inlineDocImages ? ` · 稿件内 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
+                <div><strong>写作材料</strong><span>已选素材 {selectedPhotos.length} 张{!isSocial ? ` · 正文 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
                 <Button theme="borderless" size="small" icon={<IconEditStroked />} aria-expanded={sourceOpen}
                 onClick={() => setSourceOpen((value) => !value)}>{sourceOpen ? '收起材料' : '补充材料 / 重新生成'}</Button>
               </div> : null}
@@ -1423,7 +1425,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                         onChange={(changes, group) => updateChannelContent(activeChannelKey, base => editSocialNote(base, note, changes),
                           group ? { group: `${activeChannelKey}:${group}` } : undefined)} />
                         : documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
-                          <NewsArticleEditor key={activeChannelKey} locateRequest={locateRequest} markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
+                          <NewsArticleEditor key={activeChannelKey} materialPhotos={selectedPhotos} locateRequest={locateRequest} markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
                           onUndo={() => {if (!isGenerating) stepActiveEdit('undo');}} onRedo={() => {if (!isGenerating) stepActiveEdit('redo');}}
                           onSelectionChange={setEditSelection} highlight={editHighlight}
                           onPhotosAdded={(photos) => setSelectedPhotos((previous) => {

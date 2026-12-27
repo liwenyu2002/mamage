@@ -153,6 +153,7 @@ async function verifyUsage({ page, rail, usage, summary, calls, mobile }) {
   assert.equal(await summary.getAttribute('aria-expanded'), 'true');
   await activate(sources.first());
   const reader = page.getByRole('dialog', { name: first.title });
+  await reader.getByText('相册 · 论坛', { exact: true }).waitFor();
   await reader.getByRole('button', { name: '预览本册照片：开幕合影' }).waitFor();
   await reader.getByRole('img', { name: '开幕合影' }).waitFor();
   assert.equal(await reader.getByRole('link', { name: '打开原文' }).getAttribute('href'), first.url);

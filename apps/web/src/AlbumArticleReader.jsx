@@ -116,7 +116,7 @@ function useReaderPosition(body, visit, ready) {
   }, [body, visit, ready]);
 }
 
-function ArticleReader({ visit, projectId, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
+function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
   previewing, onClose, onWrite, onRefreshMatches }) {
   const titleId = React.useId();
   const dialog = React.useRef(null);
@@ -280,8 +280,9 @@ function ArticleReader({ visit, projectId, article, albums, onAlbumChange, match
           {article.meta && <p className="album-reader__meta">{article.meta}</p>}
           {albums.length > 1 && <GlassSelect className="album-reader__scope" aria-label="配图相册"
             value={projectId} onChange={onAlbumChange} wrapLabels options={albums} />}
+          {!detail?.accessDenied && albums.length <= 1 && albumLabel &&
+            <p className="album-reader__single-scope">相册 · {albumLabel}</p>}
           {!previewError && (matched.length > 0 || located.lookup || located.label) && <div className="album-reader__matches">
-            {albums.length === 1 && <span className="album-reader__single-scope">{albums[0].label}</span>}
             {matched.length > 0 ? <ArticlePhotoIndex photos={matched} label={located.label} visit={visit}
               observeImages={observeImages} preview={preview} /> : located.label && <span role="status">{located.label}</span>}
             {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
@@ -323,6 +324,7 @@ export default function AlbumArticleReader(props) {
   // Swapping albums starts with a fresh permission check. The previous
   // image URLs and any pending navigation are disposed with the reader.
   return <ArticleReader key={`${projectId}:${props.article.id}`} {...props} projectId={projectId} albums={albums}
+    albumLabel={albums.find(album => album.value === projectId)?.label || props.albumLabel}
     onAlbumChange={value => {
       if (props.visit) {
         props.visit.projectId = value;

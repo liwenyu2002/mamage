@@ -78,7 +78,10 @@
   width: min(100%, 360px);
   min-width: 0;
 }
-.album-reader .album-reader__single-scope {
+.album-reader article > .album-reader__single-scope {
+  margin: 8px 0 0;
+  color: var(--glass-control-muted);
+  font-size: 13px;
   max-width: 100%;
   overflow-wrap: anywhere;
   font-weight: 500;

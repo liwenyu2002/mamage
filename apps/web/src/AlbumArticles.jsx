@@ -180,7 +180,7 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
   </>;
 }
 
-export default function AlbumArticles({ projectId, scope, compact, query, onSearchReports, photos, inspector, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
+export default function AlbumArticles({ projectId, albumTitle, scope, compact, query, onSearchReports, photos, inspector, onPreview, previewing, reviewing, toggleRef, onReview, onWrite }) {
   const id = React.useId();
   const [manualOpen, setOpen] = useNavigationState('articleRail', null);
   const [visit, openReader, closeReader] = useNavigationLayer('albumReader', scope);
@@ -367,7 +367,7 @@ export default function AlbumArticles({ projectId, scope, compact, query, onSear
       onCheck={() => checkPhoto(true)} onRead={readFromPhoto} />, inspector.outlet)}
     {editing && <AlbumArticleEdit {...editing} projectId={projectId} onSaved={saved}
       onClose={stale => { setEditing(null); if (stale) refresh(); }} />}
-    {reading && <AlbumArticleReader key={reading.id} projectId={projectId} article={reading}
+    {reading && <AlbumArticleReader key={reading.id} projectId={projectId} albumLabel={albumTitle} article={reading}
       matchImage={query ? undefined : matchImage} locateMatchedPhotos={Boolean(query)} previewing={previewing || Boolean(heldReader)} onWrite={onWrite} onRefreshMatches={refresh} visit={visit} onClose={closeReader} />}
   </>;
 }
