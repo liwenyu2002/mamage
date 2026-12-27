@@ -324,6 +324,12 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const [collectionToolsOpen, setCollectionToolsOpen] = React.useState(false);
   const [creatingInGroup, setCreatingInGroup] = React.useState(null);
   const [creationOpen, setCreationOpen] = React.useState(false);
+  const [uploadSummary, setUploadSummary] = React.useState(null);
+  const albumRead = React.useRef({ albums:initial.albums, generation:0 });
+  if (albumRead.current.albums !== initial.albums) {
+    albumRead.current = { albums:initial.albums, generation:albumRead.current.generation + 1 };
+  }
+  const albumReadGeneration = albumRead.current.generation;
   const creationOriginRef = React.useRef(null);
   const pendingCreatedFolderRef = React.useRef(null);
   React.useEffect(() => {
@@ -420,14 +426,15 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     return () => clearTimeout(timer);
   }, [notice, albumMoveBusy]);
 
-  const searchPlan = albumSearch(query);
+  const { year: searchYear, text: searchTextInName } = albumSearch(query);
   const displayGroups = React.useMemo(() => groups.map((group) => ({ ...group,
     sharing: initial.sharingStatuses ? initial.sharingStatuses.folders?.[group.id] || null : undefined })), [groups, initial.sharingStatuses]);
   const enrichedAlbums = React.useMemo(() => {
     const latest = new Map([...(initial.sharedAlbums || []), ...initial.albums].map(album => [Number(album.id), album]));
     return albums.map(album => {
       const refreshed = latest.get(Number(album.id));
-      const refreshedFields = refreshed && !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
+      const refreshedFields = refreshed && album.uploadReadGeneration !== albumReadGeneration &&
+        !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
         coverThumbUrl: refreshed.coverThumbUrl, coverUrl: refreshed.coverUrl, image: desktopAlbumCover(refreshed),
         previewImages: refreshed.previewImages, count: refreshed.count ?? album.count, updatedAt: refreshed.updatedAt ?? album.updatedAt,
         ...(refreshed.eventDate !== undefined ? { eventDate: refreshed.eventDate } : {}),
@@ -435,19 +442,28 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       } : {};
       return {
         ...album, ...refreshedFields,
+        ...(uploadSummary?.id === album.id ? {
+          count: uploadSummary.calibrated ? uploadSummary.count
+            : Math.max(refreshedFields.count ?? album.count ?? 0, uploadSummary.count),
+          image: uploadSummary.calibrated ? resolveAssetUrl(uploadSummary.thumbUrl || album.image)
+            : refreshedFields.image || album.image || resolveAssetUrl(uploadSummary.thumbUrl),
+        } : {}),
         sharing: initial.sharingStatuses ? initial.sharingStatuses.albums?.[album.id] || null : undefined
       };
     });
-  }, [albums, initial.albums, initial.sharedAlbums, initial.sharingStatuses]);
-  const matches = enrichedAlbums.filter(album => (!searchPlan.year || album.year === searchPlan.year)
-    && (!searchPlan.text || album.name.includes(searchPlan.text))
-    && (!album.isShared || album.groups.length || sharedRootAlbums.includes(Number(album.id)))
-    && (view !== 'unfiled' || !album.groups.length));
+  }, [albums, initial.albums, initial.sharedAlbums, initial.sharingStatuses, uploadSummary, albumReadGeneration]);
   const sortKey = sort?.key === 'eventDate' ? 'eventDate' : 'createdAt';
-  const time = album => Date.parse(album[sortKey] || album.createdAt) || 0;
-  const filtered = timeSort === 'default'
-    ? matches.sort((a, b) => (time(a) - time(b)) * (sort?.order === 'asc' ? 1 : -1))
-    : sortByEventTime(matches, timeSort);
+  const sortOrder = sort?.order === 'asc' ? 'asc' : 'desc';
+  const filtered = React.useMemo(() => {
+    const sharedRoots = new Set(sharedRootAlbums);
+    const matches = enrichedAlbums.filter(album => (!searchYear || album.year === searchYear)
+      && (!searchTextInName || album.name.includes(searchTextInName))
+      && (!album.isShared || album.groups.length || sharedRoots.has(Number(album.id)))
+      && (view !== 'unfiled' || !album.groups.length));
+    if (timeSort !== 'default') return sortByEventTime(matches, timeSort);
+    // The default list sort falls back to creation time for a missing event date.
+    return sortByEventTime(matches, sortOrder, album => Date.parse(album[sortKey] || album.createdAt) || 0);
+  }, [enrichedAlbums, sharedRootAlbums, searchYear, searchTextInName, view, sortKey, sortOrder, timeSort]);
   const sortFolders = (items) => sortByEventTime(items, timeSort,
     (group) => folderLatestEventTime(group, enrichedAlbums, groups));
   const workspaceSearchAvailable = !unavailableFolder && view !== 'shared';
@@ -475,7 +491,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const pinnedAlbums = pinnableAlbums.filter((album) => pins.includes(`album:${album.id}`));
   const locatedSharedFolders = currentGroup && !selectingAlbums ? sharesByParent.get(currentGroup.id) || [] : [];
   const pinnedGroups = groups.filter((group) => pins.includes(`group:${group.id}`));
-  const rootPlacedAlbums = sortByEventTime(enrichedAlbums.filter(album => !album.groups.length), timeSort);
+  const rootPlacedAlbums = React.useMemo(() =>
+    sortByEventTime(enrichedAlbums.filter(album => !album.groups.length), timeSort), [enrichedAlbums, timeSort]);
   const gridAlbums = home ? rootPlacedAlbums : currentGroup ? collectionAlbums : filtered;
   const pageAlbums = columnBrowsing ? gridAlbums : gridAlbums.slice(0, gridPage * 24);
   const visibleGridAlbums = !columnBrowsing && !sharedView && !query && (home || currentGroup || !unfiledCollapsed) ? pageAlbums : [];
@@ -583,14 +600,19 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     });
     if (saved) setNotice('已撤销移出');
   };
-  const createInCollection = async (payload) => {
+  const createInCollection = async (payload, { headers, isCurrent }) => {
     const groupId = creatingInGroup.id;
     if (!canCreateAlbum) throw new Error('没有新建相册的权限');
+    if ((headers['x-mamage-unit-id'] || 'legacy') !== scopeHeaders?.['x-mamage-unit-id']) {
+      throw Object.assign(new Error('工作区已切换，请重新打开新建相册'), { code:'UPLOAD_SCOPE_CHANGED',
+        userMessage:'工作区已切换，请重新打开新建相册' });
+    }
     const group = folderById(groupId, groups);
     if (groupId && (!canEditFolder(group) || group?.kind === 'smart')) throw new Error('不能在这个文件夹内新建相册');
     if (!(await saverRef.current.save(snapshotRef.current))) throw new Error('桌面尚未保存，请重试保存或重新加载后再新建');
-    const created = await createProject(payload, { headers: scopeHeaders });
-    if (!created?.id || !mountedRef.current) return created;
+    if (!isCurrent() || !mountedRef.current) return null;
+    const created = await createProject(payload, { headers });
+    if (!created?.id || !mountedRef.current || !isCurrent()) return created;
     // Merge into the latest snapshot so unrelated changes made during creation are preserved.
     const latest = snapshotRef.current;
     const target = latest.groups.find((group) => group.id === groupId && group.kind !== 'smart');
@@ -605,7 +627,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       { ...group, projectIds: [...new Set([...(group.projectIds || []), album.id])] } : group) };
     snapshotRef.current = next;
     const saved = await saverRef.current.save(next);
-    if (!saved && mountedRef.current) setSaveError('相册已创建，但未能加入文件夹。请重新加载后将它整理进来，不要重复创建。');
+    if (!saved && mountedRef.current && isCurrent()) setSaveError('相册已创建，但未能加入文件夹。请重新加载后将它整理进来，不要重复创建。');
     return created;
   };
   const availableToAdd = manualCollection ? enrichedAlbums.filter((album) => !album.groups.includes(currentGroup.id) && (
@@ -1340,15 +1362,20 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     onSelect={() => {setSelectingAlbums((value) => !value);setSelectedAlbumIds([]);setSelectedFolderIds([]);setCollectionToolsOpen(false);}}
     selectionActions={selectionActions} primaryLabel="新建相册或文件夹" primaryHint="新建" primaryDisabled={!canCreateHere}
     primaryProps={{ ref: creationOriginRef, onClick: () => beginCreation(currentGroup?.id || null) }} />}
-    {creatingInGroup && <React.Suspense fallback={null}><CreateAlbumModal visible={creationOpen} onClose={() => setCreationOpen(false)} createProject={createInCollection}
+    {creatingInGroup && <React.Suspense fallback={null}><CreateAlbumModal visible={creationOpen}
+      onClose={() => {setCreationOpen(false);setUploadSummary(null);}} createProject={createInCollection}
       createFolder={createFolderInCollection} parentName={creatingInGroup.name} allowAlbum={creatingInGroup.allowAlbum}
       initialType={creatingInGroup.initialType} presentation="dock" originRef={creationOriginRef}
-      onCreated={(created) => {
+      onUploadReceipts={setUploadSummary}
+      onCreated={(created, { uploadSummary: fallback } = {}) => {
         if (!created?.id) return;
+        const generation = albumRead.current.generation;
         setAlbums((old) => old.map((album) => album.id === Number(created.id) ? { ...album,
           name: created.projectName || created.name || created.title || album.name,
-          count: Number(created.photoCount ?? created.photos?.length ?? album.count),
-          image: resolveAssetUrl(created.coverThumbUrl || created.photos?.[0]?.thumbUrl || album.image) } : album));
+          count: fallback ? Math.max(album.count, fallback.count)
+            : Number(created.photoCount ?? created.photos?.length ?? album.count),
+          image: resolveAssetUrl(created.coverThumbUrl || created.photos?.[0]?.thumbUrl || fallback?.thumbUrl || album.image),
+          uploadReadGeneration:generation } : album));
       }} /></React.Suspense>}
     {editingAlbum && <React.Suspense fallback={null}><EditAlbumModal key={editingAlbum.id} album={editingAlbum} headers={scopeHeaders}
       onClose={() => setEditingAlbum(null)} onSaved={(updated) => {

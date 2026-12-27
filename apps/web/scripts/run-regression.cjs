@@ -42,7 +42,8 @@ const suites = {
     'search-suggestion-browser': 'MAMAGE_SEARCH_QA_DIST',
   } },
   'operations': { dist: {
-    'mobile-upload-browser': 'MAMAGE_WEB_DIST',
+    'mobile-upload-browser': 'MAMAGE_WEB_DIST', 'upload-staging-browser': 'MAMAGE_UPLOAD_STAGING_DIST',
+    'upload-receipts-browser': 'MAMAGE_UPLOAD_RECEIPTS_DIST',
     'wechat-style-drawer-browser': 'NAV_DIST',
     'user-access-admin-browser': 'MAMAGE_WEB_DIST',
     'import-status-recovery-browser': 'MAMAGE_WEB_DIST',

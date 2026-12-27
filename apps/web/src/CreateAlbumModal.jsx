@@ -3,7 +3,7 @@ import { parseRecordId } from './utils/recordId';
 import { createClientRequestId } from './utils/clientRequestId';
 import TimelineSectionRow from './TimelineSectionRow';
 import StagedMediaPreview from './StagedMediaPreview';
-import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
+import useUploadStaging, { acceptedUploadFiles, groupStagedFiles, stagedFilesBySection, uploadFileGroups, isCurrentUploadScope, MOBILE_MEDIA_ACCEPT, DESKTOP_MEDIA_ACCEPT } from './useUploadStaging';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
 import { Button, DateTimePicker, Input, SegmentedControl, Toast } from './ui';
@@ -14,6 +14,7 @@ import UploadProgressSummary, { UploadReceiptNotice, UploadReviewNotice } from '
 import { sectionTimeToInputValue, inputValueToSectionTime } from './utils/sectionTime';
 import './CreateAlbumModal.css';
 import { getProjectById } from './services/projectService';
+import { photoUploadScope } from './services/photoService';
 import { getPermissions } from './permissions/permissionStore';
 import {
   createInitialUploadProgress,
@@ -35,7 +36,17 @@ function resolveUploadGroups(groups, localSections, serverSections) {
   return {resolved, missing};
 }
 
-export default function CreateAlbumModal({ visible, onClose, onCreated, createProject, presentation, originRef,
+function albumUploadSummary(album, fresh) {
+  return {
+    id:parseRecordId(album.projectId),
+    count:fresh?.photoCount ?? fresh?.photos?.length ?? album.receipts.ids.size,
+    thumbUrl:fresh ? fresh.coverThumbUrl || fresh.photos?.[0]?.thumbUrl || null
+      : album.result.coverThumbUrl || album.receipts.cover?.thumbUrl || null,
+    calibrated:Boolean(fresh),
+  };
+}
+
+export default function CreateAlbumModal({ visible, onClose, onCreated, onUploadReceipts, createProject, presentation, originRef,
   compact = true, createFolder, parentName, initialType = 'album', allowAlbum = true }) {
   const [creationType, setCreationType] = React.useState(initialType);
   const [timelineOpen, setTimelineOpen] = React.useState(false);
@@ -53,14 +64,26 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
   const [userPermissions, setUserPermissions] = React.useState(() => getPermissions());
   const inFlight = React.useRef(false);
   const createRequest = React.useRef(null);
+  const uploadLifetime = React.useRef(null);
+  React.useLayoutEffect(() => {
+    if (!visible) return undefined;
+    const lifetime = new AbortController();
+    uploadLifetime.current = lifetime;
+    return () => lifetime.abort();
+  }, [visible]);
   const [unconfirmedSections, setUnconfirmedSections] = React.useState([]);
   const [createdAlbum, setCreatedAlbum] = React.useState(null);
-  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, unassignSection, applyResults } = useUploadStaging();
+  const { rows: staged, files: stagingFiles, review, add, remove, clear, assign, unassignSection, applyResults,
+    checkingFiles, isCheckingFiles, cancelPendingSelections } = useUploadStaging();
   const filePickerRef = React.useRef(null);
   const pendingSectionKeyRef = React.useRef('');
   const [uploadProgress, setUploadProgress] = React.useState(null);
   const [draggingOverGroup, setDraggingOverGroup] = React.useState(null);
   const sectionKeyRef = React.useRef(2);
+
+  React.useLayoutEffect(() => {
+    if (!visible) cancelPendingSelections();
+  }, [visible, cancelPendingSelections]);
 
   React.useEffect(() => {
     if (visible) return undefined;
@@ -135,13 +158,13 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
 
   React.useEffect(() => { if (isMobileLayout) setDraggingOverGroup(null); }, [isMobileLayout]);
 
-  const handleFilesSelected = React.useCallback(async (files, sectionKey = '') => {
-    if (submitting) return;
+  const handleFilesSelected = React.useCallback((files, sectionKey = '') => {
+    if (inFlight.current) return;
     const accepted = acceptedUploadFiles(files);
     if (!accepted.length) return;
-    await add(accepted, sectionKey);
     setUploadProgress(null);
-  }, [submitting, add]);
+    void add(accepted, sectionKey);
+  }, [add]);
 
   const openFilePicker = React.useCallback((sectionKey = '') => {
     pendingSectionKeyRef.current = String(sectionKey || '');
@@ -149,22 +172,45 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
   }, []);
 
   async function finishAlbum(album) {
+    if (!isCurrentUploadScope(album.scope)) return;
     let project = album.result;
     if (album.projectId != null && album.hasUploads && onCreated) {
-      try { project = await getProjectById(album.projectId, {includeFaces:false, timeoutMs:10000}); } catch { /* The create receipt also identifies the album. */ }
+      project = await (album.receipts.reconciliation || reconcileCreatedAlbum(album)) || project;
     }
-    try { if (createProject) await onCreated?.(project, {openAlbum:album.openAlbum}); }
+    if (!isCurrentUploadScope(album.scope)) return;
+    try {
+      if (createProject) await onCreated?.(project, {
+        openAlbum:album.openAlbum,
+        uploadSummary:project === album.result && album.hasUploads ? albumUploadSummary(album) : null,
+      });
+    }
     finally { onClose?.(); }
   }
 
+  function readCreatedAlbum(album) {
+    return getProjectById(album.projectId, { includeFaces:false, timeoutMs:10000,
+      headers:album.scope.headers, signal:album.scope.signal });
+  }
+
+  function reconcileCreatedAlbum(album) {
+    const reconciliation = readCreatedAlbum(album).then(fresh =>
+      isCurrentUploadScope(album.scope) && parseRecordId(fresh?.id) === parseRecordId(album.projectId) ? fresh : null,
+    () => null);
+    album.receipts.reconciliation = reconciliation;
+    return reconciliation;
+  }
+
   async function submitFiles(album) {
+    if (!isCurrentUploadScope(album.scope)) return;
+    album.receipts.reconciliation = null;
     setUnconfirmedSections([]);
     const groups = stagedFilesBySection(staged, timelineEnabled);
     let destinations = resolveUploadGroups(groups, normalizedTimelineSections, album.result?.timelineSections);
     if (destinations.missing.length) {
       let fresh;
-      try { fresh = await getProjectById(album.projectId, {includeFaces:false, timeoutMs:10000}); }
+      try { fresh = await readCreatedAlbum(album); }
       catch { /* Retain all files while the album is unavailable. */ }
+      if (!isCurrentUploadScope(album.scope)) return;
       if (String(fresh?.id) === String(album.projectId) && Array.isArray(fresh?.timelineSections)) {
         album = {...album, result:fresh};
         destinations = resolveUploadGroups(groups, normalizedTimelineSections, fresh.timelineSections);
@@ -178,16 +224,40 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
     setUploadProgress(createInitialUploadProgress(stagingFiles));
     const results = await uploadFileGroups(destinations.resolved, {
       projectId:album.projectId,
-      onProgress:event => setUploadProgress(prev => reduceUploadProgress(prev, event)),
+      uploadScope:album.scope,
+      onProgress:event => {
+        if (isCurrentUploadScope(album.scope)) setUploadProgress(prev => reduceUploadProgress(prev, event));
+      },
+      onReceipts:onUploadReceipts && (photos => {
+        for (const photo of photos) {
+          const id = parseRecordId(photo.id);
+          album.receipts.ids.add(id);
+          // The existing card falls back to the first photo in album order.
+          if (!album.receipts.cover || id < Number(album.receipts.cover.id)) album.receipts.cover = photo;
+        }
+        onUploadReceipts(albumUploadSummary(album));
+      }),
     });
+    if (!isCurrentUploadScope(album.scope)) return;
     const remaining = applyResults(results);
-    if (remaining) { setCreatedAlbum(album); return; }
+    if (remaining) {
+      setCreatedAlbum(album);
+      if (onUploadReceipts && results.some(result => result.status === 'fulfilled')) {
+        const reconciliation = reconcileCreatedAlbum(album);
+        void reconciliation.then(fresh => {
+          if (fresh && album.receipts.reconciliation === reconciliation && isCurrentUploadScope(album.scope)) {
+            onUploadReceipts(albumUploadSummary(album, fresh));
+          }
+        });
+      }
+      return;
+    }
     Toast.success('已上传所选媒体');
     await finishAlbum(album);
   }
 
   async function handleSubmit() {
-    if (inFlight.current) return;
+    if (inFlight.current || isCheckingFiles()) return;
     if (isFolder && !folderName.trim()) return Toast.warning('请填写文件夹名称');
     const importUrl = externalImportUrl.trim();
     if (!isFolder && !createdAlbum) {
@@ -207,7 +277,9 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
     inFlight.current = true;
     setSubmitting(true);
     let album = createdAlbum;
+    const scope = album?.scope || photoUploadScope(uploadLifetime.current?.signal);
     try {
+      if (!isCurrentUploadScope(scope)) return;
       if (isFolder) {
         await createFolder({name:folderName.trim()});
         Toast.success('已创建文件夹');
@@ -223,8 +295,10 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
           timelineSections:timelineEnabled ? normalizedTimelineSections.map(({name, sectionTime, sortOrder}) => ({name, sectionTime, sortOrder})) : [],
         };
         createRequest.current ||= createClientRequestId();
-        const result = await (createProject || onCreated)({...payload, clientRequestId:createRequest.current});
-        album = {result, projectId:result?.id ?? result?._id ?? result?.projectId, hasUploads:Boolean(staged.length), openAlbum:Boolean(importUrl)};
+        const result = await (createProject || onCreated)({...payload, clientRequestId:createRequest.current},
+          {headers:scope.headers, isCurrent:() => isCurrentUploadScope(scope)});
+        if (!isCurrentUploadScope(scope)) return;
+        album = {result, scope, receipts:{ids:new Set(), cover:null}, projectId:result?.id ?? result?._id ?? result?.projectId, hasUploads:Boolean(staged.length), openAlbum:Boolean(importUrl)};
         Toast.success(importUrl ? '相册已创建，正在后台转存' : '已创建相册');
       }
       if (album.projectId != null && staged.length) {
@@ -234,6 +308,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
         await finishAlbum(album);
       }
     } catch (error) {
+      if (!isCurrentUploadScope(scope)) return;
       if (album) setCreatedAlbum(album);
       let message = album ? '媒体上传未完成' : isFolder ? '文件夹创建失败，请重试' : '相册创建失败，请重试';
       if (!album && !isFolder && (!error?.status || error.status >= 500)) message = '尚未收到建册确认，可以重试本次创建';
@@ -249,7 +324,8 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
 
   async function dismiss() {
     if (inFlight.current) return Toast.warning('正在创建或上传，请等待完成');
-    if (!createdAlbum) return onClose?.();
+    if (!createdAlbum || !isCurrentUploadScope(createdAlbum.scope)) { clear(); return onClose?.(); }
+    cancelPendingSelections();
     inFlight.current = true;
     setSubmitting(true);
     try { await finishAlbum(createdAlbum); }
@@ -266,7 +342,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
       visible={visible}
       onCancel={dismiss}
       onOk={handleSubmit}
-      okButtonProps={{ loading: submitting, disabled: createdAlbum ? !staged.length : isFolder ? !folderName.trim() : (!name.trim() && !externalImportUrl.trim()) }}
+      okButtonProps={{ loading: submitting, disabled: checkingFiles || (createdAlbum ? !staged.length : isFolder ? !folderName.trim() : (!name.trim() && !externalImportUrl.trim())) }}
       footer={createdAlbum && !staged.length ? <Button type="primary" loading={submitting} onClick={dismiss}>完成</Button> : undefined}
       cancelText={createdAlbum ? '完成' : '取消'}
       okText={createdAlbum ? (staged.some(row => row.needsReceipt) ? '核对并重试' : `重试 ${staged.length} 个文件`) : isFolder ? '创建文件夹' : externalImportUrl.trim() ? '创建并转存' : '创建'}
@@ -397,6 +473,7 @@ export default function CreateAlbumModal({ visible, onClose, onCreated, createPr
               try { e.target.value = ''; } catch (err) {}
             }}
           />
+          {checkingFiles && <p role="status">正在检查所选文件…</p>}
           <UploadProgressSummary progress={uploadProgress} />
           <div className="cam-upload-groups">
             {stagedUploadGroups.map((group) => (

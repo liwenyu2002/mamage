@@ -180,7 +180,11 @@ function AppSession() {
   const [pendingOpenPhotoId, setPendingOpenPhotoId] = React.useState(null);
   const [pendingOpenPhotoSrc, setPendingOpenPhotoSrc] = React.useState(null);
   const [selectedNav, setSelectedNav] = React.useState('projects');
-  const [showCreateModal, setShowCreateModal] = React.useState(false);
+  const [createModalEntry, setCreateModalEntry] = React.useState(null);
+  const showCreateModal = createModalEntry !== null && createModalEntry === route.entry.key;
+  React.useEffect(() => {
+    if (createModalEntry !== null && !showCreateModal) setCreateModalEntry(null);
+  }, [createModalEntry, showCreateModal]);
   const [currentUser, setCurrentUser] = React.useState(null);
   const collegeScope = `${currentUser?.id}:${currentUser?.activeUnitId}`;
   const collegeWindowDraft = React.useMemo(() => ({ key: collegeScope, current: null }), [collegeScope]);
@@ -1166,7 +1170,7 @@ function AppSession() {
               aria-label="新建相册" title="新建相册"
               onPointerEnter={preloadCreateAlbum}
               onFocus={preloadCreateAlbum}
-              onClick={() => setShowCreateModal(true)}>
+              onClick={() => setCreateModalEntry(route.entry.key)}>
               
                   <span className="mamage-label-full">新建相册</span>
                   <span className="mamage-label-short">新建</span>
@@ -1512,12 +1516,12 @@ function AppSession() {
       <LazySilent>
           <CreateAlbumModal
           visible={showCreateModal}
-          onClose={() => setShowCreateModal(false)}
+          onClose={() => setCreateModalEntry(null)}
           createProject={createProject}
           onCreated={(project, options) => {
-            setShowCreateModal(false);
+            setCreateModalEntry(null);
             if (options?.openAlbum && project?.id) handleSelectProject(project.id);
-            else if (shouldLoadProjectList) loadProjects(projectQuery);
+            else if (shouldLoadProjectList) loadProjects(projectQuery, projectPage);
           }} />
         
         </LazySilent> :

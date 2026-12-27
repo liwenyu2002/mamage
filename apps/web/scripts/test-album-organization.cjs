@@ -128,8 +128,10 @@ test('repeated creation notifications update one album without closing or resett
     body: [{ type: 'ExpressionStatement', expression: callback }] } }).code;
   let albums = [{ id: 102, name: 'Nested Album', count: 0, groups: ['root'] }];
   // Only metadata updates are exposed; a close/reset/navigation side effect fails here.
-  const onCreated = new Function('setAlbums', 'resolveAssetUrl', `return (${code.replace(/;\s*$/, '')});`)(update => { albums = update(albums); }, value => value);
+  const albumRead = { current: { generation: 2 } };
+  const onCreated = new Function('setAlbums', 'resolveAssetUrl', 'albumRead',
+    `return (${code.replace(/;\s*$/, '')});`)(update => { albums = update(albums); }, value => value, albumRead);
   const created = { id: 102, name: 'Nested Album', photoCount: 1, coverThumbUrl: '/fixture.png' };
   onCreated(created); onCreated(created);
-  assert.deepEqual(albums, [{ id: 102, name: 'Nested Album', count: 1, groups: ['root'], image: '/fixture.png' }]);
+  assert.deepEqual(albums, [{ id: 102, name: 'Nested Album', count: 1, groups: ['root'], image: '/fixture.png', uploadReadGeneration: 2 }]);
 });

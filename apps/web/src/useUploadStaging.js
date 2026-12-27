@@ -3,6 +3,7 @@ import { Toast } from './ui';
 import { getUnsupportedReason, getUploadFileLimitError, FRONTEND_MAX_VIDEO_UPLOAD_TEXT, isNeverBrowserPreviewable, isVideoFile, resetPhotoUploadIntent, photoUploadScope, uploadPhotoFiles } from './services/photoService';
 import { getUploadFileKey, getUploadFileMetadataKey } from './utils/uploadProgress';
 import { isDuplicateStagedFile } from './utils/stagedFileDedup';
+import { parseRecordId } from './utils/recordId';
 
 // Extension filters can route a mobile picker away from the photo library.
 export { DESKTOP_MEDIA_ACCEPT } from './services/photoService';
@@ -39,18 +40,54 @@ export function stagedFilesBySection(rows, useSections) {
   return groups;
 }
 
-export async function uploadFileGroups(groups, { projectId, onProgress, recoveryScope, recoveryRecords, uploadScope = photoUploadScope() }) {
+const RECEIPT_WINDOW_MS = 160;
+
+export function isCurrentUploadScope(scope) {
+  const current = photoUploadScope();
+  return Boolean(scope && !scope.signal?.aborted && !scope.changed &&
+    scope.token === current.token && scope.workspace === current.workspace);
+}
+
+export async function uploadFileGroups(groups, { projectId, onProgress, onReceipts, recoveryScope, recoveryRecords, uploadScope = photoUploadScope() }) {
   const results = [];
   const batchRoute = { scope: uploadScope };
-  for (const [sectionId, files] of groups) {
-    const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined, onProgress, batchRoute, recoveryScope, recoveryRecords});
-    results.push(...batch);
+  const seen = new Set();
+  let pending = [], timer;
+  function flush() {
+    clearTimeout(timer);
+    timer = undefined;
+    const receipts = pending;
+    pending = [];
+    if (receipts.length && isCurrentUploadScope(uploadScope)) {
+      try { onReceipts(receipts); }
+      catch (error) { console.error('Unable to display confirmed uploads', error); }
+    }
   }
-  return results;
+  const onReceipt = onReceipts && (photo => {
+    const id = parseRecordId(photo?.id);
+    if (!id || parseRecordId(photo.projectId) !== parseRecordId(projectId) ||
+      seen.has(id) || !isCurrentUploadScope(uploadScope)) return;
+    seen.add(id);
+    pending.push(photo);
+    if (seen.size === 1) flush();
+    else timer ??= setTimeout(flush, RECEIPT_WINDOW_MS);
+  });
+  try {
+    for (const [sectionId, files] of groups) {
+      const batch = await uploadPhotoFiles(files, {projectId, timelineSectionId:sectionId || undefined,
+        onProgress, onReceipt, batchRoute, recoveryScope, recoveryRecords});
+      results.push(...batch);
+    }
+    return results;
+  } finally {
+    flush();
+  }
 }
 
 export default function useUploadStaging() {
   const [rows, setRows] = React.useState([]);
+  const [checkingFiles, setCheckingFiles] = React.useState(false);
+  const pendingSelections = React.useRef(new Set());
   const current = React.useRef(rows);
   const generation = React.useRef(0);
   const actions = React.useMemo(() => {
@@ -59,6 +96,20 @@ export default function useUploadStaging() {
       setRows(next);
     }
     async function add(files, sectionId, newSelection = true, recovery) {
+      if (!newSelection) return addFiles(files, sectionId, newSelection, recovery);
+      const selection = {};
+      pendingSelections.current.add(selection);
+      setCheckingFiles(true);
+      try {
+        return await addFiles(files, sectionId, newSelection, recovery);
+      } finally {
+        if (pendingSelections.current.delete(selection) && !isCheckingFiles()) setCheckingFiles(false);
+      }
+    }
+    function isCheckingFiles() {
+      return pendingSelections.current.size > 0;
+    }
+    async function addFiles(files, sectionId, newSelection, recovery) {
       const started = generation.current;
       const isCurrent = () => started === generation.current;
       while (isCurrent()) {
@@ -148,16 +199,23 @@ export default function useUploadStaging() {
       publish(next);
       return next.length;
     }
-    function clear() {
+    function cancelPendingSelections() {
       generation.current++;
+      if (!isCheckingFiles()) return;
+      pendingSelections.current.clear();
+      setCheckingFiles(false);
+    }
+    function clear() {
+      cancelPendingSelections();
       if (!current.current.length) return;
       current.current.forEach(row => resetPhotoUploadIntent(row.file));
       publish([]);
     }
-    return { add, remove, assign, unassignSection, applyResults, clear };
+    return { add, remove, assign, unassignSection, applyResults, clear, cancelPendingSelections, isCheckingFiles };
   }, []);
   React.useEffect(() => () => {
     generation.current++;
+    pendingSelections.current.clear();
     current.current.forEach(row => resetPhotoUploadIntent(row.file));
     current.current = [];
   }, []);
@@ -171,5 +229,5 @@ export default function useUploadStaging() {
   const pending = React.useMemo(() => rows.filter(row => !row.needsReview), [rows]);
   const review = React.useMemo(() => rows.filter(row => row.needsReview), [rows]);
   const files = React.useMemo(() => pending.map(row => row.file), [pending]);
-  return { rows:pending, files, review, ...actions };
+  return { rows:pending, files, review, checkingFiles, ...actions };
 }

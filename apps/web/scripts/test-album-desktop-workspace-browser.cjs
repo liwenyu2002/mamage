@@ -26,12 +26,17 @@ async function buildFixture() {
 
           function Fixture() {
             const [unitId, setUnitId] = React.useState(2);
+            const [organizationId, setOrganizationId] = React.useState(1);
+            const [searchRequest, setSearchRequest] = React.useState(null);
             React.useLayoutEffect(() => {
               window.switchTestUnit = setUnitId;
+              window.switchTestOrganization = setOrganizationId;
+              window.submitTestSearch = q => setSearchRequest({ folderId: 'all', q });
               window.desktopAtUnitSwitch = document.getElementById('root').textContent;
               return bindTabWorkspace(workspaceHeaders(unitId));
-            }, [unitId]);
-            return <AlbumDesktop currentUser={{ id: 7, organization_id: 1 }}
+            }, [unitId, organizationId]);
+            return <AlbumDesktop currentUser={{ id: 7, organization_id: organizationId }} searchRequest={searchRequest}
+              sort={new URLSearchParams(location.search).get('defaultDateSort') === 'event' ? { key: 'eventDate', order: 'desc' } : undefined}
               workspaceInfo={{ activeUnitId: unitId, units: [{ id: 2, name: '测试小组' }, { id: 3, name: '另一小组' }] }}
               folderStyle={new URLSearchParams(location.search).get('style') || 'classic'} onOpen={() => {}} />;
           }
@@ -237,6 +242,7 @@ async function main() {
     assert.equal(await sharedFolder.count(), 0);
     await checkUnfiledCount(browser, { html, files });
     await checkDesktopScope(browser, { html, files });
+    await checkCatalogSort(browser, { html, files });
     for (const style of ['classic', 'glass']) await checkFolderMemberships(browser, { html, files }, style);
     console.log('PASS: folder permissions, delayed saves, cancellation and undo in both views');
     console.log('PASS: shared list stays eager, detail code and authorized data load in parallel, lazy modal preserves keyboard interaction');
@@ -380,6 +386,84 @@ async function checkDesktopScope(browser, fixture) {
     assert.equal(await page.getByText(albumA.name, { exact: true }).count(), 0, 'reject a response scoped to the wrong unit');
     console.log('PASS: workspace switching, late responses, revocation and scoped retry');
   });
+}
+
+async function checkCatalogSort(browser, fixture) {
+  const album = (id, name, createdAt, eventDate, extra) => ({
+    id, name, createdAt, eventDate, count: 0, updatedAt: '2026-01-01', ...extra,
+  });
+  const todayYear = String(new Date().getFullYear());
+  const previousYear = String(Number(todayYear) - 1);
+  const sameDate = album(1, '研学甲', '2026-05-01', '2025-03-04', { year: todayYear });
+  const tied = album(2, '研学乙', '2026-02-01', '2025-03-04', { year: todayYear });
+  const missing = album(3, '研学待定', '2026-03-01', null, { year: todayYear });
+  const invalid = album(4, '研学日期无效', '2026-04-01', 'invalid', { year: previousYear });
+  const filed = album(5, '研学已归档', '2026-01-01', '2023-01-01', { year: todayYear });
+  const placedShare = album(6, '研学已放置共享', '2026-06-01', '2024-07-03', { isShared: true, year: todayYear });
+  const incomingShare = album(7, '研学未放置共享', '2026-06-01', '2023-02-02', { isShared: true, year: todayYear });
+  const group = { id: 'filed', name: '归档目录', kind: 'manual', projectIds: [5] };
+  let state = desktopSnapshot(2, [sameDate, tied, missing, invalid, filed, placedShare, incomingShare], [group]);
+  state.sharedAlbums = [placedShare, incomingShare];
+  state.preferences.sharedRootAlbums = [6];
+  let reads = 0;
+  await withDesktopFixture(browser, fixture, () => {
+    reads++;
+    return { json: state };
+  }, async page => {
+    await page.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'fixture-token'));
+    await page.route('**/api/photos/search**', route => route.fulfill({
+      json: { list: [], total: 0, hasMore: false, search: { scope: { type: 'workspace' } } },
+    }));
+    const cards = page.locator('.acp-main .desktop-album');
+    const resources = page.getByRole('region', { name: '匹配的相册与文件夹' });
+    const expectCards = ids => page.waitForFunction(expected =>
+      JSON.stringify([...document.querySelectorAll('.acp-main .desktop-album')].map(node => Number(node.dataset.albumId))) ===
+      JSON.stringify(expected), ids);
+    const expectResources = names => page.waitForFunction(expected =>
+      JSON.stringify([...document.querySelectorAll('.acp-resource-results button strong')].map(node => node.textContent)) ===
+      JSON.stringify(expected), names);
+    const sortBy = async name => {
+      await page.getByRole('combobox', { name: '按活动日期排序', exact: true }).click();
+      await page.getByRole('option', { name, exact: true }).click();
+    };
+    const search = async q => {
+      await page.evaluate(q => window.submitTestSearch(q), q);
+      await page.waitForURL(url => (url.searchParams.get('q') || '') === q);
+    };
+    await page.goto(origin + '/?view=unfiled&style=glass&defaultDateSort=event');
+    // Default date sort uses creation time for missing values and epoch for invalid values.
+    await expectCards([3, 1, 2, 6, 4]);
+    await sortBy('活动日期 · 旧到新');
+    await expectCards([6, 1, 2, 3, 4]);
+    await sortBy('活动日期 · 新到旧');
+    await expectCards([1, 2, 6, 3, 4]);
+    await search('去年 研学');
+    await expectResources([invalid.name]);
+    await search('今年 研学');
+    await expectResources([sameDate.name, tied.name, placedShare.name, missing.name]);
+    assert.equal(reads, 1);
+
+    // Refresh within the same scope: one date changes and only one share is revoked.
+    state = { ...state, albums: [{ ...sameDate, eventDate: '2022-02-01', updatedAt: '2026-06-01' },
+      tied, missing, invalid, filed, placedShare, incomingShare], sharedAlbums: [incomingShare] };
+    await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    await expectResources([tied.name, sameDate.name, missing.name]);
+    await search('');
+    await expectCards([2, 1, 3, 4]);
+    assert.equal(await resources.count(), 0);
+    assert.equal(await cards.count(), 4);
+    assert.equal(reads, 2);
+
+    // Keep the same unit and reused album ID to check the organization boundary.
+    const next = album(1, '另一组织相册', '2026-01-01', '2025-01-01');
+    state = { ...desktopSnapshot(2, [next]), scope: { ...state.scope, organizationId: 9 } };
+    await page.evaluate(() => window.switchTestOrganization(9));
+    assert.doesNotMatch(await page.evaluate(() => window.desktopAtUnitSwitch), /研学/);
+    await page.getByRole('article', { name: next.name, exact: true }).waitFor();
+    assert.equal(reads, 3);
+    assert.equal(await page.getByText(sameDate.name, { exact: true }).count(), 0);
+  });
+  console.log('PASS: album ordering, year and unfiled filters, search clearing, date refresh, shared revocation and organization isolation');
 }
 
 async function checkFolderMemberships(browser, { html, files }, style) {

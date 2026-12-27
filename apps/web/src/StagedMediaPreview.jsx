@@ -18,7 +18,10 @@ export default function StagedMediaPreview({ item, prefix, sections, unassignedL
     className={`${prefix}-item${video ? ' is-video' : ''}${sections?.length ? ' has-section-select' : ''}`}>
     {thumbnail.url ? <img className={`${prefix}-media`} src={thumbnail.url} alt={file.name} decoding="async" onError={thumbnail.onError} />
       : (!previewable || thumbnail.failed) && <>
-      <span className={`${prefix}-video-placeholder`}><span>{placeholder}</span></span>
+      <div className={`${prefix}-video-placeholder`}>
+        {thumbnail.failed ? <span><button type="button" disabled={disabled} onClick={thumbnail.retry}>重试预览</button></span>
+          : <span>{placeholder}</span>}
+      </div>
       {!showStatus && <span className={`${prefix}-video-badge`}>{badge}</span>}
     </>}
     <button type="button" className={`${prefix}-remove`} aria-label="移除媒体" title={needsReceipt ? "请先核对原上传" : "移除"} disabled={disabled || needsReceipt}

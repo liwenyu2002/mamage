@@ -244,6 +244,40 @@ export default function useProjectDetailGallery({
       photoCount: current.length + imported.length } : previous);
   }, [buildImagesAndMetas, editGalleryRows, hasAlbumSearch, isGalleryDenied, rememberAlbumPhotos]);
 
+  const mergeUploadReceipts = useCallback((photos, insertedIds) => {
+    // An authoritative read in flight will be followed by the batch's final
+    // reconciliation. Avoid briefly publishing inserts that read could replace.
+    const snapshot = gallerySnapshot.current;
+    if (galleryPhaseRef.current !== 'ready' || !snapshot) return;
+    const existingIds = new Set(snapshot.metas.map(getPhotoRecordId));
+    const fresh = buildImagesAndMetas({ photos }).metas.filter(meta => !existingIds.has(getPhotoRecordId(meta)));
+    if (!fresh.length) return;
+
+    const existing = [], uploaded = [];
+    for (const meta of snapshot.metas) {
+      (insertedIds.has(getPhotoRecordId(meta)) ? uploaded : existing).push(meta);
+    }
+    for (const meta of fresh) insertedIds.add(getPhotoRecordId(meta));
+    // Receipts can arrive out of order. Leave preexisting photos in their
+    // gallery order and keep the new suffix in insert order until reconciliation.
+    const appended = [...uploaded, ...fresh].sort((a, b) => Number(a.id) - Number(b.id));
+    const next = rowsFromMetas([...existing, ...appended], snapshot);
+    rememberAlbumPhotos(fresh);
+    gallerySnapshot.current = next;
+    if (!hasAlbumSearch() && !displayingSearch.current) {
+      if (snapshot.metas.some((meta, index) => meta !== next.metas[index])) {
+        publishGallery(next, { preserveScroll:true });
+      } else {
+        commitRows(next);
+      }
+    }
+    setProject(previous => {
+      if (!previous) return previous;
+      const count = previous.photoCount ?? previous.count ?? snapshot.metas.filter(meta => !meta.uploadPlaceholder).length;
+      return { ...previous, photoCount:Number(count) + fresh.length };
+    });
+  }, [buildImagesAndMetas, commitRows, hasAlbumSearch, publishGallery, rememberAlbumPhotos]);
+
   const fillPhotographerNames = useCallback(async (metas, signal) => {
     const token = getToken();
     const unit = tabWorkspaceHeaders(token)?.['x-mamage-unit-id'];
@@ -442,7 +476,7 @@ export default function useProjectDetailGallery({
     project, setProject, images, photoMetas,
     galleryPhase, gallerySettled, albumReady, accessLost, canBrowse, loading, error,
     galleryError, galleryChangesSaved, isAlbumReady, isGalleryDenied, retryGallery,
-    reloadGalleryFromServer, refreshAfterAlbumEdit, editGalleryRows, reconcileGalleryRows, appendImportedPhotos,
+    reloadGalleryFromServer, refreshAfterAlbumEdit, editGalleryRows, reconcileGalleryRows, appendImportedPhotos, mergeUploadReceipts,
     albumSearchOptions, albumSearch, hasAlbumSearch, refreshAlbumSearch,
     importCursorRows: albumSearchOptions || displayingSearch.current ? gallerySnapshot.current?.metas : photoMetas,
   };

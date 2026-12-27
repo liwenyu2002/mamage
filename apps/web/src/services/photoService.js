@@ -1486,7 +1486,7 @@ async function uploadPhotos(formDataOrObj, { onProgress, batchRoute, recoverySco
   return uploadOrdinaryPhoto(file, photoForm, signature, scope, {onProgress, uploadApiBase, recoveryScope, recoveryRecord});
 }
 
-async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, description, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, batchRoute = {}, recoveryScope, recoveryRecords } = {}) {
+async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, description, type, tags, concurrency = DEFAULT_UPLOAD_CONCURRENCY, onProgress, onReceipt, batchRoute = {}, recoveryScope, recoveryRecords } = {}) {
   batchRoute.scope ??= photoUploadScope();
   return mapConcurrent(files, Number(concurrency) || DEFAULT_UPLOAD_CONCURRENCY, async (file, index) => {
     const report = (event) => emitUploadProgress(onProgress, {
@@ -1514,6 +1514,7 @@ async function uploadPhotoFiles(files, { projectId, timelineSectionId, title, de
         phase: 'done',
         status: 'fulfilled'
       });
+      emitUploadProgress(onReceipt, response);
       return {
         status: 'fulfilled',
         file,

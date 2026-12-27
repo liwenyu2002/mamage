@@ -11,7 +11,7 @@ export default function DetailUploadBody({
   recoveryScope, recoveryCount: initialRecoveryCount, manualRecoveryCount: initialManualCount,
   recoveryHint, selectingRecovery, onRecover, onDiscardRecovery,
 }) {
-  const { rows, review, assign } = staging;
+  const { rows, review, assign, checkingFiles } = staging;
   const recoveryInput = React.useRef(null);
   const [liveRecovery, setLiveRecovery] = React.useState(null);
   React.useEffect(() => {
@@ -144,6 +144,7 @@ export default function DetailUploadBody({
           </div>
         )}
 
+        {checkingFiles && <p role="status">正在检查所选文件…</p>}
         {rows.length > 0 && (
           <div className="detail-upload-preview-grid">
             {rows.map(item => (
