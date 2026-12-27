@@ -335,7 +335,10 @@ async function main() {
     server = createServer({ syntheticImages: true, distDirectory: dist });
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     const base = `http://127.0.0.1:${server.address().port}`;
-    browser = await chromium.launch({ args: ['--host-resolver-rules=MAP mamage.test 127.0.0.1', '--no-proxy-server'] });
+    const args = ['--host-resolver-rules=MAP mamage.test 127.0.0.1', '--no-proxy-server'];
+    // Use the CSS glass fallback in CI so software WebGL cannot stall clicks during layout changes.
+    if (process.env.CI) args.push('--disable-webgl');
+    browser = await chromium.launch({ args });
     const cases = [];
     for (const width of [1440, 390]) {
       if (!runs(width === 1440 ? 'desktop' : 'mobile')) continue;

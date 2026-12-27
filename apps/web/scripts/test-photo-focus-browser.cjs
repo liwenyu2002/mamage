@@ -21,13 +21,15 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
       const reducedMotion = width === 390 ? 'reduce' : 'no-preference';
       const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion });
       try {
-        const errors = [], writes = [], targetId = 2180;
+        const errors = [], writes = [], checkRemount = width === 1440 && !timeline;
         const photo = { id: 1001, projectId: 9001, type: 'normal', url: '/api/image/source.jpg', thumbUrl: '/api/image/source.jpg',
           title: '人物入口照片', width: 640, height: 480, unitId: 1, photographerId: 7, aiStatus: 'done',
           faces: [{ faceId: 11, personId: 22, personName: '测试人物', photoId: 1001, bbox: { x: .2, y: .2, w: .3, h: .3 }, normalized: true }] };
         const photos = Array.from({ length: 220 }, (_, index) => ({ id: 2000 + index, projectId: 9002, type: 'normal',
           url: `/api/image/${index}.jpg`, thumbUrl: `/api/image/${index}.jpg`, title: '照片 ' + index,
           width: 640, height: 480, unitId: 1, photographerId: 8, aiStatus: index < 3 ? 'pending' : 'done', timelineSectionId: timeline ? (index < 100 ? 1 : 2) : null }));
+        // Index 179 changes columns when masonry goes from five to six columns.
+        const target = photos[179], targetId = target.id;
         const source = { id: 9001, name: '人物入口', images: [photo], count: 1, adminId: 7, unitId: 1 };
         const album = { id: 9002, name: '目标相册', images: photos, count: photos.length, adminId: 7, unitId: 1,
           timelineEnabled: timeline, timelineSections: timeline ? [{ id: 1, name: '开场', sortOrder: 0 }, { id: 2, name: '交流', sortOrder: 1 }] : [] };
@@ -43,7 +45,7 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
           else if (p === '/api/projects/9001') data = source;
           else if (p === '/api/projects/9002') { await new Promise(resolve => setTimeout(resolve, 120)); data = album; }
           else if (p === '/api/photos/1001/faces') data = { faces: photo.faces };
-          else if (p === '/api/faces/11/person') data = { personId: 22, name: '测试人物', total: 1, photos: [{ ...photos[180], projectName: album.name }] };
+          else if (p === '/api/faces/11/person') data = { personId: 22, name: '测试人物', total: 1, photos: [{ ...target, projectName: album.name }] };
           else if (p === '/api/photos/1001') data = photo;
           else if (/^\/api\/photos\/\d+$/.test(p)) data = photos.find(photo => String(photo.id) === p.split('/').pop()) || {};
           else if (p === '/api/photos') data = { list: photos, total: photos.length };
@@ -58,7 +60,7 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
         const opened = context.waitForEvent('page');
         await page.getByTitle('跳转相册', { exact: true }).click();
         const targetPage = await opened; targetPage.on('pageerror', error => errors.push(error.message));
-        await targetPage.waitForURL('**/*focusPhotoId=2180');
+        await targetPage.waitForURL(`**/*focusPhotoId=${targetId}`);
         const card = targetPage.locator(`[data-photo-id="${targetId}"]`);
         await targetPage.locator(`[data-photo-id="${targetId}"].is-photo-focused`).waitFor();
         await targetPage.waitForFunction(id => {
@@ -72,25 +74,29 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
         assert.equal(flash, reducedMotion === 'reduce' ? 'none' : 'detail-photo-focus-pulse');
         assert.equal(await targetPage.locator('.is-photo-focused').count(), 1);
         if (artifacts) await targetPage.screenshot({ path: path.join(artifacts, `focused-${width}-${timeline}.png`), animations: 'allow' });
-        if (width === 1440 && !timeline) {
-          await targetPage.waitForTimeout(1700);
+        if (checkRemount) {
+          // Stop corrective scrolling before resizing so it cannot reapply a lost highlight.
+          // Waiting for the 1600 ms settling timer races the 2400 ms expiry on slow runners.
+          await card.dispatchEvent('wheel');
+          const original = await card.elementHandle();
           await targetPage.setViewportSize({ width: 2200, height: 900 });
+          await targetPage.waitForFunction(el => !el.isConnected, original);
           assert.match(await card.getAttribute('class'), /is-photo-focused/, 'Masonry remounts must retain the active highlight');
           await targetPage.setViewportSize({ width, height: 900 });
         }
         await targetPage.waitForFunction(() => !new URL(location.href).searchParams.has('focusPhotoId'), null, { timeout: 6000 });
         assert.equal(await targetPage.locator('.is-photo-focused').count(), 0, 'The highlight finishes instead of flashing forever');
-        if (width === 1440 && !timeline) {
+        if (checkRemount) {
           await page.locator('.person-sheet-thumb-btn').click();
-          await page.waitForFunction(() => new URL(location.href).searchParams.get('projectId') === '9002'
-            && document.querySelector('.viewer-topbar-title')?.textContent === '照片 180');
+          await page.waitForFunction(title => new URL(location.href).searchParams.get('projectId') === '9002'
+            && document.querySelector('.viewer-topbar-title')?.textContent === title, target.title);
           assert.equal(await page.locator('.is-photo-focused').count(), 0, 'Keep the locate request pending while its preview is open');
           await page.locator('.viewer-topbar-close').click();
-          await page.locator('[data-photo-id="2180"].is-photo-focused').waitFor();
-          await page.waitForFunction(() => {
-            const r = document.querySelector('[data-photo-id="2180"]')?.getBoundingClientRect();
+          await page.locator(`[data-photo-id="${targetId}"].is-photo-focused`).waitFor();
+          await page.waitForFunction(id => {
+            const r = document.querySelector(`[data-photo-id="${id}"]`)?.getBoundingClientRect();
             return r && r.top >= 60 && r.bottom < innerHeight - 35;
-          });
+          }, targetId);
           await page.waitForFunction(() => !new URL(location.href).searchParams.has('focusPhotoId'), null, { timeout: 6000 });
         }
         await targetPage.goto(base + '/?projectId=9002&focusPhotoId=99999');

@@ -196,6 +196,16 @@ function ExactViewerTone({ photoId, adjustments, revision, maxSize, pixelVariant
   </>;
 }
 
+function bindCropTouch(surface) {
+  // ReactCrop handles pointer events. Cancel the compatibility click at its
+  // source so a short drag cannot interfere with the next toolbar tap.
+  const preventTap = event => {
+    if (event.cancelable && event.target.closest('.ReactCrop__crop-selection')) event.preventDefault();
+  };
+  surface.addEventListener('touchstart', preventTap, { passive: false });
+  return () => surface.removeEventListener('touchstart', preventTap);
+}
+
 function CropSurface({ enabled, children, ...props }) {
   const { Component: CropFrame, failed, retry } = useDeferredComponent(loadCropFrame, enabled);
   if (enabled && CropFrame) return <CropFrame {...props}>{children}</CropFrame>;
@@ -464,7 +474,7 @@ export default function ViewerToneImage({
       {shouldRenderCanvas && !renderedSrc && (interactive ? (
         <div className={`tone-photo-stage${comparison === 'side' && !cropMode ? ' is-side-by-side' : ''}`}>
           {comparison === 'side' && !cropMode && <figure className="tone-before-image"><canvas ref={originalCanvasRef} className={className} /><figcaption>原图</figcaption></figure>}
-          <div className="tone-after-image">
+          <div className="tone-after-image" ref={cropMode && canvasReady && !editingDisabled ? bindCropTouch : null}>
             <CropSurface enabled={cropMode} disabled={editingDisabled || !canvasReady} crop={normalized.crop}
               aspect={cropAspect} onChange={onCropChange} onDragStart={onCropStart} onDragEnd={onCropEnd}>
               {canvasElement}

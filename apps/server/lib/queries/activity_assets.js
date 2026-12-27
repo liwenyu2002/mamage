@@ -90,7 +90,7 @@ function reportBody(legacyBodies) {
   return {
     cte: `legacy_bodies AS (
       SELECT assetId, plainText FROM JSON_TABLE(?, '$[*]' COLUMNS (
-        assetId BIGINT PATH '$.id', plainText MEDIUMTEXT PATH '$.text'
+        assetId BIGINT PATH '$.id', plainText MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.text'
       )) AS recovered
     )`,
     joins: `${reportSearch} LEFT JOIN legacy_bodies legacy ON legacy.assetId=a.id`,
@@ -148,7 +148,9 @@ async function legacyReportCandidates(db, { scope, workspace }, query, _catalogU
     .concat('LOCATE(CAST(? AS BINARY),CAST(old.html AS BINARY))>0').join(' OR ');
   const blockMatch = probes.map(parts =>
     '(' + parts.map(() => "(LOCATE(?,old.html)>0 OR REGEXP_LIKE(old.html,?,'i'))").join(' AND ') + ')').join(' OR ');
-  const matchingBlock = `EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
+  // Legacy revisions are MEDIUMTEXT, including empty strings. MySQL 8.4 can
+  // evaluate the correlated table before the outer revision predicates.
+  const matchingBlock = `EXISTS (SELECT 1 FROM JSON_TABLE(IF(JSON_VALID(r.blocks),r.blocks,'[]'), '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
     WHERE CASE WHEN ${possible} THEN
       NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
       AND (${blockMatch}) ELSE FALSE END)`;

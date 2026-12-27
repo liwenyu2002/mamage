@@ -465,7 +465,13 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
             await Promise.all([page.keyboard.press('Escape'), confirmation]);
           };
           if (width === 1440 && zoom === 1 && kind === 'landscape') {
+            const photoUrl = page.url();
+            // Repeat Escape after the cancelled Back, before history.go restores the photo entry.
+            await page.evaluate(() => window.addEventListener('popstate', () => {
+              document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+            }, { once: true }));
             await leave(false);
+            await page.waitForFunction(url => location.href === url, photoUrl);
             assert.ok(await page.locator('.viewer-overlay').isVisible());
           }
           await leave(true);

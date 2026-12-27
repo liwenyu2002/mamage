@@ -3358,11 +3358,14 @@ function ProjectDetailInner({
     if (new URLSearchParams(window.location.search).has('photoId')) {
       closeMediaRoute();return;
     }
+    // A cancelled Back briefly shows the album URL while the photo entry is being restored.
+    // A second Escape must not bypass the unsaved-edits guard during that interval.
+    if (routePhotoId) return;
     setViewerVisible(false);
     setViewerToneVisible(false);
     setViewerEnableOpenZoom(false);
     setViewerShowOriginal(false);
-  }, []);
+  }, [routePhotoId]);
   const { dialogRef, closeButtonRef } = useMediaViewerDialog(viewerVisible, closeViewer, navigateViewer);
   const viewerOpenerIndex = React.useMemo(() => viewerOpenerId ? galleryIndexes.find(index =>
     String(getPhotoRecordId(photoMetas[index]) || '') === viewerOpenerId) : undefined,

@@ -139,19 +139,25 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   await tone.getByRole('button', { name: '1:1', exact: true }).tap();
   const grip = viewer.locator('.ReactCrop__drag-handle.ord-nw');
   await grip.waitFor();
-  const before = await viewer.locator('.ReactCrop__crop-selection').boundingBox();
-  const handle = await grip.boundingBox();
-  assert.ok(await grip.evaluate(visibleHit));
+  const selection = viewer.locator('.ReactCrop__crop-selection');
+  await selection.evaluate(el => el.addEventListener('click', () => { el.dataset.clicked = 'yes'; }));
   const session = await page.context().newCDPSession(page);
   try {
-    const point = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 };
-    await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
-    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: point.x + 16, y: point.y + 16 }] });
-    await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    // A small correction can fall inside the browser's tap threshold.
+    for (const distance of [6, 16]) {
+      const before = await selection.boundingBox();
+      const handle = await grip.boundingBox();
+      assert.ok(await grip.evaluate(visibleHit));
+      const point = { x: handle.x + handle.width / 2, y: handle.y + handle.height / 2 };
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: point.x + distance, y: point.y + distance }] });
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      const after = await selection.boundingBox();
+      assert.ok(after.width < before.width - 4, '拖动裁剪手柄会缩小选区');
+      assert.ok(Math.abs(after.width - after.height) <= 2, '拖动后仍保留 1:1 比例');
+      assert.equal(await selection.getAttribute('data-clicked'), null, '拖动裁剪手柄松手时不应触发点击');
+    }
   } finally { await session.detach(); }
-  const after = await viewer.locator('.ReactCrop__crop-selection').boundingBox();
-  assert.ok(after.width < before.width - 4, '拖动裁剪手柄会缩小选区');
-  assert.ok(Math.abs(after.width - after.height) <= 2, '拖动后仍保留 1:1 比例');
 
   const [download] = await Promise.all([
     page.waitForEvent('download'),
@@ -159,7 +165,9 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   ]);
   assert.match(download.suggestedFilename(), /\.jpg$/);
   assert.equal(await download.failure(), null);
-  assert.ok(renders.some(request => request.variant === 'original' && request.adjustments.crop?.width > 0));
+  const originals = renders.filter(request => request.variant === 'original');
+  assert.equal(originals.length, 1, '拖动后轻触一次只下载一次');
+  assert.ok(originals[0].adjustments.crop?.width > 0);
 
   await tone.getByRole('tab', { name: '调色', exact: true }).tap();
   const exposure = tone.getByRole('spinbutton', { name: '曝光数值' });
@@ -181,7 +189,7 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   ]);
   await tone.getByText('已保存', { exact: true }).waitFor();
   assert.equal(saves[0].adjustments.exposure, 0.5);
-  assert.deepEqual(saves[0].adjustments.crop, renders.find(request => request.variant === 'original').adjustments.crop);
+  assert.deepEqual(saves[0].adjustments.crop, originals[0].adjustments.crop);
   await tone.getByRole('button', { name: '关闭调色', exact: true }).tap();
   await tone.waitFor({ state: 'hidden' });
   await setKeyboardHeight(page, null);

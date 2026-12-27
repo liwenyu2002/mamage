@@ -11,7 +11,7 @@ const suites = {
   'report-search': { files: ['related-albums-browser', 'related-reports-browser', 'search-video-cover-browser'] },
   'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs'], node: true },
   'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'glass-color-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
-  'activity': { files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },
+  'activity': { cssGlass: true, files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },
   'article': { files: ['news-gallery-export-browser', 'news-export-browser', 'news-fact-location', 'news-intake-browser', 'news-photo-picker-browser', 'read-manuscript', 'social-editor-browser', 'news-article-typing-performance', 'word-photo-matches'] },
   'drafts': { files: ['news-submission', 'wechat-cover-editor-browser', 'news-writer-switch-browser', 'wechat-clipboard-export', 'wechat-delivery-check-browser', 'wechat-draft-persistence-browser', 'wechat-content-conflicts-browser', 'wechat-long-editor-performance', 'wechat-workspace-persistence-browser'], repoConfig: true },
   'wechat-recovery': { files: ['wechat-photo-permissions-browser', 'wechat-handoff-safety-browser', 'wechat-recovery-photos-browser', 'wechat-layout-transfer-browser', 'wechat-layout-cover-handoff-browser'] },
@@ -23,7 +23,7 @@ const suites = {
   'navigation': { cssGlass: true, dist: { 'navigation-browser': 'NAV_DIST' } },
   'people': { dist: sharedDist(['user-name-browser', 'account-password', 'personal-documents-browser', 'personal-workspace-browser']),
     outputs: ['MAMAGE_PERSONAL_DOCUMENTS_QA_DIR', 'MAMAGE_PERSONAL_WORKSPACE_QA_DIR'] },
-  'folders': { dist: {
+  'folders': { cssGlass: true, dist: {
     'album-header-browser': 'ALBUM_HEADER_DIST', 'shared-album-folders-browser': 'MAMAGE_SHARE_FOLDER_QA_DIST',
     'album-organization-browser': 'MAMAGE_ORGANIZATION_DIST',
     ...sharedDist(['department-share-browser', 'album-library-ux-browser', 'album-desktop-dock-browser']),
@@ -34,7 +34,7 @@ const suites = {
   'editorial': { files: ['news-insights-browser', 'wechat-monitor-browser'], repoConfig: true },
   'photo-tools': { dist: sharedDist(['media-download-browser', 'media-viewer-browser', 'photo-original-browser', 'photo-tone-browser']) },
   'station': { dist: { 'station-find-browser': 'STATION_FIND_DIST', 'mobile-station-safe-area-browser': 'NAV_DIST' } },
-  'sharing': { dist: { 'folder-sharing-browser': 'MAMAGE_FOLDER_SHARE_QA_DIST', 'share-original-browser': 'MAMAGE_SHARE_QA_DIST' }, ffmpeg: true },
+  'sharing': { cssGlass: true, dist: { 'folder-sharing-browser': 'MAMAGE_FOLDER_SHARE_QA_DIST', 'share-original-browser': 'MAMAGE_SHARE_QA_DIST' }, ffmpeg: true },
   'browse': { dist: {
     'video-processing-refresh-browser': 'MAMAGE_WEB_DIST',
     'mobile-navigation-browser': 'MAMAGE_WEB_DIST',

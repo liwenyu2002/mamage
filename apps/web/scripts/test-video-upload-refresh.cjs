@@ -462,6 +462,29 @@ test('denials, deleted photos and exhausted retries stay dormant until scope cha
   }
 });
 
+test('a scheduled retry counts even when the wall clock is one millisecond short', async t => {
+  let now = 0, reads = 0, finished = 0;
+  const poller = await createPoller(async () => {
+    reads++;
+    throw Object.assign(Error('unavailable'), { status: 503 });
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(Date, 'now', () => now);
+  const detach = poller.attach();
+  poller.start('playback', 27, () => assert.fail('no data'), () => finished++);
+  t.mock.timers.tick(quick.initial);
+  await Promise.resolve();
+  now += quick.interval - 1;
+  t.mock.timers.tick(quick.interval);
+  await Promise.resolve();
+  now += quick.interval;
+  t.mock.timers.tick(quick.interval);
+  await Promise.resolve();
+  assert.equal(reads, quick.attempts);
+  assert.equal(finished, 1);
+  detach();
+});
+
 test('download titles use one extension and keep Chinese, dates and complete UTF-8 characters', async () => {
   const { albumDownloadBase, mediaDownloadName } = await import('../../server/lib/editor_shared/mediaKind.mjs');
   const photo = albumDownloadBase({ name: 'DON_8759.JPG' }, 1);

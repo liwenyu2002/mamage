@@ -109,6 +109,13 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     await db.query('UPDATE activity_assets SET article_id=1,revision_id=1,source_url=? WHERE id IN (11,69)', [pinned.url]);
     await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=69', [JSON.stringify([pinned.blocks[1]])]);
     await db.query('UPDATE wechat_monitor_articles SET source_url=? WHERE id=1', [pinned.url]);
+    // Some early monitor rows have no serialized blocks. Even a matching
+    // anchor in a malformed copy must leave unrelated reports searchable.
+    for (const invalid of ['', '编码找旧文{']) {
+      await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1", [invalid]);
+      const unavailable = await activities.search(db, ctx, '编码找旧文', { reports: true, preview: true });
+      assert.deepEqual(unavailable.events, []);
+    }
     const pinnedBlocks = JSON.stringify(['<p>编码&#25214;<span>旧</span>文，别名北岸会，编号100%_。</p>',
       '<img src="' + pinned.blocks[1].url + '">']);
     await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1", [pinnedBlocks]);

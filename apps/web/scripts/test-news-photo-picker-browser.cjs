@@ -309,12 +309,17 @@ test('touch drag and tap controls reorder without losing selected photos', async
   await pick(90).tap();
   await pick(89).tap();
   const handle = id => selected.getByRole('button', { name: '调整照片 ' + id + ' 的顺序', exact: true });
+  // Wait for the second card to settle before measuring either touch point.
+  await handle(89).scrollIntoViewIfNeeded();
   const from = await coordinates(handle(90)), to = await coordinates(handle(89));
   const session = await page.context().newCDPSession(page);
   await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
   await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [to] });
+  await selected.locator('[data-photo-id="89"][data-drop-target]').waitFor();
+  // Hold still past Chromium's 80 ms velocity cutoff before lifting. A fling
+  // consumes the next tap as a stop gesture on Linux.
+  await page.waitForTimeout(100);
   await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
-  // Touch dispatch can finish before the browser delivers the click and React updates the list.
   await selected.locator('[data-photo-id="89"]:first-child').waitFor();
   assert.deepEqual(await order(), [89, 90]);
   await selected.getByRole('button', { name: '将照片 90 前移', exact: true }).tap();

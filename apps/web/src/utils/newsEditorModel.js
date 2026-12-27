@@ -13,7 +13,8 @@ export const newsEditorSchema = new Schema({ nodes: {
     parseDOM: [1, 2, 3, 4, 5, 6].map(depth => ({ tag: `h${depth}`, attrs: { depth } })) },
   photo: { content: 'text*', group: 'block', defining: true, isolating: true, attrs: { ...attrs, href: {}, displaySrc: { default: null }, altText: { default: null }, galleryId: { default: null }, galleryColumns: { default: 1 } },
     toDOM: node => ['figure', { class: 'news-edit-block news-edit-photo' },
-      ['img', { src: node.attrs.displaySrc || node.attrs.href, alt: node.attrs.altText ?? node.textContent, contenteditable: 'false', draggable: 'false', loading: 'lazy' }],
+      // Glass backdrops must not fetch a second copy of a pending or unavailable draft photo.
+      ['img', { src: node.attrs.displaySrc || node.attrs.href, alt: node.attrs.altText ?? node.textContent, contenteditable: 'false', draggable: 'false', loading: 'lazy', 'data-glass-skip': '' }],
       ['figcaption', { class: 'news-edit-caption', role: 'textbox', 'aria-label': '图片说明', 'aria-multiline': 'true' }, 0]] },
   text: { group: 'inline' },
 } });

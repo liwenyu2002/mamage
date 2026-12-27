@@ -73,6 +73,9 @@ export function createPhotoStatusPolling(loadPhoto, policies = PHOTO_STATUS_POLI
 
   function enqueue(job) {
     if (job.ended || jobs.get(job.key) !== job) return;
+    // This watch's own timer fired. Only sibling results need the interval
+    // guard, since Date.now() can still be just short of the deadline.
+    job.budgetAt = null;
     let batch = reading.get(job.id) || waiting.get(job.id);
     if (!batch) {
       batch = { jobs: new Set() };
