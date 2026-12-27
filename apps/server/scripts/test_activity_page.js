@@ -1,7 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const cheerio = require('cheerio');
-const { findArticleBody } = require('../lib/activity_page');
+const { findArticleBody, discoverArticleBody } = require('../lib/activity_page');
 
 const title = '春季观鸟记录 2026';
 const first = '清晨六点，志愿者沿河岸出发，在三处浅滩记录迁徙水鸟的数量。';
@@ -14,6 +14,50 @@ const article = { '@type': 'NewsArticle', headline: title, articleBody: first + 
 function find(html, expected = title) {
   return findArticleBody(cheerio.load(html), expected);
 }
+
+test('discovery keeps original headline spelling and verifies common campus news templates', () => {
+  const head = `<title>${title} - 海岚大学新闻网</title>`;
+  for (const html of [
+    `<article><header><h1>春季<span>观鸟记录</span> 2026</h1></header>${paragraphs}</article>`,
+    head + `<h2 class="arti_title">${title}</h2><div class="wp_articlecontent">${paragraphs}</div>`,
+    `<div class="arti_title">${title}</div><div class="wp_articlecontent">${paragraphs}</div>`,
+    head + `<header><h1>海岚大学新闻网</h1></header><h2>${title}</h2><div id="vsb_content">${paragraphs}</div>`,
+    head + `<div id="vsb_content_2">${paragraphs}</div>`,
+    `<meta name="ArticleTitle" content="${title}"><div class="TRS_Editor">${paragraphs}</div>`,
+    og + `<main>${paragraphs}</main>`,
+    `<div class="news_title">${title}</div><div class="news_content">${paragraphs}</div>`,
+    json(article),
+  ]) {
+    const $ = cheerio.load(html);
+    const before = $.html();
+    const found = discoverArticleBody($);
+    assert.equal(found?.title, title, html);
+    assert.equal(found.root.text().trim(), first + last, html);
+    assert.equal($.html(), before);
+    assert.equal(findArticleBody($, ''), null);
+  }
+});
+
+test('URL-only discovery cannot pick a story from a list, hidden text or conflicting headlines', () => {
+  for (const html of [
+    paragraphs, `<title>海岚大学新闻网</title><main>${paragraphs}</main>`,
+    `<h1>通知公告</h1><article>${paragraphs}</article>`,
+    `<h1>学院新闻</h1><div class="news-list"><a href="/news">${title}</a>${paragraphs}</div>`,
+    `<title>海岚大学新闻网</title><article>${paragraphs}</article>`,
+    `<title>${title}-海岚大学新闻网</title><h2>另一篇报道</h2><div id="vsb_content">${paragraphs}</div>`,
+    `<a href="/news"><section><h1>${title}</h1></section></a>${paragraphs}`,
+    `<h1 hidden>${title}</h1><article>${paragraphs}</article>`,
+    `<nav><h1>${title}</h1></nav><article>${paragraphs}</article>`,
+    `<h1><a href="/detail">${title}</a></h1>${paragraphs}`,
+    `<article><h1>${title}</h1>${paragraphs}</article><article><h1>另一篇报道</h1>${paragraphs}</article>`,
+    `${og}<h1>另一篇报道</h1><article>${paragraphs}</article>`,
+    `${og}<meta name="ArticleTitle" content="另一篇报道"><article>${paragraphs}</article>`,
+    `${og}<main><ul><li><a href="/1">新闻一</a>${first}</li><li><a href="/2">新闻二</a>${last}</li></ul></main>`,
+    `${og}<article><p>${title}</p></article>`, `${og}<article><p>请登录后查看全文</p></article>`,
+    json([article, { ...article, headline: '另一篇报道' }]), json({ ...article, isAccessibleForFree: false }),
+    '<title>安全验证</title>' + json(article),
+  ]) assert.equal(discoverArticleBody(cheerio.load(html)), null, html);
+});
 
 test('schema.org body preserves ordered DOM, inline links and untouched image attributes', () => {
   const $ = cheerio.load(`<!doctype html><title>春 季 观鸟记录\u3000２０２６ | 湖畔日报</title>

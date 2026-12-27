@@ -27,8 +27,59 @@ test('publisher metadata chooses the original day from the same response without
     now, open: async url => { calls++; return fixture(raw)(url); },
   });
   assert.equal(calls, 1);
+  assert.equal(result.title, title);
   assert.equal(result.publishedAt, '2026-06-01');
   assert.ok(result.blocks.some(block => block.text === body));
+});
+
+test('URL-only discovery verifies a university headline, body and matching publication date in one request', async () => {
+  const raw = '<title>' + title + '-海岚大学新闻网</title>' +
+    '<script type="application/ld+json">' + JSON.stringify({ '@type': 'NewsArticle', headline: title, datePublished: '2026-05-31' }) +
+    '</script><h2 class="arti_title">' + title + '</h2><div class="wp_articlecontent"><p>' + body + '</p></div>';
+  const row = { ...article, title: '' };
+  let calls = 0;
+  const result = await fetchDiscoveryArticle(row, { now, open: async (target, options) => {
+    calls++;
+    assert.equal(target, article.url);
+    assert.equal(options.maxRedirects, 2);
+    assert.throws(() => options.validateUrl(new URL('https://elsewhere.example.org/post')));
+    return fixture(raw)(target);
+  } });
+  assert.equal(calls, 1);
+  assert.equal(row.title, '');
+  assert.equal(result.title, title);
+  assert.equal(result.publishedAt, '2026-05-31');
+  assert.deepEqual(result.blocks, [{ type: 'paragraph', text: body }]);
+  await assert.rejects(fetchDiscoveryArticle({ ...article, title: '不同的报道' }, { open: fixture(raw) }), /NO_VERIFIED_ARTICLE/);
+});
+
+test('URL-only WeChat discovery uses the imported headline and body, preserving the request boundary', async () => {
+  const row = { title: '', url: 'https://mp.weixin.qq.com/s/fixture' };
+  const content = '<div id="js_content"><p>' + title + '</p><p>' + body + '</p></div>';
+  for (const head of ['<h1 id="activity-name">' + title + '</h1>', meta('og:title', title)]) {
+    let calls = 0;
+    const result = await fetchDiscoveryArticle(row, { open: async (url, options) => {
+      calls++;
+      assert.equal(options.maxRedirects, 5);
+      assert.throws(() => options.validateUrl(article.url));
+      return fixture(head + '<script>var ct="1780275600"</script>' + content)(url);
+    } });
+    assert.equal(calls, 1);
+    assert.equal(result.title, title);
+    assert.equal(result.publishedAt, '2026-06-01');
+    assert.deepEqual(result.blocks, [{ type: 'paragraph', text: body }]);
+    await assert.rejects(fetchDiscoveryArticle({ ...row, title: '不同的报道' }, { open: fixture(head + content) }), /NO_VERIFIED_ARTICLE/);
+  }
+  for (const raw of [content, '<title>' + title + '</title>' + content, meta('og:title', '安全验证') + content,
+    meta('og:title', title) + '<div id="js_content"><p>当前环境异常，请完成验证后继续访问。</p></div>',
+    meta('og:title', title) + '<div id="js_content"><p>正在加载...</p></div>',
+    meta('og:title', title) + '<div id="js_content"><p>' + title + '</p></div>']) {
+    await assert.rejects(fetchDiscoveryArticle(row, { open: fixture(raw) }));
+  }
+  await assert.rejects(fetchDiscoveryArticle(row, { open: fixture('<title>安全验证</title><p>请完成验证</p>') }),
+    { code: 'SOURCE_VERIFICATION_REQUIRED' });
+  await assert.rejects(fetchDiscoveryArticle(row, { open: fixture(meta('og:title', title) + content +
+    '<form><input type="password"></form>') }), { code: 'SOURCE_RESTRICTED' });
 });
 
 test('invalid dates fall back to matching Article JSON-LD; inconsistent or modified-only dates are unknown', async () => {
@@ -48,7 +99,7 @@ test('WeChat timestamps and clear verification or login restrictions preserve th
   const raw = '<h1 id="activity-name">' + title + '</h1><script>var ct="' +
     Math.floor(Date.parse('2026-06-01T01:00:00Z') / 1000) + '";</script><div id="js_content"><p>' + body + '</p></div>';
   assert.equal((await fetchDiscoveryArticle(wechat, { now, open: fixture(raw) })).publishedAt, '2026-06-01');
-  for (const target of [wechat, article]) {
+  for (const target of [wechat, article, { ...wechat, title: '' }, { ...article, title: '' }]) {
     await assert.rejects(fetchDiscoveryArticle(target, { now,
       open: fixture('', { status: 429, headers: { 'retry-after': '72000' } }) }),
     { code: 'SOURCE_RESTRICTED', retryAfter: 72000000 });
@@ -58,9 +109,11 @@ test('WeChat timestamps and clear verification or login restrictions preserve th
   await assert.rejects(fetchDiscoveryArticle(article, { now,
     open: fixture('<title>请先登录</title><form><input type="password"></form>') }), { code: 'SOURCE_RESTRICTED' });
   const paywall = { '@type': 'NewsArticle', headline: title, isAccessibleForFree: false };
-  await assert.rejects(fetchDiscoveryArticle(article, { now,
-    open: fixture(page('<script type="application/ld+json">' + JSON.stringify(paywall) + '</script>')) }),
-  { code: 'SOURCE_RESTRICTED' });
+  for (const target of [article, { ...article, title: '' }]) {
+    await assert.rejects(fetchDiscoveryArticle(target, { now,
+      open: fixture(page('<script type="application/ld+json">' + JSON.stringify(paywall) + '</script>')) }),
+    { code: 'SOURCE_RESTRICTED' });
+  }
 });
 
 test('restricted entries are scoped, expire, and evict old entries at the capacity', () => {

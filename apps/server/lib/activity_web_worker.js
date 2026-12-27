@@ -5,7 +5,7 @@ const { createSourceBackoff } = require('./activity_web_backoff');
 const { publicUrl } = require('./activity_web_source');
 const { buildQuery, isDuplicate, assess, linkKey, textCopies } = require('./activity_web_policy');
 const { nextPoll, recentPublication, createScheduler } = require('./activity_web_schedule');
-const { configuredWebScopes, deepseekKey } = require('./activity_web_config');
+const { configuredWebScopes, providerOptions } = require('./activity_web_config');
 const { createDeepseek } = require('./activity_web_deepseek');
 const dao = require('./queries/activity_web');
 const { isRejectedEdition } = require('./activity_web_feedback');
@@ -71,19 +71,30 @@ async function discover({ db, job, event, context, photos, query, history, now, 
   // abbreviation cycle, so an alternate name cannot lose all of its top hits.
   const tail = links.slice(2);
   const start = (Math.floor(job.round / 2) + job.failures) * (MAX_PAGES - 2) % (tail.length || 1);
-  const selected = [...links.slice(0, 2), ...tail.slice(start), ...tail.slice(0, start)].slice(0, MAX_PAGES);
-  const fetched = await mapConcurrent(selected, 2, async row => {
+  const ordered = [...links.slice(0, 2), ...tail.slice(start), ...tail.slice(0, start)];
+  const read = async row => {
     if (!active()) return;
     try {
-      const { blocks, partial, layout, publishedAt: sourceDay } = await fetchArticle(row, { now });
+      const { blocks, partial, layout, title: sourceTitle, publishedAt: sourceDay } = await fetchArticle(row, { now });
+      const title = row.title || sourceTitle;
+      if (!title?.trim() || title.length > 255) return;
       if (sourceDay && sourceDay > chinaDay(now)) return { skipped: true };
       const plainText = blocks.map(b => b.text).filter(Boolean).join('\n');
       const publishedAt = sourceDay || (row.publishedAt <= chinaDay(now) ? row.publishedAt : null);
-      if (plainText) return { ...row, blocks, partial, plainText, layout, publishedAt, sourceDated: Boolean(sourceDay) };
+      if (plainText) return { ...row, title, blocks, partial, plainText, layout, publishedAt, sourceDated: Boolean(sourceDay) };
     } catch (error) {
       backoff.defer(job.scope, linkKey(row.url), error, now);
     }
-  });
+  };
+  const fetched = await mapConcurrent(ordered.slice(0, MAX_PAGES), 2, read);
+  // URL-only results can be index pages. Fill vacant slots from the same
+  // search, without sending extra queries or increasing the image budget.
+  const vacancies = MAX_PAGES - fetched.filter(page => page?.plainText).length;
+  if (active() && vacancies && ordered.length > MAX_PAGES && ordered.every(row => row.title === '')) {
+    const spare = ordered.slice(MAX_PAGES, MAX_PAGES + vacancies)
+      .filter(row => !backoff.pending(job.scope, linkKey(row.url), now));
+    fetched.push(...await mapConcurrent(spare, 2, read));
+  }
   if (!active()) return [];
   if (!fetched.some(Boolean)) throw Error('NO_READABLE_PAGES');
   const pages = fetched.filter(page => page && !page.skipped);
@@ -296,7 +307,7 @@ function start(isLeader) {
   instance = createScheduler({
     pool: require('../db').pool, isLeader,
     runBatch: async context => {
-      const provider = createDeepseek({ apiKey: await deepseekKey() });
+      const provider = createDeepseek(await providerOptions());
       return runBatch({ ...context, scopes, provider });
     },
   });

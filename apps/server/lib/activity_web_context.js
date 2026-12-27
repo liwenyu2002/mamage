@@ -1,6 +1,7 @@
 // Local context for a single authorized album (or its one bound section).
 // Never put the photo rows, their OCR or these references in a provider request.
 const { hash } = require('./wechat_monitor_content');
+const { date } = require('./activity_values');
 const { articleBody } = require('./activity_web_policy');
 
 const compact = value => String(value || '').normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '');
@@ -86,6 +87,15 @@ function supportFor(context, plainText, ids, date) {
 }
 
 function datedEvent(event, context) {
+  // A separated YYYYMMDD prefix can supply a missing day. Never forward the
+  // numeric prefix or use it to override conflicting album/capture metadata.
+  const prefix = /^(20\d\d)(\d\d)(\d\d)[ _-]+(?=\p{L})/u.exec(event.name);
+  if (prefix && !event.date && !context.day) {
+    const [, year, month, day] = prefix;
+    try {
+      return { ...event, date: date([year, month, day].join('-')), name: event.name.slice(prefix[0].length) };
+    } catch { return event; }
+  }
   if (event.date || !context.day) return event;
   const year = String(event.name).match(/(?:19|20)\d\d/);
   return year && year[0] !== context.day.slice(0, 4) ? event : { ...event, date: context.day };

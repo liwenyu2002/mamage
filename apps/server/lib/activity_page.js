@@ -30,6 +30,25 @@ const restrictions = [
 ];
 const blocked = text => restrictions.some(pattern => pattern.test(text));
 const letters = text => text.replace(/[^\p{L}\p{N}]/gu, '').length;
+const isHeadline = ({ node, mark, prop }, page) => node.name === 'h1' || heading.test(mark) ||
+  /\bheadline\b/i.test(prop) || Boolean(page.metaTitles && /\b(?:arti|detail|content)-?title\b/.test(mark));
+const sectionTitle = /^(?:.{1,36}(?:大学|学院|学校|研究院))?(?:新闻|新闻网|新闻中心|通知公告|校园新闻|学院新闻|新闻动态|学校要闻|学院动态|首页|网站首页|官网)?$/;
+const genericTitle = /^(?:404|页面不存在|未找到页面|搜索结果|(?:新闻|文章|活动|信息)?列表页?|微信公众平台|home|news|index|notfound)(?:$|[-_|—–:])/;
+
+function discoveryTitle(raw) {
+  if (typeof raw !== 'string') return '';
+  const title = raw.replace(/[\u200b-\u200f\u2060\ufeff]/g, '').replace(/\s+/g, ' ').trim();
+  if (title.length > 255 || /[\p{Cc}\p{Cf}<>]/u.test(title)) return '';
+  const key = compact(title);
+  if (letters(key) < 4 || !/\p{L}/u.test(key) || /^https?:/.test(key) || placeholder.test(key) ||
+      wallTitle.test(key) || blocked(key) || sectionTitle.test(key) || genericTitle.test(key)) return '';
+  return title;
+}
+
+function validDiscoveryText(text, title) {
+  const body = compact(text);
+  return !emptyText(body, compact(title)) && !blocked(body) && !wallTitle.test(body);
+}
 
 function emptyText(text, expected) {
   return !text || placeholder.test(text) ||
@@ -81,11 +100,14 @@ function scan($, page) {
         continue;
       }
       if (name === 'title') {
-        if (item.node.name === 'head') page.title = compact(node.children[0]?.data || '');
+        if (item.node.name === 'head') page.title = node.children[0]?.data || '';
         continue;
       }
       if (name === 'meta') {
         if (/^og:title$/i.test(attr.property || attr.name)) page.og = compact(attr.content || '');
+        if (item.node.name === 'head' && /^(?:og:title|ArticleTitle)$/i.test(attr.property || attr.name) && attr.content) {
+          page.metaTitles?.push(attr.content);
+        }
         continue;
       }
       const mark = [attr.id, attr.class].join(' ').replace(/([a-z])([A-Z])/g, '$1-$2')
@@ -137,7 +159,7 @@ function measure(item, page, expected) {
     stories += child.stories;
     if (child.schema) bodyParts++;
   }
-  const headline = name === 'h1' || heading.test(mark) || /\bheadline\b/i.test(prop);
+  const headline = isHeadline(item, page);
   const prompt = headline || /^(?:h[2-4]|main|body)$/.test(name) || (!links && /^(?:p|div)$/.test(name));
   if (sample && (blocked(sample) || (prompt && wallTitle.test(sample)))) page.blocked = true;
   if (!figure && sample && (headline || ((mark === 'title' || /^h[2-4]$/.test(name)) && sameTitle(sample, expected)))) {
@@ -227,12 +249,66 @@ function findArticleBody($, expectedTitle) {
   const expected = typeof expectedTitle === 'string' && compact(expectedTitle);
   if (!expected) return null;
   const page = { articles: [], title: '', og: '' };
+  return verifiedBody($, page, scan($, page), expected);
+}
+
+// Read only the visible children retained by the bounded scan, never a link to another story.
+function headingText(item) {
+  let text = '';
+  for (const child of item.children) {
+    if (child.node.name === 'a') return null;
+    const part = child.node.type === 'text' ? child.node.data : headingText(child);
+    if (part == null) return null;
+    text += part;
+  }
+  return text;
+}
+
+function discoverArticleBody($) {
+  const page = { articles: [], title: '', og: '', metaTitles: [] };
   const items = scan($, page);
+  if (page.articles.length > 1 || items.filter(item => item.story).length > 1) return null;
+  const documentTitle = compact(page.title);
+  const candidates = [], secondary = [];
+  for (const item of items) {
+    const { node, mark } = item;
+    item.skipTitle = item.parent?.skipTitle || item.figure || node.name === 'a' || (node.name === 'header' && !item.scope);
+    if (item.skipTitle) continue;
+    const strong = isHeadline(item, page);
+    if (!strong && mark !== 'title' && !/^h[2-4]$/.test(node.name)) continue;
+    const text = headingText(item);
+    if (text?.trim()) {
+      if (strong || sameTitle(compact(text), documentTitle)) candidates.push(text);
+      else if (discoveryTitle(text)) secondary.push(text);
+    }
+  }
+  for (const meta of page.metaTitles) candidates.push(meta);
+  const structured = page.articles[0];
+  if (structured?.headline || structured?.name) candidates.push(structured.headline || structured.name);
+  // Only trust a browser title or a lone secondary heading with a recognized article body.
+  if (!candidates.length && items.some(item => item.story || cmsBody.test(item.mark) || /\barticleBody\b/i.test(item.prop))) {
+    if (secondary.length) {
+      if (documentTitle || secondary.length > 1) return null;
+      candidates.push(secondary[0]);
+    } else {
+      candidates.push(page.title.trim().replace(/[-_|—–]{1,3}[^-_|—–]{0,35}(?:大学|学院|新闻网|新闻中心|官网)$/u, ''));
+    }
+  }
+  const title = discoveryTitle(candidates[0]);
+  const expected = compact(title);
+  if (!expected || !candidates.every(value => sameTitle(compact(discoveryTitle(value)), expected))) return null;
+  const found = verifiedBody($, page, items, expected);
+  if (!found || found.root.find('li:has(a[href]), :is(h1,h2,h3,h4):has(a[href])').length > 1) return null;
+  return { ...found, title };
+}
+
+function verifiedBody($, page, items, expected) {
+  page.title = compact(page.title);
   for (let i = items.length - 1; i >= 0; i--) measure(items[i], page, expected);
   const doc = items[0];
   if (page.blocked || [page.title, page.og].some(t => wallTitle.test(t) || blocked(t))) return null;
   if ((page.og && !sameTitle(page.og, expected)) || (doc.miss && !doc.hit)) return null;
-  const verified = doc.hit || page.og || sameTitle(page.title, expected);
+  const verified = doc.hit || page.og || page.metaTitles?.length || sameTitle(page.title, expected);
   if (!verified && page.title) return null;
 
   const matching = page.articles.filter(a => {
@@ -257,4 +333,4 @@ function findArticleBody($, expectedTitle) {
   return best ? { root: copyBody($, best) } : textFallback($, sources, expected);
 }
 
-module.exports = { findArticleBody };
+module.exports = { findArticleBody, discoverArticleBody, discoveryTitle, validDiscoveryText };

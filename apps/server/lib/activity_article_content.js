@@ -7,6 +7,7 @@ const { parsed, hash } = require('./wechat_monitor_content');
 const { wechatImageUrl, normalizeReportImages } = require('./activity_article_photos');
 const { openPublicHttps, readLimitedText } = require('./public_remote_fetch');
 const { assetUrl, lazySrc, imageDimensions, fetchPage } = require('./activity_web_source');
+const { findArticleBody, discoverArticleBody, discoveryTitle, validDiscoveryText } = require('./activity_page');
 
 const clean = value => String(value || '').replace(/[\u200b\ufeff]/g, '').replace(/\s+/g, ' ').trim();
 const same = value => clean(value).replace(/\s/g, '');
@@ -134,32 +135,48 @@ function readBody($, root, title, reportUrls, pageUrl) {
   return { blocks: validateBlocks(blocks, reportUrls, pageUrl), partial };
 }
 
-async function fetchWebContent(article, open) {
-  if (new URL(article.url).hostname === 'mp.weixin.qq.com') {
-    const { html } = await fetchWechatArticleHtml(article.url, { open });
-    const content = wechatContent(article, html);
+function fetchWebContent(article, open) {
+  return fetchContent(article, open, false);
+}
+
+function fetchUntitledContent(url, open) {
+  return fetchContent({ url, title: '' }, open, true);
+}
+
+function discoveredContent(content, title) {
+  if (!validDiscoveryText(content.blocks.map(b => b.text).join(''), title)) throw Error('NO_VERIFIED_ARTICLE');
+  return { ...content, title };
+}
+
+async function fetchContent({ url, title }, open, discover) {
+  if (new URL(url).hostname === 'mp.weixin.qq.com') {
+    const { html } = await fetchWechatArticleHtml(url, { open });
+    const source = extractFullArticleFromHtml(html);
+    if (discover) title = discoveryTitle(source.title);
+    const content = verifiedWechatContent(title, source);
     if (!content?.blocks.some(b => b.text)) throw Error('NO_VERIFIED_ARTICLE');
-    return content;
+    return discover ? discoveredContent(content, title) : content;
   }
-  const { findArticleBody } = require('./activity_page');
-  const { $, url } = await fetchPage(article.url, open);
-  const found = findArticleBody($, article.title);
+  const { $, url: finalUrl } = await fetchPage(url, open);
+  const found = discover ? discoverArticleBody($) : findArticleBody($, title);
   if (!found?.root?.length) throw Error('NO_VERIFIED_ARTICLE');
-  const content = readBody($, found.root, article.title, null, url);
+  if (discover) title = found.title;
+  const content = readBody($, found.root, title, null, finalUrl);
   if (found.partial) content.partial = true;
   if (!content.blocks.some(b => b.text)) throw Error('NO_ARTICLE_TEXT');
-  return content;
+  return discover ? discoveredContent(content, title) : content;
 }
 
 function wechatContent({ blocks, title }, html) {
-  let source = parsed(blocks);
-  let partial;
-  if (html) {
-    const article = extractFullArticleFromHtml(html);
-    if (!same(title) || same(article.title) !== same(title)) return null;
-    source = article.blocks;
-    partial = article.partial;
-  }
+  return html ? verifiedWechatContent(title, extractFullArticleFromHtml(html)) : readWechatBlocks(title, parsed(blocks));
+}
+
+function verifiedWechatContent(title, article) {
+  if (!same(title) || same(article.title) !== same(title)) return null;
+  return readWechatBlocks(title, article.blocks, article.partial);
+}
+
+function readWechatBlocks(title, source, partial) {
   if (!Array.isArray(source) || !source.every(item => typeof item === 'string')) return null;
   const $ = cheerio.load(source.join(''));
   const root = $('body');
@@ -221,4 +238,4 @@ function forReader({ blocks, partial, summary, layout, imageKeys }) {
     ...((partial || missing > 0) && { partial: true }) };
 }
 
-module.exports = { validateBlocks, wechatContent, fetchWebContent, fetchReportBlocks, forReader };
+module.exports = { validateBlocks, wechatContent, fetchWebContent, fetchUntitledContent, fetchReportBlocks, forReader };

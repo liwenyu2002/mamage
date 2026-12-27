@@ -1,4 +1,5 @@
 const { readServiceToken } = require('./activity_intel_config');
+const { GATEWAY } = require('./activity_web_deepseek');
 
 function configuredWebScopes(env = process.env, logger = console) {
   if (env.ACTIVITY_WEB_ENABLED !== '1') return new Map();
@@ -30,4 +31,13 @@ async function deepseekKey(env = process.env) {
   return env.DEEPSEEK_API_KEY.trim();
 }
 
-module.exports = { configuredWebScopes, deepseekKey };
+async function providerOptions(env = process.env) {
+  const provider = env.ACTIVITY_WEB_PROVIDER || 'deepseek';
+  if (provider === 'deepseek') return { provider, apiKey: await deepseekKey(env) };
+  // Never send the text service's key to a different host, or fall back to another credential.
+  if (provider !== 'lightingtheword' || env.AI_TEXT_BASE_URL?.replace(/\/$/, '') !== GATEWAY
+    || !env.AI_TEXT_API_KEY?.trim()) throw Error('INVALID_ACTIVITY_WEB_GATEWAY');
+  return { provider, apiKey: env.AI_TEXT_API_KEY.trim() };
+}
+
+module.exports = { configuredWebScopes, deepseekKey, providerOptions };

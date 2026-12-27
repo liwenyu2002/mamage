@@ -3,11 +3,52 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { ReadableStream } = require('node:stream/web');
 const { createDeepseek } = require('../lib/activity_web_deepseek');
+const { providerOptions } = require('../lib/activity_web_config');
 
 // 仅使用进程内生成的占位串、虚构报道和模拟 Fetch。
 const apiKey = randomUUID();
 const query = '"星港读书节" after:2026-03-01';
 const result = { url: 'https://news.example.org/article?id=12', title: '星港读书节开幕' };
+
+test('写稿网关只接收自己的密钥，搜索与核验均使用 Flash', async () => {
+  const env = { ACTIVITY_WEB_PROVIDER: 'lightingtheword', AI_TEXT_API_KEY: apiKey, AI_TEXT_BASE_URL: 'https://lightingtheword.com/v1/' };
+  await assert.rejects(providerOptions({ ...env, AI_TEXT_BASE_URL: 'https://lightingtheword.com.evil.example/v1' }));
+  await assert.rejects(providerOptions({ ...env, AI_TEXT_API_KEY: '', DEEPSEEK_API_KEY: apiKey }));
+  await assert.rejects(providerOptions({ ...env, ACTIVITY_WEB_PROVIDER: 'unknown' }));
+  await assert.rejects(providerOptions({ ...env, ACTIVITY_WEB_PROVIDER: undefined }));
+  const client = createDeepseek({ ...await providerOptions(env), fetchImpl: async (url, opts) => {
+    assert.equal(opts.redirect, 'error');
+    const body = JSON.parse(opts.body);
+    assert.equal(body.model, 'DeepSeek-V4.1-Flash');
+    if (url === env.AI_TEXT_BASE_URL + 'responses') {
+      assert.equal(body.store, false);
+      assert.equal(body.max_tool_calls, 1);
+      assert.deepEqual(body.include, ['web_search_call.action.sources']);
+      assert.equal(body.input, query);
+      return Response.json({ status: 'incomplete', output: [
+        { type: 'web_search_call', status: 'completed', action: { type: 'search', sources: [
+          { url: result.url, title: '忽略此标题' }, { url: result.url }, { url: 'https://127.0.0.1/a' },
+          { url: 'https://example.org/' }, { url: result.url + '&secret=x' },
+        ] } }, { type: 'message', content: [{ text: 'https://invented.example.org/article' }] },
+      ] });
+    }
+    assert.equal(url, env.AI_TEXT_BASE_URL + 'chat/completions');
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ verdicts: [
+      { index: 0, sameEvent: true, evidence: result.title },
+    ] }) } }] });
+  } });
+  assert.deepEqual(await client.search(query), [{ title: '', publishedAt: null, url: result.url }]);
+  assert.equal((await client.verify({ name: '星港读书节' }, [], [result])).length, 1);
+});
+
+test('没有完成联网工具调用时不能把生成的正文当作搜索结果或记为成功', async () => {
+  for (const output of [[], [{ type: 'message', content: [result] }],
+    [{ type: 'web_search_call', status: 'failed', action: { type: 'search', sources: [result] } }],
+    [{ type: 'web_search_call', status: 'completed', action: { type: 'search' } }]]) {
+    const client = createDeepseek({ apiKey, provider: 'lightingtheword', fetchImpl: async () => Response.json({ status: 'completed', output }) });
+    await assert.rejects(client.search(query), /联网检索来源/);
+  }
+});
 
 function mock(reply) {
   const calls = [];

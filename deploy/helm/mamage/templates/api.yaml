@@ -1,3 +1,4 @@
+{{- $directSearch := and (eq .Values.config.ACTIVITY_WEB_ENABLED "1") (ne .Values.config.ACTIVITY_WEB_PROVIDER "lightingtheword") }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -65,7 +66,7 @@ spec:
             {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
             - { name: ACTIVITY_INTEL_TOKEN_FILE, value: /run/mamage-intel/token }
             {{- end }}
-            {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+            {{- if $directSearch }}
             - { name: DEEPSEEK_API_KEY_FILE, value: /run/mamage-web-search/key }
             {{- end }}
             - { name: FFMPEG_PATH, value: /usr/bin/ffmpeg }
@@ -124,11 +125,11 @@ spec:
             {{- if eq .Values.config.ACTIVITY_INTEL_ENABLED "1" }}
             - { name: activity-intel, mountPath: /run/mamage-intel, readOnly: true }
             {{- end }}
-            {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+            {{- if $directSearch }}
             - { name: activity-web-search, mountPath: /run/mamage-web-search, readOnly: true }
             {{- end }}
       volumes:
-        {{- if eq .Values.config.ACTIVITY_WEB_ENABLED "1" }}
+        {{- if $directSearch }}
         - name: activity-web-search
           secret:
             secretName: {{ include "mamage.name" . }}-activity-web-search

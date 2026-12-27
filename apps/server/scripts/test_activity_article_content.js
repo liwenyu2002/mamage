@@ -58,6 +58,17 @@ test('a publisher article preserves the sequence of text, lazy images and captio
     'https://bad.example.org/1.jpg?access_token=secret']) assert.throws(() => assetUrl(src, url));
 });
 
+test('ordinary web and WeChat verification still require the supplied title', async () => {
+  const web = '<article><h1>' + title + '</h1><p>' + intro + '</p></article>';
+  const wechat = '<h1 id="activity-name">' + title + '</h1><div id="js_content"><p>' + intro + '</p></div>';
+  const link = 'https://mp.weixin.qq.com/s/fixture';
+  for (const empty of ['', '  ', undefined]) {
+    await assert.rejects(fetchWebContent({ title: empty, url }, async () => response(web)), /NO_VERIFIED_ARTICLE/);
+    await assert.rejects(fetchWebContent({ title: empty, url: link }, async () => ({ ...response(wechat), url: link })), /NO_VERIFIED_ARTICLE/);
+    assert.equal(wechatContent({ title: empty }, wechat), null);
+  }
+});
+
 test('unusable lazy candidates do not hide the next verified image or reorder surrounding material', async () => {
   const page = '<article><h1>' + title + '</h1><p>' + intro + '</p><figure><picture>' +
     '<source srcset="data:image/gif;base64,AA== 3200w">' +

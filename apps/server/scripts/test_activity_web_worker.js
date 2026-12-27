@@ -77,6 +77,26 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   };
 }
 
+test('URL-only discovery skips list pages and verifies publisher titles within one search', async t => {
+  const poll = offlinePoll(t, { now: Date.parse('2026-06-04'),
+    event: { name: '深海科技交流日', date, organization: config.organization } });
+  let queries = 0, titles;
+  const provider = {
+    search: async () => {
+      queries++;
+      return Array.from({ length: 8 }, (_, i) => ({ url: 'https://publisher.example.org/' + i, title: '' }));
+    },
+    verify: async (_, __, rows) => { titles = rows.map(r => r.title); return []; },
+  };
+  const fetchArticle = async ({ url }) => {
+    if (url.endsWith('0')) throw Error('NO_VERIFIED_ARTICLE');
+    return { title: '原文' + url.at(-1), blocks: [{ type: 'paragraph', text: '新闻内容' }] };
+  };
+  assert.deepEqual(await poll.run({ provider, fetchArticle }), { searched: 1, added: 0, failed: 0 });
+  assert.deepEqual(titles, ['原文1', '原文2', '原文3', '原文4']);
+  assert.equal(queries, 1);
+});
+
 test('reprints compete using their own photo matches within one bounded discovery round', async t => {
   const photo = (id, sectionId, sectionName) => ({ id, sectionId, sectionName, day: date, thumbUrl: 'fixture-' + id });
   const now = Date.parse('2026-06-04');

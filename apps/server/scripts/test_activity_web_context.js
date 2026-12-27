@@ -16,6 +16,18 @@ const photos = [1, 2, 3, 4].map(id => ({
 const context = albumContext(photos, date);
 const signal = ids => supportFor(context, plainText, ids, date).signals;
 
+test('无拍摄日期时从分隔的有效年月日恢复活动日期，裸编号、冲突或私密内容仍跳过', () => {
+  const from = (name, day) => datedEvent({ organization, name }, { day });
+  const result = from('20260601 海洋科技论坛');
+  assert.equal(result.date, date);
+  assert.equal(result.name, '海洋科技论坛');
+  assert.match(buildQuery(result, []), /海洋科技论坛 2026年/);
+  for (const name of ['20260229 海洋科技论坛', '202606012 海洋科技论坛', '20260601 内部工作论坛']) {
+    assert.equal(buildQuery(from(name), []), '');
+  }
+  assert.equal(buildQuery(from('20260601 海洋科技论坛', '2026-06-02'), []), '');
+});
+
 test('采用整册统计日期补缺并保留活动原日期，不从配图样本另行推断', () => {
   const undated = { name: event.name, organization };
   assert.equal(datedEvent(undated, context).date, date);

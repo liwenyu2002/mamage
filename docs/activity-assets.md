@@ -163,6 +163,10 @@ python3 scripts/intel_api.py search-external --kind wechat --keyword '零一大�
 
 ### 开通全网检索
 
+可通过 `ACTIVITY_WEB_PROVIDER=lightingtheword` 复用已配置的写稿网关。此模式要求 `AI_TEXT_BASE_URL=https://lightingtheword.com/v1`，只读取 API 服务现有的 `AI_TEXT_API_KEY`，无需另建搜索密钥。通过 `/v1/responses` 调用 DeepSeek-V4.1-Flash 的联网工具，每轮最多一次搜索。只采用已完成搜索的结构化来源链接，从发布页核对标题和正文，再由同一模型通过 `/v1/chat/completions` 核对活动。候选仍需人工确认。缺少工具执行记录、鉴权失败或网关不匹配均不会切换到其他服务。
+
+默认的 `ACTIVITY_WEB_PROVIDER=deepseek` 使用下方专用密钥直连。两种模式使用相同的工作空间范围、配额和调度。
+
 默认关闭。仅为允许向外部服务提交上述公开信息的相册启用。以下是配置示例，组织和小组编号、公开机构名、相册编号均需对应实际授权范围。
 
 ```dotenv

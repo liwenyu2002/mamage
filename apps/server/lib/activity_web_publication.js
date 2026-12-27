@@ -1,5 +1,5 @@
 const cheerio = require('cheerio');
-const { fetchWebContent } = require('./activity_article_content');
+const { fetchWebContent, fetchUntitledContent } = require('./activity_article_content');
 const { openPublicHttps } = require('./public_remote_fetch');
 const { date } = require('./activity_values');
 const { isRestricted } = require('./activity_web_backoff');
@@ -37,7 +37,9 @@ function articleNodes($, article, publisherUrl) {
       if (!types.some(type => /^(?:https?:\/\/schema\.org\/)?(?:[\w]*Article|BlogPosting)$/i.test(String(type)))) continue;
       const headline = normalize(node.headline || node.name);
       const link = node.url || node.mainEntityOfPage?.['@id'] || node.mainEntityOfPage;
-      if ((headline && headline === title) || link === publisherUrl) nodes.push(node);
+      // On a failed URL-only read there may be no resolved title yet. Keep
+      // restriction evidence for backoff, never use these nodes to date a result.
+      if (article.title === '' || (headline && headline === title) || link === publisherUrl) nodes.push(node);
     }
   }
   return nodes;
@@ -114,17 +116,19 @@ async function fetchDiscoveryArticle(article, { open = openPublicHttps, now = Da
     return opened;
   };
   let content;
-  try { content = await fetchWebContent(article, observe); }
-  catch (error) {
+  try {
+    content = article.title === '' ? await fetchUntitledContent(article.url, observe) : await fetchWebContent(article, observe);
+  } catch (error) {
     if (chunks.length && !isRestricted(error)) {
       const { restricted, loginForm } = publisherMetadata(Buffer.concat(chunks), article, publisherUrl, mime);
       if (restricted || loginForm) throw restrictedError({ headers: {} }, now);
     }
     throw error;
   }
-  const { publishedAt, restricted } = publisherMetadata(Buffer.concat(chunks), article, publisherUrl, mime);
-  if (restricted) throw restrictedError({ headers: {} }, now);
-  return { ...content, publishedAt };
+  const title = content.title || article.title;
+  const { publishedAt, restricted, loginForm } = publisherMetadata(Buffer.concat(chunks), { title }, publisherUrl, mime);
+  if (restricted || (article.title === '' && loginForm)) throw restrictedError({ headers: {} }, now);
+  return { ...content, title, publishedAt };
 }
 
 module.exports = { fetchDiscoveryArticle };

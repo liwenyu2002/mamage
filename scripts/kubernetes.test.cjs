@@ -94,6 +94,10 @@ test('DeepSeek search uses an opt-in API-only secret, independent of the intelli
   assert.deepEqual(secret.items, [{ key: 'key', path: 'key', mode: 0o440 }]);
   assert.equal(container.env.find(v => v.name === 'DEEPSEEK_API_KEY_FILE').value, mount.mountPath + '/key');
   assert.ok(!component(rendered.resources, 'web').spec.template.spec.volumes.some(v => v.name === name));
+  const gateway = render({ config: { ACTIVITY_WEB_ENABLED: '1', ACTIVITY_WEB_PROVIDER: 'lightingtheword' } });
+  assert.equal(gateway.status, 0, gateway.stderr);
+  assert.ok(!api(gateway).volumes.some(v => v.name === name));
+  assert.ok(!api(gateway).containers[0].env.some(v => v.name === 'DEEPSEEK_API_KEY_FILE'));
 });
 
 test('dangerous deployment options, secrets in ConfigMaps and accidental unknown keys are rejected', () => {
