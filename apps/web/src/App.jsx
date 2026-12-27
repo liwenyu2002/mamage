@@ -692,11 +692,12 @@ function AppSession() {
   // Keep the handoff within this visit and workspace. No article text or
   // source links in browser history, and no edits until the writer confirms.
   const openWriting = canUseMediaStudio && previewScope && !personalView && !workspaceSwitching
-    ? ({ eventId, id, title, projectId }, key = 'press_release') => {
+    ? ({ eventId, id, title, projectId, albums }, key = 'press_release') => {
       const channel = MEDIA_STUDIO_PLATFORMS.find(item => item.key === key);
       if (!eventId || !id || !channel || !navigate(channel.path)) return;
+      const matchAlbums = albums?.filter(album => !album.needsReview).map(({ projectId, title }) => ({ projectId, title }));
       setWritingFrom({ key: getNavigation().getSnapshot().entry.key, scope: previewScope,
-        intent: { eventId, assetId: id, name: title, projectId } });
+        intent: { eventId, assetId: id, name: title, projectId, matchAlbums } });
     } : undefined;
   // Drafts travel in memory only. Bind to the new history entry so Back never replays an import.
   const transferManuscript = canUseMediaStudio && previewScope && !workspaceSwitching

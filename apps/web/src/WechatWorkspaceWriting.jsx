@@ -126,6 +126,7 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
   }, []);
   // A handoff always starts a separate article. Cancelling leaves both previously open drafts untouched.
   const choice = incoming && <ManuscriptChoice incoming={incoming} draft={incoming} close={onDismiss}
+    userId={currentUser?.id} workspaceId={workspaceId}
     onUse={(draft, mode) => {
       const sourceMaterial = mode === 'material' ? materialText(draft) : '';
       if (sourceMaterial.length > 20000) { Toast.warning('材料超过 20000 字，请先精简或直接编辑'); return false; }
