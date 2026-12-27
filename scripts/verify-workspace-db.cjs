@@ -111,7 +111,9 @@ async function withMysqlContainer(docker, { image, rootPassword, signal, saveLog
     creationAttempted = true;
     await docker(['create', '--pull=never', '--name', name, '--rm', '--publish', '127.0.0.1::3306',
       '--env', 'MYSQL_ROOT_HOST=%', '--env', 'MYSQL_ROOT_PASSWORD', image, '--mysqlx=OFF', '--skip-log-bin'],
-    { mysqlRootPassword: rootPassword, timeout: 3500 });
+    // Cold Docker snapshots can take >3.5s. Leave 4s for named cleanup
+    // within the runner's 10s cancellation window, even during create.
+    { mysqlRootPassword: rootPassword, timeout: 5500 });
     signal.throwIfAborted();
     signal.addEventListener('abort', removeOnAbort, { once: true });
     await docker(['start', name], { signal, timeout: 10000 });

@@ -157,11 +157,12 @@ async function legacyReportCandidates(db, { scope, workspace }, query, _catalogU
   const shortHan = terms.length === 1 && /^\p{Script=Han}{1,8}$/u.test(terms[0]);
   // MySQL's JSON rendering keeps literal Han characters in UTF-8. A match
   // needs either the first character or a numeric HTML entity that can encode it.
-  // Skip JSON_TABLE on misses and keep the same block check on survivors.
-  const matchingRevision = shortHan ? `CASE WHEN
+  // Keep EXISTS inside CASE for every query. MySQL 8.4's semijoin rewrite
+  // can drop matches on later terms when JSON_TABLE depends on a left join.
+  const probeRevision = shortHan ? `
     LOCATE(CAST(? AS BINARY),CAST(r.blocks AS BINARY))>0
-      OR LOCATE(CAST('&#' AS BINARY),CAST(r.blocks AS BINARY))>0
-    THEN ${matchingBlock} ELSE FALSE END` : matchingBlock;
+      OR LOCATE(CAST('&#' AS BINARY),CAST(r.blocks AS BINARY))>0` : 'JSON_VALID(r.blocks)';
+  const matchingRevision = `CASE WHEN ${probeRevision} THEN ${matchingBlock} ELSE FALSE END`;
   const [rows] = await db.query(`WITH visible_events AS (${visible.sql})
     SELECT a.id,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
       archive.blocks AS savedBlocks,r.blocks AS revisionBlocks

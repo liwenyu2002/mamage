@@ -52,17 +52,28 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
           return route.fulfill({ contentType: 'application/json', body: JSON.stringify(data) });
         });
         const page = await context.newPage(); page.on('pageerror', error => errors.push(error.message));
+        if (checkRemount) await page.clock.install();
         await page.goto(base + '/?projectId=9001&photoId=1001');
         await page.locator('.viewer-overlay.is-open').waitFor();
         await page.getByTitle('显示人脸框', { exact: true }).click();
         await page.locator('.viewer-face-box').click();
         await page.locator('.person-sheet-album-link').waitFor();
+        // The popup shares this clock. Pause before it can start the highlight timer.
+        if (checkRemount) await page.clock.pauseAt(new Date(Date.now() + 10_000));
         const opened = context.waitForEvent('page');
         await page.getByTitle('跳转相册', { exact: true }).click();
         const targetPage = await opened; targetPage.on('pageerror', error => errors.push(error.message));
         await targetPage.waitForURL(`**/*focusPhotoId=${targetId}`);
         const card = targetPage.locator(`[data-photo-id="${targetId}"]`);
-        await targetPage.locator(`[data-photo-id="${targetId}"].is-photo-focused`).waitFor();
+        const focusedCard = targetPage.locator(`[data-photo-id="${targetId}"].is-photo-focused`);
+        if (checkRemount) {
+          await card.waitFor({ state: 'attached' });
+          // Advance to the frame that starts focus, then hold time through the resize.
+          for (let frame = 0; frame < 60 && !await focusedCard.count(); frame++) {
+            await targetPage.clock.fastForward(16);
+          }
+        }
+        await focusedCard.waitFor();
         await targetPage.waitForFunction(id => {
           const card = document.querySelector(`[data-photo-id="${id}"]`), r = card?.getBoundingClientRect();
           return r && r.top >= 60 && r.bottom <= innerHeight - 35;
@@ -76,17 +87,24 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
         if (artifacts) await targetPage.screenshot({ path: path.join(artifacts, `focused-${width}-${timeline}.png`), animations: 'allow' });
         if (checkRemount) {
           // Stop corrective scrolling before resizing so it cannot reapply a lost highlight.
-          // Waiting for the 1600 ms settling timer races the 2400 ms expiry on slow runners.
           await card.dispatchEvent('wheel');
           const original = await card.elementHandle();
           await targetPage.setViewportSize({ width: 2200, height: 900 });
           await targetPage.waitForFunction(el => !el.isConnected, original);
           assert.match(await card.getAttribute('class'), /is-photo-focused/, 'Masonry remounts must retain the active highlight');
           await targetPage.setViewportSize({ width, height: 900 });
+
+          // Check expiry independently of how long the real layout and remount took.
+          await targetPage.clock.fastForward(2399);
+          assert.equal(await focusedCard.count(), 1, 'The highlight must last until 2400 ms');
+          assert.equal(new URL(targetPage.url()).searchParams.get('focusPhotoId'), String(targetId));
+          await targetPage.clock.fastForward(1);
+          await focusedCard.waitFor({ state: 'detached' });
         }
         await targetPage.waitForFunction(() => !new URL(location.href).searchParams.has('focusPhotoId'), null, { timeout: 6000 });
         assert.equal(await targetPage.locator('.is-photo-focused').count(), 0, 'The highlight finishes instead of flashing forever');
         if (checkRemount) {
+          await targetPage.clock.resume();
           await page.locator('.person-sheet-thumb-btn').click();
           await page.waitForFunction(title => new URL(location.href).searchParams.get('projectId') === '9002'
             && document.querySelector('.viewer-topbar-title')?.textContent === title, target.title);

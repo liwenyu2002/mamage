@@ -25,17 +25,30 @@ async function pixel(file, x, y) {
 }
 async function draw(page, from, to, touch) {
   const canvas = page.getByRole('img', { name: '图片标注画布', exact: true });
+  if (touch) await canvas.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }));
   await canvas.scrollIntoViewIfNeeded(); const box = await canvas.boundingBox();
   const start = { x: box.x + box.width * from[0], y: box.y + box.height * from[1] };
   const end = { x: box.x + box.width * to[0], y: box.y + box.height * to[1] };
   if (touch) {
+    assert.ok(await canvas.evaluate((el, { x, y }) => document.elementFromPoint(x, y) === el, start), 'Touch must start on the markup canvas');
     const cdp = await page.context().newCDPSession(page);
     try {
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [start] });
       for (let step = 1; step <= 8; step++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: start.x + (end.x - start.x) * step / 8, y: start.y + (end.y - start.y) * step / 8 }] });
+      // Let the last pointer move paint the pending annotation before pointerup commits it.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     } finally { await cdp.detach(); }
   } else { await page.mouse.move(start.x, start.y); await page.mouse.down(); await page.mouse.move(end.x, end.y, { steps: 8 }); await page.mouse.up(); }
+}
+async function checkRectangle(page, edge) {
+  const sides = await page.locator('.personal-markup-overlay').evaluate((canvas, end) => {
+    const context = canvas.getContext('2d');
+    const painted = (x, y) => context.getImageData(Math.round(x * canvas.width) - 2, Math.round(y * canvas.height) - 2, 5, 5)
+      .data.some((value, i) => i % 4 === 3 && value > 0);
+    return [painted(.08, .4), painted(.4, .08), painted(end, .4), painted(.4, end)];
+  }, edge);
+  assert.deepEqual(sides, [true, true, true, true], `Rectangle must span from .08 to ${edge} on both axes`);
 }
 async function checkPdf(file, prefix, imageMode = false) {
   const document = await PDFDocument.load(fs.readFileSync(file), { updateMetadata: false }), pages = document.getPages();
@@ -85,8 +98,11 @@ async function checkPdf(file, prefix, imageMode = false) {
         await page.waitForFunction(() => document.querySelector('.personal-markup-options dd')?.textContent === '1 处');
         await page.getByRole('button', { name: '选择标注', exact: true }).click();
         await draw(page, [.4, .7], [.4, .7], width < 700);
-        await draw(page, [.85, .85], [.9, .9], width < 700);
+        assert.ok(await page.getByRole('button', { name: '删除所选标注', exact: true }).isEnabled(), 'Rectangle must be selected before resizing');
+        await draw(page, [.85, .85], [.95, .95], width < 700);
+        await checkRectangle(page, .95);
         await page.getByRole('button', { name: '撤销标注', exact: true }).click(); assert.equal(await counts.nth(0).innerText(), '1 处', 'Resizing creates exactly one undo step');
+        await checkRectangle(page, .85);
         await page.getByRole('button', { name: '撤销标注', exact: true }).click(); assert.equal(await counts.nth(0).innerText(), '0 处');
         await page.getByRole('button', { name: '重做标注', exact: true }).click(); assert.equal(await counts.nth(0).innerText(), '1 处');
         await page.getByRole('button', { name: '箭头标注', exact: true }).click();
