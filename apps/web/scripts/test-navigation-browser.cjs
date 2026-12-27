@@ -3922,8 +3922,13 @@ async function main() {
       const screen = dialog.getByRole('region', { name: '手机文章预览', exact: true });
       const details = dialog.locator('.wx-preview-details');
       const toggle = dialog.getByRole('button', { name: '推文信息', exact: true });
-      const settle = () => dialog.evaluate(panel => Promise.allSettled(panel.getAnimations({ subtree: true })
-        .map(animation => animation.finished)).then(() => {}));
+      // Only the dialog and sidebar animate the disclosure. Preview content can loop indefinitely.
+      const settle = () => page.waitForFunction(() => {
+        const panel = document.querySelector('.wx-preview-dialog');
+        const sidebar = panel?.querySelector('.wx-preview-details');
+        return sidebar && [panel, sidebar].every(node => node.getAnimations()
+          .every(animation => !animation.pending && ['finished', 'idle'].includes(animation.playState)));
+      });
       const centeredPhone = async () => {
         const phone = await screen.boundingBox();
         assert.ok(Math.abs(phone.x + phone.width / 2 - page.viewportSize().width / 2) <= 2, 'collapsed phone preview is centered');
