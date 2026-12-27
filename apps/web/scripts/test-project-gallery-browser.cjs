@@ -65,7 +65,8 @@ before(async () => {
             permissions: ['photos.view', 'photos.zip', 'projects.view'] };
           setToken('isolated-project-gallery-fixture');
           bindTabWorkspace(workspaceHeaders(${unitId}));
-          setPermissions(user.permissions);
+          const batchUser = {...user, photoDeleteScope: 'unit', permissions: [...user.permissions, 'photos.delete']};
+          setPermissions(new URLSearchParams(location.search).has('batch') ? batchUser.permissions : user.permissions);
           const noop = () => {};
           function GalleryState({ id, query }) {
             const gallery = useProjectDetailGallery({ projectId: id, galleryUnitId: ${unitId}, searchKeywordTrimmed: query,
@@ -89,7 +90,8 @@ before(async () => {
             return <>
               <button type="button" onClick={() => navigate('/?projectId=${legacyId}')}>切换到旧服务相册</button>
               <ProjectDetail key={id} projectId={id} shareUnitId={${unitId}}
-                currentUser={params.has('articles') ? {...user, permissions: [...user.permissions, 'ai.generate']} : user}
+                currentUser={params.has('batch') ? batchUser
+                  : params.has('articles') ? {...user, permissions: [...user.permissions, 'ai.generate']} : user}
                 galleryMode={params.get('layout') || undefined} />
             </>;
           }
@@ -118,7 +120,7 @@ async function within(promise, message, timeout = 4000) {
   } finally { clearTimeout(timer); }
 }
 
-async function fixture(t, denial = null, { size = total, timeline = true, thumbnailNetwork = false, timelineJump = false, mobile = false } = {}) {
+async function fixture(t, denial = null, { size = total, timeline = true, thumbnailNetwork = false, timelineJump = false, mobile = false, batchSearchSize = 0 } = {}) {
   const context = await browser.newContext({
     viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 820 },
     isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce', serviceWorkers: 'block',
@@ -128,6 +130,9 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
   const abort = Promise.withResolvers();
   const lateReply = Promise.withResolvers();
   const releaseThumbnails = Promise.withResolvers();
+  const continuationSearch = Promise.withResolvers();
+  const releaseSearch = Promise.withResolvers();
+  const batchRequests = { searchPages: [], summary: [], archive: [], delete: [] };
   const requests = [], errors = [], writes = [];
   const networkOrder = [];
   let link = Promise.resolve();
@@ -138,6 +143,7 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
   };
   t.after(async () => {
     gate.resolve();
+    releaseSearch.resolve();
     releaseThumbnails.resolve();
     await context.close();
     assert.deepEqual(errors, [], '浏览器无未捕获异常');
@@ -147,6 +153,23 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
   await context.route('**/*', async route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin) return route.abort();
+    if (batchSearchSize && req.method() === 'POST') {
+      if (url.pathname === '/api/photos/video-downloads/summary') {
+        const ids = req.postDataJSON().photoIds.map(Number);
+        batchRequests.summary.push(ids);
+        return route.fulfill({ json: { items: ids.map(id => ({ id, name: `${id}.jpg`, size: 10 })),
+          zipName: 'fixture.zip', mediaCounts: { photos: ids.length, videos: 0 } } });
+      }
+      if (url.pathname === '/api/photos/zip-ticket') {
+        batchRequests.archive.push(req.postDataJSON().photoIds.map(Number));
+        return route.fulfill({ json: { ticket: 'album-selection-fixture' } });
+      }
+      if (url.pathname === '/api/photos/delete') {
+        const { photoIds } = req.postDataJSON();
+        batchRequests.delete.push(photoIds.map(Number));
+        return route.fulfill({ json: { deletedIds: photoIds } });
+      }
+    }
     if (req.method() !== 'GET') {
       writes.push(req.method() + ' ' + url.pathname);
       return route.abort();
@@ -228,7 +251,21 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
       return;
     }
     if (pathname === '/api/photos/search') {
-      const data = { list: photos.slice(0, 2), total: 2, hasMore: false };
+      let data = { list: photos.slice(0, 2), total: 2, hasMore: false };
+      if (batchSearchSize) {
+        const number = Number(url.searchParams.get('page') || 1);
+        batchRequests.searchPages.push(number);
+        assert.equal(url.searchParams.get('projectId'), String(projectId));
+        assert.equal(req.headers()['x-mamage-unit-id'], String(unitId));
+        if (number === 2) {
+          continuationSearch.resolve();
+          await releaseSearch.promise;
+          data = { list: [photos[batchSearchSize]], total: batchSearchSize + 1, hasMore: false };
+        } else {
+          const video = { ...photos[1], type: 'video', mediaType: 'video', url: '/fixture-video.mp4' };
+          data = { list: [photos[0], video, ...photos.slice(2, batchSearchSize)], total: batchSearchSize + 1, hasMore: true };
+        }
+      }
       return route.fulfill({ contentType: 'application/x-ndjson', body:
         JSON.stringify({ type: 'results', data }) + '\n' + JSON.stringify({ type: 'complete', data }) + '\n' });
     }
@@ -254,7 +291,9 @@ async function fixture(t, denial = null, { size = total, timeline = true, thumbn
 
   const cards = page.locator('.detail-gallery .detail-photo-item[data-photo-id]');
   return {
-    page, cards, requests, networkOrder,
+    page, cards, requests, networkOrder, batchRequests,
+    nextSearchPage: () => within(continuationSearch.promise, '未发出检索续页请求'),
+    releaseSearch: () => releaseSearch.resolve(),
     card: id => cards.and(page.locator(`[data-photo-id="${id}"]`)),
     open: (id, params = {}) => page.goto(origin + '/?' + new URLSearchParams({ projectId: id, ...params }), { waitUntil: 'domcontentloaded' }),
     nextPage: () => within(continuation.promise, '首批到达后没有发出携带 photoCursor 的续页请求'),
@@ -278,6 +317,88 @@ async function selectAll(bar, count) {
   await bar.getByRole('button', { name: '全选', exact: true }).click();
   await expectSelected(bar, count);
 }
+
+for (const mobile of [false, true]) {
+  test(`册内检索继续加载保留前页选择，筛选后仅下载和删除可见照片（${mobile ? '触屏' : '桌面'}）`, async t => {
+    const f = await fixture(t, null, { mobile, batchSearchSize: 2 });
+    const { page } = f;
+    await f.open(projectId, { batch: 1, q: '夹具' });
+    await f.nextPage();
+    f.release();
+    const press = button => mobile ? button.tap() : button.click();
+    const item = offset => f.card(firstId + offset).locator('.detail-photo-open, .detail-video-thumb');
+    await press(page.getByRole('button', { name: '选择', exact: true }));
+    const bar = page.getByRole('navigation', { name: '相册底部操作' });
+    const allLoaded = bar.getByRole('button', { name: '全选已加载', exact: true });
+    const all = bar.getByRole('button', { name: '全选', exact: true });
+    await press(allLoaded);
+    await expectSelected(bar, 2);
+    await press(bar.getByRole('button', { name: '取消全选', exact: true }));
+    await expectSelected(bar, 0);
+    await press(item(0));
+    const more = page.getByRole('button', { name: '加载更多检索结果', exact: true });
+    assert.match(await more.innerText(), /已检索 2 \/ 3/);
+    await press(more);
+    await f.nextSearchPage();
+    await expectSelected(bar, 1);
+    await allLoaded.waitFor();
+    f.releaseSearch();
+
+    await all.waitFor();
+    assert.equal(await allLoaded.count(), 0);
+    assert.equal(await item(0).getAttribute('aria-pressed'), 'true');
+    assert.equal(await item(2).getAttribute('aria-pressed'), 'false');
+    await press(item(2));
+    await expectSelected(bar, 2);
+    await press(item(2));
+    await expectSelected(bar, 1);
+    await press(all);
+    await expectSelected(bar, 3);
+
+    await press(bar.getByRole('button', { name: '打开功能' }));
+    await press(page.getByRole('dialog', { name: '相册操作' }).locator('[aria-label^="只看照片"]'));
+    await f.card(firstId + 1).waitFor({ state: 'hidden' });
+    await expectSelected(bar, 2);
+    const downloaded = page.waitForEvent('download');
+    await press(bar.getByRole('button', { name: '直接下载' }));
+    assert.equal((await downloaded).url(), origin + '/api/photos/zip?ticket=album-selection-fixture');
+    const ids = [firstId, firstId + 2];
+    assert.deepEqual(f.batchRequests.summary, [ids]);
+    assert.deepEqual(f.batchRequests.archive, [ids]);
+
+    await press(bar.getByRole('button', { name: '删除所选内容' }));
+    const confirm = page.getByRole('dialog').filter({ hasText: '确认删除所选照片' });
+    await confirm.getByText('删除后不可恢复，确定要删除所选的 2 项照片或视频吗？').waitFor();
+    const deleted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/photos/delete');
+    await press(confirm.getByRole('button', { name: '删除所选内容' }));
+    await deleted;
+    assert.deepEqual(f.batchRequests.delete, [ids]);
+  });
+}
+
+test('册内检索从 200 到 201 张只加载一次续页，新增结果可直接选中', async t => {
+  const f = await fixture(t, null, { batchSearchSize: 200 });
+  const { page } = f;
+  await f.open(projectId, { batch: 1, q: '夹具' });
+  await f.nextPage();
+  f.release();
+  const bar = await selectionBar(page);
+  await bar.getByRole('button', { name: '全选已加载', exact: true }).click();
+  await expectSelected(bar, 200);
+  const more = page.getByRole('button', { name: '加载更多检索结果', exact: true });
+  assert.match(await more.innerText(), /已检索 200 \/ 201/);
+  await more.click();
+  await f.nextSearchPage();
+  f.releaseSearch();
+  const last = f.card(firstId + 200).locator('.detail-photo-open');
+  await last.waitFor();
+  assert.equal(await last.getAttribute('aria-pressed'), 'false');
+  await last.click();
+  await expectSelected(bar, 201);
+  assert.deepEqual(f.batchRequests.searchPages, [1, 2]);
+  assert.ok(await f.cards.count() < 100, '检索续页只挂载可视窗口附近卡片');
+  assert.equal(await page.getByRole('button', { name: /^加载更多照片（已显示/ }).count(), 0);
+});
 
 test('整册读取合并途中已保存的记录和缩略图，迟到页不恢复已删照片', async t => {
   const f = await fixture(t);

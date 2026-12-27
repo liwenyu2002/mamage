@@ -661,7 +661,31 @@ function ProjectDetailInner({
   const [recommendationReview, setRecommendationReview] = React.useState(false);
   const selectingGallery = albumReady && deleteMode && !recommendationReview;
   const [reviewRenderLimit, setReviewRenderLimit] = React.useState(GALLERY_INITIAL_RENDER_LIMIT);
-  const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } = useAlbumSelection(photoMetas, getPhotoRecordId);
+  const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
+  const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
+  const filterUserRef = React.useRef(currentUser?.id);
+  React.useEffect(() => {
+    if (filterUserRef.current !== currentUser?.id) setOnlyOwnUploads(false);
+    filterUserRef.current = currentUser?.id;
+  }, [currentUser?.id, setOnlyOwnUploads]);
+
+  const mediaFilteredIndexes = React.useMemo(() => {
+    const total = Array.isArray(images) ? images.length : 0;
+    const indexes = [];
+    for (let i = 0; i < total; i += 1) {
+      const meta = photoMetas?.[i] || {};
+      if (onlyOwnUploads && !isPhotoUploadedBy(meta, currentUser?.id)) continue;
+      const isVideo = isVideoMeta(meta);
+      if (mediaFilter === 'video' && !isVideo) continue;
+      if (mediaFilter === 'image' && isVideo) continue;
+      indexes.push(i);
+    }
+    return indexes;
+  }, [images, photoMetas, mediaFilter, onlyOwnUploads, currentUser?.id]);
+
+  const selectionScope = onlyOwnUploads || mediaFilter !== 'all' ? mediaFilteredIndexes : undefined;
+  const { selectedMap, selectedIndexes, clearSelection, replaceSelection, toggleSelection } =
+    useAlbumSelection(photoMetas, getPhotoRecordId, selectionScope);
   const selectedCount = selectedIndexes.length;
   React.useEffect(() => {
     clearSelection();
@@ -896,13 +920,6 @@ function ProjectDetailInner({
   const focusAlbumControlAfterRender = useFocusAfterRender();
   const actionSheetRef = React.useRef(null);
   const actionSheetLayerRef = React.useRef(null);
-  const [mediaFilter, setMediaFilter] = useNavigationState('albumMediaFilter', 'all');
-  const [onlyOwnUploads, setOnlyOwnUploads] = useNavigationState('albumOwnUploads', false);
-  const filterUserRef = React.useRef(currentUser?.id);
-  React.useEffect(() => {
-    if (filterUserRef.current !== currentUser?.id) setOnlyOwnUploads(false);
-    filterUserRef.current = currentUser?.id;
-  }, [currentUser?.id, setOnlyOwnUploads]);
 
   React.useEffect(() => {
     setActionSheetOpen(false);
@@ -1723,20 +1740,6 @@ function ProjectDetailInner({
     });
   }, [projectId, onBack, canDeleteProject, deletingProject, shareUnitId, isAlbumReady]);
 
-  const mediaFilteredIndexes = React.useMemo(() => {
-    const total = Array.isArray(images) ? images.length : 0;
-    const indexes = [];
-    for (let i = 0; i < total; i += 1) {
-      const meta = photoMetas?.[i] || {};
-      if (onlyOwnUploads && !isPhotoUploadedBy(meta, currentUser?.id)) continue;
-      const isVideo = isVideoMeta(meta);
-      if (mediaFilter === 'video' && !isVideo) continue;
-      if (mediaFilter === 'image' && isVideo) continue;
-      indexes.push(i);
-    }
-    return indexes;
-  }, [images, photoMetas, mediaFilter, onlyOwnUploads, currentUser?.id]);
-
   const recommendationVisible = actionSheetOpen || recommendationReview;
   const recommendationScope = React.useMemo(() => recommendationVisible
     ? albumRecommendationScope(mediaFilteredIndexes, photoMetas, photoInfo,
@@ -1774,11 +1777,9 @@ function ProjectDetailInner({
   const allSelected = mediaFilteredIndexes.length > 0 && mediaFilteredIndexes.every(index => selectedMap[index]);
 
   const toggleOwnUploadFilter = React.useCallback(() => {
-    const next = !onlyOwnUploads;
-    setOnlyOwnUploads(next);
-    if (next) replaceSelection(selectedIndexes.filter(index => isPhotoUploadedBy(photoMetas[index], currentUser?.id)));
+    setOnlyOwnUploads(!onlyOwnUploads);
     setActionSheetOpen(false);
-  }, [onlyOwnUploads, selectedIndexes, replaceSelection, photoMetas, currentUser?.id, setOnlyOwnUploads]);
+  }, [onlyOwnUploads, setOnlyOwnUploads]);
 
   const toggleDeleteMode = React.useCallback(() => {
     if (!isAlbumReady()) return;
@@ -2103,8 +2104,11 @@ function ProjectDetailInner({
   }, [route.entry.key, galleryFilterKey, setGalleryRenderLimit]);
 
   const useTimelineGallery = Boolean(uploadTimelineEnabled && uploadTimelineSections.length && !searchKeywordTrimmed && !recommendationReview);
-  // The timeline needs the full section geometry. Each section's window still mounts only nearby cards.
-  const visiblePhotoCount = useTimelineGallery ? galleryIndexes.length
+  const browseSearchResults = Boolean(albumSearchOptions && !recommendationReview);
+  // Search is already paginated by the server. Keep loaded results scrollable in
+  // one window, including the first row of a newly loaded page.
+  const virtualSearchResults = browseSearchResults && (albumSearch.hasMore || images.length > GALLERY_INITIAL_RENDER_LIMIT);
+  const visiblePhotoCount = useTimelineGallery || browseSearchResults ? galleryIndexes.length
     : Math.min(galleryIndexes.length, Math.max(GALLERY_INITIAL_RENDER_LIMIT, recommendationReview ? reviewRenderLimit : galleryRenderLimit));
   const visiblePhotoItems = React.useMemo(
     () => galleryIndexes.
@@ -2304,7 +2308,7 @@ function ProjectDetailInner({
     const estimatedSize = gallerySettled ? images.length
       : Math.max(images.length, Number(project?.photoPage?.total ?? count) || 0);
     // Keep compact albums in normal document flow, including photos in distant sections.
-    if (estimatedSize <= NATIVE_GALLERY_LIMIT) {
+    if (!virtualSearchResults && estimatedSize <= NATIVE_GALLERY_LIMIT) {
       if (masonry) return <AlbumMasonry items={items} columns={masonryColumns}
         ratioFor={ratioFor} renderItem={renderPhotoItem} timeline={timeline} />;
       const cards = items.map(({ src, idx }) => renderPhotoItem(src, idx));
@@ -4045,6 +4049,7 @@ function ProjectDetailInner({
           onStore={stationSelectionRef ? () => storeTransferItems(reviewTransferItems()) : null}
           onTransfer={() => openAlbumTransfer(true)} onDone={exitRecommendationReview} doneLabel="返回相册" /> :
         <AlbumSelectionBar count={selectedCount} allSelected={allSelected} onToggleAll={toggleSelectAll}
+        hasUnloadedResults={Boolean(albumSearchOptions && albumSearch.hasMore)} toggleAllDisabled={!mediaFilteredIndexes.length}
         onStore={stationSelectionRef ? () => storeTransferItems(selectedTransferItems()) : null}
         onDone={toggleDeleteMode} onTransfer={canUploadPhotos ? () => openAlbumTransfer() : null}
         onDownload={canPackDownload ? packDownloadSelected : null} onSelectOwn={canDeletePhotos && ownPhotosOnly ? selectOwnUploads : null}
