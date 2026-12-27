@@ -5,7 +5,7 @@ import { ArrowUpRight, ChevronDown, Newspaper, PanelRightClose, Plus, Trash2, X 
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
 import { Button } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
-import AlbumArticleUsage, { PhotoPublications, photoUsage } from './AlbumArticleUsage';
+import { PhotoPublications } from './AlbumArticleUsage';
 import { searchReports, ReportSnippet } from './ReportSearch';
 import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
@@ -28,6 +28,12 @@ function matchText(result) {
 const PREVIEWS = 3;
 
 function resolveMatch(list, article, indexes) {
+  // The search endpoint verifies each illustration against the complete album.
+  // Only offer a viewer shortcut if that exact photo is in the current page.
+  if (list.query) {
+    const index = indexes.get(String(article.matchedPhotoId));
+    return { matched: index == null ? [] : [index] };
+  }
   const result = list.matches?.get(String(article.id));
   if (!result) return { state: 'error', matched: [] };
   const { state, photoIds, imageMatches } = result;
@@ -68,8 +74,9 @@ function ArticleCard({ article, result, query, photos, onPreview, onRead, onRemo
           rel="noopener noreferrer">查看原文</a></>}
       </span>}
     </p>
-    {query && <ReportSnippet article={article} query={query} />}
-    {matched.length > 0 && <div className="album-articles__photos">
+    {query && <ReportSnippet article={article} query={query}
+      onOpenPhoto={matched.length && onPreview ? () => onPreview(matched[0], matched) : undefined} />}
+    {!query && matched.length > 0 && <div className="album-articles__photos">
       {matched.slice(0, PREVIEWS).map((index, n) => <button type="button" key={index}
         aria-label={`预览《${article.title}》配图 ${n + 1}，共 ${matched.length} 张`}
         onClick={() => onPreview(index, matched)}>
@@ -223,18 +230,16 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
   const open = railEnabled && enabled && (manualOpen === true || Boolean(list.articles?.length || list.refreshing || list.preparing || list.retryable));
   const indexes = React.useMemo(() => {
     const map = new Map();
-    if (list.matches) photos.forEach((photo, i) => {
+    if (list.matches || list.query) photos.forEach((photo, i) => {
       const id = getPhotoRecordId(photo);
       if (id && getMediaKind(photo) === 'image') map.set(id, i);
     });
     return map;
-  }, [photos, list.matches]);
+  }, [photos, list.matches, list.query]);
   const reports = React.useMemo(() => (list.articles || []).map(article => ({
     article,
     result: resolveMatch(list, article, indexes),
   })), [list, indexes]);
-
-  const usage = React.useMemo(() => photoUsage(reports), [reports]);
 
   function readFromPhoto(article) {
     if (openReader({ projectId, assetId: article.id, position: 0 }, { omitParams: ['photoId'] })) {
@@ -360,16 +365,13 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
     </div>
     <div className="album-articles__list" id={id} hidden={!open}>
       {open && removed && <ArticleUndo key={removed.url} projectId={projectId} removed={removed} onRestore={saved} />}
-      {open && !query && <div hidden={!list.articles?.length}>
-        <AlbumArticleUsage usage={usage} photos={photos} onPreview={onPreview} onRead={read} />
-      </div>}
       {open && <ArticleList list={list} reports={reports} photos={photos} onPreview={onPreview} onReview={onReview}
         onRead={read} onEdit={edit} onRetry={refresh} />}
     </div>
   </GlassPopoverPanel>;
   return <>
     {floating ? createPortal(panel, document.body) : panel}
-    {showInspector && createPortal(<PhotoPublications usage={usage} list={inspectorCurrent ? list : {}}
+    {showInspector && createPortal(<PhotoPublications reports={reports} list={inspectorCurrent ? list : {}}
       index={inspectorCurrent ? indexes.get(inspector.photoId) : undefined}
       enabled={enabled} checked={checked || enabled && (!inspectorCurrent || list.failed)}
       onCheck={() => checkPhoto(true)} onRead={readFromPhoto} />, inspector.outlet)}

@@ -800,6 +800,13 @@ async function main() {
     },
     async albumPersonLabels(page) {
       const name = '甲老师';
+      await page.route('**/api/activity-assets/search?**', route => route.fulfill({ json: { events: [
+        { id: 1, albums: [{ projectId: 1, title: 'Campus Album' }], reports: [
+          { id: 1, title: '本册图集', matchedPhotoId: 101, matchKinds: ['photoCandidate'] },
+          { id: 2, title: '文字报道', matchKinds: ['text'] },
+          { id: 3, title: '另一页的照片', matchedPhotoId: 102, matchKinds: ['photo'] },
+        ] },
+      ] } }));
       await page.route('**/api/photos/search?**', route => route.fulfill({ json: {
         list: [{ ...photos[0], timelineSectionName: '开幕式暨志愿者表彰大会', matchEvidence: { source: 'person', text: name } }],
         total: 1, hasMore: false, search: { scope: { type: 'project', id: '1' }, chips: ['人物：' + name] },
@@ -808,8 +815,19 @@ async function main() {
       const badge = page.locator('.detail-photo-chip-row .search-match-evidence');
       await badge.waitFor();
       assert.equal(await badge.textContent(), '人物档案 · ' + name);
+      const rail = page.locator('.album-articles');
+      const preview = rail.getByRole('button', { name: /照片含人物.*系统匹配.*本册图集/ });
+      await preview.waitFor();
+      assert.equal(await rail.locator('button[data-kind]').count(), 1, 'Only preview an exact loaded image');
+      assert.equal(await rail.locator('[data-kind="photoCandidate"]').count(), 1);
+      assert.equal(await rail.locator('span[data-kind="photo"]').count(), 1);
+      await preview.click();
+      await page.waitForURL(url => url.searchParams.get('photoId') === '101');
+      await page.goBack();
+      await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
       for (const width of [1297, 520, 390]) {
         await page.setViewportSize({ width, height: 844 });
+        await page.locator('.album-articles[data-inline="' + (width <= 768) + '"]').waitFor();
         assert.ok(await badge.evaluate(node => node.clientWidth > 0 && node.scrollWidth <= node.clientWidth),
           'Person name fits next to a long timeline label at ' + width);
         assert.ok((await page.locator('.album-search-summary').boundingBox()).height <= 48);

@@ -20,20 +20,23 @@ async function canSearchPeople(db, { workspace: w, scope }) {
 // same article (or another edition using the same image URL) cannot help.
 function namedPhotos(rows, terms) {
   const names = new Set(), photos = new Map();
-  for (const { name, photoId, projectId } of rows) {
+  for (const { name, photoId, projectId, reviewed } of rows) {
     const term = terms.find(word => word.toLowerCase() === name.toLowerCase());
     if (!term) continue;
     names.add(term);
-    if (!photos.has(photoId)) photos.set(photoId, { projectId, people: new Set() });
-    photos.get(photoId).people.add(term);
+    if (!photos.has(photoId)) photos.set(photoId, { projectId, people: new Set(), reviewed: new Set() });
+    const photo = photos.get(photoId);
+    photo.people.add(term);
+    if (reviewed) photo.reviewed.add(term);
   }
-  const albums = new Map();
-  for (const [photoId, { projectId, people }] of photos) {
+  const albums = new Map(), reviewedPhotos = new Set();
+  for (const [photoId, { projectId, people, reviewed }] of photos) {
     if (people.size !== names.size) continue;
     if (!albums.has(projectId)) albums.set(projectId, new Set());
     albums.get(projectId).add(photoId);
+    if (reviewed.size === names.size) reviewedPhotos.add(photoId);
   }
-  return { names, albums };
+  return { names, albums, reviewedPhotos };
 }
 
 // Read just the worker slots for albums containing an authorized annotation.
@@ -63,7 +66,7 @@ async function preparedPairs(db, scope, albums) {
   return { pairs, entries };
 }
 
-function currentMatch(scope, entry, article, rows) {
+function currentMatch(scope, entry, article, rows, reviewedPhotos) {
   const { projectId, sectionId } = rows[0];
   if (!article.archive?.imageKeys.length) return;
   const source = prepareArticle({ ...article, sectionId });
@@ -80,13 +83,14 @@ function currentMatch(scope, entry, article, rows) {
     const key = hash(block.url);
     if (keys.has(key)) mapped.set(match.imageMatches?.[key], key);
   }
-  const hit = rows.find(row => mapped.has(row.photoId) && match.photoIds.includes(row.photoId));
+  const usable = rows.filter(row => mapped.has(row.photoId) && match.photoIds.includes(row.photoId));
+  const hit = usable.find(row => reviewedPhotos.has(row.photoId)) || usable[0];
   if (hit) return { id: article.id, photoId: hit.photoId, imageKey: mapped.get(hit.photoId), sectionId, manifest: saved.manifest };
 }
 
 async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
   const rows = await personPhotos(db, ctx, terms, projectId);
-  const { names, albums } = namedPhotos(rows, terms);
+  const { names, albums, reviewedPhotos } = namedPhotos(rows, terms);
   if (!albums.size) return new Map();
   const { pairs, entries } = await preparedPairs(db, ctx.scope, albums);
   if (!pairs.length) return new Map();
@@ -99,8 +103,8 @@ async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
     const entry = entries.get(albumId);
     const valid = [];
     for (const [id, rows] of Map.groupBy(group, row => row.id)) {
-      if (hits.has(id)) continue;
-      const match = currentMatch(ctx.scope, entry, articles.get(id), rows);
+      if (hits.get(id)?.reviewed) continue;
+      const match = currentMatch(ctx.scope, entry, articles.get(id), rows, reviewedPhotos);
       if (match) valid.push(match);
     }
     if (!valid.length) continue;
@@ -111,7 +115,8 @@ async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
     const manifest = sectionManifests(gallery);
     for (const row of valid) {
       if (row.manifest === manifest(row.sectionId) && entry.expiresAt > Date.now()) {
-        hits.set(row.id, { photoId: row.photoId, imageKey: row.imageKey, names });
+        const reviewed = reviewedPhotos.has(row.photoId);
+        if (reviewed || !hits.has(row.id)) hits.set(row.id, { photoId: row.photoId, imageKey: row.imageKey, names, reviewed });
       }
     }
   }

@@ -408,7 +408,7 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
     const photo = photos.get(report.id);
     const matchKinds = evidence.kinds(parsed(flags, []), photo?.names);
     if (photo) {
-      matchKinds.unshift('photo');
+      matchKinds.unshift(photo.reviewed ? 'photo' : 'photoCandidate');
       report.matchedPhotoId = photo.photoId;
       report.illustration = { key: photo.imageKey };
     } else if (captionImage) {

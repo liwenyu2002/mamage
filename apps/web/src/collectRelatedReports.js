@@ -5,7 +5,8 @@ const normalizeTitle = value => String(value || '').trim().replace(/\s+/g, ' ').
 function matchPriority({ matchKinds, illustration }) {
   // Legacy or unclassified hits stay neutral. Only explicit credits rank lower.
   if (!Array.isArray(matchKinds)) return 0;
-  if (matchKinds.includes('photo')) return 3;
+  if (matchKinds.includes('photo')) return 4;
+  if (matchKinds.includes('photoCandidate')) return 3;
   if (illustration?.caption) return 2;
   if (matchKinds.includes('text')) return 1;
   return matchKinds.includes('credit') ? -1 : 0;

@@ -2,18 +2,22 @@ const { projectListScope } = require('../workspace_access');
 const { PROTECTED_FEEDBACK_KINDS_SQL } = require('../face_result_policy');
 const { mediaTypeWhere } = require('./photos');
 
-// Same human-decision boundary as activity_person. Start at the indexed
-// organization/name pair, before looking up any prepared album.
+// Search distinguishes reviewed appearances from strong automatic suggestions.
+// Join by face first so conflicting feedback cannot fall back to an AI suggestion.
 async function personPhotos(db, { workspace, scope }, terms, projectId) {
   const visible = projectListScope(workspace, 'pr');
-  const [rows] = await db.query(`SELECT DISTINCT fp.name, p.id AS photoId, p.project_id AS projectId
+  const [rows] = await db.query(`SELECT DISTINCT fp.name, p.id AS photoId, p.project_id AS projectId,
+      f.face_id IS NOT NULL AS reviewed
     FROM face_persons fp
     JOIN photo_faces pf ON pf.person_id=fp.id AND pf.organization_id=fp.organization_id
-    JOIN face_identity_feedback f ON f.face_id=pf.id AND f.person_id=fp.id
-      AND f.photo_id=pf.photo_id AND f.organization_id=pf.organization_id
+    LEFT JOIN face_identity_feedback f ON f.face_id=pf.id
     JOIN photos p ON p.id=pf.photo_id AND p.organization_id=pf.organization_id
     WHERE fp.organization_id=? AND fp.name IN (?) AND fp.status='active' AND fp.merged_into IS NULL
-      AND pf.status='confirmed' AND f.sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL}
+      AND pf.status='confirmed' AND (
+        (f.person_id=fp.id AND f.photo_id=pf.photo_id AND f.organization_id=pf.organization_id
+          AND f.sample_kind IN ${PROTECTED_FEEDBACK_KINDS_SQL})
+        OR (f.face_id IS NULL AND JSON_UNQUOTE(JSON_EXTRACT(pf.extra,'$.clusterDecision'))='strong_match')
+      )
       AND (pf.project_id IS NULL OR pf.project_id=p.project_id)
       AND p.unit_id <=> ? AND ${mediaTypeWhere('image')}
       ${projectId == null ? '' : 'AND p.project_id=?'}

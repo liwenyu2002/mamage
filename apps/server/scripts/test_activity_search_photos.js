@@ -21,12 +21,12 @@ const fixture = run => () => sandbox(async (db, base) => {
     INSERT INTO face_search_grants VALUES (10,7,1,0);
     CREATE TABLE face_persons (id INT PRIMARY KEY, organization_id INT, name VARCHAR(50), status VARCHAR(16), merged_into INT);
     CREATE TABLE photo_faces (id INT PRIMARY KEY, photo_id INT, project_id INT, organization_id INT,
-      person_id INT, status VARCHAR(32));
+      person_id INT, status VARCHAR(32), extra JSON);
     CREATE TABLE face_identity_feedback (face_id INT, photo_id INT, organization_id INT, person_id INT, sample_kind VARCHAR(16));
     INSERT INTO face_persons VALUES (1,10,'林岚','active',NULL),(2,10,'方舟','active',NULL),(3,10,'江夏','active',NULL);
     INSERT INTO photos(id,project_id,timeline_section_id,thumb_url) VALUES
       (10,1,11,'thumb/a'),(11,1,11,'thumb/b'),(12,1,11,'thumb/c'),(13,1,12,'thumb/d'),(14,2,21,'thumb/e');
-    INSERT INTO photo_faces VALUES (1,10,1,10,1,'confirmed'),(2,11,1,10,2,'confirmed'),
+    INSERT INTO photo_faces(id,photo_id,project_id,organization_id,person_id,status) VALUES (1,10,1,10,1,'confirmed'),(2,11,1,10,2,'confirmed'),
       (3,12,1,10,3,'confirmed'),(4,13,1,10,1,'confirmed');
     INSERT INTO face_identity_feedback SELECT id,photo_id,organization_id,person_id,'explicit' FROM photo_faces;
     UPDATE projects SET description='学生社团交流' WHERE id=1;
@@ -100,6 +100,34 @@ test('preview distinguishes body and credits, and joins only a prepared image of
     assert.deepEqual(photoIds(await request('林岚 2026年')), [103, 101]);
   }));
 
+test('strong system matches find the exact illustration without becoming reviewed appearances', activityDbTest,
+  fixture(async ({ db, request, prepare }) => {
+    await prepare();
+    const candidates = async (q = '林岚', album, headers) => (await request(q, album, headers))
+      .filter(row => row.matchKinds.includes('photoCandidate')).map(row => [row.id, row.matchedPhotoId]);
+    await db.query("UPDATE photo_faces SET extra=JSON_OBJECT('clusterDecision','strong_match') WHERE id=1");
+    assert.deepEqual(await candidates(), [], 'manual annotations have priority');
+    await db.query('UPDATE face_identity_feedback SET person_id=2 WHERE face_id=1');
+    assert.deepEqual(await candidates(), [], 'conflicting feedback must block automatic evidence');
+    await db.query('DELETE FROM face_identity_feedback WHERE face_id=1');
+    const results = await request();
+    assert.deepEqual(kinds(results), { 103: ['photoCandidate','text','credit'], 101: ['photoCandidate'],
+      104: ['credit'], 105: ['text'] });
+    assert.deepEqual(await candidates('林岚', 1), [[103, 10], [101, 10]]);
+    assert.deepEqual(await candidates('林岚', 2), []);
+    assert.deepEqual(await candidates('林岚', null, { 'x-test-own': '1' }), []);
+    assert.deepEqual(await candidates('林岚 方舟'), [], 'different photos do not add up to a group');
+    await db.query('UPDATE photo_faces SET photo_id=10 WHERE id=2; UPDATE face_identity_feedback SET photo_id=10 WHERE face_id=2');
+    assert.deepEqual(await candidates('林岚 方舟'), [[103, 10], [101, 10]]);
+    await db.query("UPDATE photo_faces SET status='suspect' WHERE id=1");
+    assert.deepEqual(await candidates(), []);
+    await db.query("UPDATE photo_faces SET status='confirmed',extra=JSON_OBJECT('clusterDecision','weak_match') WHERE id=1");
+    assert.deepEqual(await candidates(), []);
+    await db.query("UPDATE photo_faces SET extra=JSON_OBJECT('clusterDecision','strong_match') WHERE id=1; UPDATE face_search_grants SET college_wide=0");
+    assert.deepEqual(await candidates(), []);
+    assert.deepEqual(kinds(await request()), { 103: ['text','credit'], 104: ['credit'], 105: ['text'] });
+  }));
+
 test('a saved caption is a text hit with the exact preceding illustration, never a face assertion', activityDbTest,
   fixture(async ({ db, request }) => {
     const caption = '林岚在会上发言';
@@ -122,7 +150,7 @@ test('a saved caption is a text hit with the exact preceding illustration, never
 
 test('two prepared albums on one event keep their own illustrations, filters and gallery revisions', activityDbTest,
   fixture(async ({ db, request, prepare }) => {
-    await db.query(`INSERT INTO photo_faces VALUES (5,14,2,10,1,'confirmed');
+    await db.query(`INSERT INTO photo_faces VALUES (5,14,2,10,1,'confirmed',NULL);
       INSERT INTO face_identity_feedback VALUES (5,14,10,1,'group')`);
     await prepare(1);
     await prepare(2);

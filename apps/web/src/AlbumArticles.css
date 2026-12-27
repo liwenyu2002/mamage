@@ -201,77 +201,7 @@
   cursor: pointer;
 }
 .article-usage button:hover { background: var(--glass-control-hover); }
-.article-usage .article-usage__toggle {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-height: 36px;
-  padding: 6px 9px;
-  border-radius: inherit;
-  font-weight: 600;
-}
-.article-usage__toggle span {
-  margin-left: auto;
-  color: var(--glass-control-muted);
-  font-size: 12px;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-}
-.article-usage__toggle svg { flex: none; }
-.article-usage__toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
-.article-usage p { margin: 0; padding: 0 10px 8px; font-size: 12px; }
-.article-usage__filter { padding: 0 8px; }
-.article-usage__filter input {
-  width: 100%;
-  box-sizing: border-box;
-  min-height: 34px;
-  padding: 4px 10px;
-  background: var(--glass-control-fill);
-  border: 1px solid var(--glass-line);
-  border-radius: 10px;
-  font: inherit;
-  font-size: 13px;
-  color: inherit;
-}
-.article-usage__filter > div {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 38px;
-  font-size: 12px;
-  font-variant-numeric: tabular-nums;
-}
-.article-usage__filter button { display: grid; place-items: center; width: 36px; min-height: 34px; }
-.article-usage__filter button:disabled { opacity: .35; cursor: default; background: transparent; }
-.article-usage__photo {
-  display: grid;
-  grid-template-columns: minmax(56px, 25%) minmax(0, 1fr);
-  align-items: start;
-  gap: 8px;
-  padding: 8px;
-  border-top: 1px solid var(--glass-line);
-}
-.article-usage__photo[data-grouped="true"] {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-}
-.article-usage__previews { min-width: 0; }
-.article-usage__photo[data-grouped="true"] .article-usage__previews {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 9px 6px;
-}
-.article-usage .article-usage__preview { cursor: zoom-in; text-align: center; }
-.article-usage__preview img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  object-fit: cover;
-  border-radius: 8px;
-  background: var(--glass-control-fill);
-}
-.article-usage__preview span, .article-usage__report time {
+.article-usage__report time {
   display: block;
   margin-top: 3px;
   overflow: hidden;
@@ -303,8 +233,6 @@
   font-weight: 550;
 }
 .article-usage__report:hover span { text-decoration: underline; text-underline-offset: 2px; }
-.article-usage__photo[data-grouped="true"] .article-usage__report span { -webkit-line-clamp: unset; }
-.album-articles[data-compact="true"] .article-usage button { min-height: 44px; }
 
 /* Leave the bottom of the rail for the dock and zoom. Keep its preview centered
    and respect a dock position the user has dragged into place. */

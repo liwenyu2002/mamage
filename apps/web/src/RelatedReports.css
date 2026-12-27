@@ -151,7 +151,7 @@
 }
 .report-match-kinds > button { cursor: pointer; min-height: 28px; }
 .report-match-kinds > button:hover { text-decoration: underline; text-underline-offset: 3px; }
-.report-match-kinds > [data-kind="photo"] {
+.report-match-kinds > :is([data-kind="photo"], [data-kind="photoCandidate"]) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -159,6 +159,7 @@
   color: var(--glass-fallback-fill);
   font-weight: 650;
 }
+.report-match-kinds [data-kind="photoCandidate"] small { font-size: 10px; opacity: .85; }
 .related-reports__albums[data-expanded="false"] button { flex: 1; }
 .related-reports__albums[data-expanded="true"] { flex-wrap: wrap; row-gap: 0; }
 .related-reports__albums button { min-width: 0; max-width: 100%; gap: 4px; font-size: 12px; font-weight: 550; }

@@ -26,11 +26,12 @@ test('exact title wins, then strongest evidence per public URL, with separate ar
     { id: 11, albums: [{ projectId: 2 }], reports: [
       { id: 4, url: shared, matchKinds: ['credit', 'photo'] },
       { id: 5, matchKinds: ['credit'] },
+      { id: 6, matchKinds: ['photoCandidate'] },
     ] },
   ];
   const hits = collectRelatedReports(events, '校庆');
   assert.deepEqual(hits.map(({ article, albums }) => [article.id, albums[0].projectId]),
-    [[2, 1], [4, 2], [3, 1], [5, 2], [1, 1]]);
+    [[2, 1], [4, 2], [6, 2], [3, 1], [5, 2], [1, 1]]);
 });
 
 test('same-event reposts hide behind the original unless they show stronger evidence', () => {

@@ -38,10 +38,11 @@ function Illustration({ article, albumId, onOpenPhoto }) {
   const [open, setOpen] = React.useState(false);
   React.useEffect(() => observe(null, new Map([[target.current, [{ key, show: setUrl }]]])), [observe, key]);
   const photo = Number.isSafeInteger(article.matchedPhotoId) && article.matchedPhotoId > 0 && onOpenPhoto;
+  const candidate = article.matchKinds?.includes('photoCandidate');
   if (url === '') return null;
   return <>
     <button type="button" ref={target} className="related-reports__image" disabled={!url}
-      aria-label={photo ? `查看《${article.title}》的出镜照片` : `放大报道配图，${caption}`}
+      aria-label={photo ? `查看《${article.title}》的${candidate ? '系统匹配照片' : '出镜照片'}` : `放大报道配图，${caption}`}
       aria-haspopup="dialog" onClick={() => photo ? onOpenPhoto(article.matchedPhotoId) : setOpen(true)}>
       {url && <img src={url} alt="" decoding="async" onError={() => setUrl('')} />}
     </button>

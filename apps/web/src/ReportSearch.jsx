@@ -6,7 +6,7 @@ import SearchMatchText from './SearchMatchText';
 import { parseRecordId } from './utils/recordId';
 import './RelatedReports.css';
 
-const MATCH_LABELS = { photo: '配图出镜', text: '正文提及', credit: '署名' };
+const MATCH_LABELS = { photo: '配图出镜', photoCandidate: '照片含人物', text: '正文提及', credit: '署名' };
 const PREVIEW_LENGTH = 48;
 
 export async function searchReports(query, signal, projectId) {
@@ -35,17 +35,17 @@ export function ReportSnippet({ query, article, compact = false, onOpenPhoto }) 
   return <>
     {kinds.length > 0 && <span className="report-match-kinds">
       {kinds.map(kind => {
-        if (kind === 'photo' && typeof onOpenPhoto === 'function' && parseRecordId(article.matchedPhotoId)) {
-          return <button key={kind} type="button" data-kind={kind} title="预览出镜照片"
-            aria-label={`配图出镜，预览《${article.title || '报道'}》的匹配照片`}
-            onClick={() => onOpenPhoto(article.matchedPhotoId)}>
-            <ZoomIn size={14} aria-hidden="true" />{MATCH_LABELS[kind]}
-          </button>;
-        }
-        return <span key={kind} data-kind={kind}>
-          {kind === 'photo' && <ScanFace size={13} aria-hidden="true" />}
-          {MATCH_LABELS[kind]}
-        </span>;
+        const candidate = kind === 'photoCandidate';
+        const photo = candidate || kind === 'photo';
+        const label = MATCH_LABELS[kind];
+        const hint = candidate ? '系统匹配，未经人工确认' : undefined;
+        const canPreview = photo && typeof onOpenPhoto === 'function' && parseRecordId(article.matchedPhotoId);
+        const content = <>{photo && (canPreview ? <ZoomIn size={14} aria-hidden="true" /> : <ScanFace size={13} aria-hidden="true" />)}
+          {label}{candidate && <small>AI</small>}</>;
+        if (!canPreview) return <span key={kind} data-kind={kind} title={hint}>{content}</span>;
+        return <button key={kind} type="button" data-kind={kind} title={hint || '预览出镜照片'}
+          aria-label={`${label}${hint ? '（' + hint + '）' : ''}，预览《${article.title || '报道'}》的匹配照片`}
+          onClick={() => onOpenPhoto(article.matchedPhotoId)}>{content}</button>;
       })}
     </span>}
     {(!compact || !kinds.length || kinds.includes('text') || showCredit) &&
