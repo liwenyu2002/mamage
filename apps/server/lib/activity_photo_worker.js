@@ -1,0 +1,81 @@
+const { withTransaction } = require('./db_transaction');
+const { hash } = require('./wechat_monitor_content');
+const { configuredReports } = require('./activity_reports');
+const { articles } = require('./activity_assets');
+const { archivedImage } = require('./queries/activity_assets');
+const { createArticlePhotoLookup, matchArticlePhotos } = require('./activity_article_photos');
+const { preparedStore } = require('./activity_photo_lookup');
+
+const INTERVAL = 5 * 60_000;
+const PAGE = 32;
+
+// No person is impersonated. Only native, unrestricted albums and confirmed
+// links are candidates. The ordinary visibility checks still run on delivery.
+async function targets(db, after) {
+  const [rows] = await db.query(`SELECT p.id AS projectId, p.organization_id AS orgId, p.unit_id AS unitId
+    FROM projects p WHERE p.id>? AND p.restricted_to_user_id IS NULL
+    AND EXISTS (SELECT 1 FROM activity_albums b JOIN activity_events e ON e.id=b.event_id
+      JOIN activity_assets a ON a.event_id=e.id AND a.state='linked'
+      WHERE b.project_id=p.id AND b.detached=0
+        AND e.scope_key=CONCAT(p.organization_id,':',COALESCE(p.unit_id,0)))
+    ORDER BY p.id LIMIT ?`, [after, PAGE]);
+  return rows;
+}
+
+function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos, reports = configuredReports() }) {
+  const prepared = preparedStore(db);
+  const lookup = createArticlePhotoLookup({ db, matcher, prepared });
+  const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
+  let timer, running, stopped = false;
+  const active = () => !stopped && isLeader();
+  const warn = error => console.warn('[activity-photo-worker]', error.code || error.name);
+
+  async function sweep() {
+    let cursor = 0;
+    while (active()) {
+      const page = await targets(db, cursor);
+      for (const { projectId, orgId, unitId } of page) {
+        if (!active()) return;
+        cursor = projectId;
+        const workspace = { enabled: unitId != null, role: 'viewer', orgId, unitId, userId: null };
+        const scope = `${orgId}:${unitId || 0}`;
+        const ctx = { scope, workspace, reports: reports.get(scope) };
+        try {
+          await lookup.prepare({ scope, projectId }, withPhotos => withTransaction(db, async conn => ({
+            ...await articles(conn, ctx, projectId, withPhotos), readArchived,
+          })));
+        } catch (error) {
+          if (error.status !== 404 && error.code !== 'MATCH_BUSY') warn(error);
+        }
+      }
+      if (page.length < PAGE) break;
+    }
+    if (active()) await prepared.pruneExpired(128);
+  }
+  function wake() {
+    if (stopped || running) return;
+    running = sweep().catch(warn).finally(() => { running = null; });
+  }
+  return {
+    sweep,
+    start() {
+      if (timer || stopped) return;
+      timer = setInterval(wake, INTERVAL);
+      timer.unref();
+      wake();
+    },
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      await running;
+    },
+  };
+}
+
+let instance;
+function start(isLeader) {
+  instance ??= createWorker({ db: require('../db').pool, isLeader });
+  instance.start();
+}
+
+module.exports = { createWorker, start, stop: () => instance?.stop() };

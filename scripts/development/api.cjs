@@ -52,5 +52,7 @@ const server = http.createServer((req, res) => {
 process.on('disconnect', () => runtime.shutdown('local-parent-exit'));
 server.listen(8000, '127.0.0.1', () => {
   runtime.markStarted(server);
+  // Local-only comparison of thumbnails and already archived illustrations.
+  serverRequire('./lib/activity_photo_worker').start();
   process.send('ready');
 });

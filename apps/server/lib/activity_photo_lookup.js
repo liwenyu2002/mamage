@@ -38,6 +38,10 @@ const lookupKey = input => input.articles.length && articleMatchKey(input, prepa
 // Two editors may see the same photos but have different sets of linked
 // events. Do not allow one list to keep replacing the other editor's claim.
 const albumKey = identity => articleScopeKey({ ...identity, assetId: ['album', identity.viewerUserId ?? null] });
+// A prepared result is never a grant. The album, visible editions and exact
+// photo manifests are reloaded under the requesting user's workspace first.
+const preparedKey = identity => articleScopeKey({ ...identity, assetId: 'prepared' });
+const preparedStore = db => createSharedStore('activity-prepared-photos', { db, enabled: true });
 // Keep IDs, versions, section manifests and results in one record. SQL JSON
 // object keys need not round-trip in insertion order. Use this request's order.
 function albumRecords(input) {
@@ -55,7 +59,8 @@ const matchLifetime = data => data.matches.some(row => ['partial', 'unavailable'
 
 // Store only the job lease and verified IDs. With distributed runtime enabled,
 // polling on another API instance observes the same lease and result.
-function createArticlePhotoLookup({ db, matcher, store = createSharedStore('activity-article-photo-match', { db }), now = Date.now }) {
+function createArticlePhotoLookup({ db, matcher, store = createSharedStore('activity-article-photo-match', { db }),
+  prepared, now = Date.now }) {
   let active = 0, pruneAt = 0;
   // A local result can already be almost an hour old. Publishing its IDs
   // to another replica must not grant them another full lifetime.
@@ -68,6 +73,42 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       return { ...entry, state: 'failed', error: 'MATCH_TIMEOUT' };
     }
     return entry;
+  }
+
+  async function readPrepared(identity) {
+    if (!prepared || identity.ownPhotoUserId != null) return null;
+    return status(await prepared.get(preparedKey(identity)));
+  }
+
+  async function compareAlbum(input, records, manifest) {
+    const data = await matcher(input, { background: true, wait: true });
+    const sections = sectionManifests(input.photos);
+    const articles = groupRecords(records, data, section => section == null ? manifest : sections(section));
+    return { state: 'ready', manifest, articles, expiresAt: expiry(data) };
+  }
+
+  // Only the background worker writes this slot. Never publish an incomplete
+  // run, and don't hold a DB connection during thumbnail reads or comparison.
+  async function prepare(identity, load) {
+    if (identity.ownPhotoUserId != null) return;
+    const previous = await readPrepared(identity);
+    // The scheduled pass can skip the thumbnail inventory when the media
+    // revision is unchanged. Delivery still verifies the full ordered list.
+    const input = await load(metadata => !previous || !metadata.photoRevision ||
+      previous.version !== hash([albumRecords(metadata), metadata.photoRevision]));
+    if (!input.articles.length || !input.photos) return;
+    const records = albumRecords(input);
+    const version = hash([records, input.photoRevision]);
+    const manifest = hash(input.photos);
+    if (previous?.version === version && previous.manifest === manifest) return;
+    const result = await compareAlbum(input, records, manifest);
+    const rows = Object.values(result.articles);
+    if (!rows.every(row => row.match && row.match.state !== 'pending')) return;
+    // Durable, version-addressed results outlive the short interactive job
+    // lease. Revisit unreadable images sooner, even if no revision changed.
+    const complete = rows.every(row => ['ready', 'empty'].includes(row.match.state));
+    const expiresAt = now() + (complete ? 7 * 86400000 : 3600000);
+    await prepared.set(preparedKey(identity), { ...result, version, expiresAt });
   }
 
   const failure = entry => ({ ...emptyResult('failed'), error: entry.error,
@@ -135,14 +176,19 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
   // gallery before returning any IDs, including after a change of API pod.
   async function album(identity, load, { canStart = () => true } = {}) {
     const key = albumKey(identity);
-    const entry = status(await store.get(key));
+    const [current, warm] = await Promise.all([store.get(key), readPrepared(identity)]);
+    const entry = status(current);
     let records, version;
     const input = await load(metadata => {
       records = albumRecords(metadata);
       version = hash([records, metadata.photoRevision]);
-      return !entry || entry.state === 'ready' || version !== entry.version;
+      return warm?.version === version || !entry || entry.state === 'ready' || version !== entry.version;
     });
     if (!input.articles.length) return { matches: [] };
+    const manifest = input.photos && hash(input.photos);
+    if (warm?.version === version && warm.manifest === manifest) {
+      return { matches: records.map(record => warm.articles[record.version].match) };
+    }
     if (entry?.version === version) {
       if (entry.state === 'pending') return pendingResult;
       if (entry.state === 'failed') {
@@ -150,32 +196,29 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
         throw Object.assign(Error('配图匹配暂不可用'), { status: 422, code: entry.error });
       }
     }
-    const manifest = hash(input.photos);
     if (entry?.version === version && manifest === entry.manifest) {
       return { matches: records.map(record => entry.articles[record.version]?.match).filter(Boolean) };
     }
-    return start(key, entry, { version, articles: groupRecords(records) }, canStart, async () => {
-      const data = await matcher(input, { background: true, wait: true });
-      const sections = sectionManifests(input.photos);
-      const articles = groupRecords(records, data, section => section == null ? manifest : sections(section));
-      return { state: 'ready', manifest, articles, expiresAt: expiry(data) };
-    });
+    return start(key, entry, { version, articles: groupRecords(records) }, canStart,
+      () => compareAlbum(input, records, manifest));
   }
 
   async function lookup(identity, load, { cachedOnly = false, canStart = () => true } = {}) {
     const key = articleScopeKey(identity);
-    let entry, group, stateError;
+    let entry, group, warm, stateError;
     try {
-      entry = status(await store.get(key));
+      const [current, preparedAlbum] = await Promise.all([store.get(key), readPrepared(identity)]);
+      entry = status(current);
+      warm = preparedAlbum;
       if (entry?.state !== 'pending') group = status(await store.get(albumKey(identity)));
     } catch (error) { stateError = error; }
     const localVersion = () => matcher.cachedArticle?.(key);
     const albumArticle = version => group?.articles?.[version];
-    const mayHaveResult = entry?.state === 'ready' || group?.state === 'ready' || localVersion()?.expiresAt > now();
+    const mayHaveResult = warm || entry?.state === 'ready' || group?.state === 'ready' || localVersion()?.expiresAt > now();
     const input = await load(mayHaveResult ? candidate => {
       const version = lookupKey(candidate);
       const local = localVersion();
-      return (entry?.state === 'ready' && entry.version === version) ||
+      return warm?.articles[version] || (entry?.state === 'ready' && entry.version === version) ||
         (group?.state === 'ready' && albumArticle(version)) ||
         (local?.version === version && local.expiresAt > now());
     } : false);
@@ -187,6 +230,10 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
     const local = localVersion();
     if (input.photos) {
       const manifest = hash(input.photos);
+      const saved = warm?.articles[version];
+      if (saved?.manifest === manifest && saved.match?.id === article.id) {
+        return { matches: [saved.match], state: 'ready' };
+      }
       const localValid = local?.version === version && local.expiresAt > now() && manifest === local.manifest;
       const sharedValid = sameVersion && entry?.state === 'ready' && manifest === entry.manifest;
       if (sharedValid && entry.data.matches.every(row => row.state === 'ready')) return { ...entry.data, state: 'ready' };
@@ -229,7 +276,7 @@ function createArticlePhotoLookup({ db, matcher, store = createSharedStore('acti
       return { state: 'ready', manifest, data, expiresAt: expiry(data) };
     });
   }
-  return Object.assign(lookup, { album });
+  return Object.assign(lookup, { album, prepare });
 }
 
-module.exports = { MAX_JOB_MS, matchLifetime, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup };
+module.exports = { MAX_JOB_MS, matchLifetime, articleScopeKey, articleMatchKey, sectionManifests, createArticlePhotoLookup, preparedStore };

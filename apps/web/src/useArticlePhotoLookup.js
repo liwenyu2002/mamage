@@ -41,8 +41,8 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
       start = false;
       const data = await activityRequest(path, { signal });
       if (signal.aborted) return null;
-      if (data?.pending || data?.state === 'pending') {
-        if (!pending) show({ label: '正在查找本册照片…' });
+      if (data?.pending || data?.state === 'pending' || rowFor(data, articleId)?.state === 'pending') {
+        if (!pending) show(explicit ? { label: '正在查找本册照片…' } : { preparing: true });
         pending = true;
         const wait = Math.max(delay, Math.min(15000, Number(data.retryAfterMs) || 0));
         delay = Math.min(delay + 1000, 8000);
@@ -82,7 +82,8 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
     return () => clearTimeout(timer);
   }, [result]);
 
-  if (!active || result?.detail !== detail) return {};
+  if (!active) return {};
+  if (result?.detail !== detail || result.preparing) return { preparing: true };
   return { images: result.images, label: result.label, recheck: lookup,
     lookup: result.retry && !result.retryAfterMs ? lookup : null };
 }

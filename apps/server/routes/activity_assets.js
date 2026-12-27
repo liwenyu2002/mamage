@@ -10,6 +10,7 @@ const writing = require('../lib/activity_writing');
 const { forPerson } = require('../lib/activity_person');
 const { insertAccessAudit } = require('../lib/queries/faces');
 const { createArticlePhotoLookup, matchArticlePhotos } = require('../lib/activity_article_photos');
+const { preparedStore } = require('../lib/activity_photo_lookup');
 const { currentMediaUser } = require('../lib/media_access');
 const { forReader } = require('../lib/activity_article_content');
 const { workspacePermission } = require('../lib/access_policy');
@@ -32,7 +33,7 @@ function createRouter(dependencies = {}) {
   const readMatchingUser = dependencies.currentMediaUser || currentMediaUser;
   const readArchived = (scope, url, _signal, assetId) => archivedImage(db, scope, assetId, hash(url));
   const matcher = dependencies.matchArticlePhotos || matchArticlePhotos;
-  const lookupArticlePhotos = createArticlePhotoLookup({ db, matcher });
+  const lookupArticlePhotos = createArticlePhotoLookup({ db, matcher, prepared: preparedStore(db) });
   const related = createRelatedAlbums({ pool: db, readImage: readArchived, match: dependencies.matchRelatedPhotos });
   const router = express.Router();
   router.use(dependencies.requirePermission || requirePermission('ai.generate'));

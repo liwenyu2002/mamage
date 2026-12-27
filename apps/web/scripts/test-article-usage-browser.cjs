@@ -320,27 +320,37 @@ async function main() {
       assert.doesNotMatch(await usage.innerText(), /嘉宾访谈|IMG_102/);
     });
     await scenario(browser, app, { items: [first], replies: [{ pending: true, matches: [ready] }, { matches: [ready] }] },
-      async ({ usage, summary, calls }) => {
-        await summary.getByText('待比对').waitFor();
-        await summary.click();
-        assert.equal(await usage.getByRole('group').count(), 0);
+      async ({ rail, usage, summary, calls }) => {
+        await rail.getByText('加载中…').waitFor();
+        assert.equal(await rail.locator('article, .article-usage:visible').count(), 0);
         await summary.getByText('匹配 1 张', { exact: true }).waitFor();
+        await summary.click();
         await usage.getByRole('group', { name: 'IMG_101.jpg' }).waitFor();
         assert.deepEqual(calls, ['articles', 'article-photos', 'article-photos']);
       });
     for (const [state, photoIds, status] of [
       ['ready', [], '未匹配到同图'], ['empty', [], '未匹配到同图'],
       ['partial', [], '比对不完整'], ['ready', [9999], '比对不完整'],
-      ['unavailable', [101], '比对暂不可用'], ['missing', [], '比对暂不可用'],
-      ['failure', [], '比对暂不可用'],
+      ['unavailable', [101], '比对暂不可用'],
     ]) {
-      const result = state === 'missing' ? [] : [{ id: 1, state, photoIds }];
-      await scenario(browser, app, { items: [first], replies: [state === 'failure' ? null : { matches: result }] },
+      const result = [{ id: 1, state, photoIds }];
+      await scenario(browser, app, { items: [first], replies: [{ matches: result }] },
         async ({ summary, usage, calls }) => {
           await summary.getByText(status).waitFor();
           await summary.click();
           assert.equal(await usage.getByRole('group').count(), 0);
           assert.deepEqual(calls, ['articles', 'article-photos']);
+        });
+    }
+    for (const failure of [null, { matches: [] }]) {
+      await scenario(browser, app, { items: [first], replies: [failure, { matches: [ready] }] },
+        async ({ rail, summary, calls }) => {
+          const retry = rail.getByRole('button', { name: '重试' });
+          await retry.waitFor();
+          assert.equal(await rail.locator('article').count(), 0);
+          await retry.click();
+          await summary.getByText('匹配 1 张', { exact: true }).waitFor();
+          assert.deepEqual(calls, [...readMatches, ...readMatches]);
         });
     }
     await scenario(browser, app, { items: extra }, async ({ rail, calls, summary }) => {

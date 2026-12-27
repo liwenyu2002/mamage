@@ -336,6 +336,54 @@ async function waitForLookup(read) {
   assert.fail('the photo match did not settle');
 }
 
+test('every archived article gets a comparison even when combined illustrations exceed one batch', async () => {
+  const tiny = await sharp({ create: { width: 60, height: 60, channels: 3, background: 'blue' } }).png().toBuffer();
+  const articles = [1, 2, 3].map(id => {
+    const blocks = Array.from({ length: 21 }, (_, n) => ({ type: 'image', url: src + n }));
+    return { id, sectionId: 11, archive: { blocks, imageKeys: blocks.map(b => hash(b.url)) } };
+  });
+  const batches = [];
+  const matcher = createMatcher({
+    readThumbnail: async () => tiny,
+    compare: async queries => {
+      batches.push(queries.length);
+      return queries.map(() => [[1, true, 1]]);
+    },
+  });
+  const data = await matcher({ scope: '1:2', projectId: 1, articles, photos, readArchived: async () => tiny },
+    { background: true, wait: true });
+  assert.deepEqual(data.matches.map(row => [row.state, Object.keys(row.imageMatches).length]),
+    articles.map(() => ['ready', 21]));
+  assert.deepEqual(batches, [42, 21]);
+});
+
+test('a prepared album is immediately readable on another API, only for the exact approved photos and editions', async () => {
+  const prepared = createSharedStore('prepared', { enabled: false });
+  const fixture = lookupFixture(2);
+  const identity = { ...fixture.identity, viewerUserId: 9 };
+  const data = { matches: [{ id: 1, state: 'ready', photoIds: [1], imageMatches: { [hash(src)]: 1 } }] };
+  let calls = 0;
+  const worker = createArticlePhotoLookup({ prepared, matcher: async () => { calls++; return data; } });
+  const api = createArticlePhotoLookup({ prepared, matcher: assert.fail });
+  const read = () => api.album(identity, fixture.load, { canStart: () => false });
+  await worker.prepare(identity, fixture.load);
+  await worker.prepare(identity, fixture.load);
+  assert.equal(calls, 1);
+  assert.deepEqual(await read(), data);
+  assert.deepEqual(await api(identity, fixture.load, { cachedOnly: true }), { ...data, state: 'ready' });
+  await assert.rejects(api.album(identity, async () => { throw Error('denied'); }), /denied/);
+  const limited = { ...identity, ownPhotoUserId: 9 };
+  assert.equal((await api.album(limited, fixture.load, { canStart: () => false })).state, 'miss');
+  fixture.revisePhoto();
+  assert.equal((await read()).state, 'miss');
+  assert.equal((await api(identity, fixture.load, { cachedOnly: true })).state, 'miss');
+  await worker.prepare(identity, fixture.load);
+  assert.equal(calls, 2);
+  fixture.reviseArticle();
+  assert.equal((await read()).state, 'miss');
+  assert.equal((await api(identity, fixture.load, { cachedOnly: true })).state, 'miss');
+});
+
 test('two APIs share the album job and deliver its separate approved hits only to current readers', async () => {
   const store = createSharedStore('album-claim-fixture', { enabled: false });
   const fixture = lookupFixture();
@@ -766,6 +814,41 @@ test('a recurring gallery corner stamp can differ, a changed subject or one-off 
     assert.deepEqual(result.matches, [{ id: report.id, state: 'ready', photoIds: [7, 1, 4] }]);
     assert.deepEqual(requests, []);
   });
+});
+
+test('the worker prepares linked albums before any viewer, skips private and detached albums and refreshes changed photos', activityDbTest, async () => {
+  const { createWorker } = require('../lib/activity_photo_worker');
+  const calls = [];
+  await sandbox(async (db, base) => {
+    await addPhotoFields(db);
+    await db.query(`INSERT INTO photos(id,project_id,timeline_section_id,type) VALUES (1,1,11,'image');
+      INSERT INTO activity_events (id,scope_key,name,created_by) VALUES (1,'10:20','公开',7),(2,'10:20','受限',8);
+      INSERT INTO activity_albums(event_id,project_id,detached) VALUES(1,1,0),(1,2,1),(2,4,0);
+      INSERT INTO activity_assets(id,event_id,article_id,revision_id,channel,title,source_url,url_hash,state)
+        VALUES(1,1,1,1,'公众号','报道','https://mp.weixin.qq.com/s/demo-1','a','linked'),
+        (2,2,1,1,'公众号','其他','https://mp.weixin.qq.com/s/demo-1','b','linked');
+      UPDATE wechat_monitor_revisions SET blocks=? WHERE id=1`, [blocks]);
+    await db.query('INSERT INTO activity_article_archives (asset_id,blocks,plain_text) VALUES (1,?,?)',
+      [JSON.stringify([{ type: 'paragraph', text: '正文' }, { type: 'image', url: src }]), '正文']);
+    await db.query('INSERT INTO activity_article_archive_images VALUES (1,?,?,?)', [hash(src), '0'.repeat(64), Buffer.from('fixture')]);
+    const worker = createWorker({ db, matcher: async input => {
+      calls.push([input.projectId, input.photos.length]);
+      return { matches: [{ id: 1, state: 'ready', photoIds: [input.photos.at(-1).id] }] };
+    } });
+    const api = async (path = '') => (await fetch(base + '/api/activity-assets/albums/1/article-photos' + path)).json();
+    await worker.sweep();
+    await worker.sweep();
+    assert.deepEqual(calls, [[1, 1]]);
+    assert.deepEqual((await api()).matches[0].photoIds, [1]);
+    assert.deepEqual((await api('?cached=1&assetId=1')).matches[0].photoIds, [1]);
+    await db.query("INSERT INTO photos(id,project_id,timeline_section_id,type) VALUES (2,1,11,'image')");
+    assert.equal((await api('?cached=1&assetId=1')).state, 'miss');
+    await worker.sweep();
+    assert.deepEqual(calls, [[1, 1], [1, 2]]);
+    assert.deepEqual((await api()).matches[0].photoIds, [2]);
+    await db.query("UPDATE activity_assets SET state='excluded' WHERE id=1");
+    assert.deepEqual((await api()).matches, []);
+  }, new Map(), assert.fail);
 });
 
 test('album article endpoints respect workspace, source revision, own photos, video and deleted sections', activityDbTest, async () => {

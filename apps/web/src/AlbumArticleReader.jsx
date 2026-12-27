@@ -128,7 +128,6 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
   const [unavailableMatches, setUnavailableMatches] = React.useState(new Set());
   const [previewError, setPreviewError] = React.useState(false);
   const [detail, setDetail] = React.useState(null);
-  useReaderPosition(body, visit, Boolean(detail && !detail.failed));
   const [archiveResult, setArchiveResult] = React.useState(null);
   const [attempt, setAttempt] = React.useState(0);
   const path = `/albums/${projectId}/articles/${article.id}`;
@@ -163,6 +162,7 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
     projectId, articleId: article.id, detail,
   });
 
+  useReaderPosition(body, visit, Boolean(detail && !detail.failed && !located.preparing));
   const refreshMatches = matchImage ? onRefreshMatches : located.recheck;
   function recheck() {
     setPreviewError(false);
@@ -234,7 +234,7 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
   }
 
   function renderBody() {
-    if (!detail) return <p role="status" className="album-reader__note">正在加载正文…</p>;
+    if (!detail || located.preparing) return <p role="status" className="album-reader__note">正在加载正文…</p>;
     if (detail.blocks?.length) {
       const blocks = <ArticleBlocks observeImages={observeImages} blocks={detail.blocks} matchImage={matchArticleImage}
         onPreview={preview} partialImages={partialImages} />;
@@ -287,7 +287,7 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
               observeImages={observeImages} preview={preview} /> : located.label && <span role="status">{located.label}</span>}
             {located.lookup && <Button size="small" onClick={located.lookup}>查找本册照片</Button>}
           </div>}
-          {imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">
+          {!located.preparing && imageCounts?.missing > 0 && <p role="status" className="album-reader__archive-note">
             {partialImages
               ? `仅部分配图已存档（${imageCounts.saved}/${imageCounts.saved + imageCounts.missing} 张）`
               : `配图未存档（${imageCounts.missing} 张）`}

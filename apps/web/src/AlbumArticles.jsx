@@ -17,7 +17,6 @@ import './AlbumArticles.css';
 
 function matchText(result) {
   const count = result.matched.length;
-  if (result.state === 'pending') return '正在匹配配图…';
   if (result.state === 'unavailable') return '暂时无法读取配图';
   if (result.state === 'empty') return '原文没有配图';
   if (result.state === 'error') return '暂时无法匹配';
@@ -30,9 +29,9 @@ const PREVIEWS = 3;
 
 function resolveMatch(list, article, indexes) {
   const result = list.matches?.get(String(article.id));
-  if (!result) return { state: list.failed || list.matches ? 'error' : 'pending', matched: [] };
+  if (!result) return { state: 'error', matched: [] };
   const { state, photoIds, imageMatches } = result;
-  if (['empty', 'unavailable', 'pending'].includes(state)) return { state, matched: [] };
+  if (['empty', 'unavailable'].includes(state)) return { state, matched: [] };
   if (!['ready', 'partial'].includes(state) || !Array.isArray(photoIds)) return { state: 'error', matched: [] };
   const ids = new Set(photoIds.map(String));
   const matched = Array.from(ids, id => indexes.get(id)).filter(i => i != null);
@@ -126,7 +125,8 @@ function useArticles(projectId, enabled, reviewing, photos, revision, query, ins
         // The album endpoint normally omits state and only returns linked articles.
         const linked = items.filter(item => item.state == null || item.state === 'linked').map(articleDetails);
         next = { projectId, articles: linked, canReview, canSuggestAlbums, pendingWeb, editableEvents };
-        setList(previous => ({ ...next, request, inspectionRevision, rechecking: previous.refreshing }));
+        // Publish linked titles and photo maps together, even on a cold read.
+        if (linked.length) setList(previous => ({ ...previous, preparing: true, canReview, editableEvents }));
         until = Date.now() + 21 * 60_000; // Allow a final read after the server's 20-minute limit.
       }
       if (!query && next.articles.length) {
@@ -136,23 +136,24 @@ function useArticles(projectId, enabled, reviewing, photos, revision, query, ins
           throw error;
         });
         if (signal.aborted) return null;
-        if (data.pending === true) {
+        if (data.pending || data.state === 'pending' || data.matches?.some(row => row.state === 'pending')) {
           if (Date.now() >= until) throw Error('MATCH_TIMEOUT');
-          setList(previous => previous.rechecking ? { ...previous, rechecking: false } : previous);
           const wait = delay;
           delay = Math.min(6000, delay + 1000);
           return wait;
         }
-        next = { ...next, matches: new Map(data.matches.map(row => [String(row.id), row])) };
+        const matches = new Map(data.matches.map(row => [String(row.id), row]));
+        if (next.articles.some(article => !matches.has(String(article.id)))) throw Error('MATCH_CHANGED');
+        next = { ...next, matches };
       }
       const complete = { ...next, request, inspectionRevision, settled: true };
       setList(complete);
       lastRead.current = { request, inspectionRevision, list: complete, until: Date.now() + 60_000 };
       return null;
     }, null, error => {
-      const failure = { failed: true, settled: true, refreshing: false, rechecking: false, request, inspectionRevision };
-      if (isArticleAccessDenied(error)) setList(failure);
-      else setList(prev => ({ ...prev, ...failure }));
+      const failure = { failed: true, settled: true, request, inspectionRevision };
+      if (!next || isArticleAccessDenied(error)) setList(failure);
+      else setList({ ...failure, retryable: true, canReview: next.canReview, editableEvents: next.editableEvents });
     });
   }, [projectId, enabled, reviewing, query, request, inspectionRevision]);
   if (!enabled || list.request !== request) return {};
@@ -161,9 +162,13 @@ function useArticles(projectId, enabled, reviewing, photos, revision, query, ins
   return list;
 }
 
-function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdit }) {
+function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdit, onRetry }) {
   const { articles, canReview, failed } = list;
   const relatedAlbums = useArticleAlbums(list.projectId, list.canSuggestAlbums, articles);
+  if (list.retryable) return <p className="album-articles__empty">
+    <span role="status">配图暂时无法加载</span>
+    <Button size="small" onClick={onRetry}>重试</Button>
+  </p>;
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
   if (!articles.length) return <p className="album-articles__empty">
     <span role="status">{list.query ? '本册没有匹配的报道' : '暂无相关文章'}</span>
@@ -206,13 +211,13 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
   const verifiedReader = enabled && visit?.projectId === projectId && list.articles?.find(item => item.id === visit.assetId);
   // Reuse the already-open reader during the short inspection check. The rail
   // and inspector use only fresh data, and the retained reader stays inert.
-  const heldReader = (list.refreshing || list.rechecking) && readerSnapshot.current?.visit === visit &&
+  const heldReader = list.refreshing && readerSnapshot.current?.visit === visit &&
     (!list.articles || verifiedReader) ? readerSnapshot.current : null;
   const reading = verifiedReader || heldReader?.article;
   React.useEffect(() => {
     if (enabled && visit && !reading && (list.articles || list.failed)) closeReader();
   }, [enabled, visit, reading, list.articles, list.failed, closeReader]);
-  const open = railEnabled && enabled && (manualOpen === true || Boolean(list.articles?.length || list.refreshing));
+  const open = railEnabled && enabled && (manualOpen === true || Boolean(list.articles?.length || list.refreshing || list.preparing || list.retryable));
   const indexes = React.useMemo(() => {
     const map = new Map();
     if (list.matches) photos.forEach((photo, i) => {
@@ -291,12 +296,12 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
     button?.focus({ preventScroll: true });
   }, [visit, showInspector, inspector, inspectorCurrent]);
 
-  // Matching can finish after the reader opens. Use the same filtered order as the card.
+  // Use the same verified, ordered result in the reader and the card.
   const freshResult = verifiedReader && reports.find(report => report.article.id === verifiedReader.id)?.result;
   React.useLayoutEffect(() => {
-    if (list.refreshing || list.rechecking) return;
+    if (list.refreshing) return;
     readerSnapshot.current = verifiedReader ? { visit, article: verifiedReader, result: freshResult, indexes } : null;
-  }, [verifiedReader, visit, freshResult, indexes, list.refreshing, list.rechecking]);
+  }, [verifiedReader, visit, freshResult, indexes, list.refreshing]);
   const result = heldReader ? heldReader.result : freshResult;
   const readerIndexes = heldReader ? heldReader.indexes : indexes;
   const sequence = result?.matched || [];
@@ -356,7 +361,7 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
         <AlbumArticleUsage usage={usage} photos={photos} onPreview={onPreview} onRead={read} />
       </div>}
       {open && <ArticleList list={list} reports={reports} photos={photos} onPreview={onPreview} onReview={onReview}
-        onRead={read} onEdit={edit} />}
+        onRead={read} onEdit={edit} onRetry={refresh} />}
     </div>
   </GlassPopoverPanel>;
   return <>

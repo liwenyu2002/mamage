@@ -88,6 +88,7 @@ function setup(page, { html, files }) {
   const requests = [];
   const lookups = [];
   const external = [];
+  let firstLookup = true;
   let allowed = true;
   let photoId = 27;
   let deniedImage = false;
@@ -141,6 +142,11 @@ function setup(page, { html, files }) {
     }
     if (url.pathname.endsWith('/article-photos')) {
       const asset = Number(url.searchParams.get('assetId'));
+      if (asset === 1 && firstLookup) {
+        firstLookup = false;
+        assert.equal(url.searchParams.get('cached'), '1');
+        return route.fulfill({ json: { pending: true, matches: [] } });
+      }
       if (asset === 11) {
         assert.equal(url.searchParams.get('cached'), '1');
         return route.fulfill({ json: { matches: [{ id: 11, state: 'ready', imageMatches: photoIds }] } });
@@ -171,8 +177,13 @@ function setup(page, { html, files }) {
 async function verify(page, fixture, width) {
   const api = setup(page, fixture);
   await api.ready;
+  const pending = page.waitForResponse(response => response.url().includes('article-photos?'));
   await page.goto(origin);
+  await (await pending).finished();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const reader = page.getByRole('dialog', { name: '离线论坛纪要' });
+  assert.equal(await reader.locator('figure, .album-reader__matches').count(), 0,
+    'An initial lookup still in progress must not expose unmarked article photos');
   const note = reader.getByText('仅部分配图已存档（1/2 张）', { exact: false });
   await note.waitFor();
   const link = reader.getByRole('link', { name: '打开原文' });

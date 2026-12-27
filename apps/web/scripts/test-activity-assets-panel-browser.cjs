@@ -213,7 +213,12 @@ async function mockReader(page, data, { dark, layout }) {
   let markup = readerLayout;
   data.setLayout = html => { markup = html; };
   const matches = Promise.withResolvers();
-  data.showMatches = matches.resolve;
+  data.showMatches = async list => {
+    await list.getByText('加载中…').waitFor();
+    assert.equal(await list.locator('article').count(), 0);
+    assert.equal(await page.getByRole('dialog').count(), 0);
+    matches.resolve();
+  };
   await page.addInitScript(dark => {
     window.testReader = true;
     localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark }));
@@ -362,7 +367,7 @@ async function setup(page, app, scenario) {
     });
   }
   await page.goto(origin + '/?projectId=8');
-  if (scenario.articles) return { ...data, errors };
+  if (scenario.articles) return Object.assign(data, { errors });
   await button(page, '打开功能').click();
   await page.getByText('开始 ' + project.eventDate, { exact: true }).waitFor();
   assert.equal(await button(page, '活动资料').count(), visible ? 1 : 0);
@@ -588,19 +593,26 @@ async function verifyPhotoPolling(page, data) {
     await (await response).finished();
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => resolve())));
   };
+  const assertWaiting = async () => {
+    await rail.getByText('加载中…').waitFor();
+    assert.equal(await rail.locator('article, .article-usage:visible, button[data-article-heading]').count(), 0);
+    assert.doesNotMatch(await rail.innerText(), /正在匹配|待比对|本册未找到同图/);
+  };
   await read(data.firstRead);
-  await rail.getByText('正在匹配配图…').first().waitFor();
+  await assertWaiting();
   assert.equal(reads(), 1);
   await toggle.click();
   await page.clock.fastForward(10_000);
   assert.equal(reads(), 1);
   await Promise.all([read(page.waitForResponse(url)), toggle.click()]);
-  await rail.getByText('正在匹配配图…').first().waitFor();
+  await assertWaiting();
+  data.photoJob = { matches: [{ id: 12, state: 'ready', photoIds: [101] }, { id: 13, state: 'pending' }] };
   await Promise.all([read(page.waitForResponse(url)), page.clock.fastForward(130_000)]);
   assert.equal(reads(), 3);
+  await assertWaiting();
   data.photoBusy = true;
   await Promise.all([read(page.waitForResponse(url)), page.clock.fastForward(6100)]);
-  await rail.getByText('正在匹配配图…').first().waitFor();
+  await assertWaiting();
   data.photoBusy = false;
   data.photoJob.pending = false;
   data.photoJob.matches = [{ id: 12, state: 'partial', photoIds: [101] }, { id: 13, state: 'ready', photoIds: [] }];
@@ -700,6 +712,7 @@ async function verifyRelatedPolling(page, data) {
 async function verifyLayout(page, data, { width }) {
   const list = page.getByRole('region', { name: '相关文章' });
   if (width === 320) await button(list, '相关文章').tap();
+  await data.showMatches(list);
   const title = button(list, report.title);
   await title.click();
   const reader = page.getByRole('dialog', { name: report.title });
@@ -716,7 +729,6 @@ async function verifyLayout(page, data, { width }) {
   const blob = await cover.getAttribute('src');
   const images = () => data.calls.filter(call => call.path.includes('/images/'));
   assert.deepEqual(images().map(call => call.path), ['/articles/12/images/' + coverKey]);
-  data.showMatches();
   const viewer = page.getByRole('dialog', { name: '媒体查看器' });
   const preview = async (photo, number) => {
     await photo.getByText('本册').waitFor();
@@ -795,6 +807,7 @@ async function verifyReader(page, data, { width, dark }) {
   const toggle = button(page, '相关文章');
   if (mobile) await toggle.tap();
   const list = page.getByRole('region', { name: '相关文章' });
+  await data.showMatches(list);
   const title = button(list, report.title);
   const arrow = list.getByRole('link', { name: `打开《${report.title}》原文` });
   const reader = page.getByRole('dialog', { name: report.title, exact: true });
@@ -832,8 +845,7 @@ async function verifyReader(page, data, { width, dark }) {
   const blobUrl = await cover.getAttribute('src');
   assert.match(blobUrl, /^blob:/);
   assert.deepEqual(reads().map(call => call.path), ['/articles/12', '/articles/12/images/' + coverKey]);
-  // Matching finishes after the first image has loaded. It must not restart the reader.
-  data.showMatches();
+  // The first render of an archived image already has its verified album match.
   await button(reader, '预览本册照片：开幕现场').getByText('本册').waitFor();
   await reader.locator('figure').nth(1).scrollIntoViewIfNeeded();
   const photo = button(reader, '预览本册照片：圆桌交流');

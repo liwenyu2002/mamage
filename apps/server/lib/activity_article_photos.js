@@ -273,6 +273,27 @@ function limitPhotoReads(limit, timeoutMs) {
   };
 }
 
+// Each approved archive is capped at 32 images. Keep a whole article together
+// so the verifier sees all of its images, even when the album spans >60.
+async function matchAlbum(input, deps, signal) {
+  if (!input.readArchived) return match(input, deps, signal);
+  const matches = [];
+  let start = 0, count = 0;
+  for (const [index, article] of input.articles.entries()) {
+    const size = article.archive?.imageKeys?.length || 0;
+    if (count && count + size > MAX_ILLUSTRATIONS) {
+      const batch = input.articles.slice(start, index);
+      matches.push(...(await match({ ...input, articles: batch }, deps, signal)).matches);
+      start = index;
+      count = 0;
+    }
+    count += size;
+  }
+  if (!start) return match(input, deps, signal);
+  const tail = await match({ ...input, articles: input.articles.slice(start) }, deps, signal);
+  return { matches: matches.concat(tail.matches) };
+}
+
 async function matchBeforeDeadline(input, deps, signal) {
   signal.throwIfAborted();
   let abort;
@@ -280,7 +301,7 @@ async function matchBeforeDeadline(input, deps, signal) {
     abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
   });
-  try { return await Promise.race([match(input, deps, signal), deadline]); }
+  try { return await Promise.race([matchAlbum(input, deps, signal), deadline]); }
   finally { signal.removeEventListener('abort', abort); }
 }
 

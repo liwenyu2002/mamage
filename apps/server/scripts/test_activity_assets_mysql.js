@@ -34,6 +34,7 @@ async function seed(db) {
   await db.query(sql('20260708_002_project_timeline_sections').split(';')[0]);
   await db.query("INSERT INTO project_timeline_sections(id,project_id,name) VALUES (11,1,'第16期'),(12,1,'第13期'),(21,2,'其他环节')");
   await db.query(sql('20261025_001_wechat_monitor'));
+  await db.query(sql('20261013_003_shared_runtime').split(';')[0]);
   // All activity suites share this schema, including fixtures which only exercise the reader.
   const activityMigrations = [
     '20261226_001_activity_assets',
