@@ -1,0 +1,43 @@
+.photo-station-button.mamage-button {
+  display: none;
+}
+.photo-station-button .mamage-button-content:empty {
+  display: none;
+}
+
+@media (max-width: 900px), (pointer: coarse) {
+  .photo-station-button.mamage-button {
+    display: inline-flex;
+    flex: none;
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    padding-inline: 8px;
+  }
+
+  .app-photo-search-card__foot {
+    display: flex;
+    align-items: center;
+    border-top: 1px solid var(--glass-line);
+  }
+
+  .app-photo-search-card__foot .app-photo-search-card__meta {
+    flex: 1;
+    min-width: 0;
+    border-top: 0;
+    padding-inline-end: 0;
+  }
+}
+
+.detail-gallery--search .detail-photo-item.has-station-footer {
+  padding-block-end: var(--search-station-footer);
+}
+.detail-gallery--search .detail-photo-item.has-station-footer .detail-photo {
+  height: auto;
+  bottom: var(--search-station-footer);
+}
+.detail-gallery--search .has-station-footer > .photo-station-button {
+  position: absolute;
+  inset: auto 0 0;
+  justify-content: center;
+  font-size: 12px;
+}

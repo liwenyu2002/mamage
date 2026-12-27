@@ -22,7 +22,7 @@ function measureTracks(element) {
   return width > 0 ? { widths, columnGap, rowGap, width } : null;
 }
 
-function placeItems(items, tracks, ratioFor) {
+function placeItems(items, tracks, ratioFor, footerHeight) {
   const { widths, columnGap, rowGap } = tracks;
   const columns = widths.map(() => []);
   const bottoms = widths.map(() => 0);
@@ -38,8 +38,8 @@ function placeItems(items, tracks, ratioFor) {
     const column = ratioFor ? weights.indexOf(Math.min(...weights)) : position % widths.length;
     const width = widths[column];
     const ratio = ratioFor ? ratioFor(item.src, item.idx) : 1;
-    const height = width / ratio;
-    const top = ratioFor ? bottoms[column] : Math.floor(position / widths.length) * (widths[0] + rowGap);
+    const height = width / ratio + footerHeight;
+    const top = ratioFor ? bottoms[column] : Math.floor(position / widths.length) * (widths[0] + footerHeight + rowGap);
     const entry = { item, position, left: offsets[column], top, width, height, bottom: top + height };
     columns[column].push(entry);
     byIndex.set(item.idx, entry);
@@ -68,7 +68,7 @@ function visibleEntries(layout, range, pins) {
   return [...entries].sort((a, b) => a.position - b.position);
 }
 
-export default function AlbumPhotoWindow({ items, renderItem, className, columns, ratioFor, focusIndex, anchorIndex, openerIndex, showAll }) {
+export default function AlbumPhotoWindow({ items, renderItem, className, columns, ratioFor, focusIndex, anchorIndex, openerIndex, showAll, footerHeight = 0 }) {
   const root = React.useRef(null);
   const pendingTab = React.useRef(null);
   const previousLayout = React.useRef(null);
@@ -78,7 +78,7 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
   const [focusedIndex, setFocusedIndex] = React.useState(null);
   const [draggedIndex, setDraggedIndex] = React.useState(null);
   const positionByIndex = React.useMemo(() => new Map(items.map((item, index) => [item.idx, index])), [items]);
-  const layout = React.useMemo(() => tracks && placeItems(items, tracks, ratioFor), [items, tracks, ratioFor]);
+  const layout = React.useMemo(() => tracks && placeItems(items, tracks, ratioFor, footerHeight), [items, tracks, ratioFor, footerHeight]);
 
   React.useLayoutEffect(() => {
     const previous = previousLayout.current;

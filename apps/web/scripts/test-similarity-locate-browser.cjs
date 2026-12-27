@@ -1,14 +1,13 @@
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
 const { before, after, test } = require('node:test');
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright');
 const sharp = runtime('sharp');
+const { fixtureDist, openOfflineWeb } = require('./fixtures/offline-web.cjs');
 
-const dist = path.resolve(process.env.MAMAGE_SIMILARITY_QA_DIST || path.join(__dirname, '../dist'));
+const dist = fixtureDist('MAMAGE_SIMILARITY_QA_DIST');
 const width = Number(process.env.MAMAGE_SIMILARITY_QA_WIDTH || 1440);
 const sourceId = 9001, crossId = 9002, keyword = '现场筛选';
 const makeAlbum = (projectId, firstId, name, count = 130) => {
@@ -29,33 +28,18 @@ const late = source.images[120], other = cross.images[120];
 const members = [matching, late, other];
 const missingId = 9999;
 const expectedHref = (projectId, photoId) => `/?projectId=${projectId}&focusPhotoId=${photoId}`;
-let browser, server, base, picture;
+let browser, close, base, picture;
 
 before(async () => {
-  const index = path.join(dist, 'index.html');
-  assert.ok(fs.existsSync(index), `Missing browser build: ${index}`);
   picture = await sharp({ create: { width: 320, height: 240, channels: 3, background: '#638d83' } }).jpeg().toBuffer();
-  browser = await chromium.launch();
-  server = http.createServer((req, res) => {
-    const file = path.join(dist, new URL(req.url, 'http://fixture').pathname);
-    const target = file.startsWith(dist + path.sep) && fs.existsSync(file) && fs.statSync(file).isFile() ? file : index;
-    const mime = { '.js': 'application/javascript', '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml' };
-    res.setHeader('Content-Type', mime[path.extname(target)] || 'text/html');
-    fs.createReadStream(target).pipe(res);
-  });
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  base = `http://127.0.0.1:${server.address().port}`;
+  ({ browser, close, base } = await openOfflineWeb(chromium, dist));
 });
 
-after(async () => {
-  await browser?.close();
-  server?.closeAllConnections();
-  if (server) await new Promise(resolve => server.close(resolve));
-});
+after(async () => { await close?.(); });
 
-async function withSimilarity(run, { manyGroups = false, touch = false } = {}) {
+async function withSimilarity(run, { manyGroups = false, touch = false, touchWidth = 390 } = {}) {
   const context = await browser.newContext({
-    viewport: { width: touch ? 390 : width, height: touch ? 844 : 900 },
+    viewport: { width: touch ? touchWidth : width, height: touch ? (touchWidth >= 800 ? 390 : 844) : 900 },
     hasTouch: touch, isMobile: touch, reducedMotion: 'reduce', serviceWorkers: 'block',
   });
   const album = manyGroups ? makeAlbum(sourceId, 1000, source.name, 800) : source;
@@ -102,6 +86,9 @@ async function withSimilarity(run, { manyGroups = false, touch = false } = {}) {
         if (!projectId) return send({ list: [globalMatch], total: 1 });
         if (url.searchParams.get('q') === '调色') return send({
           list: [adjusted], total: 1, search: { scope: { type: 'album', id: projectId } },
+        });
+        if (url.searchParams.get('q') === '批量检索') return send({
+          list: album.images.slice(0, 320), total: 320, search: { scope: { type: 'album', id: projectId } },
         });
         const { projectId: ignoredProjectId, ...legacyMeta } = matching;
         return send({ list: [legacyMeta], total: 1, hasMore: false, search: { scope: { type: 'album', id: String(sourceId) } } });
@@ -305,3 +292,55 @@ test('similarity and search thumbnails drop into the closed transfer station', a
     assert.ok(!await page.getByText('未识别到可存入中转站的照片', { exact: true }).isVisible());
   });
 });
+
+for (const touchWidth of [320, 390, 844]) {
+  test(`phone can tap search and similarity cards into the scoped transfer station (${touchWidth}px)`, async () => {
+    await withSimilarity(async ({ page, dialog, card, previewLink, assertSource }) => {
+      const storageKey = 'photo-transfer-selection:7:unknown:1';
+      const storage = () => page.evaluate(key => JSON.parse(localStorage.getItem(key) || '[]'), storageKey);
+      await page.evaluate(() => localStorage.setItem('photo-transfer-selection:7:unknown:2', '[]'));
+      const save = async (tile, thumb, photo) => {
+        const button = tile.getByRole('button', { name: `存入中转站 · ${photo.title}`, exact: true });
+        const [target, image] = await Promise.all([button.boundingBox(), thumb.boundingBox()]);
+        assert.ok(target && image && target.width >= 44 && target.height >= 44, 'A phone has a full touch target');
+        assert.ok(target.y >= image.y + image.height - 1, 'The save action stays below the image');
+        const url = page.url();
+        await button.tap();
+        await page.waitForFunction(({ storageKey, id }) => JSON.parse(localStorage.getItem(storageKey) || '[]')
+          .some(item => item.id === id), { storageKey, id: photo.id });
+        assert.equal(page.url(), url);
+        const items = (await storage()).filter(item => item.id === photo.id);
+        assert.equal(items.length, 1);
+        assert.equal(Number(items[0].projectId), photo.projectId);
+        assert.equal(items[0].url, photo.url);
+        return button;
+      };
+      const button = await save(card(other), previewLink(other), other);
+      await button.tap();
+      await page.getByText('1 项已在中转站', { exact: true }).waitFor();
+      await assertSource();
+      assert.equal(await card({ title: `#${missingId}` }).getByRole('button', { name: /存入中转站/ }).count(), 0);
+      await dialog.getByRole('button', { name: '批量选择', exact: true }).tap();
+      assert.equal(await card(other).getByRole('button', { name: /存入中转站/ }).count(), 0);
+
+      await page.goto(base + '/?q=全局检索');
+      const globalTile = page.locator('.app-photo-search-card').first();
+      await save(globalTile, globalTile.locator('.search-preview-button'), globalMatch);
+      await page.goto(base + '/?folder=events&q=文件夹检索');
+      const scopedTile = page.getByRole('region', { name: '文件夹智能检索结果' }).locator('.app-photo-search-card').first();
+      await save(scopedTile, scopedTile.locator('.search-preview-button'), scopedMatch);
+      await page.goto(base + '/?projectId=' + sourceId + '&q=批量检索');
+      const albumTile = page.locator(`.detail-gallery--search [data-photo-id="${matching.id}"]`);
+      await save(albumTile, albumTile.getByRole('button', { name: `打开照片 ${matching.title}`, exact: true }), matching);
+      assert.ok(await albumTile.evaluate(node => {
+        const row = node.getBoundingClientRect();
+        const followingRow = [...node.parentElement.querySelectorAll('[data-window-photo]')]
+          .map(card => card.getBoundingClientRect()).find(card => card.top > row.top + 1);
+        const action = node.querySelector('.photo-station-button').getBoundingClientRect();
+        return followingRow && action.bottom <= row.bottom + 1 && row.bottom <= followingRow.top;
+      }), 'The virtual gallery reserves space for the action before the next row');
+      assert.deepEqual((await storage()).map(item => item.id), [other, globalMatch, scopedMatch, matching].map(photo => photo.id));
+      assert.equal(await page.evaluate(() => localStorage.getItem('photo-transfer-selection:7:unknown:2')), '[]');
+    }, { touch: true, touchWidth, manyGroups: true });
+  });
+}

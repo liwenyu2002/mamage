@@ -11,6 +11,7 @@ import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
 import AlbumPhotoWindow from './AlbumPhotoWindow';
 import { prioritizeVisibleGalleryThumbnails, useGalleryImageRatios, useGalleryPreviewWarmup } from './useGalleryImages';
 import SimilarPhotoCard from './SimilarPhotoCard';
+import PhotoStationButton, { usePhotoStationTap } from './PhotoStationButton';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
 import DetailUploadBody from './DetailUploadBody';
@@ -100,7 +101,7 @@ import { downloadOriginalMedia, clearDirectMediaUrlCache, peekViewerDirectMediaL
 import useViewerDirectMedia from './useViewerDirectMedia';
 import useViewerPhotoDetails from './useViewerPhotoDetails';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
-import { PHOTO_DRAG_TYPE, hasDragType, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
+import { PHOTO_DRAG_TYPE, hasDragType, hasTransferableThumbnail, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
 import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
@@ -137,6 +138,7 @@ const { Text } = Typography;
 const ACTIVE_ANALYSIS_STATUSES = new Set(['pending', 'queued', 'running', 'processing']);
 const GALLERY_INITIAL_RENDER_LIMIT = 96;
 const NATIVE_GALLERY_LIMIT = GALLERY_INITIAL_RENDER_LIMIT * 3;
+const SEARCH_STATION_FOOTER_HEIGHT = 44;
 const NATIVE_TIMELINE_SECTION_LIMIT = 8;
 const GALLERY_RENDER_BATCH_SIZE = 96;
 const GROUP_RESCUE_VISIBLE = false;
@@ -869,6 +871,7 @@ function ProjectDetailInner({
   // 合影救场（查看器入口）状态机：null | { phase: 'loading'|'pick'|'running'|'done'|'noop'|'failed'|'nogroup', ... }
   const [viewerRescue, setViewerRescue] = React.useState(null);
   const isMobile = useMaxWidth(768);
+  const showPhotoStationAction = usePhotoStationTap();
   const compactArticles = compactHeader || isMobile;
   const viewerPointerRef = React.useRef({ active: false, pointerId: null, startX: 0, startY: 0 });
   const hasSearch = routeParams.has('q');
@@ -2295,6 +2298,7 @@ function ProjectDetailInner({
   const ratioFor = React.useCallback((src, index) => loadedRatios[`${index}|${src}`] || metadataAspectRatio(photoMetas[index]),
     [loadedRatios, photoMetas]);
 
+  const searchStationFooter = Boolean(showPhotoStationAction && searchKeywordTrimmed && stationSelectionRef && !readOnly && !recommendationReview);
   const renderGalleryWindow = (items, timeline = false) => {
     const masonry = galleryMode === 'masonry' && !searchKeywordTrimmed;
     const estimatedSize = gallerySettled ? images.length
@@ -2313,6 +2317,7 @@ function ProjectDetailInner({
     const showAll = timeline && visiblePhotoCount <= GALLERY_INITIAL_RENDER_LIMIT * 2 &&
       items.length <= NATIVE_TIMELINE_SECTION_LIMIT;
     return <AlbumPhotoWindow items={items} renderItem={renderPhotoItem} className={className}
+      footerHeight={searchStationFooter ? SEARCH_STATION_FOOTER_HEIGHT : 0}
       columns={masonry ? masonryColumns : undefined} ratioFor={masonry ? ratioFor : undefined}
       focusIndex={focusIndex} anchorIndex={anchorIndex} openerIndex={viewerOpenerIndex} showAll={showAll} />;
   };
@@ -3825,9 +3830,10 @@ function ProjectDetailInner({
     const adjustmentStyle = getPhotoAdjustmentStyle(adjustments);
     const useExactThumbnailTone = !isDefaultPhotoAdjustments(adjustments);
     return (
-      <div className={`detail-photo-item${searchKeywordTrimmed ? ' search-result-enter' : ''}${String(getPhotoRecordId(meta) || '') === highlightedPhotoId ? ' is-photo-focused' : ''}`} key={meta.id || overallIndex}
+      <div className={`detail-photo-item${searchKeywordTrimmed ? ' search-result-enter' : ''}${searchStationFooter ? ' has-station-footer' : ''}${String(getPhotoRecordId(meta) || '') === highlightedPhotoId ? ' is-photo-focused' : ''}`} key={meta.id || overallIndex}
       data-photo-id={getPhotoRecordId(meta) || undefined} tabIndex={-1}
-      style={{ aspectRatio: galleryMode === 'grid' || searchKeywordTrimmed ? '1 / 1' : undefined, '--search-order': overallIndex % 8 }}>
+      style={{ aspectRatio: !searchStationFooter && (galleryMode === 'grid' || searchKeywordTrimmed) ? '1 / 1' : undefined,
+        '--search-order': overallIndex % 8, '--search-station-footer': searchStationFooter ? `${SEARCH_STATION_FOOTER_HEIGHT}px` : undefined }}>
       <div className="detail-photo">
         <PhotoTagPreview analysis={tagPreview} descriptionId={tagDescriptionId}>
           {isVideo ?
@@ -3917,9 +3923,12 @@ function ProjectDetailInner({
           <span className={`mamage-photo-checkmark${reviewSelectedMap[overallIndex] ? ' is-on' : ''}`} aria-hidden="true" />
         </button>}
       </div>
+      {searchStationFooter && !selectingGallery && !videoUnavailable && !meta.uploadPlaceholder && hasTransferableThumbnail(meta) &&
+        <PhotoStationButton photo={meta} projectId={projectId} projectTitle={title} workspaceId={galleryUnitId}
+          label={mediaName} showText />}
     </div>);
 
-  }, [albumReady, galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, projectId, focusPhotoId, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, useTimelineGallery, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection]);
+  }, [albumReady, galleryCaptionId, title, handlePhotoDragStart, handlePhotoDragEnd, handleGalleryImageLoad, selectingGallery, photoMetas, images, photoInfo, showGalleryAiLabels, selectedMap, toggleSelect, photographerCredit, openViewerAt, projectId, focusPhotoId, loadedRatios, ratioFor, galleryMode, searchKeywordTrimmed, highlightedPhotoId, getPhotoSemanticState, getAdjustmentForPhoto, uploadTimelineSections, useTimelineGallery, recommendationReview, canSelectRecommendations, reviewSelectedMap, toggleReviewSelection, searchStationFooter, galleryUnitId]);
 
   const canManageAlbumActions = canUpdateProject && canAll('projects.update');
   const albumUnitId = resolvedProject?.unitId ?? resolvedProject?.unit_id;
@@ -4430,7 +4439,7 @@ function ProjectDetailInner({
                     </div>
                     <div className="similarity-group-images">
                       {g.map(id => <SimilarPhotoCard key={id} id={id} photo={simPhotos[id]}
-                        projectId={projectId} projectTitle={title} demo={readOnly}
+                        projectId={projectId} projectTitle={title} workspaceId={galleryUnitId} showStationAction={showPhotoStationAction} demo={readOnly}
                         best={topIds.has(String(id))} tied={topIds.size > 1}
                         selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
                         selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}

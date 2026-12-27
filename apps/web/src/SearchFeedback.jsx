@@ -1,6 +1,7 @@
 import React from 'react';
 import SearchMatchText from './SearchMatchText';
 import PhotoAlbumLink from './PhotoAlbumLink';
+import PhotoStationButton from './PhotoStationButton';
 import { formatVideoSemanticTime } from './utils/videoTime';
 import { photoThumbnailDragProps } from './utils/photoDrag';
 import { Button, Empty } from './ui';
@@ -74,7 +75,7 @@ export function SearchMatchEvidence({ evidence, className = '', id }) {
   </span>;
 }
 
-export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, onPreview, onAlbum }) {
+export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, workspaceId, onPreview, onAlbum }) {
   const evidenceId = React.useId();
   const video = photo.mediaType === 'video';
   const album = photo.projectName || (photo.projectId ? `相册 #${photo.projectId}` : '来源相册未记录');
@@ -87,23 +88,27 @@ export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, 
   const title = video ? '点击预览视频' : '点击预览大图';
   const previewLabel = previewInAlbum ? `打开${video ? '视频' : '照片'} ${photo.title || photo.id}`
     : `${title} · ${photo.title || photo.projectName || photo.id}`;
+  const dragProps = photoThumbnailDragProps(demo ? null : photo);
   return <article className="app-photo-search-card search-result-enter" style={{ '--search-order': index % 8 }}>
     <button type="button" className="search-preview-button" disabled={!canPreview} onClick={() => onPreview(photo)}
-      {...photoThumbnailDragProps(demo ? null : photo)}
+      {...dragProps}
       title={canPreview ? title : undefined} aria-label={previewLabel} aria-describedby={descriptionId}>
       {photo.thumbUrl ? <img src={photo.thumbUrl} alt="" loading="lazy" decoding="async" draggable={false} /> : !video && <IconSimilarStack />}
       {video && <span className="search-media-badge" aria-hidden="true">▶ 视频</span>}
     </button>
-    <PhotoAlbumLink projectId={photo.projectId} photoId={photo.id} demo={demo} onNavigate={onAlbum}
-      className="app-photo-search-card__meta" aria-label={`在${album}中定位${photo.title || '照片 ' + photo.id}`}
-      aria-describedby={descriptionId}>
-      <strong className="app-photo-search-card__album">{album}{Boolean(photo.projectId) && <IconChevronRight aria-hidden="true" />}</strong>
-      {matched ? <SearchMatchEvidence evidence={photo.matchEvidence} id={evidenceId} />
-        : caption && <span id={evidenceId} className="search-result-caption">{caption}</span>}
-      {people.length > 0 && <span className="app-photo-search-card__people" title={people.join('、')}>
-        <IconFaceScan />{people.slice(0, 3).join('、')}{people.length > 3 && ` 等 ${people.length} 人`}
-      </span>}
-    </PhotoAlbumLink>
+    <div className="app-photo-search-card__foot">
+      <PhotoAlbumLink projectId={photo.projectId} photoId={photo.id} demo={demo} onNavigate={onAlbum}
+        className="app-photo-search-card__meta" aria-label={`在${album}中定位${photo.title || '照片 ' + photo.id}`}
+        aria-describedby={descriptionId}>
+        <strong className="app-photo-search-card__album">{album}{Boolean(photo.projectId) && <IconChevronRight aria-hidden="true" />}</strong>
+        {matched ? <SearchMatchEvidence evidence={photo.matchEvidence} id={evidenceId} />
+          : caption && <span id={evidenceId} className="search-result-caption">{caption}</span>}
+        {people.length > 0 && <span className="app-photo-search-card__people" title={people.join('、')}>
+          <IconFaceScan />{people.slice(0, 3).join('、')}{people.length > 3 && ` 等 ${people.length} 人`}
+        </span>}
+      </PhotoAlbumLink>
+      {dragProps.draggable && <PhotoStationButton photo={photo} workspaceId={workspaceId} label={photo.title || photo.id} />}
+    </div>
   </article>;
 }
 

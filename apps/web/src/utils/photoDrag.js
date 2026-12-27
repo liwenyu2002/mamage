@@ -82,24 +82,31 @@ export function writeDraggedPhotos(transfer, items) {
   transfer.setData('application/json', json);
   transfer.setData('text/plain', items.map(item => item.url).filter(Boolean).join('\n'));
 }
-export function photoThumbnailDragProps(photo, { projectId, projectTitle } = {}) {
-  const id = getPhotoRecordId(photo);
-  const url = photo?.originalSrc || photo?.url || photo?.playbackUrl || photo?.thumbSrc || photo?.thumbUrl;
-  if (!id || !url) return { draggable: false };
+const thumbnailTransferUrl = photo => photo?.originalSrc || photo?.url || photo?.playbackUrl || photo?.thumbSrc || photo?.thumbUrl;
+export const hasTransferableThumbnail = photo => Boolean(getPhotoRecordId(photo) && thumbnailTransferUrl(photo));
 
+export function photoThumbnailTransferItem(photo, { projectId, projectTitle } = {}) {
+  const id = getPhotoRecordId(photo);
+  const url = thumbnailTransferUrl(photo);
+  if (!id || !url) return null;
+  return {
+    id, url, thumbSrc: getMediaThumbnail(photo) || photo.thumbSrc,
+    originalFilename: getOriginalFilename(photo), title: photo.title,
+    description: photo.description ?? photo.caption, tags: photo.tags ?? photo.tagList,
+    mediaType: getMediaKind(photo), mimeType: photo.mimeType,
+    projectId: photo.projectId || photo.project_id || projectId,
+    projectTitle: photo.projectTitle || photo.projectName || projectTitle,
+    eventDate: photo.eventDate, photographerId: photo.photographerId || photo.photographer_id,
+    photographerName: photo.photographerName || photo.photographer_name, faceNames: extractFaceNames(photo),
+  };
+}
+
+export function photoThumbnailDragProps(photo, album) {
+  if (!hasTransferableThumbnail(photo)) return { draggable: false };
   return {
     draggable: true,
     onDragStart(event) {
-      writeDraggedPhotos(event.dataTransfer, [{
-        id, url, thumbSrc: getMediaThumbnail(photo) || photo.thumbSrc,
-        originalFilename: getOriginalFilename(photo), title: photo.title,
-        description: photo.description ?? photo.caption, tags: photo.tags ?? photo.tagList,
-        mediaType: getMediaKind(photo), mimeType: photo.mimeType,
-        projectId: photo.projectId || photo.project_id || projectId,
-        projectTitle: photo.projectTitle || photo.projectName || projectTitle,
-        eventDate: photo.eventDate, photographerId: photo.photographerId || photo.photographer_id,
-        photographerName: photo.photographerName || photo.photographer_name, faceNames: extractFaceNames(photo),
-      }]);
+      writeDraggedPhotos(event.dataTransfer, [photoThumbnailTransferItem(photo, album)]);
       window.dispatchEvent(new Event('mamage-photo-drag-start'));
     },
     onDragEnd() {

@@ -116,7 +116,8 @@ async function main() {
       const first = await waitRequest(0, request => request.folderId === 'events');
       assert.equal(first.smart, '1'); assert.equal(first.stream, '1'); assert.equal(first.projectId, undefined); assert.equal(first.unitHeader, '1');
       await page.locator('.scoped-search-grid article').nth(1).waitFor();
-      assert.equal(await page.locator('.scoped-search-grid article').first().getByRole('button').getAttribute('aria-describedby') !== null, true);
+      assert.ok(await page.locator('.scoped-search-grid article').first()
+        .getByRole('button', { name: '打开照片 照片11', exact: true }).getAttribute('aria-describedby'));
       assert.equal(await page.locator('.scoped-search-grid article .search-match-evidence').first().innerText(),'画面核验 · 甲老师 · 发言');
       const ocrEvidence = page.locator('.scoped-search-grid article .search-match-evidence').nth(1);
       assert.equal(await ocrEvidence.innerText(), '图中文字 · 青年代表发言交流会');

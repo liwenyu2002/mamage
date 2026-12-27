@@ -1319,7 +1319,7 @@ function AppSession() {
               {!photoSearch.unconfirmed && <h2 id="search-photos-title">找到 {photoSearchTotal || photoSearchResults.length} 张照片</h2>}
               <div className="app-photo-search-grid">
                 {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
-                  photo={photo} index={index} demo={isDemoPath} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
+                  photo={photo} index={index} demo={isDemoPath} workspaceId={pageWorkspaceId} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
                   onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
               </div>
               {photoSearchHasMore && <div className="app-search-page__more">

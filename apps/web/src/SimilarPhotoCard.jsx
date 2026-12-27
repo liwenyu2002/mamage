@@ -1,4 +1,5 @@
 import React from 'react';
+import PhotoStationButton from './PhotoStationButton';
 import { buildPhotoFocusUrl } from './utils/photoFocus';
 import { photoThumbnailDragProps } from './utils/photoDrag';
 import { IconTrash } from './ui/icons';
@@ -43,14 +44,13 @@ function registerSimilarityCard(node) {
   };
 }
 
-export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
+export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, workspaceId, showStationAction, demo, best, tied, selectable, selecting, selected, deleting, onToggle, onDelete, onOpen }) {
   const name = photo?.title || photo?.originalFilename || photo?.name || `#${id}`;
   const thumb = photo?.thumbUrl || photo?.thumbSrc || photo?.url || photo?.originalSrc;
   const sourceAlbum = photo?.projectId ?? photo?.project_id ?? projectId;
   const href = photo && buildPhotoFocusUrl(sourceAlbum, id, { demo });
-  const dragProps = photoThumbnailDragProps(demo ? null : photo, {
-    projectId: sourceAlbum, projectTitle: String(sourceAlbum) === String(projectId) ? projectTitle : undefined,
-  });
+  const sourceTitle = String(sourceAlbum) === String(projectId) ? projectTitle : undefined;
+  const dragProps = photoThumbnailDragProps(demo ? null : photo, { projectId: sourceAlbum, projectTitle: sourceTitle });
   const score = getPhotoAiScore(photo);
   const tier = getPhotoAiLabel(photo);
   const quality = getPhotoAiQuality(photo);
@@ -80,6 +80,8 @@ export default function SimilarPhotoCard({ id, photo, projectId, projectTitle, d
         {href && <a href={href} target="_blank" rel="noopener noreferrer" className="similarity-album-link"
           aria-label={`打开原册并定位 ${name}`} title="在新标签页中打开来源相册">打开原册并定位</a>}
       </div>
+      {showStationAction && dragProps.draggable && !selecting && <PhotoStationButton photo={photo} label={name}
+        projectId={sourceAlbum} projectTitle={sourceTitle} workspaceId={workspaceId} />}
       {selectable && !selecting && <button type="button" className="similarity-thumb-delete" aria-label={`删除 ${name}`}
         disabled={deleting} onClick={() => onDelete(id, name)}><IconTrash /></button>}
     </div>

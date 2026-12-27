@@ -23,7 +23,7 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
     {state.loading && !state.list.length && <SearchSkeleton />}
     {!state.loading && !state.error && !state.list.length && <SearchEmpty search={state.search} unconfirmed={state.unconfirmed} scoped />}
     <div className="scoped-search-grid">{state.list.map((photo, index) =>
-      <PhotoSearchResult key={photo.id} photo={photo} index={index} previewInAlbum onAlbum={navigate}
+      <PhotoSearchResult key={photo.id} photo={photo} index={index} previewInAlbum workspaceId={unitId} onAlbum={navigate}
         onPreview={item => onOpen({ id:item.projectId }, { photoId:item.id, src:item.thumbUrl })} />
     )}</div>
     {state.hasMore && <div className="scoped-search-more"><Button disabled={state.loading} loading={state.loading}
