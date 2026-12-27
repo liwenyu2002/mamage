@@ -653,7 +653,8 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       <div className="wechat-workflow-actions">
         {stage === 'styled' ? <Button size="small" theme="borderless" className="wechat-split-toggle"
           onClick={() => setSplitView(value => !value)}>{splitView ? '关闭左右对照' : '左右对照'}</Button> : null}
-        {stage === 'styled' && layoutDirty ? <Button size="small" onClick={syncLayoutToContent}>文字回写内容稿</Button> : null}
+        {stage === 'styled' ? <Button size="small" disabled={!layoutDirty} onClick={syncLayoutToContent}
+          title={layoutDirty ? '将修改过的文字同步到内容稿' : '排版文字还没有改动'}>文字回写内容稿</Button> : null}
         <span className={`wechat-autosave${draftSaveOk && !storageError ? '' : ' is-error'}`} role="status"
           title="内容稿与排版稿会自动保存在本机浏览器，刷新后可恢复">
           {layoutConflict === 'conflict-copy' ? '排版稿有跨页冲突，副本已保存到草稿库'

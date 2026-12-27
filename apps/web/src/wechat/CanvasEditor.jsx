@@ -238,7 +238,16 @@ function DividerView({ styleBlock, accent }) {
 // ---------------------------------------------------------------------------
 // h2/h3/quote/signoff 共用：整块模板渲染 + content 槽位原地编辑
 // ---------------------------------------------------------------------------
-function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle, part }) {
+// Slot editors stay uncontrolled while typing. Keep the document current for
+// autosave and keyboard shortcuts, but record just one undo step on blur.
+function slotInput(write) {
+  const input = event => {
+    if (!event.nativeEvent.isComposing) write(event.target, { transient: true });
+  };
+  return { onInput: input, onCompositionEnd: input, onBlur: event => write(event.target) };
+}
+
+function StyledSlotView({ block, styleBlock, accent, onEdit, bodyStyle, part }) {
   const hostRef = React.useRef(null);
 
   // 模板骨架只在样式/颜色变化（换样式、换色）时才需要重算；文字内容单独在下面的 effect 里回填，
@@ -252,7 +261,7 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
     const host = hostRef.current;
     if (!host) return;
     const active = document.activeElement;
-    // 正在编辑该槽位时跳过重绘：doc.content 只会在失焦提交后才变化，那时槽位已不在编辑态，重绘无损。
+    // 浏览器持有选区，输入时不要用草稿中的文字替换当前节点。
     if (
     active &&
     host.contains(active) &&
@@ -278,16 +287,12 @@ function StyledSlotView({ block, styleBlock, accent, onCommitContent, bodyStyle,
     }
   }, [templateHtml, block.content, block.html, block.kind, block.type, bodyStyle, styleBlock.inheritBody]);
 
-  const handleBlur = (e) => {
-    const target = e.target;
-    if (target && target.getAttribute && target.getAttribute('data-cve-slot') === 'content') {
-      if (block.kind === 'para') onCommitContent(sanitizeParaHtml(target.innerHTML));
-      else onCommitContent(target.innerText, block.html != null ? sanitizeParaHtml(target.innerHTML) : undefined);
-    }
-  };
-
-   
-  return <div ref={hostRef} className="cve-styled-host" onBlur={handleBlur} />;
+  const events = slotInput((target, options) => {
+    if (target.getAttribute('data-cve-slot') !== 'content') return;
+    if (block.kind === 'para') onEdit({ html: sanitizeParaHtml(target.innerHTML) }, options);
+    else onEdit({ content: target.innerText, ...(block.html != null ? { html: sanitizeParaHtml(target.innerHTML) } : {}) }, options);
+  });
+  return <div ref={hostRef} className="cve-styled-host" {...events} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -301,7 +306,7 @@ function hasBlockImageContainers(image) {
   return true;
 }
 
-function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaption }) {
+function ImageCardView({ block, styleBlock, accent, onImageClick, onEdit }) {
   const hostRef = React.useRef(null);
   const captionOnFocus = React.useRef(null);
   const refreshOnBlur = React.useRef(false);
@@ -360,13 +365,14 @@ function ImageCardView({ block, styleBlock, accent, onImageClick, onCommitCaptio
   const handleFocus = (event) => {
     if (event.target.matches('[data-cve-slot="caption"]')) captionOnFocus.current = event.target.innerText;
   };
-  const handleBlur = (event) => {
-    if (!event.target.matches('[data-cve-slot="caption"]')) return;
-    if (event.target.innerText !== captionOnFocus.current) onCommitCaption(event.target.innerText);
-    if (refreshOnBlur.current) refresh();
-  };
+  const events = slotInput((target, options) => {
+    if (!target.matches('[data-cve-slot="caption"]')) return;
+    const caption = target.innerText;
+    if (options || caption !== captionOnFocus.current || refreshOnBlur.current) onEdit({ caption }, options);
+    if (!options && refreshOnBlur.current) refresh();
+  });
 
-  return <div ref={hostRef} className="cve-imagecard-host" onClick={handleClick} onFocus={handleFocus} onBlur={handleBlur} />;
+  return <div ref={hostRef} className="cve-imagecard-host" onClick={handleClick} onFocus={handleFocus} {...events} />;
 }
 
 // ---------------------------------------------------------------------------
@@ -807,8 +813,7 @@ function BlockWrapper({
   const onChangeAccent = hex => actionsRef.current.changeAccent(uid, hex);
   const onInsertParaAfter = () => actionsRef.current.insertParaAfter(uid);
   const onImageClick = () => actionsRef.current.onRequestImagePick(uid);
-  const onCommitContent = (content, html) => actionsRef.current.updateBlock(uid, { content, ...(html !== undefined ? { html } : {}) });
-  const onCommitCaption = caption => actionsRef.current.updateBlock(uid, { caption });
+  const onSlotEdit = (patch, options) => actionsRef.current.updateBlock(uid, patch, options);
   const onTransient = html => actionsRef.current.updateBlock(uid, { html }, { transient: true });
   const onParaCommit = html => actionsRef.current.updateBlock(uid, { html: sanitizeParaHtml(html) });
   const onRawCommit = html => actionsRef.current.updateBlock(uid, { html: sanitizeRawHtml(html) });
@@ -840,7 +845,7 @@ function BlockWrapper({
 
   function renderBody() {
     if (block.kind === 'para') {
-      if (block.blockId && styleBlock) return <StyledSlotView block={block} styleBlock={styleBlock} accent={accent} bodyStyle={bodyStyle} onCommitContent={onParaCommit} />;
+      if (block.blockId && styleBlock) return <StyledSlotView block={block} styleBlock={styleBlock} accent={accent} bodyStyle={bodyStyle} onEdit={onSlotEdit} />;
       return <ParaView block={block} bodyStyle={{ ...bodyStyle, ...spacingStyle }} onTransient={onTransient} onCommit={onParaCommit} onPasteParagraphs={onPasteParagraphs} />;
     }
     if (block.kind === 'raw') {
@@ -870,11 +875,11 @@ function BlockWrapper({
           styleBlock={styleBlock}
           accent={accent}
           onImageClick={onImageClick}
-          onCommitCaption={onCommitCaption} />);
+          onEdit={onSlotEdit} />);
 
 
     }
-    return <StyledSlotView block={block} styleBlock={styleBlock} accent={accent} part={part} onCommitContent={onCommitContent} />;
+    return <StyledSlotView block={block} styleBlock={styleBlock} accent={accent} part={part} onEdit={onSlotEdit} />;
   }
 
   return (
@@ -1167,7 +1172,16 @@ function CanvasEditor({
   const latestRef = React.useRef(null);
 
   const updateBlock = React.useCallback((uid, patch, opts) => {
-    const next = list.map((b) => b.uid === uid ? { ...b, ...patch } : b);
+    const index = list.findIndex(b => b.uid === uid);
+    if (index < 0) return;
+    const current = list[index];
+    if (Object.keys(patch).every(key => current[key] === patch[key])) {
+      // Blur after a shortcut must close the undo group without dirtying a saved draft.
+      if (!opts?.transient) onChange(list, opts);
+      return;
+    }
+    const next = list.slice();
+    next[index] = { ...current, ...patch };
     onChange(next, opts);
   }, [list, onChange]);
 
@@ -1730,7 +1744,7 @@ export const CANVAS_EDITOR_USAGE = `
 行为要点：
 - 结构性操作（插/删/移/复制/换样式/换色/拖拽重排/外部拖入）：onChange 不带 opts，父级应视为"提交"并 push 历史栈。
 - 段落打字过程：onChange(next, { transient: true })，父级只更新 doc、不 push 历史；失焦时补一次非 transient 提交。
-- 样式块文字（h2/h3/quote/signoff/imageCard 图注）不产生 transient 调用，只在失焦时提交一次。
+- 样式块与图注同样暂存输入，失焦提交一次。拼音组词中间态不进入文稿。
 - 换样式/换图不由本组件完成，仅转发 onRequestStylePicker/onRequestImagePick，实际替换由父组件回填 doc。
 - 拖拽统一走 pointerDrag.js 自研引擎（非 HTML5 DnD）：拖拽源在 onPointerDown 里调 beginDrag(e, { kind, data, ghostLabel })，
   画布已把自身注册为 drop zone。外部样式块用 kind='style-block'，落点转发 onExternalDrop(data, insertIndex)，

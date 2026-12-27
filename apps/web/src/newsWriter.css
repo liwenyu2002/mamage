@@ -447,8 +447,12 @@
 .wechat-view-tabs button { display: inline-flex; gap: 7px; align-items: center; min-height: 36px; padding: 7px 12px; font: inherit; font-size: 13px; border: 0; border-radius: 4px; background: transparent; color: #777; cursor: pointer; }
 .wechat-view-tabs button[aria-selected="true"] { background: #e6e6e6; color: #252525; }
 .wechat-view-tabs svg { width: 16px; height: 16px; }
-.wechat-workflow-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; max-width: 1400px; margin: 18px auto 0; padding: 0 24px; }
+.wechat-workflow-bar { display: flex; align-items: center; gap: 16px; max-width: 1400px; margin: 18px auto 0; padding: 0 24px; }
 .wechat-workflow-bar nav, .wechat-workflow-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+@media (min-width: 769px) {
+  .wechat-workflow-bar nav { flex-shrink: 0; }
+  .wechat-workflow-actions { margin-left: auto; justify-content: flex-end; }
+}
 .wechat-autosave { color: #8a8f96; font-size: 12px; white-space: nowrap; }
 .wechat-autosave.is-error { color: #b4571f; font-weight: 600; }
 .wechat-workflow-bar nav button { display: inline-flex; align-items: center; gap: 8px; border: 0; background: transparent; padding: 10px 12px; color: #727272; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }

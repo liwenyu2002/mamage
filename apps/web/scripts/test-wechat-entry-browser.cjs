@@ -1,14 +1,55 @@
 const assert = require('node:assert/strict');
 const { openOfflineWorkbench, afterLayout } = require('./test-news-draft-setup-browser.cjs');
-const { confirmNewUsage } = require('./test-news-editor-selection.cjs');
+const { confirmNewUsage, composePinyin } = require('./test-news-editor-selection.cjs');
 const manualKey = 'wechat-composer-draft.v2:900003:900003';
 const aiKey = `${manualKey}:ai`;
 const old = { id: 401, name: '原有推文', title: '原有推文标题', draftKind: 'layout',
   doc: [{ uid: 'old-paragraph', kind: 'para', html: '原有正文不能丢失。' }], updatedAt: new Date().toISOString() };
 
+const backupsKey = 'news-usability-fixture:900003:900003:backups';
+
+async function verifyFocusedSave({ base, newContext }) {
+  const context = await newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const url = base + '/?channel=wechat&entry=library';
+  const file = { ...old, doc: [
+    { uid: 'heading', kind: 'styled', type: 'h2', blockId: 'builtin-h2-minimal', content: '河岸观察' },
+    { uid: 'photo', kind: 'styled', type: 'imageCard', blockId: 'builtin-imageCard-minimal-underline',
+      src: '/__news-qa/images/1681.jpg', caption: '同学们采样' },
+  ] };
+  const slot = (p, key) => p.locator(`[data-cve-slot="${key}"][contenteditable=true]:visible`).first();
+  const open = async p => {
+    await p.goto(url);
+    await p.getByTitle('打开「原有推文」', { exact: true }).click();
+    await slot(p, 'content').waitFor();
+  };
+  try {
+    await page.addInitScript(({ key, file }) => localStorage.setItem(key, JSON.stringify([file])), { key: backupsKey, file });
+    await open(page);
+    for (const [key, index, spelling, text] of [['content', 0, 'riji', '日记'], ['caption', 1, 'ceshuiwen', '测水温']]) {
+      const field = slot(page, key);
+      await field.click();
+      await page.keyboard.press('ControlOrMeta+ArrowRight');
+      await composePinyin(page, spelling, text);
+      const expected = file.doc[index][key] + text;
+      assert.equal(await field.innerText(), expected);
+      assert.ok(await field.evaluate(element => element === document.activeElement));
+      await page.keyboard.press('ControlOrMeta+s');
+      await page.waitForFunction(({ key, backupsKey, index, expected }) =>
+        JSON.parse(localStorage.getItem(backupsKey))[0]?.doc[index]?.[key] === expected, { key, backupsKey, index, expected });
+      assert.ok(await field.evaluate(element => element === document.activeElement), '快捷保存不能打断继续输入');
+    }
+    const reopened = await context.newPage();
+    await open(reopened);
+    assert.equal(await slot(reopened, 'content').innerText(), '河岸观察日记');
+    assert.equal(await slot(reopened, 'caption').innerText(), '同学们采样测水温');
+  } finally { await context.close(); }
+}
+
 async function main() {
   const { base, newContext, close } = await openOfflineWorkbench('wechat-entry-browser');
   try {
+    await verifyFocusedSave({ base, newContext });
     for (const width of [1440, 390]) {
       const context = await newContext({ viewport: { width, height: 960 } }), page = await context.newPage(), errors = [];
       page.on('pageerror', error => errors.push(error.message));
@@ -174,6 +215,22 @@ async function main() {
         assert.ok(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).doc.length > 0, aiKey + ':article:' + articleId));
         await page.reload();
         await page.locator('#wxc-title-input').waitFor();
+        const steps = page.getByRole('navigation', { name: '公众号制作进度' });
+        const first = steps.getByRole('button', { name: /1\s*内容草稿/ });
+        const field = page.locator('.cve-block [contenteditable=true]:visible').first();
+        const box = await first.boundingBox();
+        await field.click();
+        await page.keyboard.press('ControlOrMeta+ArrowRight');
+        await composePinyin(page, 'jiaodui', '校对');
+        await first.click();
+        await page.getByRole('button', { name: '同步回内容稿', exact: true }).waitFor();
+        assert.match(await steps.locator('[aria-current="step"]').innerText(), /内容草稿/);
+        await steps.getByRole('button', { name: /3\s*排版稿/ }).click();
+        await field.waitFor();
+        assert.match(await field.innerText(), /校对/);
+        const changed = await first.boundingBox();
+        assert.ok(Math.abs(changed.x - box.x) <= 1, '首次输入与启用回写不能横移进度按钮');
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         const back = page.getByRole('button', { name: '回到草稿库', exact: true });
         await back.click();
         await create.click();
