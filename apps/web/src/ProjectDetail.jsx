@@ -280,7 +280,10 @@ function normalizeRelatedFacePhotos(input) {
   }).filter(Boolean);
 }
 
+const requestFacePreview = process.env.NODE_ENV === 'development';
+
 function faceReadMessage(error) {
+  if (error?.code === 'PREVIEW_UNAVAILABLE') return '本地副本未同步人脸库，本机检测暂不可用';
   if (error?.status === 403) return '暂无权限查看这张照片的人脸';
   if (error?.status === 404) return '照片或人脸记录已不可用';
   return '人脸信息读取失败，请重试';
@@ -361,6 +364,16 @@ function normalizeFaceDetections(payload) {
       raw: face
     };
   }).filter(Boolean);
+}
+
+function viewerFaceDetections(payload) {
+  const stored = normalizeFaceDetections(payload);
+  if (stored.length || payload?.previewBoxes === undefined) return stored;
+  if (!Array.isArray(payload.previewBoxes)) {
+    throw Object.assign(new Error('Face preview unavailable'), { code: 'PREVIEW_UNAVAILABLE' });
+  }
+  return normalizeFaceDetections({ boxes: payload.previewBoxes, normalized: true })
+    .map(face => ({ ...face, previewOnly: true }));
 }
 
 function normalizeFacePerson(payload, sourceFace) {
@@ -762,7 +775,7 @@ function ProjectDetailInner({
   const [viewerFaceMap, setViewerFaceMap] = React.useState({});
   const [viewerFaceErrorMap, setViewerFaceErrorMap] = React.useState({});
   const faceRead = React.useMemo(() => createPhotoFaceRead((id, signal) =>
-    getPhotoFaces(id, {projectId, signal}).then(normalizeFaceDetections)), [projectId]);
+    getPhotoFaces(id, {projectId, signal, previewBoxes: requestFacePreview}).then(viewerFaceDetections)), [projectId]);
   React.useEffect(() => () => faceRead.invalidate(), [faceRead]);
   const invalidateViewerFaces = React.useCallback(ids => {
     faceRead.invalidate(ids);
@@ -3153,6 +3166,7 @@ function ProjectDetailInner({
     const faces = normalizeFaceDetections(meta);
     if (faces.length > 0) return faces;
 
+    if (requestFacePreview) return null; // Empty metadata cannot provide a local preview.
     if (Array.isArray(meta.faces)) return [];
     const zeroCount = Number(meta.faceCount ?? meta.face_count ?? meta.facesCount ?? meta.faces_count);
     if (Number.isFinite(zeroCount) && zeroCount <= 0) return [];
@@ -3195,12 +3209,8 @@ function ProjectDetailInner({
       return;
     }
 
-    if (Array.isArray(viewerFaceMap[photoId])) {
-      if (!viewerFaceMap[photoId].length) {
-        Toast.info('未检测到人脸');
-        return;
-      }
-      setViewerFaceOverlayVisible((prev) => !prev);
+    if (viewerFaceOverlayVisible) {
+      setViewerFaceOverlayVisible(false);
       return;
     }
 
@@ -3215,11 +3225,11 @@ function ProjectDetailInner({
     }
     if (signal.aborted) return;
     if (!faces.length) {
-      Toast.info('未检测到人脸');
+      Toast.info('暂无可显示的人脸框');
       return;
     }
     setViewerFaceOverlayVisible(true);
-  }, [photoMetas, viewerIndex, viewerFaceMap, ensureViewerFacesCached]);
+  }, [photoMetas, viewerIndex, viewerFaceOverlayVisible, ensureViewerFacesCached]);
 
   React.useEffect(() => {
     if (!viewerVisible || !viewerFaceOverlayVisible) return;
@@ -4848,9 +4858,14 @@ function ProjectDetailInner({
                           {!currentViewerIsVideo && viewerFaceOverlayVisible && !viewerToneVisible && currentViewerFaces.length > 0 ? (
                             <div className="viewer-face-layer">
                               {currentViewerFaces.map((face, index) => {
+                                const style = getViewerFaceBoxStyle(face, currentViewerPhotoId);
+                                if (face.previewOnly) return <span key={index} className="viewer-face-box is-preview" style={style}
+                                  role="img" aria-label="本机检测到的人脸位置，未关联人物档案">
+                                  <span className="viewer-face-box-label">本机检测</span>
+                                </span>;
                                 const label = face.label || `人脸#${face.faceNo || index + 1}`;
                                 return <button key={face.faceId || index} type="button" className="viewer-face-box"
-                                  style={getViewerFaceBoxStyle(face, currentViewerPhotoId)} title={label}
+                                  style={style} title={label}
                                   onClick={event => { event.stopPropagation(); openFacePersonModal(face); }}>
                                   <span className="viewer-face-box-label">{label}</span>
                                 </button>;
@@ -5084,6 +5099,7 @@ function ProjectDetailInner({
                     type="button"
                     className={`viewer-dock-btn${viewerFaceOverlayVisible ? ' is-active' : ''}`}
                     title={viewerFaceOverlayVisible ? '隐藏人脸框' : '显示人脸框'}
+                    aria-pressed={viewerFaceOverlayVisible}
                     onClick={(e) => {e.stopPropagation();handleDetectViewerFaces();}}>
                     
                       <IconFaceScan />

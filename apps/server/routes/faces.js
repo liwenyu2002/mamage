@@ -503,7 +503,13 @@ async function sendPhotoFaces(req, res, photoId, orgId) {
   if (!photo) return res.status(404).json({ error: 'photo not found' });
   const compact = req.query.compact === '1';
   const faces = await listFacesByPhotoId(photoId, orgId, pool, compact);
-  return res.json({ photoId, projectId: photo.projectId || null, faces, total: faces.length, ...(compact ? {} : { list: faces }) });
+  const result = { photoId, projectId: photo.projectId || null, faces, total: faces.length, ...(compact ? {} : { list: faces }) };
+  // The isolated dev server can supply transient geometry, never person records.
+  const preview = req.app.locals.previewFaceBoxes;
+  if (compact && req.query.previewBoxes === '1' && !faces.length && preview) {
+    result.previewBoxes = await preview(photo);
+  }
+  return res.json(result);
 }
 
 router.get('/faces', requirePermission('photos.view'), async (req, res) => {

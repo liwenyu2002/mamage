@@ -30,11 +30,13 @@ async function bundle() {
   });
   const html = '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
     '<link rel="stylesheet" href="/' + output.find(item => item.fileName.endsWith('.css')).fileName + '">' +
+    '<div class="mamage-toast-root"><div role="status"></div><div role="alert"></div></div>' +
     '<div id="root"></div><script type="module" src="/' + output.find(item => item.isEntry).fileName + '"></script>';
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-async function setup(browser, app, { width = 1100, omit, workspace = 11 } = {}) {
+async function setup(browser, app, { width = 1100, omit, workspace = 11, faceResponse } = {}) {
+  const viewerPhoto = faceResponse ? { ...photo, faces: undefined } : photo;
   const page = await browser.newPage({ viewport: { width, height: 850 }, reducedMotion: 'reduce', serviceWorkers: 'block' });
   page.setDefaultTimeout(7000);
   const errors = [], calls = [];
@@ -60,11 +62,11 @@ async function setup(browser, app, { width = 1100, omit, workspace = 11 } = {}) 
       permissions: permissions.filter(key => key !== omit) } });
     if (p === '/api/workspaces') return route.fulfill({ json: { enabled: true, activeUnitId: await workspace,
       units: [{ id: 11, name: '甲组' }, { id: 22, name: '乙组' }] } });
-    if (p === '/api/projects/9') return route.fulfill({ json: { id: 9, projectName: '会务相册', images: [photo], photos: [photo] } });
+    if (p === '/api/projects/9') return route.fulfill({ json: { id: 9, projectName: '会务相册', images: [viewerPhoto], photos: [viewerPhoto] } });
     if (p === '/api/projects/72') return route.fulfill({ json: { id: 72, name: '融媒体相册', images: [],
       timelineSections: [{ id: 2, name: '签到' }, { id: 8, name: '圆桌交流' }] } });
-    if (p === '/api/photos/1000') return route.fulfill({ json: photo });
-    if (p === '/api/photos/1000/faces') return route.fulfill({ json: { faces } });
+    if (p === '/api/photos/1000') return route.fulfill({ json: viewerPhoto });
+    if (p === '/api/photos/1000/faces') return route.fulfill(faceResponse || { json: { faces } });
     const match = p.match(/^\/api\/faces\/(101|102)\/person$/);
     if (match) return route.fulfill(await state.profile(Number(match[1]) - 100));
     if (p === '/api/activity-assets/events') {
@@ -93,6 +95,29 @@ async function setup(browser, app, { width = 1100, omit, workspace = 11 } = {}) 
     assert.deepEqual(errors, []);
     await page.close();
   } };
+}
+
+async function verifyViewerFaceRead(browser, app) {
+  for (const [faceResponse, message] of [
+    [{ json: { faces: [], total: 0 } }, '暂无可显示的人脸框'],
+    [{ json: { faces: [], previewBoxes: null } }, '本地副本未同步人脸库，本机检测暂不可用'],
+    [{ status: 403, json: { error: 'forbidden' } }, '暂无权限查看这张照片的人脸'],
+  ]) {
+    const { page, showFaces, finish } = await setup(browser, app, { faceResponse });
+    await page.getByText(message, { exact: true }).first().waitFor();
+    if (faceResponse.json.total === 0) await showFaces();
+    assert.equal(await page.getByText('未检测到人脸', { exact: true }).count(), 0);
+    assert.equal(await page.locator('.viewer-face-box').count(), 0);
+    await finish();
+  }
+  const box = { left: .2, top: .3, width: .15, height: .2 };
+  const { page, finish } = await setup(browser, app, { faceResponse: { json: { faces: [], previewBoxes: [box] } } });
+  const preview = page.locator('.viewer-face-box').filter({ hasText: '本机检测' });
+  await preview.waitFor();
+  assert.equal(await preview.evaluate(el => el.matches('button, a, [role=button]')), false, '临时框不能打开人物档案');
+  await page.getByTitle('隐藏人脸框').click();
+  await preview.waitFor({ state: 'hidden' });
+  await finish();
 }
 
 async function verifyDetails(browser, app) {
@@ -254,6 +279,7 @@ async function verifySwitch(browser, app, changeWorkspace) {
   const app = await bundle();
   const browser = await chromium.launch();
   try {
+    await verifyViewerFaceRead(browser, app);
     await verifyDetails(browser, app);
     await verifyAccess(browser, app);
     await verifyRevocation(browser, app);

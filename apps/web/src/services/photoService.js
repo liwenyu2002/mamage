@@ -420,13 +420,14 @@ async function detectPhotoFaces(photoId, { force = false, projectId } = {}) {
   throw lastErr || new Error('detectPhotoFaces failed');
 }
 
-async function getPhotoFaces(photoId, { projectId, signal } = {}) {
+async function getPhotoFaces(photoId, { projectId, signal, previewBoxes = false } = {}) {
   if (photoId === undefined || photoId === null || String(photoId).trim() === '') {
     throw new Error('getPhotoFaces: photoId is required');
   }
   const sid = String(photoId).trim();
   const encodedId = encodeURIComponent(sid);
   const baseData = { compact: '1' };
+  if (previewBoxes) baseData.previewBoxes = '1';
   if (projectId !== undefined && projectId !== null && String(projectId).trim() !== '') {
     baseData.projectId = String(projectId).trim();
   }

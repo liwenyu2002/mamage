@@ -1595,6 +1595,11 @@
   transition: transform 140ms ease, border-color 140ms ease, background 140ms ease;
 }
 
+.viewer-face-box.is-preview {
+  pointer-events: none;
+  cursor: default;
+}
+
 .viewer-face-box:hover {
   transform: scale(1.02);
   border-color: rgba(34, 211, 238, 1);
