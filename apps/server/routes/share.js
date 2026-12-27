@@ -292,12 +292,23 @@ router.get('/:code', async (req, res) => {
         const code = String(req.params.code || '').trim();
         if (!code) return res.status(400).json({ error: 'INVALID_PARAM' });
 
-        const share = await shareDao.findPublicShare(pool, code);
+        const photoId = parseRecordId(req.query.photoId);
+        const cursor = req.query.cursor;
+        const limit = photoId ? 1 : normalizeLimit(req.query.limit, 100);
+        const offset = photoId ? 0 : normalizeOffset(req.query.offset);
+        const projectId = req.query.projectId == null ? null : Number(req.query.projectId);
+        const invalidPhoto = req.query.photoId != null && !photoId;
+        const invalidProject = projectId != null && (!Number.isSafeInteger(projectId) || projectId <= 0);
+        // The first lookup selects the read path. A folder authorizes again in its snapshot.
+        const initialShare = await shareDao.findPublicShare(pool, code);
+        const folder = initialShare?.folder_share_id ? await loadPublicFolderShare(pool, code,
+            invalidPhoto || invalidProject ? null : { projectId, photoId, limit, offset, cursor }) : null;
+        const share = folder ? folder.share : initialShare;
         if (!share) return res.status(404).json({ error: 'NOT_FOUND' });
         const expiresAtIso = share.expires_at ? new Date(share.expires_at).toISOString() : null;
         const createdAtIso = share.created_at ? new Date(share.created_at).toISOString() : null;
         const revokedAtIso = share.revoked_at ? new Date(share.revoked_at).toISOString() : null;
-        const now = Date.now();
+        const now = folder?.now ?? Date.now();
         const remainingSeconds = expiresAtIso
             ? Math.max(0, Math.ceil((Date.parse(expiresAtIso) - now) / 1000))
             : null;
@@ -336,17 +347,11 @@ router.get('/:code', async (req, res) => {
             });
         }
 
-        const photoId = parseRecordId(req.query.photoId);
-        if (req.query.photoId != null && !photoId) return res.status(400).json({ error: 'INVALID_PHOTO' });
-        const cursor = req.query.cursor;
-        const limit = photoId ? 1 : normalizeLimit(req.query.limit, 100);
-        const offset = photoId ? 0 : normalizeOffset(req.query.offset);
-        if (share.folder_share_id) {
-            const projectId = req.query.projectId == null ? null : Number(req.query.projectId);
-            if (req.query.projectId != null && (!Number.isSafeInteger(projectId) || projectId <= 0)) return res.status(400).json({ error: 'INVALID_PROJECT' });
-            const data = await loadPublicFolderShare(pool, share, { projectId, photoId, limit, offset, cursor });
-            if (!data) return res.status(404).json({ error: 'NOT_FOUND' });
-            return res.json({ ...data, remainingSeconds });
+        if (invalidPhoto) return res.status(400).json({ error: 'INVALID_PHOTO' });
+        if (folder) {
+            if (invalidProject) return res.status(400).json({ error: 'INVALID_PROJECT' });
+            if (!folder.data) return res.status(404).json({ error: 'NOT_FOUND' });
+            return res.json({ ...folder.data, remainingSeconds });
         }
 
         let timelineSections = [];
