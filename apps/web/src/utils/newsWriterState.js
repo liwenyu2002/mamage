@@ -1,4 +1,5 @@
 import { eventDateKey as formatNewsDate } from './projectCalendar';
+import { parseRecordId } from './recordId';
 export function newsDraftKey(userId, workspaceId, channelKey) {
   return userId ? `mamage.aiNewsWriter.draft.v2:${userId}:${workspaceId || 'legacy'}${channelKey ? `:${channelKey}` : ''}` : null;
 }
@@ -92,7 +93,10 @@ export function newsMaterialReviewInput(form, photos, interviewText) {
         return typeof value === 'string' && value.trim() ? [[key, value.trim()]] : [];
       })),
     interviewText: String(interviewText || '').trim(),
-    selectedPhotos: photos.map(({ id }) => ({ id })),
+    selectedPhotos: photos.map(({ id, projectId, project_id }) => {
+      const expectedProjectId = parseRecordId(projectId ?? project_id);
+      return expectedProjectId === null ? { id } : { id, expectedProjectId };
+    }),
   };
 }
 

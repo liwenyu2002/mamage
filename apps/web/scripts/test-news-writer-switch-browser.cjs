@@ -448,9 +448,16 @@ async function verifyPhotoOnly(page, base) {
       reviews.push(route.request().postDataJSON());
       return route.fulfill({ json: { groups: [], albumInfo: [{ id: 67, title: '当前可访问的相册', tags: [], timeline: [] }] } });
     }
+    if (target.pathname.endsWith('/station-items')) {
+      assert.deepEqual(route.request().postDataJSON(), { photoIds: [131], projection: 'editor' });
+      return route.fulfill({ json: { items: [{ id: 131, projectId: 68, projectTitle: '移图后的相册',
+        url: '/api/image/fixture.jpg' }] } });
+    }
     if (target.pathname.endsWith('/generate/batch')) {
       submitted.push(route.request().postDataJSON());
       if (submitted.length === 1) return route.fulfill({ status: 422, json: { message: '请补充一句活动要点' } });
+      if (submitted.length === 2) return route.fulfill({ status: 409, json: { code: 'PHOTO_CONTEXT_CHANGED',
+        message: '所选照片的相册归属已变化，请重新确认选图后再提交。' } });
       return route.fulfill({ status: 202, json: { batchId: 788, jobs: [{ channelKey: news, jobId: 789 }] } });
     }
     if (target.pathname.endsWith('/batches/788')) return route.fulfill({ json: {
@@ -465,32 +472,41 @@ async function verifyPhotoOnly(page, base) {
   assert.equal(reviews.length, 0, 'review is opt-in');
   await click('查看有效信息');
   await page.getByRole('region', { name: '有效信息' }).getByText('当前可访问的相册').waitFor();
-  assert.deepEqual(reviews[0].selectedPhotos, [{ id: 131 }]);
+  assert.deepEqual(reviews[0].selectedPhotos, [{ id: 131, expectedProjectId: 67 }]);
   await click('收起有效信息');
   await click('生成初稿');
   await page.getByRole('alert').filter({ hasText: '请补充一句活动要点' }).waitFor();
   await page.waitForFunction(() => document.activeElement?.id === 'news-source-material');
   assert.equal(submitted.length, 1);
-  assert.deepEqual(submitted[0].selectedPhotos, [{ id: 131 }]);
+  assert.deepEqual(submitted[0].selectedPhotos, [{ id: 131, expectedProjectId: 67 }]);
   assert.equal(submitted[0].form.eventName, '');
   assert.equal(submitted[0].form.eventDate, '');
   assert.equal(submitted[0].form.sourceMaterial, '');
   assert.equal(submitted[0].form.targetWordsEdited, undefined);
   await page.locator('#news-source-material').fill('代表就工作报告分组讨论。');
+  await click('生成初稿');
+  await page.getByRole('alert').filter({ hasText: '相册归属已变化，请重新确认选图' }).waitFor();
+  assert.deepEqual(submitted[1].selectedPhotos, [{ id: 131, expectedProjectId: 67 }]);
+  assert.equal(await page.locator('#news-source-material').inputValue(), '代表就工作报告分组讨论。');
+  await click('调整照片');
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await picker.getByRole('button', { name: '使用所选照片', exact: true }).click();
+  await picker.waitFor({ state: 'hidden' });
   const [receipt] = await Promise.all([
     waitForPost(page, '/api/ai/news/generate/batch'),
     page.getByRole('button', { name: '生成初稿', exact: true }).dblclick(),
   ]);
   assert.equal(receipt.status(), 202);
-  assert.equal(submitted[1].form.sourceMaterial, '代表就工作报告分组讨论。');
-  assert.deepEqual(submitted[1].selectedPhotos, [{ id: 131 }]);
+  assert.equal(submitted[2].form.sourceMaterial, '代表就工作报告分组讨论。');
+  assert.deepEqual(submitted[2].selectedPhotos, [{ id: 131, expectedProjectId: 68 }]);
   assert.equal(submitted[0].clientRequestId, submitted[1].clientRequestId, '明确拒绝后补料沿用请求号');
+  assert.equal(submitted[1].clientRequestId, submitted[2].clientRequestId, '重新确认照片后沿用被拒绝请求的编号');
   await page.getByRole('textbox', { name: '稿件标题', exact: true }).filter({ hasText: generated().title }).waitFor();
   await page.waitForFunction(key => {
     const draft = JSON.parse(localStorage.getItem(key) || '{}');
     return draft.batchId === 788 && draft.channelContent?.press_release?.sourceJobId === 789;
   }, key);
-  assert.equal(submitted.length, 2, '第二次双击只提交一次');
+  assert.equal(submitted.length, 3, '重新确认后双击只提交一次');
 }
 
 async function verifyReceiptRecovery(page, base) {

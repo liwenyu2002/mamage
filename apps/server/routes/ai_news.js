@@ -25,10 +25,18 @@ const { normalizeContentTemplate, omitReviewPlaceholders } = require('../lib/wec
 const { usedReferenceSnapshot } = require('../lib/news_reference_provenance');
 const { selectReferences } = require('../lib/news_auto_references');
 const { sourceEmoji } = require('../lib/news_plain_text');
-const { hydrateNewsPhotoContext, photoContextPrompt } = require('../lib/news_photo_context');
+const { hydrateNewsPhotoContext, photoContextPrompt, PHOTO_CONTEXT_CHANGED } = require('../lib/news_photo_context');
 const { assessNewsDraftMaterial, photoReferenceTopic } = require('../lib/news_material_review');
 
-require('./news_material_review').registerNewsMaterialReview(router, { requirePermission, hydrateNewsPhotoContext, sendWorkspaceError, quota });
+require('./news_material_review').registerNewsMaterialReview(router, { requirePermission, hydrateNewsPhotoContext,
+  sendWorkspaceError: sendNewsPhotoContextError, quota });
+
+function sendNewsPhotoContextError(res, error) {
+  if (error.code !== PHOTO_CONTEXT_CHANGED) return sendWorkspaceError(res, error);
+  res.status(409).json({ code: PHOTO_CONTEXT_CHANGED, error: PHOTO_CONTEXT_CHANGED,
+    message: '所选照片的相册归属已变化，请重新确认选图后再提交。' });
+  return true;
+}
 
 // basic size limits
 const MAX_REFERENCE_CHARS = 20000;
@@ -518,7 +526,7 @@ router.post('/generate', requirePermission('ai.generate'), async (req, res) => {
     res.status(202).json({ jobId, status: 'pending', estimatedSeconds: 5 });
   } catch (e) {
     if (sendActivitySourceError(res, e)) return;
-    if (sendWorkspaceError(res, e)) return;
+    if (sendNewsPhotoContextError(res, e)) return;
     if (e.code === 'INVALID_NEWS_REQUEST_KEY') return res.status(400).json({ message: e.message });
     if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/generate error', e);
@@ -818,7 +826,7 @@ router.post('/generate/batch', requirePermission('ai.generate'), async (req, res
     res.status(202).json(receipt);
   } catch (e) {
     if (sendActivitySourceError(res, e)) return;
-    if (sendWorkspaceError(res, e)) return;
+    if (sendNewsPhotoContextError(res, e)) return;
     if (e.statusCode === 429) return res.status(429).json({ code: 4290, message: e.message });
     console.error('POST /api/ai/news/generate/batch error', e);
     res.status(500).json({ code: 5000, message: 'Internal server error' });

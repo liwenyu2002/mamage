@@ -867,6 +867,17 @@ test('all drafting channels accept photos for server review, while rewriting req
   assert.equal(canSubmitNewsMaterial('rewrite', newsMaterialReviewInput({ sourceMaterial: '原稿' }, [], '')), true);
 });
 
+test('news material carries the selected album ID and omits unknown ownership and client metadata', () => {
+  const { selectedPhotos } = newsMaterialReviewInput({}, [
+    { id: 171, projectId: '71', description: '页面照片说明' },
+    { id: 172, project_id: 72, projectTitle: '旧字段' },
+    { id: 173, projectId: null, projectTitle: '不能用相册名称推断归属' },
+  ], '');
+  assert.deepEqual(selectedPhotos, [
+    { id: 171, expectedProjectId: 71 }, { id: 172, expectedProjectId: 72 }, { id: 173 },
+  ]);
+});
+
 test('note preset changes preserve an editor-selected length without leaking controls into other channels', () => {
   const { assignmentFor, channelSettings, changeNoteMode } = load('src/utils/newsAssignment.js');
   const idea = changeNoteMode({}, 'notice');

@@ -34,10 +34,12 @@ async function submitNewsRequest({ path, data, identity = data, headers, key, va
     });
   } catch (error) {
     assertCurrentSession(token);
-    if (attempt && (error.status === 422 || (error.status === 429 && error.details?.code === 4290))) {
+    const code = error.details?.code;
+    if (attempt && (error.status === 422 || (error.status === 429 && code === 4290) ||
+        (error.status === 409 && code === 'PHOTO_CONTEXT_CHANGED'))) {
       await rejectNewsBatchSubmission(key, clientRequestId, attempt).catch(() => {});
     }
-    if (attempt?.corrected && error.status === 409 && !error.details?.code) {
+    if (attempt?.corrected && error.status === 409 && !code) {
       error.message = '这次请求编号可能已有任务，请核对原任务。未自动发起新任务。';
     }
     throw error;

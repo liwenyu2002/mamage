@@ -620,6 +620,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       return;
     }
     const reason = String(error.message || error.details?.message || '').slice(0, 140);
+    if (!retry && error.status === 409 && error.details?.code === 'PHOTO_CONTEXT_CHANGED') {
+      setInputError(reason || '所选照片的相册归属已变化，请重新确认选图后再提交。');
+      setSourceOpen(true);
+      return;
+    }
     if (!retry && error.status === 422) {
       setInputError(reason || '请补充活动要点，或选择有现场内容的照片');
       setSourceOpen(true);

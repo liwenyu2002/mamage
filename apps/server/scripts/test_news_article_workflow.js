@@ -921,5 +921,34 @@ test('HTTP matrix work reaches the model per channel and polling exposes only ge
     finally { fixture.beforeModelReply(() => {}); }
     assert.equal(modelCalls.length, calls + 1);
     assert.equal(db.prepare('SELECT COUNT(*) n FROM ai_results WHERE job_id=?').get(during.jobId).n, 0);
+
+    // The first submission comes from a draft that selected photo 171 before it moved.
+    const first = { clientRequestId: 'first-submission-photo-moved', channels: ['wechat_article'],
+      form: { sourceMaterial: '手工确认的活动材料。' }, selectedPhotos: [{ id: 171, expectedProjectId: 71 }] };
+    const count = table => db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+    const usage = () => [count('ai_job_batches'), count('ai_jobs'), { ...quota() }, modelCalls.length];
+    const before = usage();
+    const readAt = fixture.sqlReads.length;
+    const rejected = await submit(first, scope);
+    assert.equal(rejected.status, 409);
+    assert.deepEqual(rejected.body, { code: 'PHOTO_CONTEXT_CHANGED', error: 'PHOTO_CONTEXT_CHANGED',
+      message: '所选照片的相册归属已变化，请重新确认选图后再提交。' });
+    assert(!fixture.sqlReads.slice(readAt).some(sql => sql.includes('SELECT p.id,p.project_id') || sql.includes('SELECT id,name,description,tags')));
+    assert.deepEqual(await request('/generate', first, scope), rejected);
+    assert.deepEqual(await request('/material-review', first, scope), rejected);
+    assert.deepEqual(usage(), before);
+
+    const corrected = await submit({ ...first, selectedPhotos: [{ id: 171, expectedProjectId: 72 }] }, scope);
+    const oldClient = await submit({ ...first, clientRequestId: 'first-submission-legacy-photo', selectedPhotos: [{ id: 171 }] }, scope);
+    for (const accepted of [corrected, oldClient]) {
+      assert.equal(accepted.status, 202);
+      const jobId = accepted.body.jobs[0].jobId;
+      const { options, prompt_text } = db.prepare('SELECT options, prompt_text FROM ai_jobs WHERE id=?').get(jobId);
+      assert.deepEqual(JSON.parse(options).newsSourceScope.photoProjects, [[171, 72]]);
+      assert.match(prompt_text, /合成册 72/);
+      assert.doesNotMatch(prompt_text, /合成册 71/);
+    }
+    assert.equal(quota().jobs_used, before[2].jobs_used + 2);
+    assert.equal(modelCalls.length, before[3]);
   });
 });
