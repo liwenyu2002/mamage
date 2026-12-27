@@ -73,4 +73,25 @@ function bodyMatches(body, terms) {
   };
 }
 
-module.exports = { personPhotos, preparedPhotos, bodyMatches };
+// A caption describes only the immediately preceding image, as in the reader.
+// Read at most one stored key per authorized edition. A paragraph or an author
+// byline does not identify the subject of an adjacent illustration.
+function captionPreview(terms) {
+  const words = terms.filter(word => word.length >= 2 && word.length <= 120 && !/^https?:\/\//i.test(word));
+  if (!words.length || words.length !== terms.length) return { sql: 'NULL', params: [] };
+  const next = field => `JSON_UNQUOTE(JSON_EXTRACT(archive.blocks, CONCAT('$[', img.pos, '].', '${field}')))`;
+  const text = next('text');
+  return {
+    sql: `(SELECT JSON_OBJECT('key',illustration.image_key,'caption',LEFT(${text},160))
+      FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
+        pos FOR ORDINALITY, kind VARCHAR(24) PATH '$.type', url TEXT PATH '$.url'
+      )) AS img
+      JOIN activity_article_archive_images illustration ON illustration.image_key=SHA2(img.url,256)
+      WHERE illustration.asset_id=a.id AND BINARY img.kind='image' AND BINARY ${next('type')}='caption'
+        AND ${words.map(() => `LOCATE(?,LEFT(${text},160))>0`).join(' AND ')}
+      ORDER BY img.pos LIMIT 1)`,
+    params: words,
+  };
+}
+
+module.exports = { personPhotos, preparedPhotos, bodyMatches, captionPreview };

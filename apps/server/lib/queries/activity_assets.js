@@ -6,7 +6,7 @@ const { unitRoleAllows } = require('../access_policy');
 const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 const { mediaTypeWhere } = require('./photos');
 const { parsed } = require('../wechat_monitor_content');
-const { bodyMatches } = require('./activity_report_search');
+const { bodyMatches, captionPreview } = require('./activity_report_search');
 
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
   LEFT JOIN wechat_monitor_revisions r ON r.id=a.revision_id AND r.article_id=m.id`;
@@ -361,6 +361,7 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
   const terms = filter.terms.slice().reverse();
   const positions = terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
   const evidence = bodyMatches(prepared.text, terms);
+  const preview = captionPreview(terms);
   const photoMatch = photos.size ? 'a.id IN (?)' : '0';
   const photoParams = photos.size ? [[...photos.keys()]] : [];
   const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), matches AS (
@@ -386,7 +387,7 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
     a.id, a.title, a.source_url AS url, a.channel,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
     SUBSTRING(${prepared.text},${positions ? `GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35)` : '1'},120) AS excerpt,
-    LEFT(a.summary,120) AS summary, ${evidence.sql} AS evidence
+    LEFT(a.summary,120) AS summary, ${evidence.sql} AS evidence, ${preview.sql} AS captionImage
   FROM matches JOIN activity_assets a ON a.id=matches.id
   JOIN activity_events e ON e.id=matches.event_id
   JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
@@ -394,9 +395,9 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
     MAX(matches.has_photo) OVER (PARTITION BY a.event_id) DESC,
     e.event_date DESC,e.id DESC,matches.exact_title DESC,matches.has_photo DESC,a.published_at DESC,a.id DESC`,
   [...prepared.params, scope, ...visible.params, filter.exact, ...photoParams, scope, ...photoParams, ...filter.params,
-    ...(projectId == null ? [] : [projectId]), ...terms, ...evidence.params, scope]);
+    ...(projectId == null ? [] : [projectId]), ...terms, ...evidence.params, ...preview.params, scope]);
   const events = new Map();
-  for (const { event_id, eventName, eventDate, albums, evidence: flags, ...report } of rows) {
+  for (const { event_id, eventName, eventDate, albums, evidence: flags, captionImage, ...report } of rows) {
     const id = Number(event_id);
     if (!events.has(id)) events.set(id, { id, name: eventName, date: eventDate, reports: [],
       albums: parsed(albums, []).sort((a, b) => a.projectId - b.projectId).map(album => {
@@ -409,6 +410,9 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
     if (photo) {
       matchKinds.unshift('photo');
       report.matchedPhotoId = photo.photoId;
+      report.illustration = { key: photo.imageKey };
+    } else if (captionImage) {
+      report.illustration = parsed(captionImage);
     }
     events.get(id).reports.push({ ...report, matchKinds });
   }

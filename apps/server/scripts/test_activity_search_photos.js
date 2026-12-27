@@ -80,6 +80,7 @@ test('preview distinguishes body and credits, and joins only a prepared image of
     await prepare();
     const results = await request();
     assert.deepEqual(kinds(results), { ...textOnly, 101: ['photo'], 103: ['photo', 'text', 'credit'] });
+    assert.deepEqual(results.map(row => row.illustration?.key || null), [hash(image), hash(image), null, null]);
     assert.deepEqual(results.map(row => row.matchedPhotoId || null), [10, 10, null, null]);
     assert.doesNotMatch(JSON.stringify(results), /imageMatches|photoIds|manifest|thumb\/|fixture.invalid\/shared/);
     assert.deepEqual(photoIds(await request('方舟')), [102, 101]);
@@ -97,6 +98,26 @@ test('preview distinguishes body and credits, and joins only a prepared image of
     await db.query("UPDATE projects SET event_date='2026-06-08' WHERE id=1; UPDATE projects SET event_date='2025-01-01' WHERE id=2");
     assert.deepEqual(photoIds(await request('林岚 2025年')), []);
     assert.deepEqual(photoIds(await request('林岚 2026年')), [103, 101]);
+  }));
+
+test('a saved caption is a text hit with the exact preceding illustration, never a face assertion', activityDbTest,
+  fixture(async ({ db, request }) => {
+    const caption = '林岚在会上发言';
+    const set = async blocks => db.query('UPDATE activity_article_archives SET blocks=?,plain_text=? WHERE asset_id=105',
+      [JSON.stringify(blocks), caption]);
+    const get = async () => (await request('林岚')).find(hit => hit.id === 105);
+    const blocks = [{ type: 'image', url: image }, { type: 'image', url: other }, { type: 'caption', text: caption }];
+    await db.query('UPDATE face_search_grants SET college_wide=0');
+    await set(blocks);
+    const hit = await get();
+    assert.deepEqual(hit.illustration, { key: hash(other), caption });
+    assert.deepEqual(hit.matchKinds, ['text']);
+    assert.equal(hit.matchedPhotoId, undefined);
+    await set([...blocks.slice(0, 2), { type: 'paragraph', text: caption }]);
+    assert.equal((await get()).illustration, undefined);
+    await set(blocks);
+    await db.query('DELETE FROM activity_article_archive_images WHERE asset_id=105 AND image_key=?', [hash(other)]);
+    assert.equal((await get()).illustration, undefined);
   }));
 
 test('two prepared albums on one event keep their own illustrations, filters and gallery revisions', activityDbTest,

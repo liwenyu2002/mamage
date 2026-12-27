@@ -20,6 +20,14 @@ export function ReportSnippet({ query, article, compact = false, onOpenPhoto }) 
   // Only the search service knows whether a person appears in a matched photo.
   const kinds = Array.isArray(article.matchKinds)
     ? Object.keys(MATCH_LABELS).filter(kind => article.matchKinds.includes(kind)) : [];
+  if (compact && article.illustration?.caption) {
+    const text = article.illustration.caption;
+    const term = query.split(/\s+/).find(word => word && text.toLowerCase().includes(word.toLowerCase()));
+    return <>
+      <span className="report-match-kinds"><span data-kind="caption">图注</span></span>
+      <p className="report-snippet"><SearchMatchText text={text} term={term} /></p>
+    </>;
+  }
   // For a single-term credit match show the actual byline around the name.
   // In multi-term queries a snippet may contain only the activity, not the credit.
   const showCredit = kinds.includes('credit') && !/\s/.test(query) &&

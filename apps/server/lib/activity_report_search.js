@@ -74,14 +74,14 @@ function currentMatch(scope, entry, article, rows) {
   if (saved?.id !== article.id || match?.id !== article.id ||
       !['ready', 'partial'].includes(match.state) || !Array.isArray(match.photoIds)) return;
   const keys = new Set(article.archive.imageKeys);
-  const mapped = new Set();
+  const mapped = new Map();
   for (const block of article.archive.blocks) {
     if (block.type !== 'image' || !block.url) continue;
     const key = hash(block.url);
-    if (keys.has(key)) mapped.add(match.imageMatches?.[key]);
+    if (keys.has(key)) mapped.set(match.imageMatches?.[key], key);
   }
   const hit = rows.find(row => mapped.has(row.photoId) && match.photoIds.includes(row.photoId));
-  if (hit) return { id: article.id, photoId: hit.photoId, sectionId, manifest: saved.manifest };
+  if (hit) return { id: article.id, photoId: hit.photoId, imageKey: mapped.get(hit.photoId), sectionId, manifest: saved.manifest };
 }
 
 async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
@@ -111,7 +111,7 @@ async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
     const manifest = sectionManifests(gallery);
     for (const row of valid) {
       if (row.manifest === manifest(row.sectionId) && entry.expiresAt > Date.now()) {
-        hits.set(row.id, { photoId: row.photoId, names });
+        hits.set(row.id, { photoId: row.photoId, imageKey: row.imageKey, names });
       }
     }
   }

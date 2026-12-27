@@ -1,7 +1,8 @@
 import React from 'react';
 import { ArrowUpRight, Images, Newspaper } from 'lucide-react';
 import { GlassPopoverPanel } from './components/liquid-glass/glass-popover';
-import { Button } from './ui';
+import { Button, Modal } from './ui';
+import useArticleImages, { validImage } from './useArticleImages';
 import WriteFromArticle from './WriteFromArticle';
 import { AlbumArticleReader as Reader } from './activityDialogs';
 import { searchReports, ReportSnippet } from './ReportSearch';
@@ -27,6 +28,31 @@ function useReportColumns(ready) {
 }
 
 const ALBUMS = 2;
+
+function Illustration({ article, albumId, onOpenPhoto }) {
+  const { key, caption } = article.illustration;
+  const edition = React.useMemo(() => ({ blocks: [{ type: 'image', key }] }), [key]);
+  const observe = useArticleImages(`/albums/${albumId}/articles/${article.id}`, edition);
+  const target = React.useRef(null);
+  const [url, setUrl] = React.useState(null);
+  const [open, setOpen] = React.useState(false);
+  React.useEffect(() => observe(null, new Map([[target.current, [{ key, show: setUrl }]]])), [observe, key]);
+  const photo = Number.isSafeInteger(article.matchedPhotoId) && article.matchedPhotoId > 0 && onOpenPhoto;
+  if (url === '') return null;
+  return <>
+    <button type="button" ref={target} className="related-reports__image" disabled={!url}
+      aria-label={photo ? `查看《${article.title}》的出镜照片` : `放大报道配图，${caption}`}
+      aria-haspopup="dialog" onClick={() => photo ? onOpenPhoto(article.matchedPhotoId) : setOpen(true)}>
+      {url && <img src={url} alt="" decoding="async" onError={() => setUrl('')} />}
+    </button>
+    {open && url && <Modal visible lockBackground title="报道配图" width={760} footer={null} onCancel={() => setOpen(false)}>
+      <figure className="related-reports__figure">
+        <img src={url} alt={caption} />
+        <figcaption>{caption}</figcaption>
+      </figure>
+    </Modal>}
+  </>;
+}
 
 export default function RelatedReports({ query, scope, onOpenAlbum, onOpenPhoto, onWrite }) {
   const reportListId = React.useId();
@@ -67,6 +93,8 @@ export default function RelatedReports({ query, scope, onOpenAlbum, onOpenPhoto,
         const title = article.title?.trim() || '阅读报道';
         return <GlassPopoverPanel key={key} className="related-reports__item" role="group"
           aria-labelledby={`${headingId} ${albumId}`}>
+          {validImage({ key: article.illustration?.key, type: 'image' }) &&
+            <Illustration key={article.illustration.key} article={article} albumId={albums[0].projectId} onOpenPhoto={onOpenPhoto} />}
           {article.meta && <small className="related-reports__meta" title={article.meta}>{article.meta}</small>}
           <div className="related-reports__headline">
             <h3 id={headingId}><button type="button" aria-haspopup="dialog" aria-describedby={detailId}

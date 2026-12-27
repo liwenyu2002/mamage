@@ -525,6 +525,10 @@ async function main() {
     },
     async searchEvidenceCards(page) {
       const query = '林岚';
+      const illustration = { key: 'b'.repeat(64), caption: '林岚在会上发言' };
+      await page.route('**/api/activity-assets/albums/1/articles/81/images/' + illustration.key, route => route.fulfill({
+        contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="90"/>',
+      }));
       const article = { id: 81, title: '开放日纪实', channel: '公众号', url: 'https://example.org/news/81',
         publishedAt: '2026-05-02', excerpt: '林岚在会上发言', matchKinds: ['text'] };
       await page.route('**/api/projects/search?**', route => route.fulfill({ json: {
@@ -532,7 +536,7 @@ async function main() {
       } }));
       await page.route('**/api/activity-assets/search?**', route => route.fulfill({ json: { events: [{
         id: 80, albums: [{ projectId: 1, title: '开放日' }], reports: [
-          { ...article, id: 82, channel: '其他', url: 'https://example.org/repost/82' }, article,
+          { ...article, id: 82, channel: '其他', url: 'https://example.org/repost/82' }, { ...article, illustration },
           { ...article, id: 83, title: '校园动态', url: 'https://example.org/news/83', excerpt: '摄影 | 林岚', matchKinds: ['credit'] },
         ],
       }] } }));
@@ -553,6 +557,13 @@ async function main() {
         await cards.first().waitFor();
         assert.equal(await cards.first().locator('.related-reports__meta').innerText(), '公众号 · 2026-05-02');
         assert.equal(await cards.first().locator('mark').innerText(), query);
+        const thumb = cards.first().getByRole('button', { name: '放大报道配图，林岚在会上发言' });
+        await thumb.click();
+        const preview = page.locator('.related-reports__figure');
+        await preview.locator('img').evaluate(image => image.decode());
+        assert.equal(await preview.locator('figcaption').innerText(), illustration.caption);
+        await page.keyboard.press('Escape');
+        await preview.waitFor({ state: 'detached' });
         assert.ok((await feedback.boundingBox()).height < 140);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
         if (width > 660) {
