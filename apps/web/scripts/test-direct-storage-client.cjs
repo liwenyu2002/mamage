@@ -18,13 +18,25 @@ function fixture(handler){
  const cacheModule = { exports: {} };
  const requestModule={exports:{}},sessionModule={exports:{}};
  vm.runInNewContext(sessionCode,{module:sessionModule,exports:sessionModule.exports,localStorage:{getItem:()=>token}});
- vm.runInNewContext(cacheCode, { module: cacheModule, exports: cacheModule.exports, require: () => sessionModule.exports, Map });
+ // Match the browser module graph: all consumers share a single tab session.
+ const requireSession = name => {
+  if (name === './sessionToken') return sessionModule.exports;
+  throw Error(name);
+ };
+ vm.runInNewContext(cacheCode, { module: cacheModule, exports: cacheModule.exports, require: requireSession, Map });
  const sandbox={module,exports:module.exports,window:{location:{protocol:'http:'}},Map,Promise,Number,Math,JSON,encodeURIComponent,AbortController,setTimeout,clearTimeout,
   Date:class extends Date{static now(){return clock;}},
-  require(name){if(name==='../utils/photoMedia')return require('../../server/lib/editor_shared/mediaKind.mjs');if(name==='./directMediaCache')return cacheModule.exports;if(name==='./request')return requestModule.exports;if(name==='./authService')return{getToken:()=>token};if(name==='./mediaDownload')return{createMediaDownloader:()=>()=>{}};throw Error(name);},
+  require(name) {
+   if (name === '../utils/photoMedia') return require('../../server/lib/editor_shared/mediaKind.mjs');
+   if (name === './directMediaCache') return cacheModule.exports;
+   if (name === './request') return requestModule.exports;
+   if (name === './authService') return { getToken: sessionModule.exports.getToken };
+   if (name === './mediaDownload') return { createMediaDownloader: () => () => {} };
+   return requireSession(name);
+  },
   fetch:async(url,input)=>{calls.push({url,input});const body=await handler(url,input,{clock:()=>clock,advance:n=>{clock+=n;}});return new Response(JSON.stringify(body),{status:body.status||200,headers:{'Content-Type':'application/json'}});},
  };
- vm.runInNewContext(requestCode,{...sandbox,module:requestModule,exports:requestModule.exports,require:name=>name === './httpError.mjs' ? require('../src/services/httpError.mjs') : name === './requestDeadline' ? deadlineModule.exports : sessionModule.exports});
+ vm.runInNewContext(requestCode,{...sandbox,module:requestModule,exports:requestModule.exports,require:name=>name === './httpError.mjs' ? require('../src/services/httpError.mjs') : name === './requestDeadline' ? deadlineModule.exports : requireSession(name)});
  vm.runInNewContext(code,sandbox,{filename:'directStorage.js'});
  return{api:module.exports,calls,bind:unit=>sessionModule.exports.bindTabWorkspace({'x-mamage-unit-id':unit}),advance:n=>{clock+=n;},setToken:value=>{token=value;}};
 }
