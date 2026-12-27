@@ -1,5 +1,5 @@
 import React from 'react';
-import { ScanFace, ZoomIn } from 'lucide-react';
+import { ZoomIn } from 'lucide-react';
 import { activityRequest } from './activityAssetsApi';
 import collectRelatedReports from './collectRelatedReports';
 import SearchMatchText from './SearchMatchText';
@@ -40,12 +40,12 @@ export function ReportSnippet({ query, article, compact = false, onOpenPhoto }) 
         const label = MATCH_LABELS[kind];
         const hint = candidate ? '系统匹配，未经人工确认' : undefined;
         const canPreview = photo && typeof onOpenPhoto === 'function' && parseRecordId(article.matchedPhotoId);
-        const content = <>{photo && (canPreview ? <ZoomIn size={14} aria-hidden="true" /> : <ScanFace size={13} aria-hidden="true" />)}
-          {label}{candidate && <small>AI</small>}</>;
-        if (!canPreview) return <span key={kind} data-kind={kind} title={hint}>{content}</span>;
+        if (!canPreview) return <span key={kind} data-kind={kind} title={hint}>{label}</span>;
         return <button key={kind} type="button" data-kind={kind} title={hint || '预览出镜照片'}
           aria-label={`${label}${hint ? '（' + hint + '）' : ''}，预览《${article.title || '报道'}》的匹配照片`}
-          onClick={() => onOpenPhoto(article.matchedPhotoId)}>{content}</button>;
+          onClick={() => onOpenPhoto(article.matchedPhotoId)}>
+          <ZoomIn size={13} aria-hidden="true" />{label}
+        </button>;
       })}
     </span>}
     {(!compact || !kinds.length || kinds.includes('text') || showCredit) &&

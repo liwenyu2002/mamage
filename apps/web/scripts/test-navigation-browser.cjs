@@ -819,7 +819,13 @@ async function main() {
       const preview = rail.getByRole('button', { name: /照片含人物.*系统匹配.*本册图集/ });
       await preview.waitFor();
       assert.equal(await rail.locator('button[data-kind]').count(), 1, 'Only preview an exact loaded image');
-      assert.equal(await rail.locator('[data-kind="photoCandidate"]').count(), 1);
+      assert.equal(await preview.textContent(), '照片含人物');
+      assert.equal(await preview.locator('svg').count(), 1);
+      const tagStyle = node => {
+        const style = getComputedStyle(node);
+        return [style.backgroundColor, style.color, style.fontWeight, style.fontSize, style.borderRadius, node.offsetHeight];
+      };
+      assert.deepEqual(await preview.evaluate(tagStyle), await rail.locator('[data-kind="text"]').evaluate(tagStyle));
       assert.equal(await rail.locator('span[data-kind="photo"]').count(), 1);
       await preview.click();
       await page.waitForURL(url => url.searchParams.get('photoId') === '101');
