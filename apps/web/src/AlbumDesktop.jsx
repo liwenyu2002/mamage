@@ -36,7 +36,7 @@ import ScopedPhotoSearch from './ScopedPhotoSearch';
 import AlbumSharingStatus from './AlbumSharingStatus';
 import { getFolderShare } from './services/workspaceService';
 import { receivedFolderSharing, shareStatusLabel } from './utils/sharingStatus';
-import { workspaceShares, folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
+import { workspaceShares, folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, folderLatestEventTime, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
 import './AlbumDesktop.css';
 import './folders/folders.css';
 
@@ -430,6 +430,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
       const media = refreshed && !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
         coverThumbUrl: refreshed.coverThumbUrl, coverUrl: refreshed.coverUrl, image: desktopAlbumCover(refreshed),
         previewImages: refreshed.previewImages, count: refreshed.count ?? album.count, updatedAt: refreshed.updatedAt ?? album.updatedAt,
+        ...(refreshed.eventDate !== undefined ? { eventDate: refreshed.eventDate } : {}),
+        ...(refreshed.year !== undefined ? { year: refreshed.year } : {}),
       } : {};
       return {
         ...album, ...media,
@@ -446,14 +448,8 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
   const filtered = timeSort === 'default'
     ? matches.sort((a, b) => (time(a) - time(b)) * (sort?.order === 'asc' ? 1 : -1))
     : sortByEventTime(matches, timeSort);
-  const sortFolders = (items) => sortByEventTime(items, timeSort, (group) => {
-    // A folder uses its latest contained activity, including nested folders.
-    const members = treeAlbums(group, enrichedAlbums, groups);
-    return members.reduce((latest, album) => {
-      const time = eventTime(album);
-      return time === null ? latest : latest === null ? time : Math.max(latest, time);
-    }, null);
-  });
+  const sortFolders = (items) => sortByEventTime(items, timeSort,
+    (group) => folderLatestEventTime(group, enrichedAlbums, groups));
   const workspaceSearchAvailable = !unavailableFolder && view !== 'shared';
   React.useEffect(() => {
     onSearchScopeChange?.(currentGroup ? { folderId: currentGroup.id, name: currentGroup.name }
@@ -1180,7 +1176,7 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
           <div className={`acp-page-heading${currentGroup ? ' acp-current-folder-heading' : sharedView ? ' acp-shared-heading' : ''}`}><div className="acp-folder-heading-copy">{!currentGroup && <div className="acp-breadcrumb">{workspaceName} <span>/</span> 素材库</div>}
           <h1 {...(currentGroup ? { ...getGroupDropProps(currentGroup), 'aria-current': 'location' } : {})}>{sharedView && !query ? '共享' : currentGroup?.name || (query ? '搜索结果' : view === 'unfiled' ? '未归类' : '小组空间')}<span>{sharedView && !query ?
                   (shareCount == null ? '' : shareCount + ' 项') :
-                  currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${albums.length} 个相册`}</span></h1></div>
+                  currentGroup ? `${directFolderAlbums(currentGroup, albums).length} 个相册` : `${view === 'unfiled' ? filtered.length : albums.length} 个相册`}</span></h1></div>
           <div className="acp-heading-actions">{home && receivedCount > 0 && <button type="button" className="acp-shared-entry" onClick={() => selectView('shared')}>查看共享</button>}{!sharedView && <GalleryGlassSelect className="acp-time-sort" ariaLabel="按活动日期排序" placeholder="按活动日期排序" value={timeSort} options={TIME_SORT_OPTIONS} onChange={setTimeSort} />}{currentGroup && <CardActionMenu name={currentGroup.name} subject="文件夹" triggerLabel="文件夹功能"
             triggerClass="acp-heading-menu" open={collectionToolsOpen} setOpen={setCollectionToolsOpen} actions={[
               shareFolder && currentGroup.kind !== 'smart' && { label: '共享文件夹', Icon: IconShare, select: () => shareFolder(currentGroup) },
@@ -1584,52 +1580,85 @@ export default function AlbumDesktop({ currentUser, workspaceInfo, workspaceId =
   onOpen, onShare, sharingOpen, sort, folderStyle = 'glass', footer, onSearchScopeChange, searchRequest }) {
   const route = useNavigation();
   const unitId = workspaceId === undefined ? undefined : Number(workspaceId) || null;
-  const [initial, setInitial] = React.useState(null);
-  const [error, setError] = React.useState('');
   const [reload, setReload] = React.useState(0);
-  const previousSharingOpen = React.useRef(sharingOpen);
   const sharedFolderId = new URL(route.url, window.location.origin).searchParams.get('sharedFolder');
-  const showingSharedFolder = Boolean(sharedFolderId);
-  const sharedPreviewScope = React.useMemo(() => ({
-    userId: currentUser?.id, organizationId: currentUser?.organization_id, unitId,
-  }), [currentUser?.id, currentUser?.organization_id, unitId]);
+  const userId = currentUser?.id;
+  const organizationId = currentUser?.organization_id ?? currentUser?.organizationId;
+  const scope = React.useMemo(() => ({ userId, organizationId, unitId }), [userId, organizationId, unitId]);
   const openSharedFolder = (id) => navigate(albumLibraryLocation(window.location.href, { shareId: id }));
   const closeSharedFolder = () => {
     goBack(withoutParams(window.location.href, ['sharedFolder', 'sharedPath']));
   };
+
+  if (unitId === undefined || !userId) return <DesktopSkeleton />;
+  if (sharedFolderId) return <SharedFolderRoute key={JSON.stringify([sharedFolderId, scope])} shareId={sharedFolderId}
+    onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} previewScope={scope} />;
+
+  const workspaceName = workspaceInfo?.units?.find((unit) => Number(unit.id) === unitId)?.name || '历史相册';
+  // Discard the old snapshot in the same render that changes the workspace.
+  return <WorkspaceDesktop key={JSON.stringify([scope, reload])} scope={scope} footer={footer} userId={String(userId)}
+    workspaceName={workspaceName} organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'}
+    onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}
+    onReload={() => setReload((n) => n + 1)} sort={sort} folderStyle={folderStyle}
+    onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} />;
+}
+
+function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
+  const [initial, setInitial] = React.useState(null);
+  const [error, setError] = React.useState('');
+  const previousSharingOpen = React.useRef(sharingOpen);
+  const refreshSequence = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const data = await loadAlbumDesktop();
+    const actual = data.scope;
+    if (!actual || Number(actual.userId) !== Number(scope.userId) ||
+      (scope.organizationId != null && Number(actual.organizationId) !== Number(scope.organizationId)) ||
+      actual.unitId === undefined || Number(actual.unitId) !== Number(scope.unitId)) {
+      throw Object.assign(new Error('相册桌面与当前工作区不一致，请重新加载'), { code: 'DESKTOP_SCOPE_CHANGED' });
+    }
+    return data;
+  }, [scope]);
   React.useEffect(() => {
-    if (showingSharedFolder || unitId === undefined) return undefined;
-    let active = true;setInitial(null);setError('');
-    loadAlbumDesktop().then((data) => {if (active) setInitial(data);}).catch((err) => {if (active) setError(err?.message || '桌面加载失败');});
-    return () => {active = false;};
-  }, [currentUser?.id, unitId, reload, showingSharedFolder]);
+    let active = true;
+    load().then(data => {
+      if (active) setInitial(data);
+    }).catch(err => {
+      if (active) setError(err?.message || '桌面加载失败');
+    });
+    return () => {
+      active = false;
+      refreshSequence.current++;
+    };
+  }, [load]);
+
+  const ready = Boolean(initial);
   React.useEffect(() => {
-    if (showingSharedFolder || unitId === undefined) return undefined;
-    let active = true,sequence = 0;
+    const sharingClosed = previousSharingOpen.current && !sharingOpen;
+    previousSharingOpen.current = sharingOpen;
+    if (!ready) return undefined;
     const refresh = async () => {
       if (sharingOpen || document.hidden) return;
-      const requestId = ++sequence;
+      const requestId = ++refreshSequence.current;
       try {
-        const data = await loadAlbumDesktop();
-        if (active && requestId === sequence) setInitial((old) => old && Number(old.scope.userId) === Number(data.scope.userId) &&
-        Number(old.scope.organizationId) === Number(data.scope.organizationId) &&
-        Number(old.scope.unitId || 0) === Number(data.scope.unitId || 0) ?
-        { ...old, albums: data.albums, sharingStatuses: data.sharingStatuses, sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums } : old);
-      } catch (_) {/* Keep the last confirmed state if the workspace cannot be refreshed. */}
+        const data = await load();
+        if (requestId === refreshSequence.current) {
+          setInitial(old => old && { ...old, albums: data.albums, sharingStatuses: data.sharingStatuses,
+            sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums });
+        }
+      } catch (err) {
+        if (requestId !== refreshSequence.current) return;
+        if (err.status === 401 || err.status === 403 || err.code === 'AUTH_SESSION_CHANGED' || err.code === 'DESKTOP_SCOPE_CHANGED') {
+          setInitial(null);
+          setError(err.message || '无法访问当前工作区');
+        }
+      }
     };
-    if (previousSharingOpen.current && !sharingOpen) void refresh();
-    previousSharingOpen.current = sharingOpen;
+    if (sharingClosed) void refresh();
     document.addEventListener('visibilitychange', refresh);
-    return () => {active = false;document.removeEventListener('visibilitychange', refresh);};
-  }, [currentUser?.id, unitId, sharingOpen, showingSharedFolder]);
-  if (sharedFolderId) return unitId === undefined ? <DesktopSkeleton /> :
-    <SharedFolderRoute key={JSON.stringify([sharedFolderId, sharedPreviewScope])} shareId={sharedFolderId}
-      onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} previewScope={sharedPreviewScope} />;
-  if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={() => setReload((n) => n + 1)}>重新加载</Button></div>;
+    return () => document.removeEventListener('visibilitychange', refresh);
+  }, [load, ready, sharingOpen]);
+
+  if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={onReload}>重新加载</Button></div>;
   if (!initial) return <DesktopSkeleton />;
-  const workspaceName = workspaceInfo?.units?.find((unit) => Number(unit.id) === Number(workspaceInfo.activeUnitId))?.name || '历史相册';
-  return <DesktopContent footer={footer} key={`${currentUser.id}-${unitId || 'legacy'}-${reload}`} initial={initial} userId={String(currentUser.id)} workspaceName={workspaceName}
-  organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'} onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}
-  onReload={() => setReload((n) => n + 1)} sort={sort} folderStyle={folderStyle}
-  onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} />;
+  return <DesktopContent {...contentProps} initial={initial} sharingOpen={sharingOpen} onReload={onReload} />;
 }

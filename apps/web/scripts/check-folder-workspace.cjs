@@ -72,6 +72,47 @@ assert.equal(tree.folderAlbumCount(root, [...inputs, { id: 9, groups: ['0', '1',
 assert.equal(tree.folderAlbumCount(manual, inputs, [root, { ...manual, parentId: null }, nestedSmart]), 2);
 assert.equal(tree.folderAlbumCount(root, inputs, [root, { ...manual, parentId: null }, nestedSmart]), 1);
 
+const dateRoot = { id: 'date-root' };
+const left = { id: 'left', parentId: dateRoot.id };
+const right = { id: 'right', parentId: dateRoot.id };
+const older = { id: 'older' }, tied = { id: 'tied' }, undated = { id: 'undated' };
+const dateSmart = { id: 'smart', kind: 'smart', rule: { year: '2026' } };
+const datedFolders = [undated, dateRoot, older, tied, dateSmart, left, right];
+const newest = { id: 1, groups: ['right', 'left', 'left'], eventDate: '2026-03-01', year: '2026' };
+const legacy = { id: 2, groups: ['left'], eventDate: '1969-12-31' };
+const sameDay = { id: 1, groups: ['tied'], eventDate: '2026-03-01' };
+const dated = [
+  legacy, newest, sameDay, newest,
+  { id: 3, groups: ['older'], eventDate: '1970-01-01' },
+  { id: 4, groups: ['undated'], eventDate: 'invalid', createdAt: '2030-01-01' },
+  { id: 5, groups: ['undated'], eventDate: null },
+  { id: 6, groups: [], year: '2026', eventDate: '2090-01-01', isShared: true },
+];
+assert.deepEqual(tree.groupAlbums(dateRoot, dated, datedFolders), [legacy, newest, newest]);
+assert.deepEqual(tree.groupAlbums(tied, dated, datedFolders), [sameDay]);
+assert.deepEqual(tree.groupAlbums(dateRoot, [...dated].reverse(), datedFolders), [newest, newest, legacy]);
+assert.deepEqual(tree.groupAlbums(dateRoot, dated, datedFolders.map(folder =>
+  folder === left ? { ...folder, parentId: null } : folder)), [newest, newest]);
+const latest = folder => tree.folderLatestEventTime(folder, dated, datedFolders);
+assert.equal(latest(left), Date.parse('2026-03-01'));
+assert.equal(latest(older), 0);
+assert.equal(latest(undated), null);
+assert.equal(latest(dateSmart), Date.parse('2026-03-01'));
+assert.equal(tree.folderLatestEventTime(left, [legacy], datedFolders), Date.parse('1969-12-31'));
+assert.equal(tree.folderLatestEventTime(left, [{ ...newest, eventDate: '2027-05-01' }], datedFolders), Date.parse('2027-05-01'));
+const order = (folders, mode) => (mode === 'default' ? folders : [...folders].sort((a, b) => {
+  const aDate = latest(a), bDate = latest(b);
+  if (aDate === null || bDate === null) return aDate === bDate ? 0 : aDate === null ? 1 : -1;
+  return (aDate - bDate) * (mode === 'asc' ? 1 : -1);
+})).map(folder => folder.id);
+const sortable = datedFolders.slice(0, 5);
+assert.deepEqual(order(sortable, 'default'), ['undated', 'date-root', 'older', 'tied', 'smart']);
+assert.deepEqual(order(sortable, 'asc'), ['older', 'date-root', 'tied', 'smart', 'undated']);
+assert.deepEqual(order(sortable, 'desc'), ['date-root', 'tied', 'smart', 'older', 'undated']);
+const cyclic = [{ id: 'a', parentId: 'b' }, { id: 'b', parentId: 'a' }];
+const cyclicAlbums = [{ id: 10, groups: ['b', 'a', 'missing'] }];
+assert.deepEqual(tree.groupAlbums(cyclic[0], cyclicAlbums, cyclic), cyclicAlbums);
+
 const parents = Array.from({ length: 300 }, (_, i) => ({ id: 'parent-' + i }));
 const descendants = [...parents, ...parents.map(folder => ({ id: 'child-' + folder.id, parentId: folder.id }))];
 let membershipReads = 0;
@@ -85,4 +126,27 @@ assert.equal(membershipReads, 4000, 'Cold directory visits each album once');
 membershipReads = 0;
 assert.equal(countAll(), 4000);
 assert.equal(membershipReads, 0, 'Reopening a directory with the same catalog reuses the counts');
+
+const roots = parents.slice(0, 100);
+const largeTree = [...roots, ...roots.flatMap(folder => [
+  { id: 'left-' + folder.id, parentId: folder.id }, { id: 'right-' + folder.id, parentId: folder.id },
+])];
+let dateReads = 0;
+const largeCatalog = Array.from({ length: 10_000 }, (_, i) => {
+  const folder = roots[i % roots.length].id;
+  return { id: i, get groups() {
+    membershipReads++;
+    return ['left-' + folder, 'right-' + folder, 'left-' + folder];
+  }, get eventDate() {
+    dateReads++;
+    return '2026-06-03';
+  } };
+});
+assert.equal(roots.reduce((total, folder) => total + tree.groupAlbums(folder, largeCatalog, largeTree).length, 0), 10_000);
+assert.equal(membershipReads, 10_000, 'All rollups read the snapshot membership once');
+for (const folder of roots) assert.equal(tree.folderLatestEventTime(folder, largeCatalog, largeTree), Date.parse('2026-06-03'));
+assert.equal(dateReads, 10_000);
+for (const folder of [...roots].reverse()) assert.equal(tree.folderLatestEventTime(folder, largeCatalog, largeTree), Date.parse('2026-06-03'));
+assert.equal(membershipReads, 10_000);
+assert.equal(dateReads, 10_000, 'Resorting the same snapshot does not reread dates or placements');
 console.log('PASS: account style persistence, folder depth, cycles, direct previews and smart folders');

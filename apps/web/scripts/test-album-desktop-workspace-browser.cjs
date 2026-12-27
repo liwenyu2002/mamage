@@ -19,12 +19,24 @@ async function buildFixture() {
         return `
           import React from 'react';
           import { createAppRoot } from './createAppRoot';
+          import { bindTabWorkspace } from './services/sessionToken';
+          import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
           import AlbumDesktop from './AlbumDesktop';
           import './global.css';
-          const app = createAppRoot();
-          app.render(<AlbumDesktop currentUser={{ id: 7 }}
-            workspaceInfo={{ activeUnitId: 2, units: [{ id: 2, name: '测试小组' }] }}
-            folderStyle={new URLSearchParams(location.search).get('style') || 'classic'} onOpen={() => {}} />);
+
+          function Fixture() {
+            const [unitId, setUnitId] = React.useState(2);
+            React.useLayoutEffect(() => {
+              window.switchTestUnit = setUnitId;
+              window.desktopAtUnitSwitch = document.getElementById('root').textContent;
+              return bindTabWorkspace(workspaceHeaders(unitId));
+            }, [unitId]);
+            return <AlbumDesktop currentUser={{ id: 7, organization_id: 1 }}
+              workspaceInfo={{ activeUnitId: unitId, units: [{ id: 2, name: '测试小组' }, { id: 3, name: '另一小组' }] }}
+              folderStyle={new URLSearchParams(location.search).get('style') || 'classic'} onOpen={() => {}} />;
+          }
+
+          createAppRoot().render(<Fixture />);
         `;
       },
     }],
@@ -223,12 +235,151 @@ async function main() {
     await page.getByRole('alert').getByText('共享已失效，或你没有访问权限').waitFor();
     assert.equal(desktopReads, desktopReadsBeforeDeepLink, 'Opening a shared link does not reload the desktop catalog');
     assert.equal(await sharedFolder.count(), 0);
+    await checkUnfiledCount(browser, { html, files });
+    await checkDesktopScope(browser, { html, files });
     for (const style of ['classic', 'glass']) await checkFolderMemberships(browser, { html, files }, style);
     console.log('PASS: folder permissions, delayed saves, cancellation and undo in both views');
     console.log('PASS: shared list stays eager, detail code and authorized data load in parallel, lazy modal preserves keyboard interaction');
   } finally {
     await browser.close();
   }
+}
+
+function desktopSnapshot(unitId, albums = [], groups = []) {
+  return { albums, groups, sharedAlbums: [], sharedFolders: [], scope: { userId: 7, organizationId: 1, unitId },
+    preferences: { pins: [], recentItems: [], colors: {} }, canOrganize: true, workspaceRevision: 1, userRevision: 1 };
+}
+
+async function withDesktopFixture(browser, { html, files }, getDesktop, check) {
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: 'reduce' });
+  page.setDefaultTimeout(5000);
+  await page.route('**/*', async route => {
+    const { origin: requestOrigin, pathname } = new URL(route.request().url());
+    if (requestOrigin !== origin) return route.abort();
+    if (pathname === '/') return route.fulfill({ contentType: 'text/html', body: html });
+    const file = files.get(pathname);
+    if (file) return route.fulfill({ contentType: file.type === 'chunk' ? 'application/javascript' : 'text/css',
+      body: file.code || file.source });
+    if (pathname === '/api/album-desktop') return route.fulfill(await getDesktop(route.request()));
+    return route.abort();
+  });
+  try { await check(page); } finally { await page.close(); }
+}
+
+async function checkUnfiledCount(browser, fixture) {
+  const filed = { id: 10, name: 'Filed Album', count: 0 };
+  const unfiled = { id: 11, name: 'Unfiled Album', count: 0 };
+  const group = { id: 'folder', name: 'Fixture Folder', kind: 'manual', canEdit: true, projectIds: [10] };
+  let albums = [filed, unfiled];
+  await withDesktopFixture(browser, fixture, () => ({ json: desktopSnapshot(2, albums, [group]) }), async page => {
+    const url = origin + '/?folder=all&view=unfiled&style=glass';
+    const heading = page.getByRole('heading', { level: 1 });
+    await page.goto(url);
+    await page.getByText(unfiled.name, { exact: true }).waitFor();
+    assert.match(await heading.textContent(), /^未归类1 个相册$/);
+    assert.equal(await page.getByText(filed.name, { exact: true }).count(), 0);
+    await page.getByRole('button', { name: '选择', exact: true }).click();
+    await page.getByLabel('选择相册 ' + unfiled.name, { exact: true }).check();
+    assert.match(await heading.textContent(), /^未归类1 个相册$/);
+    albums = [filed];
+    await page.reload();
+    await page.getByText('这里还没有相册', { exact: true }).waitFor();
+    assert.match(await heading.textContent(), /^未归类0 个相册$/);
+    console.log('PASS: unfiled heading counts visible albums and shows zero for an empty view');
+  });
+}
+
+async function checkDesktopScope(browser, fixture) {
+  const albumA = { id: 20, name: 'Unit A Album', count: 0 };
+  const albumB = { id: 30, name: 'Unit B Album', count: 0 };
+  const pending = [];
+  const reads = [];
+  const deferDesktop = () => {
+    const request = Promise.withResolvers();
+    const response = Promise.withResolvers();
+    pending.push({ request, response });
+    return { requested: request.promise, respond: response.resolve };
+  };
+  const getDesktop = request => {
+    const unitId = Number(request.headers()['x-mamage-unit-id']);
+    reads.push(unitId);
+    const next = pending.shift();
+    assert.ok(next, 'unexpected desktop reload');
+    next.request.resolve(unitId);
+    return next.response.promise;
+  };
+  await withDesktopFixture(browser, fixture, getDesktop, async page => {
+    await page.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'fixture-token'));
+    const refresh = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+    const waitForResponse = status => page.waitForResponse(response =>
+      new URL(response.url()).pathname === '/api/album-desktop' && response.status() === status);
+    const settleResponse = async (request, response) => {
+      const done = waitForResponse(response.status || 200);
+      request.respond(response);
+      await (await done).finished();
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
+    const first = deferDesktop();
+    await page.goto(origin + '/?view=unfiled&style=glass');
+    assert.equal(await first.requested, 2);
+    first.respond({ json: desktopSnapshot(2, [albumA]) });
+    await page.getByText(albumA.name, { exact: true }).waitFor();
+    const staleA = deferDesktop();
+    await refresh();
+    assert.equal(await staleA.requested, 2);
+
+    const next = deferDesktop();
+    await page.evaluate(() => window.switchTestUnit(3));
+    assert.equal(await next.requested, 3);
+    assert.ok(!(await page.evaluate(() => window.desktopAtUnitSwitch)).includes(albumA.name),
+      'the first commit for the next workspace cannot contain the old album');
+    await page.getByText('正在加载小组空间…', { exact: true }).waitFor();
+    next.respond({ json: desktopSnapshot(3, [albumB]) });
+    const cardB = page.getByText(albumB.name, { exact: true });
+    await cardB.waitFor();
+    await settleResponse(staleA, { json: desktopSnapshot(2, [albumA]) });
+    assert.equal(await cardB.count(), 1);
+    assert.equal(await page.getByText(albumA.name, { exact: true }).count(), 0);
+
+    const directory = page.getByRole('navigation', { name: '相册目录' });
+    await directory.getByRole('button', { name: '小组空间', exact: true }).click();
+    await page.getByRole('heading', { level: 1, name: /小组空间/ }).waitFor();
+    await directory.getByRole('button', { name: /^未归类/ }).click();
+    await page.getByRole('heading', { level: 1, name: /未归类/ }).waitFor();
+    assert.deepEqual(reads, [2, 2, 3], 'browsing the workspace reuses the desktop snapshot');
+    await page.getByRole('button', { name: '选择', exact: true }).click();
+    const selection = page.getByLabel('选择相册 ' + albumB.name, { exact: true });
+    await selection.check();
+
+    const transient = deferDesktop();
+    await refresh();
+    assert.equal(await transient.requested, 3);
+    await settleResponse(transient, { status: 500, json: { message: '测试服务暂不可用' } });
+    assert.equal(await cardB.count(), 1, 'a transient failure preserves the confirmed workspace');
+    assert.equal(await selection.isChecked(), true, 'a transient failure preserves album selection');
+
+    const staleB = deferDesktop();
+    await refresh();
+    assert.equal(await staleB.requested, 3);
+    const revoked = deferDesktop();
+    await refresh();
+    assert.equal(await revoked.requested, 3);
+    revoked.respond({ status: 403, json: { message: '测试工作区权限已撤销' } });
+    const alert = page.getByRole('alert');
+    await alert.getByText('测试工作区权限已撤销').waitFor();
+    await settleResponse(staleB, { json: desktopSnapshot(3, [albumB]) });
+    assert.equal(await cardB.count(), 0, 'a delayed success cannot restore revoked data');
+    assert.equal(await selection.count(), 0);
+    assert.equal(await alert.count(), 1);
+
+    const retry = deferDesktop();
+    await alert.getByRole('button', { name: '重新加载' }).click();
+    assert.equal(await retry.requested, 3);
+    retry.respond({ json: desktopSnapshot(2, [albumA]) });
+    await alert.waitFor();
+    assert.equal(await page.getByText(albumA.name, { exact: true }).count(), 0, 'reject a response scoped to the wrong unit');
+    console.log('PASS: workspace switching, late responses, revocation and scoped retry');
+  });
 }
 
 async function checkFolderMemberships(browser, { html, files }, style) {

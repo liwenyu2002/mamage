@@ -93,6 +93,19 @@ export function folderMoveIssue(sourceId, targetId, groups) {
   return '';
 }
 
+function albumMembership(albums) {
+  let index = memberships.get(albums);
+  if (!index) {
+    const positions = new Map();
+    for (const [position, album] of albums.entries()) {
+      for (const id of new Set(album.groups)) append(positions, id, position);
+    }
+    index = { positions, direct: new Map(), subtrees: new WeakMap(), dates: new WeakMap(), latest: new WeakMap() };
+    memberships.set(albums, index);
+  }
+  return index;
+}
+
 export function directFolderAlbums(group, albums) {
   if (group.kind === 'smart') {
     const { year, group: requiredGroup, text } = group.rule || {};
@@ -100,14 +113,11 @@ export function directFolderAlbums(group, albums) {
       && (!year || album.year === year) && (!requiredGroup || album.groups.includes(requiredGroup))
       && (!text || album.name.includes(text)));
   }
-  if (!memberships.has(albums)) {
-    const byGroup = new Map();
-    for (const album of albums) {
-      for (const id of new Set(album.groups)) append(byGroup, id, album);
-    }
-    memberships.set(albums, byGroup);
-  }
-  return memberships.get(albums).get(group.id) || empty;
+  const { positions, direct } = albumMembership(albums);
+  const entries = positions.get(group.id);
+  if (!entries) return empty;
+  if (!direct.has(group.id)) direct.set(group.id, entries.map(position => albums[position]));
+  return direct.get(group.id);
 }
 
 export function groupsWithAlbumIds(groups, albums) {
@@ -121,7 +131,45 @@ export function groupAlbums(group, albums, groups = empty) {
   const ids = folderTree(groups).descendants.get(group.id);
   if (!ids) return empty;
   if (ids.size === 1) return directFolderAlbums(group, albums);
-  return albums.filter(album => album.groups.some(id => ids.has(id)));
+  const { positions, subtrees } = albumMembership(albums);
+  let snapshot = subtrees.get(groups);
+  if (!snapshot) {
+    snapshot = new Map();
+    subtrees.set(groups, snapshot);
+  }
+  if (!snapshot.has(group.id)) {
+    // Merge by source position: placements can overlap without collapsing
+    // distinct rows or changing the order of a sorted or filtered catalog.
+    const found = new Set();
+    for (const id of ids) {
+      for (const position of positions.get(id) || empty) found.add(position);
+    }
+    snapshot.set(group.id, [...found].sort((a, b) => a - b).map(position => albums[position]));
+  }
+  return snapshot.get(group.id);
+}
+
+// A folder sorts by its newest valid activity date, even in ascending mode.
+// Reuse the same album membership and date values across both sort directions.
+export function folderLatestEventTime(group, albums, groups = empty) {
+  const { dates, latest } = albumMembership(albums);
+  const smart = group.kind === 'smart';
+  const key = smart ? group : groupAlbums(group, albums, groups);
+  if (!latest.has(key)) {
+    const members = smart ? directFolderAlbums(group, albums) : key;
+    let newest = null;
+    for (const album of members) {
+      if (!dates.has(album)) {
+        const date = album.eventDate;
+        const time = date ? Date.parse(date) : NaN;
+        dates.set(album, Number.isFinite(time) ? time : null);
+      }
+      const time = dates.get(album);
+      if (time !== null && (newest === null || time > newest)) newest = time;
+    }
+    latest.set(key, newest);
+  }
+  return latest.get(key);
 }
 
 export function folderAlbumCount(group, albums, groups) {
