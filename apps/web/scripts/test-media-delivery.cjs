@@ -497,3 +497,56 @@ test('排版裁切和外部插图保留各自像素，外站拿不到凭证、�
   }
   assert.deepEqual(f.requests.map(r => r.path), ['/api/photos/delivery-sources', crop, illustration, proxy(8)]);
 });
+
+test('大稿交给图库时保留正文顺序和同张图的调色版与原图，稿件标题不会随公众号图片上传', async t => {
+  const f = fixture(t);
+  let plan;
+  await downloadImagePack({
+    baseName: '内部未发稿件', workspaceId: 23, onLargePack: data => { plan = data; },
+    photos: [displayProxy(8), proxy(3), proxy(8)].map((url, i) => ({
+      url, photoId: [8, 3, 8][i], fileSize: 17 * 1024 * 1024,
+    })),
+  });
+  assert.deepEqual(plan, {
+    zipName: '公众号图片.zip', photoIds: [8, 3], articlePack: {
+      platform: 'wechat_article', placements: [
+        { id: 8, variant: 'display' }, { id: 3, variant: 'original' }, { id: 8, variant: 'original' },
+      ],
+    },
+  });
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('11 张 9 MiB 预知大小的社交照片跳过本地原图请求，图题与首图编号一致', async t => {
+  const f = fixture(t);
+  const items = Array.from({ length: 11 }, (_, i) => ({ id: i + 2, url: displayProxy(i + 2),
+    fileSize: 9 * 1024 * 1024, manuscriptCaption: i ? '' : ' 首图说明 ' }));
+  let plan;
+  await downloadMediaDelivery({ ...input, photos: items, onLargePack: data => { plan = data; } });
+  assert.deepEqual(plan.photoIds, items.map(photo => photo.id));
+  assert.deepEqual(plan.articlePack.placements, items.map(({ id }) => ({ id, variant: 'display' })));
+  assert.deepEqual(plan.articlePack.texts, { title: input.title, body: input.body, captions: '图片/01_封面：首图说明' });
+  assert.equal(plan.zipName, '一张封面_图-xiaohongshu.zip');
+  assert.equal(JSON.stringify(plan).includes('ma=fixture'), false);
+  assert.deepEqual(f.requests, []);
+});
+
+test('上传时没有大小记录的单张大图可交给图库，裁切图和失败的鉴权不会触发替代下载', async t => {
+  const f = fixture(t, {
+    read: id => id === 10 ? new Response(null, { status: 403 })
+      : new Response(jpeg(id), { headers: { 'content-length': String(17 * 1024 * 1024) } }),
+    readPlacement: () => response(1),
+  });
+  const plans = [];
+  const onLargePack = data => { plans.push(data); };
+  await downloadMediaDelivery({ ...input, platform: 'weibo', photos: [{ id: 8 }], onLargePack });
+  assert.deepEqual(plans[0].articlePack.placements, [{ id: 8, variant: 'original' }]);
+  assert.equal(plans[0].articlePack.platform, 'weibo');
+  await assert.rejects(downloadImagePack({ workspaceId: 23, onLargePack, photos: [
+    { photoId: 8, url: displayProxy(8) }, { photoId: 1, url: 'data:image/jpeg;base64,/9j/' },
+  ] }), { code: 'DELIVERY_MEDIA_LIMIT' });
+  await assert.rejects(downloadMediaDelivery({ ...input, photos: [{ id: 10 }], onLargePack }), /无法读取配图/);
+  assert.equal(plans.length, 1);
+  assert.deepEqual(f.downloads, []);
+});

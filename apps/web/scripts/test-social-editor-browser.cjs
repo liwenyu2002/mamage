@@ -32,7 +32,7 @@ async function bundle() {
   const entry = output.find(file => file.isEntry).fileName;
   return {
     html: '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
-      styles + '<div id="root"></div><script type="module" src="/' + entry + '"></script>',
+      styles + '<div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="root"></div><script type="module" src="/' + entry + '"></script>',
     files: new Map(output.map(file => ['/' + file.fileName, file])),
   };
 }
@@ -164,6 +164,57 @@ async function checkZip(page, mock, photosInOrder, title, body, bytes, channel) 
   return zip;
 }
 
+async function verifyLargeDelivery(page, order, title, body) {
+  const requests = [];
+  const start = page.getByRole('button', { name: '下载图文包', exact: true });
+  const dialog = page.getByRole('dialog', { name: '照片较大，交给图库打包？' });
+  const confirm = dialog.getByRole('button', { name: '交给图库打包', exact: true });
+  const image = '**/api/image/delivery-' + order[0] + '.png*';
+  await page.route(image, route => route.fulfill({
+    contentType: 'image/png', headers: { 'content-length': String(18 * 1024 * 1024) }, body: 'oversized',
+  }));
+  await page.route('**/api/photos/zip-ticket', route => {
+    requests.push(route.request());
+    // A server from before publication packs would issue a generic, unordered ZIP here.
+    return route.fulfill({ json: { ticket: 'native-' + requests.length, articlePack: requests.length > 1 } });
+  });
+  // Browser download-manager requests may bypass Playwright's page routes.
+  // The server integration test redeems this kind of ticket and verifies its bytes.
+  await page.evaluate(() => {
+    const click = HTMLAnchorElement.prototype.click;
+    window.handoffs = [];
+    HTMLAnchorElement.prototype.click = function () {
+      if (this.pathname !== '/api/photos/zip') return click.call(this);
+      window.handoffs.push([this.pathname, this.search, this.download]);
+    };
+  });
+
+  await start.click();
+  await dialog.getByText(/11 张照片编号和文案/).waitFor();
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await start.waitFor();
+  assert.equal(requests.length, 0, 'unapproved text stayed in the tab');
+  await start.click();
+  await confirm.click();
+  await page.getByText(/图库暂不支持大稿打包/).first().waitFor();
+  assert.deepEqual(await page.evaluate(() => window.handoffs), [], 'a generic ticket cannot silently lose text or order');
+  await start.click();
+  await confirm.click();
+  await page.waitForFunction(() => window.handoffs.length === 1);
+  assert.equal(requests.length, 2);
+  const request = requests[1];
+  assert.equal(request.method(), 'POST');
+  assert.equal(request.headers().authorization, 'Bearer ' + token);
+  assert.equal(request.headers()['x-mamage-unit-id'], '82');
+  const { photoIds, articlePack } = request.postDataJSON();
+  assert.deepEqual(photoIds, order);
+  assert.deepEqual(articlePack.placements, order.map(id => ({ id, variant: 'display' })));
+  assert.deepEqual(articlePack.texts, { title, body });
+  assert.equal(articlePack.platform, 'xiaohongshu');
+  assert.deepEqual(await page.evaluate(() => window.handoffs), [['/api/photos/zip', '?ticket=native-2', title + '-xiaohongshu.zip']]);
+  await page.unroute(image);
+}
+
 async function verify(page, mock, { channel, mode, width }, bytes) {
   const weibo = channel === 'weibo';
   const button = name => page.getByRole('button', { name, exact: true });
@@ -261,6 +312,10 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   await copy(page, button(weibo ? '复制全文' : '复制正文+话题'), fullCopy);
   await button('撤销编辑').click();
   await checkOrder(order);
+  if (!weibo && mode === 'manual') {
+    await verifyLargeDelivery(page, order, title, fullCopy);
+    assert.deepEqual(mock.deliveries.splice(0), [order, order, order], 'each retry reassesses the current gallery renditions');
+  }
   if (mode === 'manual') await checkZip(page, mock, order, title, fullCopy, bytes, channel);
   await button('重做编辑').click();
   await checkOrder(shortened);

@@ -61,10 +61,14 @@ export function galleryOriginalId(value, explicitId) {
 // The proxy signs a storage key. With no original flag it resolves that key
 // to the gallery's saved edit at read time. Only carry the editor's variant,
 // never the placement's stale signature, thumbnail path or arbitrary options.
+export function galleryDeliveryVariant(placement) {
+  const current = photoAddress(placement);
+  return managed(current) && current.searchParams.get('original') !== '1' ? 'display' : 'original';
+}
+
 export function galleryDeliveryUrl(freshOriginal, placement) {
   if (!freshOriginal) return null;
-  const current = photoAddress(placement);
-  if (!managed(current) || current.searchParams.get('original') === '1') return freshOriginal;
+  if (galleryDeliveryVariant(placement) === 'original') return freshOriginal;
   const displayed = new URL(freshOriginal, window.location.origin);
   displayed.searchParams.delete('original');
   return displayed.pathname + displayed.search;

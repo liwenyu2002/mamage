@@ -660,15 +660,22 @@ function MotionModal({ visible, onCancel, className = '', ...rest }) {
   }} className={cx('mamage-motion-modal', leaving && 'is-leaving', className)} />;
 }
 
-Modal.confirm = function confirm({ title = '确认操作', content, okText = '确定', cancelText = '取消', okButtonProps, onOk, onCancel } = {}) {
+Modal.confirm = function confirm({ title = '确认操作', content, okText = '确定', cancelText = '取消', okButtonProps, onOk, onCancel, signal } = {}) {
   if (typeof document === 'undefined') return;
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   const cleanup = () => {
+    signal?.removeEventListener('abort', cancel);
     root.unmount();
     host.remove();
   };
+  const cancel = async () => {
+    signal?.removeEventListener('abort', cancel);
+    try { await onCancel?.(); } finally { cleanup(); }
+  };
+  if (signal?.aborted) { void cancel(); return; }
+  signal?.addEventListener('abort', cancel, { once: true });
 
   function ConfirmModal() {
     const confirmMask = React.useRef(null);
@@ -681,10 +688,9 @@ Modal.confirm = function confirm({ title = '确认操作', content, okText = '�
         title={title}
         maskRef={confirmMask}
         lockWhilePending
-        onCancel={async () => {
-          try { await onCancel?.(); } finally { cleanup(); }
-        }}
+        onCancel={cancel}
         onOk={async () => {
+          signal?.removeEventListener('abort', cancel);
           await onOk?.();
           cleanup();
         }}

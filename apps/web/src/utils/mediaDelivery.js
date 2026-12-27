@@ -3,7 +3,7 @@ import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
 import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
-import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryDeliveryVariant, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
 import { parseRecordId } from './recordId.js';
 import { workspaceHeaders } from './workspaceHeaders.mjs';
 
@@ -101,7 +101,7 @@ function createZipBlob(files, encoder) {
   return new Blob([...parts, ...directory, end.buffer], { type: 'application/zip' });
 }
 
-export async function downloadMediaDelivery({ title, body, photos, platform, workspaceId, signal, onProgress }) {
+export async function downloadMediaDelivery({ title, body, photos, platform, workspaceId, signal, onProgress, onLargePack }) {
   if (signal?.aborted) throw abortReason(signal);
   if (typeof platform !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(platform)) {
     throw new Error('请选择有效交付平台');
@@ -135,7 +135,7 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
     }
     if (captions.length) textFiles.push(['图题.txt', captions.join('\n\n')]);
   }
-  return saveArchive({ ids, photos, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress });
+  return saveArchive({ ids, photos, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress, onLargePack });
 }
 
 function layoutSource(photo, index) {
@@ -156,18 +156,49 @@ function layoutSource(photo, index) {
   throw new Error(`第 ${index + 1} 张配图地址不可用`);
 }
 
-export async function downloadImagePack({ photos, baseName, workspaceId, signal, onProgress }) {
+export async function downloadImagePack({ photos, baseName, workspaceId, signal, onProgress, onLargePack }) {
   if (!Array.isArray(photos) || !photos.length) throw new Error('没有可下载的图片');
   if (photos.length >= 65535) throw new Error('图片数量超过 ZIP 上限');
   const digits = Math.max(2, String(photos.length).length);
   return saveArchive({
     ids: Array.from(photos, layoutSource), photos, title: String(baseName || '公众号'), platform: '图片',
     textFiles: [], encoder: new TextEncoder(), nameFor: i => '图' + String(i + 1).padStart(digits, '0'),
-    workspaceId, signal, onProgress,
+    workspaceId, signal, onProgress, onLargePack,
   });
 }
 
-async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }) {
+function archiveName(title, platform) {
+  const safeTitle = Array.from(title).slice(0, 64).join('').replace(/[\\/:*?"<>|]/g, '_')
+    .replace(/\p{Cc}/gu, '').trim().replace(/[. ]+$/, '');
+  return `${safeTitle || '图文交付'}-${platform}.zip`;
+}
+
+const mediaLimit = () => Object.assign(new Error('图片合计超过 96 MiB，请减少照片后重试'), { code: 'DELIVERY_MEDIA_LIMIT' });
+
+async function saveArchive(options) {
+  const { ids, photos, textFiles, platform, title, onLargePack, signal } = options;
+  const imageOnly = !textFiles.length;
+  const canStream = onLargePack && ids.length && ids.length <= 1000 && ids.every(Number.isSafeInteger) &&
+    (imageOnly || platform === 'xiaohongshu' || platform === 'weibo');
+  try {
+    return await saveLocalArchive(options, canStream);
+  } catch (error) {
+    if (!canStream || error?.code !== 'DELIVERY_MEDIA_LIMIT' || signal?.aborted) throw error;
+    // Only IDs and renditions leave the editor. Embedded crops and imported art
+    // must retain their own pixels, even if a source photo ID was recorded.
+    const placements = ids.map((id, i) => ({ id, variant: galleryDeliveryVariant(placementUrl(photos[i])) }));
+    const articlePack = { platform: imageOnly ? 'wechat_article' : platform, placements };
+    if (!imageOnly) {
+      articlePack.texts = { title: textFiles[0][1], body: textFiles[1][1] };
+      if (textFiles[2]) articlePack.texts.captions = textFiles[2][1];
+    }
+    return onLargePack({
+      photoIds: [...new Set(ids)], articlePack, zipName: imageOnly ? '公众号图片.zip' : archiveName(title, platform),
+    });
+  }
+}
+
+async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }, canStream) {
   const unitId = workspaceId == null || workspaceId === 'legacy' ? null : parseRecordId(workspaceId);
   if (workspaceId != null && workspaceId !== 'legacy' && !unitId) throw new Error('工作空间无效');
   const token = getToken();
@@ -206,6 +237,17 @@ async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, e
     const headers = sessionHeaders(token, { ...workspaceHeaders(unitId), 'Content-Type': 'application/json' });
     let done = 0, mediaBytes = 0;
     onProgress?.({ done, total: ids.length });
+    // Known sizes can avoid reading the same camera files twice. Size hints
+    // are optional. Unknown sizes still encounter the exact streaming limits.
+    if (canStream) {
+      let bytes = 0;
+      for (const photo of photos) {
+        const size = photo.fileSize;
+        if (!Number.isSafeInteger(size) || size <= 0) continue;
+        bytes += size;
+        if (size > MAX_IMAGE_BYTES || bytes > MAX_MEDIA_BYTES) throw mediaLimit();
+      }
+    }
     const sources = await loadPhotoSources(ids, photos, headers, controller.signal, check);
     // One authorization per photo ID, one byte stream per distinct rendition.
     const selections = new Map();
@@ -227,9 +269,7 @@ async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, e
             check();
             // Repeated entries share a read but each consumes part of the archive budget.
             mediaBytes += bytes * count;
-            if (mediaBytes > MAX_MEDIA_BYTES) {
-              throw Object.assign(new Error('图片合计超过 96 MiB，请减少照片后重试'), { code: 'DELIVERY_MEDIA_LIMIT' });
-            }
+            if (mediaBytes > MAX_MEDIA_BYTES) throw mediaLimit();
             crc = updateCrc32(crc, chunk);
           },
         });
@@ -242,7 +282,9 @@ async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, e
       } catch (error) {
         const message = error?.message || '读取失败';
         const failure = new Error(`第 ${index + 1} 张照片打包失败：${message}`, { cause: error });
-        if (error?.code === 'DELIVERY_MEDIA_LIMIT') failure.code = error.code;
+        if (error?.code === 'DELIVERY_MEDIA_LIMIT' || error?.code === 'IMAGE_FILE_TOO_LARGE') {
+          failure.code = 'DELIVERY_MEDIA_LIMIT';
+        }
         cancel(failure);
         throw cancellation;
       }
@@ -263,12 +305,10 @@ async function saveArchive({ ids, photos, textFiles, title, platform, nameFor, e
     check();
     const archive = createZipBlob(files, encoder);
     check();
-    const safeTitle = Array.from(title).slice(0, 64).join('').replace(/[\\/:*?"<>|]/g, '_')
-      .replace(/\p{Cc}/gu, '').trim().replace(/[. ]+$/, '');
     awaitingArchiveRelease = true;
     const releaseArchive = () => { awaitingArchiveRelease = false; };
     try {
-      downloadBlob(archive, `${safeTitle || '图文交付'}-${platform}.zip`, { onRelease: releaseArchive });
+      downloadBlob(archive, archiveName(title, platform), { onRelease: releaseArchive });
     } catch (error) {
       releaseArchive();
       throw error;

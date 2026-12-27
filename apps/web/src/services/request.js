@@ -49,6 +49,7 @@ async function request(path, options = {}) {
   const fetchOpts = { method, headers, credentials: options.credentials || 'same-origin' };
 
   if (options.cache) fetchOpts.cache = options.cache;
+  if (options.redirect === 'error') fetchOpts.redirect = 'error';
 
   // GET 参数拼接
   if (method === 'GET' && options.data && Object.keys(options.data).length) {

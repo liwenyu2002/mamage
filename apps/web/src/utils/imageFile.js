@@ -21,6 +21,10 @@ function imageFormat(bytes) {
 
 const abortReason = signal => signal.reason ?? new DOMException('已取消读取图片', 'AbortError');
 
+function tooLarge() {
+  return Object.assign(new Error('图片超过体积上限'), { code: 'IMAGE_FILE_TOO_LARGE' });
+}
+
 async function readBoundedImage(response, maxBytes, type, { signal, onBytes }) {
   const reader = response.body?.getReader();
   if (!reader) throw new Error('无法流式读取配图');
@@ -31,12 +35,12 @@ async function readBoundedImage(response, maxBytes, type, { signal, onBytes }) {
   signal?.addEventListener('abort', cancel, { once: true });
   try {
     if (signal?.aborted) throw abortReason(signal);
-    if (Number(response.headers.get('content-length')) > maxBytes) throw new Error('图片超过体积上限');
+    if (Number(response.headers.get('content-length')) > maxBytes) throw tooLarge();
     for (;;) {
       const { done, value } = await reader.read();
       if (signal?.aborted) throw abortReason(signal);
       if (done) break;
-      if (size + value.byteLength > maxBytes) throw new Error('图片超过体积上限');
+      if (size + value.byteLength > maxBytes) throw tooLarge();
       onBytes?.(value.byteLength, value);
       if (size < header.length) header.set(value.subarray(0, header.length - size), size);
       size += value.byteLength;
