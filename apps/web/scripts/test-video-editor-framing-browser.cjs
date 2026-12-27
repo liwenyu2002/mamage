@@ -494,6 +494,9 @@ test('editor exports mixed album footage and recovers playback and separate plat
       if (url.pathname === '/api/video-projects' && route.request().method() === 'GET') {
         return route.fulfill({ json: { projects: [] } });
       }
+      if (url.pathname === '/api/video-projects/1' && route.request().method() === 'GET') {
+        return route.fulfill({ json: { project: { id: '1', version: 1, project: savedProject } } });
+      }
       if (url.pathname === '/api/video-projects' || url.pathname === '/api/video-projects/1') {
         savedProject = route.request().postDataJSON().project;
         return route.fulfill({ json: { project: { id: '1', version: route.request().method() === 'POST' ? 1 : 2 } } });
@@ -629,10 +632,12 @@ test('editor exports mixed album footage and recovers playback and separate plat
     await publication.getByRole('button', { name: '复制正文与话题', exact: true }).click();
     assert.equal(await page.evaluate(() => window.videoFixtureClipboard), `${socialText}\n\n${topics}`);
     await platform.selectOption('douyin');
-    assert.equal(await title.count(), 0);
+    assert.equal(await title.inputValue(), '', '抖音不带入上一平台的手写标题');
     assert.equal(await text.inputValue(), '采访原片\n\n这是会场');
     assert.equal(await publication.getByLabel('话题', { exact: true }).inputValue(), '');
     await page.evaluate(() => { window.blockPublicationWrites = false; });
+    const douyinTitle = '现场对话';
+    await title.fill(douyinTitle);
     const douyinText = '用于抖音的现场视频';
     await text.fill(douyinText);
     await publication.getByText('小红书文案未保存到本机。', { exact: true }).waitFor();
@@ -664,6 +669,7 @@ test('editor exports mixed album footage and recovers playback and separate plat
     assert.equal(await text.inputValue(), socialText);
     assert.equal(await publication.getByLabel('话题', { exact: true }).inputValue(), topics);
     await platform.selectOption('douyin');
+    assert.equal(await title.inputValue(), douyinTitle);
     assert.equal(await text.inputValue(), douyinText);
     assert.ok(savedPayloads.every(payload => !payload?.includes('#ICAIS')), 'publication text is not part of project requests');
 
