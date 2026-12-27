@@ -54,16 +54,17 @@ async function updateCurrentPublication(db, { projectId, platform, revision, dra
     [revision, draftJson, projectId, platform]);
 }
 
-async function insertPublicationSnapshots(db, { projectId, jobId, fingerprint }) {
+async function insertPublicationSnapshots(db, { projectId, jobId, fingerprint, revisions }) {
+  const selections = Object.entries(revisions);
   const [result] = await db.query(
     `INSERT INTO video_publications (project_id, render_job_id, platform, revision, draft_json, updated_at)
       SELECT d.project_id, j.id, d.platform, d.revision, d.draft_json, d.updated_at
         FROM video_publications d JOIN video_render_jobs j ON j.id = CAST(? AS UNSIGNED) AND j.project_id = d.project_id
        WHERE d.project_id = CAST(? AS UNSIGNED) AND d.render_job_id = 0
-         AND BINARY d.platform IN ('wechat', 'douyin', 'xiaohongshu')
+         AND (${selections.map(() => '(BINARY d.platform = ? AND d.revision = ?)').join(' OR ')})
          AND BINARY CASE WHEN JSON_VALID(d.draft_json)
            THEN JSON_EXTRACT(d.draft_json, '$.reviewedCut.fingerprint') END = BINARY JSON_QUOTE(?)`,
-    [jobId, projectId, fingerprint]);
+    [jobId, projectId, ...selections.flat(), fingerprint]);
   return result.affectedRows;
 }
 

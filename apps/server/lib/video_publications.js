@@ -118,6 +118,15 @@ function validatePublicationUpdate(platform, input) {
   return { platform, expectedRevision, draftJson };
 }
 
+function publicationRevisionSelection(value) {
+  if (value === undefined) return {};
+  if (!record(value)) return null;
+  for (const [platform, revision] of Object.entries(value)) {
+    if (!platforms.has(platform) || !integer(revision) || revision > MAX_REVISION) return null;
+  }
+  return value;
+}
+
 function publicationItem(row) {
   return { platform: row.platform, revision: Number(row.revision), updatedAt: row.updated_at,
     draft: normalizeDraft(JSON.parse(row.draft_json), true) };
@@ -140,11 +149,18 @@ async function savePublication(pool, access, { platform, expectedRevision, draft
   });
 }
 
-async function snapshotPublications(connection, { projectId, jobId, fingerprint }) {
+async function snapshotPublications(connection, { projectId, jobId, fingerprint, revisions }) {
   projectId = publicationId(projectId);
   jobId = publicationId(jobId);
   if (!projectId || !jobId || !publicationFingerprint(fingerprint)) throw invalid();
-  return dao.insertPublicationSnapshots(connection, { projectId, jobId, fingerprint });
+  const selected = publicationRevisionSelection(revisions);
+  if (!selected) throw invalid('INVALID_PUBLICATION_REVISIONS');
+  const count = Object.keys(selected).length;
+  if (!count) return 0;
+  const inserted = await dao.insertPublicationSnapshots(connection, { projectId, jobId, fingerprint, revisions: selected });
+  if (inserted !== count) throw invalid('VIDEO_PUBLICATION_CHANGED', 409);
+  return inserted;
 }
 
-module.exports = { publicationFingerprint, publicationId, publicationItem, validatePublicationUpdate, savePublication, snapshotPublications };
+module.exports = { publicationFingerprint, publicationId, publicationItem, publicationRevisionSelection,
+  validatePublicationUpdate, savePublication, snapshotPublications };

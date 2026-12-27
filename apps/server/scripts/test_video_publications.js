@@ -134,10 +134,15 @@ test('snapshot contract rejects rounded identifiers and invalid fingerprints bef
   assert.ok(publicationFingerprint('0'));
   assert.ok(publicationFingerprint('0123456789abcdef'));
   for (const invalid of ['', 'ABC', '9'.repeat(17), null, 42]) assert.equal(publicationFingerprint(invalid), false);
-  for (affectedRows of [0, 1, 2, 3]) {
-    assert.equal(await snapshotPublications(connection, { projectId: '9007199254740993', jobId: '5', fingerprint: 'abc' }), affectedRows);
-  }
-  assert.deepEqual(calls[0].params, ['5', '9007199254740993', 'abc']);
+  const input = { projectId: '9007199254740993', jobId: '5', fingerprint: 'abc' };
+  assert.equal(await snapshotPublications(connection, input), 0);
+  assert.equal(calls.length, 0);
+  const selected = { ...input, revisions: { wechat: 2, douyin: 1 } };
+  affectedRows = 1;
+  await assert.rejects(snapshotPublications(connection, selected), { code: 'VIDEO_PUBLICATION_CHANGED', status: 409 });
+  affectedRows = 2;
+  assert.equal(await snapshotPublications(connection, selected), 2);
+  assert.deepEqual(calls[0].params, ['5', '9007199254740993', 'wechat', 2, 'douyin', 1, 'abc']);
 });
 
 test('routes reject invalid writes, round-trip exact unit IDs, and do not cache private reads', async () => {
@@ -242,10 +247,10 @@ test('isolated MySQL enforces current ownership, concurrent revisions, and immut
       [JSON.stringify(draft('相邻工程'))]);
     assert.deepEqual((await get()).body.items.map(item => item.platform), ['douyin', 'wechat', 'xiaohongshu']);
 
-    const snapshot = (jobId, fingerprint = 'a12') => withTransaction(pool,
-      connection => snapshotPublications(connection, { projectId: id, jobId, fingerprint }));
-    assert.equal(await snapshot('55'), 0, 'a job from another project cannot bind this publication');
-    assert.equal(await snapshot('57', 'ff'), 0, 'no publication was reviewed against this cut');
+    const snapshot = (jobId, fingerprint = 'a12', revisions = { wechat: 1 }) => withTransaction(pool,
+      connection => snapshotPublications(connection, { projectId: id, jobId, fingerprint, revisions }));
+    await assert.rejects(snapshot('55'), { code: 'VIDEO_PUBLICATION_CHANGED' }, 'a job from another project cannot bind this publication');
+    await assert.rejects(snapshot('57', 'ff'), { code: 'VIDEO_PUBLICATION_CHANGED' }, 'no publication was reviewed against this cut');
     assert.equal(await snapshot(jobId), 1);
     assert.equal((await render()).status, 404);
     assert.deepEqual((await render('51')).body, { items: [] });
@@ -262,7 +267,7 @@ test('isolated MySQL enforces current ownership, concurrent revisions, and immut
     assert.deepEqual((await render()).body, { items: [saved] });
     assert.equal((await put('douyin', 1, draft('已核对抖音文案'))).status, 200);
     assert.equal((await put('xiaohongshu', 1, draft('已核对小红书文案'))).status, 200);
-    assert.equal(await snapshot('56'), 3, 'the older matching render snapshot is not copied again');
+    assert.equal(await snapshot('56', 'a12', { wechat: 2, douyin: 2, xiaohongshu: 2 }), 3);
 
     assert.equal((await render(jobId, { unit: '4294967295' })).status, 404);
     assert.equal((await render(jobId, { user: { id: 9, organization_id: 2 } })).status, 404);

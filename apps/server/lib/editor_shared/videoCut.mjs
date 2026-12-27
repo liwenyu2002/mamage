@@ -7,7 +7,11 @@ export function videoCutFingerprint({ aspectRatio, clips, audioClips, captions, 
   const usedSources = sources.filter(source => source && usedIds.has(String(source.id)))
     .map(source => ({ id: source.id, assetId: renderSourceAssetId(source) || source.assetId,
       productionPhotoId: source.productionPhotoId, name: source.name }))
-    .sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    // Browser and worker may use different locale collations.
+    .sort((a, b) => {
+      const left = String(a.id), right = String(b.id);
+      return left < right ? -1 : left > right ? 1 : 0;
+    });
   const json = JSON.stringify([aspectRatio, clips, audioClips, captions, usedSources], (_, value) =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))

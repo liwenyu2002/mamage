@@ -210,15 +210,41 @@ test('video handoff binds immutable publication revisions to the rendered projec
   expectStatus(await put(first, 'xiaohongshu', 1, { body: '字'.repeat(90000), topics: '' }), 413);
   assert.equal(expectStatus(await first('/40'), 200).project.version, 9);
 
-  const request = { ...submitCut, clientRequestId: 'hand-off-9', burnCaptions: true };
+  const renderCounts = async () => {
+    const [[counts]] = await pool.query(
+      'SELECT (SELECT COUNT(*) FROM video_render_jobs) AS jobs,' +
+      ' (SELECT COUNT(*) FROM video_publications WHERE render_job_id<>0) AS snapshots,' +
+      ' (SELECT COUNT(*) FROM fixture_render_queue) AS queue');
+    return counts;
+  };
+  const before = await renderCounts();
+  for (const publicationRevisions of [null, [], '', { wechat: 0 }, { wechat: -1 }, { wechat: 1.5 },
+    { wechat: '2' }, { douyin: 2 ** 32 }, { bilibili: 1 }, JSON.parse('{"__proto__":1}')]) {
+    assert.equal(expectStatus(await first(submit, 'POST', { ...submitCut, publicationRevisions }), 400).error,
+      'INVALID_PUBLICATION_REVISIONS');
+  }
+  for (const publicationRevisions of [{ wechat: 1 }, { wechat: 2, douyin: 2 }, { wechat: 2, xiaohongshu: 1 }]) {
+    assert.equal(expectStatus(await first(submit, 'POST', { ...submitCut, publicationRevisions }), 409).error,
+      'VIDEO_PUBLICATION_CHANGED');
+  }
+  assert.equal(expectStatus(await first('/41/render', 'POST', { ...submitCut, publicationRevisions: { wechat: 2 } }), 409).error,
+    'VIDEO_PUBLICATION_CHANGED', 'a revision on another project is unavailable');
+  assert.deepEqual(await renderCounts(), before, 'a conflicting selection never keeps a partial snapshot or queues a render');
+  const eligibleUnchecked = await put(second, 'xiaohongshu', 1, { ...draft('已核对但未勾选') });
+  assert.equal(expectStatus(eligibleUnchecked, 200).item.revision, 2);
+
+  const request = { ...submitCut, publicationRevisions: { wechat: 2, douyin: 1 }, clientRequestId: 'hand-off-9', burnCaptions: true };
   expectStatus(await first(submit, 'POST', { ...request, clientRequestId: 'bad id' }), 400);
-  const concurrentRenders = await Promise.all([first(submit, 'POST', request), second(submit, 'POST', request)]);
+  const reordered = { ...request, publicationRevisions: { douyin: 1, wechat: 2 } };
+  const concurrentRenders = await Promise.all([first(submit, 'POST', request), second(submit, 'POST', reordered)]);
   const submittedOnce = concurrentRenders.map(response => expectStatus(response, 202));
   const paired = submittedOnce[0].job;
   assert.equal(submittedOnce[1].job.id, paired.id, 'two devices retrying the same request enqueue just one render');
   assert.equal(submittedOnce.filter(item => item.replayed).length, 1);
   assert.equal(paired.options.publicationCount, 2);
   assert.equal(paired.options.projectVersion, 9);
+  assert.deepEqual(paired.options.submission.publicationRevisions, request.publicationRevisions);
+  assert.doesNotMatch(JSON.stringify(paired.options), /甲设备修订|乙设备修订|抖音稿|已核对但未勾选/);
   assert.equal(paired.status, 'queued');
   expectStatus(await second(snapshot(paired.id)), 404);
   assert.deepEqual(expectStatus(await second(history), 200).renderHistory.jobs, []);
@@ -230,9 +256,21 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.equal(retried.replayed, true);
   const changedDelivery = { ...request, burnCaptions: false };
   assert.equal(expectStatus(await first(submit, 'POST', changedDelivery), 409).error, 'VIDEO_RENDER_REQUEST_CHANGED');
+  for (const publicationRevisions of [{ wechat: 3, douyin: 1 }, { douyin: 1 }, {}]) {
+    assert.equal(expectStatus(await first(submit, 'POST', { ...request, publicationRevisions }), 409).error,
+      'VIDEO_RENDER_REQUEST_CHANGED');
+  }
   assert.equal(expectStatus(await second('/40'), 200).project.version, 9);
-  const later = expectStatus(await second(submit, 'POST', submitCut), 202).job;
+  const later = expectStatus(await second(submit, 'POST', { ...submitCut, publicationRevisions: { wechat: 3, douyin: 1 } }), 202).job;
   assert.equal(later.options.publicationCount, 2);
+
+  const onlyVideoRequest = { ...submitCut, clientRequestId: 'video-only-9' };
+  const videoOnly = expectStatus(await first(submit, 'POST', onlyVideoRequest), 202).job;
+  const emptyMap = expectStatus(await second(submit, 'POST', { ...onlyVideoRequest, publicationRevisions: {} }), 202);
+  assert.equal(emptyMap.replayed, true);
+  assert.equal(emptyMap.job.id, videoOnly.id);
+  const explicitVideoOnly = expectStatus(await first(submit, 'POST', { ...submitCut, publicationRevisions: {} }), 202).job;
+  for (const job of [videoOnly, explicitVideoOnly]) assert.equal(job.options.publicationCount ?? 0, 0);
 
   const changed = { ...project, clips: [{ ...clip, outPoint: 3 }] };
   const changedCut = videoCutFingerprint(changed);
@@ -240,12 +278,24 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.equal(expectStatus(await second('/40', 'PUT', { expectedVersion: 9, project: changed }), 200).project.version, 10);
   assert.equal(expectStatus(await first(submit, 'POST', submitCut), 409).error, 'VIDEO_PROJECT_CHANGED');
   assert.equal(expectStatus(await first(submit, 'POST', request), 202).job.id, paired.id);
-  expectStatus(await first(submit, 'POST', { publicationCutFingerprint: changedCut }), 400);
+  assert.equal(expectStatus(await first(submit, 'POST', {
+    publicationCutFingerprint: changedCut, publicationRevisions: { wechat: 3 },
+  }), 400).error, 'INVALID_PROJECT_VERSION');
+  assert.equal(expectStatus(await first(submit, 'POST', {
+    expectedVersion: 10, publicationRevisions: { wechat: 3 },
+  }), 400).error, 'INVALID_PUBLICATION_CUT');
   for (const fingerprint of ['ABC', 'f'.repeat(17), null]) {
     assert.equal(expectStatus(await first(submit, 'POST', {
       expectedVersion: 10, publicationCutFingerprint: fingerprint,
     }), 400).error, 'INVALID_PUBLICATION_CUT');
   }
+  const beforeCutConflicts = await renderCounts();
+  for (const fingerprint of [cut, changedCut]) {
+    assert.equal(expectStatus(await first(submit, 'POST', {
+      expectedVersion: 10, publicationCutFingerprint: fingerprint, publicationRevisions: { wechat: 3 },
+    }), 409).error, 'VIDEO_PUBLICATION_CHANGED');
+  }
+  assert.deepEqual(await renderCounts(), beforeCutConflicts);
 
   const unmatchedJobs = [];
   for (const payload of [{ expectedVersion: 10, publicationCutFingerprint: cut, publicationCount: 99 },
@@ -257,18 +307,19 @@ test('video handoff binds immutable publication revisions to the rendered projec
   }
   await complete(paired.id);
   await complete(later.id);
-  for (const job of unmatchedJobs) {
+  for (const job of [videoOnly, explicitVideoOnly, ...unmatchedJobs]) {
     await complete(job.id);
     assert.deepEqual(expectStatus(await first(snapshot(job.id)), 200), { items: [] });
   }
-  assert.deepEqual(rendered.map(entry => entry.cut), [cut, cut, changedCut, changedCut, changedCut]);
+  assert.deepEqual(rendered.map(entry => entry.cut), [cut, cut, cut, cut, changedCut, changedCut, changedCut]);
   assert.equal(rendered[0].options.publicationCount, 2);
   assert.deepEqual(expectStatus(await first(snapshot(paired.id)), 200).items, [douyin, winner]);
   assert.deepEqual(expectStatus(await second(snapshot(later.id)), 200).items, [douyin, after]);
 
   const listed = expectStatus(await second(history), 200).renderHistory.jobs;
   assert.deepEqual(expectStatus(await second('/41?includeRenderHistory=1'), 200).renderHistory.jobs, []);
-  const expectedJobs = [...unmatchedJobs].reverse().map(job => [job.id, 10, 0]).concat([[later.id, 9, 2], [paired.id, 9, 2]]);
+  const expectedJobs = [...unmatchedJobs].reverse().map(job => [job.id, 10, 0])
+    .concat([[explicitVideoOnly.id, 9, 0], [videoOnly.id, 9, 0], [later.id, 9, 2], [paired.id, 9, 2]]);
   assert.deepEqual(listed.map(job => [job.id, job.projectVersion, job.options.publicationCount ?? 0]), expectedJobs);
   for (const job of listed) {
     assert.equal(job.outputUrl.split('&ma=')[0], '/api/image/' + outputKey({ orgId: 2, userId: 7, projectId, jobId: job.id }) + '?fixture=download');
@@ -281,13 +332,13 @@ test('video handoff binds immutable publication revisions to the rendered projec
     expectStatus(await put(blocked, 'wechat', 3, draft('越权')), 404);
     expectStatus(await blocked(snapshot(paired.id)), 404);
     expectStatus(await blocked(history), 404);
-    expectStatus(await blocked(submit, 'POST', { expectedVersion: 10, publicationCutFingerprint: changedCut }), 404);
+    expectStatus(await blocked(submit, 'POST', { expectedVersion: 10, publicationCutFingerprint: changedCut, publicationRevisions: { wechat: 3 } }), 404);
   }
   expectStatus(await device(10)(snapshot(paired.id)), 403);
 
   const reviewedAgain = { ...draft('核对新版'), reviewedCut: { version: 10, fingerprint: changedCut } };
   const newest = expectStatus(await put(first, 'wechat', 3, reviewedAgain), 200).item;
-  const newSubmit = { expectedVersion: 10, publicationCutFingerprint: changedCut };
+  const newSubmit = { expectedVersion: 10, publicationCutFingerprint: changedCut, publicationRevisions: { wechat: newest.revision } };
   const failed = expectStatus(await first(submit, 'POST', newSubmit), 202).job;
   assert.equal(failed.options.publicationCount, 1);
   await complete(failed.id, { fail: true });
@@ -327,13 +378,14 @@ test('video handoff binds immutable publication revisions to the rendered projec
   expectStatus(await first('/41', 'PUT', { expectedVersion: 9, project: legacySource }), 200);
   expectStatus(await put(first, 'wechat', 0, { ...draft('原片甲'), reviewedCut: { version: 10, fingerprint: sourceCut } }, '/41/publications'), 200);
   const matchedLegacySource = expectStatus(await first('/41/render', 'POST', {
-    expectedVersion: 10, publicationCutFingerprint: sourceCut,
+    expectedVersion: 10, publicationCutFingerprint: sourceCut, publicationRevisions: { wechat: 1 },
   }), 202).job;
   assert.equal(matchedLegacySource.options.publicationCount, 1);
   expectStatus(await first('/41', 'PUT', { expectedVersion: 10, project: swappedSource }), 200);
   for (const fingerprint of [sourceCut, swappedCut]) {
-    const switched = expectStatus(await first('/41/render', 'POST', { expectedVersion: 11, publicationCutFingerprint: fingerprint }), 202).job;
-    assert.equal(switched.options.publicationCount ?? 0, 0);
+    assert.equal(expectStatus(await first('/41/render', 'POST', {
+      expectedVersion: 11, publicationCutFingerprint: fingerprint, publicationRevisions: { wechat: 1 },
+    }), 409).error, 'VIDEO_PUBLICATION_CHANGED');
   }
 
   const originalOutput = listed.find(job => job.id === paired.id).outputUrl;
@@ -352,7 +404,9 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.equal(expectStatus(await legacyOwner('/'), 200).projects[0].id, '44');
   expectStatus(await legacyOwner('/44', 'PUT', { project }), 200);
   expectStatus(await put(legacyOwner, 'wechat', 0, { ...draft('旧机构稿'), reviewedCut: { version: 2, fingerprint: cut } }, '/44/publications'), 200);
-  const legacyJob = expectStatus(await legacyOwner('/44/render', 'POST', { expectedVersion: 2, publicationCutFingerprint: cut }), 202).job;
+  const legacyJob = expectStatus(await legacyOwner('/44/render', 'POST', {
+    expectedVersion: 2, publicationCutFingerprint: cut, publicationRevisions: { wechat: 1 },
+  }), 202).job;
   const pendingLegacyJob = expectStatus(await legacyOwner('/44/render', 'POST', {}), 202).job;
   await complete(legacyJob.id);
   const legacyUrl = expectStatus(await legacyOwner('/renders/' + legacyJob.id), 200).job.outputUrl;

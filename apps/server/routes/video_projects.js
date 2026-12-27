@@ -10,7 +10,7 @@ const path = require('path');
 const multer = require('multer');
 const videoDao = require('../lib/queries/video_projects');
 const { renderSourceAssetId, videoCutFingerprint } = require('../lib/editor_shared/videoCut.mjs');
-const { publicationFingerprint, publicationId, snapshotPublications } = require('../lib/video_publications');
+const { publicationFingerprint, publicationId, publicationRevisionSelection, snapshotPublications } = require('../lib/video_publications');
 const { isDeepStrictEqual } = require('node:util');
 const { pool } = require('../db');
 const { withTransaction } = require('../lib/db_transaction');
@@ -777,13 +777,16 @@ async function recoverInterruptedRenders() {
 router.post('/:id/render', requirePermission('ai.generate'), async (req, res) => {
   if (!isRenderHistoryId(req.params.id)) return res.status(404).json({ error: 'VIDEO_PROJECT_NOT_FOUND' });
   res.set('Cache-Control', 'private, no-store');
-  const { expectedVersion, clientRequestId, publicationCutFingerprint: fingerprint, ...renderOptions } = req.body || {};
+  const { expectedVersion, clientRequestId, publicationCutFingerprint: fingerprint, publicationRevisions, ...renderOptions } = req.body || {};
+  const revisions = publicationRevisionSelection(publicationRevisions);
+  if (!revisions) return res.status(400).json({ error: 'INVALID_PUBLICATION_REVISIONS' });
   if (!validCreationKey(clientRequestId)) return res.status(400).json({ error: 'INVALID_RENDER_REQUEST_ID' });
-  const bindDrafts = fingerprint !== undefined;
-  if (bindDrafts && !publicationFingerprint(fingerprint)) {
+  const bindDrafts = Object.keys(revisions).length > 0;
+  if ((bindDrafts || fingerprint !== undefined) && !publicationFingerprint(fingerprint)) {
     return res.status(400).json({ error: 'INVALID_PUBLICATION_CUT' });
   }
-  if ((clientRequestId || bindDrafts || expectedVersion !== undefined) && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+  if ((clientRequestId || bindDrafts || expectedVersion !== undefined) &&
+      (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
     return res.status(400).json({ error: 'INVALID_PROJECT_VERSION' });
   }
 
@@ -802,7 +805,8 @@ router.post('/:id/render', requirePermission('ai.generate'), async (req, res) =>
     delete renderOptions.publicationCount;
     delete renderOptions.projectVersion;
     if (clientRequestId) {
-      renderOptions.submission = { clientRequestId, cut: fingerprint ?? null };
+      renderOptions.submission = { clientRequestId, cut: fingerprint ?? null,
+        ...(bindDrafts ? { publicationRevisions: revisions } : {}) };
       const previous = await videoDao.findSubmittedRender(connection, projectRow.id, userId, clientRequestId);
       if (previous) {
         const saved = readJsonColumn(previous.render_options, {});
@@ -818,30 +822,31 @@ router.post('/:id/render', requirePermission('ai.generate'), async (req, res) =>
       return { status: 409, error: 'VIDEO_PROJECT_CHANGED' };
     }
     const project = readJsonColumn(projectRow.project_json, {});
+    // A legacy timeline can export video. A paired export must match the persisted cut.
+    if (bindDrafts && (!['clips', 'audioClips', 'captions', 'sources'].every(key => Array.isArray(project[key]))
+      || videoCutFingerprint(project) !== fingerprint)) {
+      return { status: 409, error: 'VIDEO_PUBLICATION_CHANGED' };
+    }
     const limit = renderLimitMessage(project);
     if (limit) return { status: 422, error: 'VIDEO_RENDER_LIMIT', message: limit };
-    try {
-      videoStorage.assertObjectStorage();
-    } catch (error) {
-      return { status: error.status || 503, error: error.code || 'VIDEO_STORAGE_NOT_CONFIGURED', message: error.message };
-    }
-    // A legacy timeline can still render. Only attach reviewed text when the
-    // persisted cut positively matches the editor, independent of refreshed media URLs.
-    const canPair = bindDrafts && ['clips', 'audioClips', 'captions', 'sources'].every(key => Array.isArray(project[key]))
-      && videoCutFingerprint(project) === fingerprint;
     const options = { ...renderOptions, projectVersion };
     const task = { userId, projectRow, options };
     const projectId = projectRow.id;
     const { insertId: jobId } = await videoDao.insertRenderJob(connection, { ...task, projectId });
-    if (canPair) {
-      const count = await snapshotPublications(connection, { projectId, jobId, fingerprint });
-      if (count > 0) {
-        await videoDao.setRenderPublicationCount(connection, jobId, count);
-        options.publicationCount = count;
-      }
+    if (bindDrafts) {
+      const count = await snapshotPublications(connection, { projectId, jobId, fingerprint, revisions });
+      await videoDao.setRenderPublicationCount(connection, jobId, count);
+      options.publicationCount = count;
     }
+    videoStorage.assertObjectStorage();
     if (distributed()) await coordinator.enqueue('video-render', jobId, { ...task, jobId }, { connection });
     return { job: await videoDao.findRenderJob(connection, jobId), task };
+  }).catch(error => {
+    if (error.code === 'VIDEO_PUBLICATION_CHANGED') return { status: 409, error: error.code };
+    if (error.code === 'VIDEO_STORAGE_NOT_CONFIGURED') {
+      return { status: error.status || 503, error: error.code, message: error.message };
+    }
+    throw error;
   });
   if (submitted.error) {
     const { status, ...body } = submitted;
