@@ -86,6 +86,126 @@ const selectDelete = async page => {
 const confirmDelete = page => dialog(page).getByRole('button', { name: '删除', exact: true }).click();
 const title = page => page.getByRole('textbox', { name: '稿件标题', exact: true });
 
+const published = { kind: 'material', title: '去年报道', text: '去年的现场记录。', platformName: '公众号',
+  url: 'https://example.test/last-year' };
+const style = { ...published, kind: 'style', title: '参考范文', text: '只借写法的段落。' };
+const excerpt = { ...published, kind: 'layout', title: '排版来源', text: '校友回忆原文。', uids: ['append'] };
+const sourcedDraft = { ...writer('本次校庆', '采访记录。', 'first'), formValues: { sourceMaterial: published.text },
+  publicationClips: [published, style], referenceArticle: style.text };
+const sourcedLayout = { title: '本次校庆', sourceDocument: { title: '本次校庆', markdown: '采访记录。', contentOrder: ['p'] },
+  doc: [...canvas('采访记录。').doc, { uid: 'append', kind: 'para', html: excerpt.text }], layoutClips: [excerpt] };
+
+test('排版改写、回写、再次试排与刷新保留本机出处和待选生成稿，备份不带私有选段', async t => {
+  const backups = [];
+  const job = { channelKey: 'wechat_article', jobId: 52, status: 'succeeded' };
+  const tab = await fixture(t, (route, url) => {
+    if (url.pathname === '/api/ai/news/batches/51') {
+      return route.fulfill({ json: { batchId: 51, status: 'succeeded', jobs: [job] } });
+    }
+    if (url.pathname === '/api/wechat-compositions' && route.request().method() === 'POST') {
+      backups.push(route.request().postDataJSON());
+      return route.fulfill({ status: 201, json: { id: backups.length } });
+    }
+  });
+  const a = await tab();
+  const offer = { jobId: 52, keepOriginal: true, title: '生成稿', cleaned: '待对照的另一版。', result: {} };
+  await save(a, { [active]: 'fixture', [state]: { mode: 'ai', stage: 'styled' }, [layout]: sourcedLayout,
+    [content]: { ...sourcedDraft, batchId: 51, batchStatus: 'succeeded', channelJobs: { wechat_article: job },
+      processedJobIds: [52], pendingResults: { wechat_article: offer } } });
+  await a.evaluate(() => localStorage.setItem('mamage_jwt_token', 'fixture-7'));
+  await openWorkspace(a);
+  const button = name => a.getByRole('button', { name, exact: true });
+  const sources = button('已发稿出处（1）');
+  await sources.waitFor();
+  const last = a.locator('.wxc-canvas-region .cve-para').last();
+  await last.fill('核实后的校友回忆。');
+  await last.press('Tab');
+  await button('文字回写内容稿').click();
+  await button('查看生成稿').waitFor();
+  await a.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent.wechat_article.markdownText
+    .includes('核实后的校友回忆。'), content);
+  const saved = await read(a, content);
+  assert.deepEqual(saved.publicationClips, sourcedDraft.publicationClips);
+  assert.equal(saved.referenceArticle, style.text);
+  assert.equal(saved.batchId, 51);
+  assert.deepEqual(saved.processedJobIds, [52]);
+  assert.deepEqual(saved.pendingResults.wechat_article, offer);
+  assert.deepEqual((await read(a, previous)).layoutClips, [excerpt]);
+  await button('保存内容稿备份').click();
+  await a.locator('.mamage-toast.is-success').filter({ hasText: '内容稿已备份' }).waitFor();
+  await button('确认内容，选择样式').click();
+  await button('整篇试排').click();
+  await button('使用此排版').click();
+  await sources.waitFor();
+  await button('保存排版稿备份').click();
+  await a.locator('.mamage-toast.is-success').filter({ hasText: '排版稿已备份' }).waitFor();
+  assert.deepEqual(backups.map(item => item.draftKind), ['content', 'layout']);
+  for (const body of backups) {
+    const data = JSON.stringify(body);
+    for (const value of ['layoutClips', 'publicationClips', 'referenceArticle', published.url, style.text, excerpt.text]) {
+      assert.ok(!data.includes(value), value);
+    }
+  }
+  await a.reload();
+  await a.waitForFunction(() => window.openWorkspace);
+  await openWorkspace(a);
+  await sources.click();
+  const sourceDialog = a.getByRole('dialog', { name: '已发稿出处' });
+  await sourceDialog.getByText(excerpt.text).waitFor();
+  await sourceDialog.getByRole('button', { name: '关闭', exact: true }).click();
+  await a.getByRole('navigation', { name: '公众号制作进度' }).getByRole('button', { name: /内容草稿/ }).click();
+  await button('查看生成稿').waitFor();
+});
+
+test('跨页冲突时将旧回写另存副本，保留旧稿材料和文风出处，不污染新版', async t => {
+  const tab = await fixture(t);
+  const a = await tab(), b = await tab();
+  await save(a, { [active]: 'fixture', [state]: { mode: 'ai', stage: 'styled', layoutDirty: true },
+    [layout]: sourcedLayout, [content]: sourcedDraft });
+  await openWorkspace(a);
+  await a.getByRole('button', { name: '已发稿出处（1）' }).waitFor();
+  const newer = writer('另一个页面的新稿', '仅新版正文。', 'second');
+  await save(b, { [content]: newer });
+  await a.getByRole('button', { name: '文字回写内容稿' }).click();
+  await a.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.pendingContent?.article, state);
+  await a.reload();
+  await a.waitForFunction(() => window.openWorkspace);
+  await openWorkspace(a);
+  await a.getByRole('button', { name: '将旧稿恢复为副本' }).click();
+  await a.waitForFunction(({ active, contentPrefix }) => {
+    const id = JSON.parse(localStorage.getItem(active));
+    return id !== 'fixture' && localStorage.getItem(contentPrefix + id);
+  }, { active, contentPrefix });
+  const copy = await read(a, contentPrefix + await read(a, active));
+  assert.deepEqual(copy.publicationClips, sourcedDraft.publicationClips);
+  assert.equal(copy.referenceArticle, style.text);
+  assert.equal(copy.formValues.sourceMaterial, published.text);
+  assert.ok(copy.channelContent.wechat_article.markdownText.includes(excerpt.text));
+  assert.deepEqual(await read(b, content), newer);
+});
+
+test('恢复另一篇内容稿备份后不沿用旧材料出处和范文', async t => {
+  const other = { id: 12, title: '另一篇报道', draftKind: 'content', isBackup: true,
+    sourceDocument: { title: '另一篇报道', markdown: '另一篇正文。', formValues: { sourceMaterial: '新采访。' } } };
+  const tab = await fixture(t, (route, url) => {
+    if (url.pathname === '/api/wechat-compositions') return route.fulfill({ json: { items: [other] } });
+    if (url.pathname === '/api/wechat-compositions/12') return route.fulfill({ json: other });
+  });
+  const a = await tab();
+  await save(a, { [active]: 'fixture', [state]: { mode: 'ai', stage: 'content' }, [content]: sourcedDraft });
+  await openWorkspace(a);
+  await title(a).waitFor();
+  await a.getByRole('button', { name: '查看备份' }).click();
+  await a.getByRole('button', { name: '恢复内容稿', exact: true }).click();
+  await a.getByRole('button', { name: '确认恢复' }).click();
+  await a.waitForFunction(key => JSON.parse(localStorage.getItem(key)).channelContent.wechat_article.title === '另一篇报道', content);
+  const saved = await read(a, content);
+  assert.equal(saved.formValues.sourceMaterial, '新采访。');
+  assert.equal(saved.referenceArticle, '');
+  assert.deepEqual(saved.publicationClips || [], []);
+  assert.equal(saved.channelContent.wechat_article.history[0].markdownText, '采访记录。');
+});
+
 test('删除确认保护另一标签页刚保存的排版和新增备份，重选后才清理', async t => {
   const tab = await fixture(t);
   const a = await tab(), b = await tab();

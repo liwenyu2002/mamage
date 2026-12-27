@@ -65,6 +65,16 @@ function assetValues(body) {
   };
 }
 
+// Discovery is a route into the library. Keep the actual publishing channel
+// for article cards, channel filters and materials generated from them.
+function webPublication(url) {
+  if (xiaohongshuNoteUrl(url)) return { channel: '小红书', sourceLabel: '小红书' };
+  if (/^https:\/\/mp\.weixin\.qq\.com\/s(?:\/[^/?#]|\?)/.test(url)) {
+    return { channel: '公众号', sourceLabel: '公众号' };
+  }
+  return { channel: '其他', sourceLabel: '全网报道' };
+}
+
 function materialText(event, assets) {
   const selected = assets.filter(item => item.state === 'linked');
   if (!selected.length) return '';
@@ -78,4 +88,4 @@ function materialText(event, assets) {
   return lines.join('\n');
 }
 
-module.exports = { id, field, date, normalizeUrl, assetValues, materialText };
+module.exports = { id, field, date, normalizeUrl, assetValues, webPublication, materialText };

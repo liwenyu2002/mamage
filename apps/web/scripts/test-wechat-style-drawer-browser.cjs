@@ -92,4 +92,41 @@ test('窄屏样式抽屉保留键盘焦点，软键盘打开时仍可复现和�
   await drawer.waitFor({ state: 'hidden' });
   assert.equal(await toggle.evaluate(el => el === document.activeElement), true);
   console.log(JSON.stringify({ visibleHeight: 240, closeTarget: [closeBox.width, closeBox.height], reproduce: hit }));
+
+  await t.test('从样式抽屉套用活动回顾模板，一次撤销恢复手写标题和摘要，重做恢复模板', async () => {
+    await page.evaluate(() => {
+      delete visualViewport.height;
+      visualViewport.dispatchEvent(new Event('resize'));
+    });
+    const title = page.locator('#wxc-title-input');
+    const summary = page.locator('#wxc-digest-input');
+    const fields = () => Promise.all([title.inputValue(), summary.inputValue()]);
+    const original = ['校园读书节闭幕', '师生共读，分享本学期书单。'];
+    const applied = ['{{活动名称}}，圆满落幕', '{{一句话总结}}'];
+    const body = '读书节闭幕式在校图书馆举行。';
+    await page.locator('.cve-para').fill(body);
+    await title.fill(original[0]);
+    await digest.tap();
+    await summary.fill(original[1]);
+    await toggle.tap();
+    await drawer.getByRole('tab', { name: '模板', exact: true }).tap();
+    const card = drawer.locator('.tpl-card').filter({ hasText: '活动回顾（图集型）' });
+    const confirmation = page.waitForEvent('dialog').then(async dialog => {
+      await dialog.accept();
+      return dialog.message();
+    });
+    await button(card, '使用（替换画布）').tap();
+    assert.match(await confirmation, /替换整个画布/);
+    await dismiss.tap();
+    await drawer.waitFor({ state: 'hidden' });
+    const opening = page.locator('.cve-para').filter({ hasText: '开场导语' });
+    await opening.waitFor();
+    assert.deepEqual(await fields(), applied);
+    await button(page, '撤销').tap();
+    assert.deepEqual(await page.locator('.cve-para').allTextContents(), [body]);
+    assert.deepEqual(await fields(), original);
+    await button(page, '重做').tap();
+    await opening.waitFor();
+    assert.deepEqual(await fields(), applied);
+  });
 });

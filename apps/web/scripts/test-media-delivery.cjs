@@ -436,6 +436,31 @@ test('公众号只下载一个按文中位置编号的 ZIP，过期签名按图�
   }
 });
 
+test('公众号临时图库图无法复核编号时按原文位置报错，整包不读图', async t => {
+  const f = fixture(t, { readPlacement: () => response(3) });
+  const first = { photoId: 8, url: displayProxy(8) };
+  for (const url of [displayProxy(3), proxy(3) + '#mamage-photo=0',
+    'https://gallery.test/uploads/3.jpg?ma=fixture', displayProxy(3) + '#mamage-photo=3&mamage-photo=8']) {
+    await assert.rejects(downloadImagePack({
+      photos: [first, first, { url }], workspaceId: 23, onLargePack: () => assert.fail('不能转交图库打包'),
+    }), /第 3 张配图无法核对图库编号/);
+  }
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('公众号非图库文章插图和本地裁切按原顺序保留，不凭路径或参数单独判定图库图', async t => {
+  const urls = ['https://gallery.test/api/image/guide.png', 'https://gallery.test/uploads/guide.jpg',
+    'https://gallery.test/article/guide.jpg?ma=cover', 'https://example.test/api/image/guide.jpg?ma=cover',
+    'blob:https://gallery.test/crop'];
+  const f = fixture(t, { readPlacement: url => response(urls.indexOf(url) + 1) });
+  await downloadImagePack({ photos: urls.map(url => ({ url })), workspaceId: 23 });
+  const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
+  for (const [i] of urls.entries()) {
+    assert.deepEqual(await zip.file('图0' + (i + 1) + '.jpg').async('uint8array'), jpeg(i + 1));
+  }
+});
+
 test('公众号缺图、撤权或工作空间变化时不生成不完整的 ZIP', async t => {
   const paused = Promise.withResolvers();
   const f = fixture(t, { read: async id => { if (id === 3) await paused.promise; return response(id); } });
@@ -590,4 +615,183 @@ test('小稿不探测大小，服务端缺失或低估大小时仍受本机流�
   assert.equal(probes, 1);
   assert.equal(plans.length, 2);
   assert.equal(plans[1].articlePack.placements.length, 11);
+});
+
+const card = (id, photoIds = []) => ({ kind: 'card', id, theme: 'paper', title: '活动提示', body: '请带学生证', photoIds });
+const original = photoId => ({ kind: 'photo', photoId });
+const local = { kind: 'local', id: 'local-1', name: '私人海报.jpg', mime: 'image/jpeg', size: 4 };
+const designed = { ...input, userId: 71, photos: [], xhsPages: [card('cover')] };
+const png = index => Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, index);
+
+// Keep the actual page validation, fetch, bitmap lifecycle, PNG encoding call,
+// ZIP assembly and CRC checks. Replace only browser storage and drawing.
+function pageFixture(t, options) {
+  const f = fixture(t, options);
+  const hooks = require('node:module').registerHooks({
+    load(url, context, next) {
+      const method = url.endsWith('/utils/xhsCardCanvas.js') ? 'drawXhsCard'
+        : url.endsWith('/utils/xhsLocalImages.js') ? 'readXhsLocalImage' : null;
+      if (!method) return next(url, context);
+      return { shortCircuit: true, format: 'module',
+        source: 'export const ' + method + ' = (...args) => document.' + method + '(...args);' };
+    },
+  });
+  t.after(() => hooks.deregister());
+  const draws = [], scopes = [], closed = [], canvases = [];
+  const create = document.createElement;
+  document.createElement = name => {
+    if (name !== 'canvas') return create(name);
+    const canvas = {
+      getContext() { return { canvas }; },
+      toBlob(done, type) {
+        assert.equal(type, 'image/png');
+        done(new Blob([png(this.index)], { type }));
+      },
+    };
+    canvases.push(canvas);
+    return canvas;
+  };
+  document.drawXhsCard = ({ canvas }, page, images, position) => {
+    assert.deepEqual([canvas.width, canvas.height], [1080, 1440]);
+    draws.push([page.id, images.map(image => image.id), position]);
+    canvas.index = position.index;
+    return { overflow: false };
+  };
+  document.readXhsLocalImage = async (page, scope) => {
+    scopes.push([page.id, scope]);
+    return new Blob([jpeg(91)], { type: page.mime });
+  };
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+  globalThis.createImageBitmap = async blob => {
+    const id = new Uint8Array(await blob.arrayBuffer())[3];
+    return { id, close() { closed.push(id); } };
+  };
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'createImageBitmap', previous);
+    else delete globalThis.createImageBitmap;
+  });
+  return { ...f, scopes, draws, closed, canvases };
+}
+
+test('小红书按终稿混排，图库授权去重，卡片底图和本地文件名不另行导出', async t => {
+  const f = pageFixture(t);
+  const progress = [];
+  const xhsPages = [card('cover', [17, 8]), local, original(8), card('last', [8]), original(3)];
+  const count = await downloadMediaDelivery({ ...designed, xhsPages,
+    photos: photos.map(photo => ({ ...photo, manuscriptCaption: '图题' + photo.id })),
+    onProgress: event => progress.push(event) });
+  assert.equal(count, 5);
+  assert.deepEqual(progress, Array.from({ length: 6 }, (_, done) => ({ done, total: 5 })));
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/photos/delivery-sources', proxy(17), proxy(8), proxy(3)]);
+  assert.deepEqual(JSON.parse(f.requests[0].options.body), { photoIds: [17, 8, 3] });
+  assert.deepEqual(f.scopes, [[local.id, { userId: 71, workspaceId: 23 }]]);
+  assert.deepEqual(f.draws, [['cover', [17, 8], { index: 0, total: 5 }], ['last', [8], { index: 3, total: 5 }]]);
+  assert.deepEqual(f.closed, [17, 8, 8]);
+  assert.ok(f.canvases.every(canvas => !canvas.width && !canvas.height));
+  const zip = await JSZip.loadAsync(await f.blobs[0].arrayBuffer(), { checkCRC32: true });
+  const names = ['图片/01_封面.png', '图片/02.jpg', '图片/03.jpg', '图片/04.png', '图片/05.jpg'];
+  assert.deepEqual(Object.keys(zip.files), ['标题.txt', '正文.txt', '图题.txt', ...names]);
+  assert.equal(await zip.file('图题.txt').async('string'), '图片/03：图题8\n\n图片/05：图题3');
+  for (const [i, expected] of [png(0), jpeg(91), jpeg(8), png(3), jpeg(3)].entries()) {
+    assert.deepEqual(await zip.file(names[i]).async('uint8array'), expected);
+  }
+});
+
+test('小红书纯文字卡和本地图均不请求图库，微博忽略设计数据', async t => {
+  const f = pageFixture(t);
+  assert.equal(await downloadMediaDelivery({ ...designed, title: '', body: '' }), 1);
+  assert.equal(await downloadMediaDelivery({ ...designed, workspaceId: null, xhsPages: [local] }), 1);
+  assert.equal(await downloadMediaDelivery({ ...designed, xhsPages: [local, card('hidden')], platform: 'weibo' }), 0);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.scopes, [[local.id, { userId: 71, workspaceId: null }]]);
+  assert.deepEqual(f.draws, [['cover', [], { index: 0, total: 1 }]]);
+  for (const [i, names] of [['图片/01_封面.png'], ['图片/01_封面.jpg'], []].entries()) {
+    const zip = await JSZip.loadAsync(await f.blobs[i].arrayBuffer(), { checkCRC32: true });
+    assert.deepEqual(Object.keys(zip.files), ['标题.txt', '正文.txt', ...names]);
+  }
+});
+
+test('小红书设计页无效、缺图、溢出或图片超限均不下载残包，不交给图库', async t => {
+  const f = pageFixture(t, { read: () => new Response(jpeg(8), { headers: { 'content-length': String(17 * 1024 * 1024) } }) });
+  const plans = [];
+  const save = xhsPages => downloadMediaDelivery({ ...designed, photos, xhsPages, onLargePack: plan => plans.push(plan) });
+  await assert.rejects(save([card('bad', [0])]), /页面无效/);
+  await assert.rejects(save([card('lost', [99])]), /缺少图库/);
+  await assert.rejects(save([{ ...local, size: 16 * 1024 * 1024 + 1 }]), /16 MiB/);
+  document.drawXhsCard = () => ({ overflow: true });
+  await assert.rejects(save([local, card('full')]), /第 2 页.*拆分/);
+  document.readXhsLocalImage = async () => { throw new Error('本机找不到'); };
+  await assert.rejects(save([local]), /第 1 页.*本机找不到/);
+  assert.deepEqual(f.requests, []);
+  await assert.rejects(save([card('large', [8])]), /体积上限/);
+  assert.deepEqual(f.downloads, []);
+  assert.deepEqual(plans, []);
+});
+
+test('本机图片必须绑定当前账号和工作空间，切换时不输出 ZIP', async t => {
+  const f = pageFixture(t);
+  const save = overrides => downloadMediaDelivery({ ...designed, xhsPages: [local], ...overrides });
+  await assert.rejects(save({ userId: undefined }), /账号/);
+  await assert.rejects(save({ workspaceId: undefined }), /工作空间/);
+  const detach = bindTabWorkspace({ 'x-mamage-unit-id': '24' });
+  await assert.rejects(save(), /工作空间/);
+  detach();
+  assert.deepEqual(f.scopes, []);
+  document.readXhsLocalImage = async () => {
+    setToken('next-session');
+    return new Blob([jpeg(91)], { type: local.mime });
+  };
+  await assert.rejects(save(), /登录账号已切换/);
+  assert.deepEqual(f.requests, []);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('设计卡解码中取消立即结束，迟到的位图会释放，撤权无法输出残包', async t => {
+  let denied = false;
+  const f = pageFixture(t, { source: ids => denied ? new Response(null, { status: 403 })
+    : Response.json({ items: ids.map(id => ({ id, url: proxy(id) })) }) });
+  const pending = Promise.withResolvers(), started = Promise.withResolvers();
+  globalThis.createImageBitmap = () => { started.resolve(); return pending.promise; };
+  const controller = new AbortController();
+  const data = { ...designed, photos, xhsPages: [card('cover', [8]), local] };
+  const task = downloadMediaDelivery({ ...data, signal: controller.signal });
+  await started.promise;
+  controller.abort();
+  await assert.rejects(task, { name: 'AbortError' });
+  let closed = false;
+  pending.resolve({ close() { closed = true; } });
+  await turn();
+  assert.ok(closed);
+  denied = true;
+  await assert.rejects(downloadMediaDelivery(data), /403/);
+  assert.deepEqual(f.scopes, []);
+  assert.deepEqual(f.downloads, []);
+});
+
+test('小红书按成品页数限制拼图，超过 30 张底图分批复核', async t => {
+  const f = pageFixture(t);
+  const ids = Array.from({ length: 33 }, (_, i) => i + 1);
+  const xhsPages = Array.from({ length: 11 }, (_, i) => card('page' + i, ids.slice(i * 3, i * 3 + 3)));
+  const data = { ...designed, photos: ids.map(id => ({ id })), xhsPages };
+  await assert.rejects(downloadMediaDelivery({ ...data, xhsPages: Array.from({ length: 31 }, (_, i) => card('p' + i)) }), /页面无效/);
+  assert.deepEqual(f.requests, []);
+  assert.equal(await downloadMediaDelivery(data), 11);
+  const batches = f.requests.filter(r => r.path === '/api/photos/delivery-sources');
+  assert.deepEqual(batches.map(r => JSON.parse(r.options.body).photoIds), [ids.slice(0, 30), ids.slice(30)]);
+  assert.deepEqual(f.closed, ids);
+  assert.equal(f.downloads.length, 1);
+});
+
+test('混排本地图片、图库底图和设计 PNG 共用本地体积上限，不触发图库代打包', async t => {
+  const f = pageFixture(t);
+  const locals = Array.from({ length: 6 }, (_, i) => ({ ...local, id: 'large' + i, size: 16 * 1024 * 1024 }));
+  const plans = [];
+  const save = xhsPages => downloadMediaDelivery({ ...designed, photos, xhsPages, onLargePack: plan => plans.push(plan) });
+  await assert.rejects(save([...locals, local]), /96 MiB/);
+  await assert.rejects(save([card('text'), ...locals]), /96 MiB/);
+  assert.deepEqual(f.requests, []);
+  await assert.rejects(save([card('photo', [8]), ...locals]), /96 MiB/);
+  assert.deepEqual(f.scopes, []);
+  assert.deepEqual(plans, []);
+  assert.deepEqual(f.downloads, []);
 });

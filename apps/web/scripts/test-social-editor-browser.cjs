@@ -42,6 +42,7 @@ async function bundle() {
 
 async function mockRequests(page, fixture, bytes, channel) {
   const errors = [], submissions = [], deliveries = [], albumReads = [], confirmations = [];
+  const originalReads = [];
   const revoked = new Set();
   let polls = 0;
   page.on('pageerror', error => errors.push(error.message));
@@ -59,6 +60,7 @@ async function mockRequests(page, fixture, bytes, channel) {
       body: asset.code || asset.source });
 
     const id = Number(pathname.match(/^\/api\/image\/(?:photo|thumb|delivery)-(\d+)\.png$/)?.[1]);
+    if (pathname.startsWith('/api/image/photo-')) originalReads.push({ id, check: url.searchParams.get('check') });
     if (bytes.has(id)) return revoked.has(id) ? route.fulfill({ status: 403 })
       : route.fulfill({ contentType: 'image/png', body: bytes.get(id) });
     if (req.headers()['x-mamage-unit-id'] !== '82') errors.push('Missing workspace header for ' + pathname);
@@ -75,7 +77,9 @@ async function mockRequests(page, fixture, bytes, channel) {
       const byId = new Map(photos.map(photo => [photo.id, photo]));
       const items = photoIds.filter(id => byId.has(id) && !revoked.has(id)).map(id => {
         const photo = byId.get(id);
-        return { ...photo, url: photo.url + '?ma=editor-fixture', thumbUrl: photo.thumbUrl + '?ma=editor-fixture' };
+        // Distinguish the freshly authorized URL from the one already in the draft.
+        const check = photoIds.length === 1 ? '&check=' + confirmations.length : '';
+        return { ...photo, url: photo.url + '?ma=editor-fixture' + check, thumbUrl: photo.thumbUrl + '?ma=editor-fixture' };
       });
       return route.fulfill({ json: { items } });
     }
@@ -108,7 +112,7 @@ async function mockRequests(page, fixture, bytes, channel) {
     errors.push('Unexpected ' + req.method() + ' ' + pathname);
     return route.fulfill({ status: 404, json: {} });
   });
-  return { errors, submissions, deliveries, albumReads, confirmations, revoked, polls: () => polls };
+  return { errors, submissions, deliveries, albumReads, confirmations, originalReads, revoked, polls: () => polls };
 }
 
 async function confirmPhotos(page, picker, photoIds) {
@@ -218,6 +222,66 @@ async function verifyLargeDelivery(page, order, title, body) {
   await page.unroute(image);
 }
 
+async function verifyOriginal(page, mock, panel, selectedId) {
+  const trigger = panel.getByRole('button', { name: '查看原图', exact: true });
+  const viewer = page.getByRole('dialog', { name: '照片预览', exact: true });
+  const before = mock.confirmations.length;
+  const request = { photoIds: [selectedId], projection: 'editor' };
+  const expected = [{ id: selectedId, check: String(before + 1) }];
+  assert.deepEqual(mock.originalReads, [], '选图、排序和预览均不应预加载原图');
+  await trigger.click();
+  const image = viewer.locator('img.viewer-carousel-img');
+  await image.waitFor();
+  await image.evaluate(img => img.decode());
+  assert.deepEqual(mock.confirmations.slice(before), [request]);
+  assert.deepEqual(mock.originalReads, expected);
+  await page.keyboard.press('Escape');
+  await viewer.waitFor({ state: 'hidden' });
+  assert.ok(await trigger.evaluate(el => el === document.activeElement));
+
+  mock.revoked.add(selectedId);
+  await trigger.click();
+  await viewer.getByText('这张照片已移除或当前没有查看权限', { exact: true }).waitFor();
+  assert.deepEqual(mock.confirmations.slice(before), [request, request]);
+  assert.equal(await viewer.locator('img').count(), 0);
+  assert.deepEqual(mock.originalReads, expected, '撤权后不得复用旧原图地址');
+  mock.revoked.delete(selectedId);
+  await viewer.getByRole('button', { name: '关闭预览' }).click();
+  await viewer.waitFor({ state: 'hidden' });
+  assert.deepEqual(await imageIds(panel.locator('figure img')), [selectedId]);
+}
+
+async function verifyNarrowEditor(page, editor, addTopic) {
+  const viewport = page.viewportSize();
+  await page.setViewportSize({ ...viewport, width: 320 });
+  try {
+    const layout = await editor.locator('.news-topic-entry').evaluate(entry => {
+      const input = entry.querySelector('input');
+      const button = entry.querySelector('button');
+      const hint = entry.querySelector('span');
+      const field = input.getBoundingClientRect();
+      const add = button.getBoundingClientRect();
+      const tip = hint.getBoundingClientRect();
+      const chips = entry.parentElement.querySelectorAll(':scope > button');
+      return {
+        separate: chips.length > 0 && [...chips].every(chip => chip.getBoundingClientRect().bottom < field.top),
+        readable: field.width >= 120 && parseFloat(getComputedStyle(input).fontSize) >= 16,
+        adjacent: field.right < add.left && Math.abs(field.top - add.top) < 2 && add.height >= 40,
+        below: tip.top > Math.max(field.bottom, add.bottom),
+        fits: [entry, button, hint].every(el => el.scrollWidth <= el.clientWidth + 1) &&
+          [field, add, tip].every(rect => rect.left >= 0 && rect.right <= 321),
+      };
+    });
+    assert.deepEqual(layout, { separate: true, readable: true, adjacent: true, below: true, fits: true });
+    assert.ok(await editor.locator('.news-note-review summary').evaluate(summary => {
+      const stats = summary.querySelector('span');
+      return stats.getBoundingClientRect().height < 2 * parseFloat(getComputedStyle(stats).fontSize)
+        && summary.scrollWidth <= summary.clientWidth + 1;
+    }), '窄屏交付摘要中的字数和图数应保持同一行且不溢出');
+    await addTopic.tap();
+  } finally { await page.setViewportSize(viewport); }
+}
+
 async function verify(page, mock, { channel, mode, width }, bytes) {
   const weibo = channel === 'weibo';
   const button = name => page.getByRole('button', { name, exact: true });
@@ -233,14 +297,36 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   await page.goto(origin + '/function/' + channel);
   let order;
   if (mode === 'manual') {
-    await button('直接写稿').click();
     await editor.waitFor();
+    assert.equal(await button('直接写稿').count(), 0);
+    const emptyBody = await bodyField.elementHandle();
     order = await selectFromAlbum(page, editor.getByRole('button', { name: '从图库选图', exact: true }));
+    await checkOrder(order);
+    assert.equal(await emptyBody.evaluate(el => el.isConnected), true, 'An empty draft stays mounted after picking photos');
+    if (!weibo && width < 500) {
+      const pages = editor.locator('figure');
+      await pages.scrollIntoViewIfNeeded();
+      const bounds = await pages.boundingBox();
+      const cdp = await page.context().newCDPSession(page);
+      const swipe = (type, fraction) => cdp.send('Input.dispatchTouchEvent', {
+        type, touchPoints: fraction ? [{ x: bounds.x + fraction * bounds.width, y: bounds.y + bounds.height / 2 }] : [],
+      });
+      await swipe('touchStart', 0.72);
+      await swipe('touchMove', 0.28);
+      await swipe('touchEnd');
+      await cdp.detach();
+      await button('上一张配图').click();
+      assert.deepEqual(await imageIds(pages.getByRole('img')), [order[0]]);
+    }
   } else {
-    order = await selectFromAlbum(page, button('添加活动照片'));
-    await page.getByRole('textbox', { name: '写作材料', exact: true }).fill(material);
+    if (width <= 768) await button('展开素材与生成').click();
+    order = await selectFromAlbum(page, button('添加参考图片'));
+    assert.equal(await editor.getByRole('button', { name: '已是封面' }).count(), 0, '参考照片不能自动进入手写稿');
+    await editor.getByRole('button', { name: /加入素材中的/ }).waitFor();
+    await page.locator('#news-source-material').fill(material);
     await button('生成初稿').click();
-    await editor.waitFor();
+    // Both social desks now offer a live editor before generation begins.
+    await page.waitForFunction(text => document.querySelector('.news-note-body textarea')?.value.includes(text), generatedText);
     assert.deepEqual(mock.submissions.map(item => [item.channels, item.selectedPhotos.map(photo => Number(photo.id))]), [[[channel], order]]);
     assert.ok(mock.polls() > 0);
     order.reverse();
@@ -252,6 +338,54 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   await checkOrder(order);
   assert.deepEqual(mock.albumReads, [[album.id, 'image']]);
   assert.equal(await titleField.count(), weibo ? 0 : 1);
+  if (!weibo) {
+    const viewport = page.viewportSize();
+    const tiles = pictures.getByRole('button');
+    const cover = pictures.getByRole('button', { name: '封面图', exact: true });
+    try {
+      for (const size of width < 500 ? [width, 320] : [width]) {
+        if (size !== width) await page.setViewportSize({ ...viewport, width: size });
+        const layout = await pictures.evaluate(grid => {
+          const style = getComputedStyle(grid);
+          const bounds = grid.getBoundingClientRect();
+          const boxes = [...grid.children].map(tile => tile.getBoundingClientRect());
+          const columns = boxes.filter(box => Math.abs(box.top - boxes[0].top) < 1).length;
+          const rows = new Set(boxes.map(box => Math.round(box.top))).size;
+          const inner = grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+          const narrow = inner < 4 * 44 + 3 * parseFloat(style.columnGap);
+          const fits = grid.scrollWidth <= grid.clientWidth + 1 && boxes.every(box => box.width > 0 && box.height > 0 &&
+            box.left >= Math.max(0, bounds.left) - 1 && box.right <= Math.min(innerWidth, bounds.right) + 1);
+          return { count: boxes.length, columns, rows, narrow, fits, scrollable: /^(auto|scroll)$/.test(style.overflowY) };
+        });
+        assert.equal(layout.count, 11);
+        assert.ok(layout.fits, `${size}px 缩略图不得横向裁切`);
+        assert.ok(layout.columns > 1 && layout.rows > 1);
+        assert.ok(layout.rows <= 3 || (layout.narrow && layout.scrollable), `${size}px 仅不足四列时允许滚动到第四行`);
+        await cover.click();
+        assert.ok(await button('图片前移').isDisabled());
+        // Derive the next row from rendered positions, independently of the CSS column count.
+        for (let row = 1; row < (layout.narrow ? layout.rows : 2); row++) {
+          await tiles.nth((row - 1) * layout.columns).press('ArrowDown');
+          const target = tiles.nth(row * layout.columns);
+          assert.equal(await target.getAttribute('aria-pressed'), 'true');
+          assert.ok(await target.evaluate(tile => {
+            const grid = tile.parentElement.getBoundingClientRect();
+            const box = tile.getBoundingClientRect();
+            return document.activeElement === tile && box.top >= grid.top - 1 && box.bottom <= grid.bottom + 1;
+          }), `${size}px 第 ${row + 1} 行应获焦且完整可见`);
+        }
+      }
+    } finally {
+      if (width < 500) await page.setViewportSize(viewport);
+    }
+    await tiles.nth(5).click();
+    await button('图片后移').click();
+    await checkOrder(order.toSpliced(5, 2, order[6], order[5]));
+    assert.equal(await tiles.nth(6).getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(await imageIds(editor.locator('figure img')), [order[5]]);
+    await button('图片前移').click();
+    await checkOrder(order);
+  }
   const title = weibo ? '' : '小红书开放日笔记';
   const tag = name => '#' + name + (weibo ? '#' : '');
   const prose = '人工编辑：实践项目在校园开放日展出。 ';
@@ -259,10 +393,31 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   if (!weibo) await titleField.fill(title);
   await bodyField.fill(body);
   const topic = editor.getByRole('textbox', { name: '添加话题', exact: true });
+  const addTopic = editor.getByRole('button', { name: '确认添加话题', exact: true });
+  const hint = editor.locator('.news-topic-entry > span');
+  assert.ok(await addTopic.isDisabled());
+  assert.equal((await addTopic.innerText()).trim(), '添加');
+  assert.ok(await addTopic.locator('svg').isVisible());
+  assert.doesNotMatch(await topic.getAttribute('placeholder'), /回车/);
   await topic.fill('#校园开放日#，＃实践分享＃');
+  assert.ok(await hint.isVisible());
+  assert.match(await hint.innerText(), /待确认.*添加.*回车/);
+  const hintId = await hint.getAttribute('id');
+  assert.ok(hintId && await topic.getAttribute('aria-describedby') === hintId);
+  await topic.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(await topic.inputValue(), '#校园开放日#，＃实践分享＃', '输入法选词不能提交话题');
+  assert.equal(await button('移除话题 实践分享').count(), 0);
   await topic.press('Enter');
+  assert.equal(await topic.inputValue(), '');
+  assert.equal(await button('移除话题 实践分享').count(), 1);
   await topic.fill('实践分享，待删话题');
-  await editor.getByRole('button', { name: '确认添加话题', exact: true }).click();
+  assert.ok(await addTopic.isEnabled());
+  if (width < 500) await verifyNarrowEditor(page, editor, addTopic);
+  else await addTopic.click();
+  assert.equal(await topic.inputValue(), '');
+  assert.ok(await topic.evaluate(input => input === document.activeElement), '添加后可以继续输入下一个话题');
+  assert.doesNotMatch(await hint.innerText(), /待确认/);
+  assert.ok(await addTopic.isDisabled());
   await editor.getByRole('button', { name: '移除话题 待删话题' }).click();
   assert.deepEqual(await editor.locator('.news-note-topics > button').allTextContents().then(labels => labels.map(text => text.trim())),
     [tag('校园开放日'), tag('实践分享')]);
@@ -280,6 +435,8 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   await button('图片前移').click();
   [order[3], order[4]] = [order[4], order[3]];
   await checkOrder(order);
+  assert.equal(await button('选中第 4 张').getAttribute('aria-pressed'), 'true');
+  const checksBeforePreview = mock.confirmations.length;
 
   const fullCopy = prose + tag('校园开放日') + '，欢迎报名。\n\n' + tag('实践分享');
   if (!weibo) await copy(page, button('复制标题'), title);
@@ -288,17 +445,28 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   const preview = page.getByRole('tabpanel', { name: '稿件预览' });
   await preview.waitFor();
   assert.equal(await preview.locator('article > p').textContent(), fullCopy);
-  if (weibo) assert.deepEqual(await imageIds(preview.getByRole('img')), order);
-  else {
-    assert.deepEqual(await imageIds(preview.getByRole('img')), [order[0]]);
-    for (let index = 1; index < order.length; index++) await button('下一张配图').click();
-    assert.equal(await button('下一张配图').isDisabled(), true);
-    assert.deepEqual(await imageIds(preview.getByRole('img')), [order.at(-1)]);
-    await button('上一张配图').click();
-    assert.deepEqual(await imageIds(preview.getByRole('img')), [order.at(-2)]);
+  const panel = weibo ? page.getByRole('dialog', { name: '查看配图' }) : preview;
+  if (weibo) {
+    assert.deepEqual(await imageIds(preview.getByRole('img')), order);
+    await preview.getByRole('button', { name: '查看第 4 张' }).click();
+  }
+  assert.deepEqual(await imageIds(panel.getByRole('img')), [order[3]]);
+  for (let index = 4; index < order.length; index++) await button('下一张配图').click();
+  assert.equal(await button('下一张配图').isDisabled(), true);
+  assert.deepEqual(await imageIds(panel.getByRole('img')), [order.at(-1)]);
+  await button('上一张配图').click();
+  assert.deepEqual(await imageIds(panel.getByRole('img')), [order.at(-2)]);
+  assert.equal(mock.confirmations.length, checksBeforePreview);
+  await verifyOriginal(page, mock, panel, order.at(-2));
+  if (weibo) {
+    await page.keyboard.press('Escape');
+    await panel.waitFor({ state: 'hidden' });
+    assert.ok(await button(`查看第 ${order.length - 1} 张`).evaluate(el => el === document.activeElement));
   }
 
   await page.getByRole('tab', { name: '编辑', exact: true }).click();
+  assert.equal(await button(`选中第 ${order.length - 1} 张`).getAttribute('aria-pressed'), 'true');
+  await checkOrder(order);
   await pictures.getByRole('button', { name: '选中第 4 张' }).click();
   await button('移除当前配图').click();
   const shortened = order.toSpliced(3, 1);
@@ -327,11 +495,119 @@ async function verify(page, mock, { channel, mode, width }, bytes) {
   assert.deepEqual(mock.errors, []);
 }
 
+async function verifyPlatformTools(page, mock, channel, bytes) {
+  const weibo = channel === 'weibo';
+  const title = weibo ? '' : '开放日的三个问题';
+  const prose = '校园开放日，欢迎来报告厅。';
+  const order = [...selected];
+  const pictures = order.map(id => {
+    const photo = photos.find(item => item.id === id);
+    return { ...photo, url: photo.url + '?ma=editor-fixture',
+      manuscriptCaption: id === order.at(-1) ? '学生演示实践项目' : undefined };
+  });
+  const seed = { activeChannelKey: channel, selectedChannels: [channel], selectedPhotos: pictures,
+    channelContent: { [channel]: { title, manual: true, markdownText: prose, photos: pictures,
+      extra: { plainBody: true, deliveryPhotoIds: order, hashtags: ['实践分享'] } } } };
+  await page.addInitScript(({ channel, seed }) => {
+    localStorage.setItem('mamage.aiNewsWriter.draft.v2:71:82:' + channel, JSON.stringify(seed));
+  }, { channel, seed });
+  await page.goto(origin + '/function/' + channel);
+  const editor = page.getByRole('tabpanel', { name: '编辑稿件' });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const field = editor.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
+  const group = editor.getByRole('group', { name: '图片顺序' });
+  const originalField = await field.elementHandle();
+  const [shortHeight, lineHeight] = await field.evaluate(el => [el.clientHeight, parseFloat(getComputedStyle(el).lineHeight)]);
+  assert.ok(shortHeight >= 4 * lineHeight && shortHeight <= 6 * lineHeight + 1, '桌面短稿保留四至六行编辑空间');
+  await field.focus();
+  assert.equal(await field.evaluate(el => el.clientHeight), shortHeight, '聚焦短稿不改变正文高度');
+  await field.fill((prose + '\n').repeat(40));
+  assert.ok(await originalField.evaluate(el => document.activeElement === el &&
+    el.clientHeight >= 9 * parseFloat(getComputedStyle(el).lineHeight) - 1 &&
+    el.clientHeight <= innerHeight * 0.6 && el.scrollHeight > el.clientHeight), '长稿原位扩展，超出可视区后内部滚动');
+  await field.fill(prose);
+  assert.equal(await field.evaluate(el => el.clientHeight), shortHeight);
+  for (const width of [860, 610, 320]) {
+    const layout = await editor.evaluate((el, width) => {
+      el.style.width = width + 'px';
+      const [copy, images] = ['.news-note-copy', '.news-note-images'].map(s => el.querySelector(s).getBoundingClientRect());
+      const rect = el.getBoundingClientRect();
+      return { overflow: el.scrollWidth > el.clientWidth + 1, stacked: Math.abs(copy.top - images.top) > 2,
+        textFirst: copy.top < images.top || (copy.top === images.top && copy.left < images.left),
+        outside: [copy, images].some(r => r.left < rect.left || r.right > rect.right + 1) };
+    }, width);
+    assert.deepEqual(layout, { overflow: false, stacked: width === 320, textFirst: weibo, outside: false });
+  }
+  await editor.evaluate(el => el.style.removeProperty('width'));
+  let expected = prose + '\n\n#实践分享';
+  if (weibo) {
+    assert.equal(await editor.getByRole('textbox', { name: '笔记标题' }).count(), 0);
+    assert.equal(await group.evaluate(el => getComputedStyle(el).gridTemplateColumns.split(' ').length), 3);
+    await button('封面图').press('ArrowDown');
+    assert.equal(await button('选中第 4 张').getAttribute('aria-pressed'), 'true');
+    await button('查看整图').click();
+    const modal = page.getByRole('dialog', { name: '查看配图' });
+    assert.deepEqual(await imageIds(modal.getByRole('img')), [order[3]]);
+    await page.keyboard.press('Escape');
+    await modal.waitFor({ state: 'hidden' });
+    await field.evaluate(el => { el.focus(); el.setSelectionRange(0, 5); });
+    await button('选词加话题').click();
+    const tagged = '#校园开放日#，欢迎来报告厅。';
+    assert.equal(await field.inputValue(), tagged);
+    // The editor places the caret after the new tag on the next animation frame.
+    // Wait for that move before choosing a different insertion point.
+    await page.waitForFunction(end => {
+      const input = document.activeElement;
+      return input.matches('.news-note-body textarea') && input.selectionStart === end && input.selectionEnd === end;
+    }, tagged.indexOf('，'));
+    const insert = editor.getByRole('combobox', { name: '将文末话题移到光标处' });
+    await field.evaluate(el => { el.focus(); el.setSelectionRange(2, 2); });
+    await insert.selectOption('实践分享');
+    assert.equal(await field.inputValue(), tagged, 'Moving a footer cannot split a topic');
+    await field.evaluate(el => { el.focus(); el.setSelectionRange(0, 0); });
+    await insert.selectOption('实践分享');
+    expected = '#实践分享#' + tagged;
+    assert.equal(await field.inputValue(), expected);
+    await button('撤销编辑').click();
+    assert.equal(await field.inputValue(), tagged);
+    await button('重做编辑').click();
+    assert.equal(await field.inputValue(), expected);
+  } else {
+    await field.fill(title + '\n' + prose);
+    await editor.getByText(/首行与笔记标题相同/).waitFor();
+    await field.fill(prose);
+    await button('下一张配图').click();
+    assert.deepEqual(await imageIds(editor.locator('figure img')), [order[1]]);
+    await button('选中第 2 张').press('ArrowRight');
+    assert.deepEqual(await imageIds(editor.locator('figure img')), [order[2]]);
+  }
+  await button('从图库选图').click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片' });
+  await confirmPhotos(page, picker, order);
+  await picker.waitFor({ state: 'hidden' });
+  await button('选中第 11 张').click();
+  await editor.getByRole('combobox', { name: '移动到指定图位' }).selectOption({ label: '移到第 3 张' });
+  order.splice(2, 0, order.pop());
+  assert.deepEqual(await imageIds(group.getByRole('img')), order);
+  assert.equal(await originalField.evaluate(el => el.isConnected), true);
+  const review = editor.locator('.news-note-review');
+  const summary = await review.locator('summary').innerText();
+  assert.equal(summary.includes('含标题'), !weibo);
+  assert.ok(summary.includes(`${[...expected].length} 字`) && summary.includes(`${order.length} 张`));
+  await review.locator('summary').click();
+  assert.equal(await review.locator(':scope > p').textContent(), expected);
+  const caption = '图片/03：学生演示实践项目';
+  assert.equal(await review.locator('.news-note-captions p').textContent(), caption);
+  const zip = await checkZip(page, mock, order, title, expected, bytes, channel);
+  assert.equal(await zip.file('图题.txt').async('string'), caption);
+  assert.deepEqual(mock.errors, []);
+}
+
 async function verifyAdvisories(page, mock, channel, bytes) {
   const weibo = channel === 'weibo';
   const button = name => page.getByRole('button', { name, exact: true });
   await page.goto(origin + '/function/' + channel);
-  await button('直接写稿').click();
+  await page.locator('.news-note-editor').waitFor();
   const advisory = page.getByRole('complementary', { name: '交付提醒' });
   assert.equal(await advisory.count(), 0);
   const field = page.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
@@ -371,6 +647,10 @@ async function verifyRevokedPhotos(page, mock, channel) {
   const body = '已编辑的开放日记录，撤权核对期间应继续保留。';
   const key = 'mamage.aiNewsWriter.draft.v2:71:82:' + channel;
   const visibleOrder = () => imageIds(pictureGroup.getByRole('img'));
+  const checkSingleCover = async (id, message) => {
+    assert.equal(await pictureGroup.count(), 0, '小红书单图封面不显示排序栏');
+    assert.deepEqual(await imageIds(editor.locator('figure img')), [id], message);
+  };
   const openAlbum = async () => {
     await editor.getByRole('button', { name: '从图库选图', exact: true }).click();
     await picker.getByRole('button', { name: /校园开放日相册/ }).click();
@@ -382,14 +662,14 @@ async function verifyRevokedPhotos(page, mock, channel) {
   }, { key, channel, body, expected });
 
   await page.goto(origin + '/function/' + channel);
-  await button('直接写稿').click();
+  await page.locator('.news-note-editor').waitFor();
   await field.fill(body);
   await openAlbum();
   await select(101);
   await confirmPhotos(page, picker, [101]);
   await picker.waitFor({ state: 'hidden' });
   await waitSaved([101]);
-  assert.deepEqual(await visibleOrder(), [101]);
+  await checkSingleCover(101);
 
   await openAlbum();
   await select(102);
@@ -401,7 +681,7 @@ async function verifyRevokedPhotos(page, mock, channel) {
   await picker.getByRole('alert').getByText('原第 2 张照片在当前小组已不可用，已移除。请核对剩余选择后继续。').waitFor();
   assert.deepEqual(await picker.getByRole('list', { name: '已选照片' }).locator('li').evaluateAll(rows =>
     rows.map(row => Number(row.dataset.photoId))), [101, 103]);
-  assert.deepEqual(await visibleOrder(), [101]);
+  await checkSingleCover(101);
   await waitSaved([101]);
 
   await confirmPhotos(page, picker, [101, 103]);
@@ -414,6 +694,81 @@ async function verifyRevokedPhotos(page, mock, channel) {
     nodes.map(img => new URL(img.src).searchParams.get('ma'))), ['editor-fixture', 'editor-fixture']);
   assert.equal(await field.inputValue(), body);
   assert.deepEqual(mock.confirmations, [[101], [101, 102, 103], [101, 103]].map(photoIds => ({ photoIds, projection: 'editor' })));
+  assert.deepEqual(mock.errors, []);
+
+  // Replace the entire set in one edit. The historical cover must stay first
+  // even when the station returns the remaining photos in a different order.
+  const previous = [105, 101, 103];
+  await openAlbum();
+  await select(105);
+  await picker.getByRole('button', { name: '将照片 105 移至首位', exact: true }).click();
+  await confirmPhotos(page, picker, previous);
+  await picker.waitFor({ state: 'hidden' });
+  await waitSaved(previous);
+  assert.deepEqual(await visibleOrder(), previous);
+
+  await openAlbum();
+  await picker.getByRole('button', { name: '清空选择', exact: true }).click();
+  await select(106);
+  await confirmPhotos(page, picker, [106]);
+  await picker.waitFor({ state: 'hidden' });
+  await waitSaved([106]);
+  await checkSingleCover(106);
+  mock.revoked.add(101);
+
+  const station = origin + '/api/photos/station-items';
+  const fresh = photos.filter(photo => previous.includes(photo.id) && !mock.revoked.has(photo.id))
+    .map(photo => ({ ...photo, url: photo.url + '?ma=undo', thumbUrl: photo.thumbUrl + '?ma=undo' }));
+  const release = Promise.withResolvers();
+  const requests = [];
+  await page.route(station, async route => {
+    requests.push(route.request());
+    await release.promise;
+    await route.fulfill({ json: { items: fresh } });
+  });
+  const staleReads = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    const id = Number(url.pathname.match(/^\/api\/image\/(?:photo|thumb)-(\d+)\.png$/)?.[1]);
+    if (previous.includes(id) && (mock.revoked.has(id) || url.searchParams.get('ma') !== 'undo')) staleReads.push(id);
+  });
+  try {
+    const [request] = await Promise.all([page.waitForRequest(station), button('撤销编辑').click()]);
+    assert.equal(request.method(), 'POST');
+    assert.equal(request.headers()['x-mamage-unit-id'], '82');
+    assert.deepEqual(request.postDataJSON(), { photoIds: previous, projection: 'editor' });
+    await checkSingleCover(106, '重查完成前不应显示历史照片');
+    assert.equal(await field.inputValue(), body);
+  } finally {
+    release.resolve();
+  }
+  const pending = editor.getByRole('region', { name: '待核对配图' });
+  await pending.getByRole('alert').filter({ hasText: '原第 2 张配图缺失。' }).waitFor();
+  assert.match(await editor.locator('.news-note-review summary').innerText(), /缺图 1 张/);
+  await waitSaved(previous);
+  const pendingPhotos = await page.evaluate(({ key, channel }) =>
+    JSON.parse(localStorage.getItem(key)).channelContent[channel].photos, { key, channel });
+  assert.doesNotMatch(JSON.stringify(pendingPhotos), /editor-fixture|\/(?:photo|thumb)-101\.png/);
+  const slots = pending.getByRole('list', { name: '原配图顺序' }).getByRole('listitem');
+  assert.equal(await slots.count(), previous.length);
+  assert.match(await slots.nth(1).innerText(), /缺图/);
+  assert.equal(await slots.nth(1).getByRole('img').count(), 0);
+  assert.deepEqual(await imageIds(slots.getByRole('img')), [105, 103]);
+  assert.equal(await field.inputValue(), body);
+  await pending.getByRole('button', { name: '使用剩余 2 张', exact: true }).click();
+  const confirm = page.getByRole('dialog', { name: '确认更新配图？' });
+  await confirm.getByRole('button', { name: '确认使用', exact: true }).click();
+  await pending.waitFor({ state: 'hidden' });
+  await waitSaved([105, 103]);
+  assert.equal(requests.length, 1);
+  assert.deepEqual(await visibleOrder(), [105, 103]);
+  assert.deepEqual(await pictureGroup.getByRole('img').evaluateAll(nodes =>
+    nodes.map(img => new URL(img.src).searchParams.get('ma'))), ['undo', 'undo']);
+  const saved = await page.evaluate(({ key, channel }) =>
+    JSON.parse(localStorage.getItem(key)).channelContent[channel].photos.map(({ id, url }) => ({ id, url })), { key, channel });
+  assert.deepEqual(saved, fresh.toReversed().map(({ id, url }) => ({ id, url })));
+  assert.deepEqual(staleReads, []);
+  assert.equal(await field.inputValue(), body);
   assert.deepEqual(mock.errors, []);
 }
 
@@ -468,12 +823,16 @@ async function verifyTextReimport(page, mock, channel, bytes) {
   mock.deliveries.length = 0;
   await checkZip(page, mock, order, title, trimmed, bytes, channel);
 
+  const topic = page.getByRole('textbox', { name: '添加话题', exact: true });
+  await topic.fill('旧稿待确认');
   await importText('正文.txt', Buffer.from('# 本地标题\n\n另一个原稿的正文。\n\n' + tag('保留')));
+  assert.equal(await topic.inputValue(), '', '明确替换本稿时清除原稿未确认的话题');
   assert.equal(await button('移除话题 保留').count(), 0);
   if (!weibo) assert.equal(await page.getByRole('textbox', { name: '笔记标题' }).inputValue(), '本地标题');
   assert.deepEqual(await visibleOrder(), order);
   await page.reload();
   await pictureGroup.getByRole('img').first().waitFor();
+  assert.equal(await topic.inputValue(), '');
   assert.deepEqual(await visibleOrder(), order);
 
   await button('移除当前配图').click();
@@ -534,17 +893,36 @@ async function verifyContrast(page, dark) {
     json: { generationAvailable: false, channels: [{ key: 'xiaohongshu' }] },
   }), { times: 1 });
   await page.goto(origin + '/function/xiaohongshu');
-  await page.locator('.news-ai-status').waitFor();
+  // With generation unavailable, an empty material panel starts collapsed at both widths.
+  const summary = page.locator('.news-social-sources');
+  const offline = summary.getByText('自动写稿暂不可用', { exact: true });
+  const expand = summary.getByRole('button', { name: '展开素材与生成', exact: true, expanded: false });
+  const materials = page.locator('.news-material-surface');
+  await offline.waitFor();
+  await expand.waitFor();
+  assert.equal(await materials.isVisible(), false);
   assert.equal(await page.locator('html').getAttribute('data-glass-theme'), dark ? 'dark' : 'light');
+  await checkContrast(page, [
+    '.news-social-sources strong', '.news-social-sources .news-source-offline', '.news-social-sources .mamage-button-content',
+  ]);
+  await expand.click();
+  await summary.getByRole('button', { name: '收起材料', exact: true, expanded: true }).waitFor();
+  await offline.waitFor({ state: 'hidden' });
+  const status = materials.locator('.news-ai-status');
+  await status.getByText('暂未配置 AI 写作 · 可直接写稿或导入文稿', { exact: true }).waitFor();
+  const retry = status.getByRole('button', { name: '重试', exact: true });
+  await retry.waitFor();
   const segments = '.news-delivery-mode button';
   await checkContrast(page, [
-    '.news-page-heading h2', '.news-page-heading h2 svg', '.news-intake-heading h3', '.news-material-subtitle',
+    '.news-page-heading h2', '.news-page-heading h2 svg', page.viewportSize().width <= 768
+      ? '.news-social-sources strong' : '.news-intake-heading h3', '.news-material-subtitle',
     '.news-intake .mamage-button-content', '.news-intake svg', '.activity-lookup-label button', segments,
     '.news-attachment-count', '.news-photo-empty', '.news-material-label', '.news-material-input',
     '.news-material-input::placeholder', '.news-material-surface > .news-field-count', '.news-ai-status',
+    '.news-ai-status > span', '.news-ai-status .mamage-button-content',
     '.news-generate-button', '.news-generate-button svg', '.news-more-options > summary span',
   ]);
-  await page.getByRole('button', { name: '直接写稿' }).hover();
+  await page.getByRole('button', { name: '导入文稿' }).hover();
   await checkContrast(page, ['.news-intake button:hover .mamage-button-content', '.news-intake button:hover svg']);
   const mode = page.locator(segments).nth(1);
   await mode.hover();
@@ -553,17 +931,21 @@ async function verifyContrast(page, dark) {
   await mode.locator('.mamage-segment-highlight').waitFor();
   await page.locator('.news-material-input').focus();
   assert.equal(await page.locator('.news-material-input').evaluate(el => getComputedStyle(el).outlineStyle), 'solid');
-  await page.getByRole('button', { name: '重试' }).click();
+  await retry.click();
+  await status.waitFor({ state: 'hidden' });
   await page.locator('.news-generate-button:enabled').hover();
   await checkContrast(page, [segments, '.news-generate-button', '.news-generate-button svg']);
-  await page.getByRole('button', { name: '直接写稿' }).click();
+  await page.locator('.news-note-body textarea').fill('校园初雪');
+  await page.reload();
   await page.locator('.news-note-title').waitFor();
   await checkContrast(page, [
     '.news-source-summary .mamage-button-icon', '.news-source-summary .mamage-button-content',
     '.news-document-controls .mamage-segmented button', '.news-note-label > span', '.news-note-title',
     '.news-note-title::placeholder', '.news-note-body textarea', '.news-note-body textarea::placeholder',
-    '.news-note-topics input::placeholder',
+    '.news-note-topics input::placeholder', '.news-topic-entry button:disabled', '.news-topic-entry > span',
   ]);
+  await page.getByRole('textbox', { name: '添加话题', exact: true }).fill('校园初雪');
+  await checkContrast(page, ['.news-topic-entry button:enabled']);
 }
 
 async function main() {
@@ -578,9 +960,12 @@ async function main() {
       ['xiaohongshu', 'dark', 705], ['xiaohongshu', 'light', 1280],
       ['xiaohongshu', 'manual', 390], ['weibo', 'ai', 390],
       ['xiaohongshu', 'ai', 1200], ['weibo', 'manual', 1200],
+      ['xiaohongshu', 'platform', 1280], ['weibo', 'platform', 1280],
       ['xiaohongshu', 'advisories', 390], ['weibo', 'advisories', 390],
       ['xiaohongshu', 'text-reimport', 390], ['weibo', 'text-reimport', 1200],
+      ['xiaohongshu', 'topic-source', 390], ['weibo', 'topic-source', 1200],
       ['xiaohongshu', 'permission-revoked', 390],
+      ['xiaohongshu', 'picker-undo', 1280], ['weibo', 'picker-undo', 1280],
     ]) {
       const height = mode === 'dark' ? 813 : mode === 'light' ? 900 : 844;
       const context = await browser.newContext({ viewport: { width, height }, isMobile: width < 500,
@@ -594,9 +979,12 @@ async function main() {
         if (mode === 'dark' || mode === 'light') {
           await verifyContrast(page, mode === 'dark');
           assert.deepEqual(mock.errors, []);
-        } else if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
+        } else if (mode === 'platform') await verifyPlatformTools(page, mock, channel, bytes);
+        else if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
         else if (mode === 'text-reimport') await verifyTextReimport(page, mock, channel, bytes);
+        else if (mode === 'topic-source') await verifySourceTopics(page, mock, channel, bytes);
         else if (mode === 'permission-revoked') await verifyRevokedPhotos(page, mock, channel);
+        else if (mode === 'picker-undo') await verifyPickerUndo(page, mock, channel);
         else await verify(page, mock, { channel, mode, width }, bytes);
         console.log('PASS', channel, mode, width);
       } catch (error) {
@@ -606,6 +994,173 @@ async function main() {
     }
     if (failures.length) throw new AggregateError(failures, 'Social editor browser regressions');
   } finally { await browser.close(); }
+}
+
+async function verifySourceTopics(page, mock, channel, bytes) {
+  const weibo = channel === 'weibo';
+  const other = weibo ? 'xiaohongshu' : 'weibo';
+  const base = 'mamage.aiNewsWriter.draft.v2:71:82';
+  const key = base + ':' + channel;
+  const legacy = { activeChannelKey: other, selectedChannels: [other, channel], formValues: { sourceMaterial: material },
+    channelContent: { [other]: { manual: true, markdownText: '校友论坛现场报道' } },
+    topicDrafts: { [channel]: '新生', [other]: '校友论坛' } };
+  await page.addInitScript(({ base, legacy }) => {
+    if (localStorage.getItem(base) === null) localStorage.setItem(base, JSON.stringify(legacy));
+  }, { base, legacy });
+  await page.goto(origin + '/function/' + channel);
+  const button = name => page.getByRole('button', { name, exact: true });
+  const topic = page.getByRole('textbox', { name: '添加话题', exact: true });
+  const body = page.getByRole('textbox', { name: weibo ? '微博正文' : '笔记正文', exact: true });
+  const copyBody = button(weibo ? '复制全文' : '复制正文+话题');
+  const pending = '新生开放日';
+  assert.equal(await body.inputValue(), '');
+  assert.equal(await topic.inputValue(), '新生');
+  await topic.fill(pending);
+  await button('直接编辑原文').click();
+  assert.equal(await body.inputValue(), material);
+  assert.equal(await topic.inputValue(), pending);
+  await page.waitForFunction(({ key, channel, material }) =>
+    JSON.parse(localStorage.getItem(key))?.channelContent?.[channel]?.markdownText === material, { key, channel, material });
+  const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  assert.deepEqual(saved.topicDrafts, { [channel]: pending }, '拆分出的独立稿只保留本渠道输入');
+  assert.deepEqual(saved.channelContent[channel].extra.hashtags, []);
+  assert.deepEqual(await page.evaluate(base => JSON.parse(localStorage.getItem(base)), base), legacy);
+  await page.reload();
+  assert.equal(await topic.inputValue(), pending);
+  assert.ok(await copyBody.isDisabled());
+  assert.ok(await button('下载图文包').isDisabled());
+  await page.getByRole('tab', { name: '预览', exact: true }).click();
+  assert.equal(await page.getByRole('tabpanel', { name: '稿件预览' }).locator('article > p').textContent(), material);
+  await button('话题待确认').click();
+  await topic.press('Escape');
+  await copy(page, copyBody, material);
+  await checkZip(page, mock, [], '', material, bytes, channel);
+  await topic.fill('待清空话题');
+  await button('清空草稿').click();
+  const dialog = page.getByRole('dialog', { name: '清空当前草稿？', exact: true });
+  await dialog.getByRole('button', { name: '清空草稿', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  await page.reload();
+  assert.equal(await body.inputValue(), '');
+  assert.equal(await topic.inputValue(), '', '清空后不得重新带入旧稿话题');
+  await verifyFirstEdit(page, channel, key);
+  assert.deepEqual(await page.evaluate(base => JSON.parse(localStorage.getItem(base)), base), legacy);
+  assert.deepEqual(mock.errors, []);
+}
+
+async function verifyFirstEdit(page, channel, key) {
+  const button = name => page.getByRole('button', { name, exact: true });
+  const body = page.locator('.news-note-body textarea');
+  const first = channel === 'weibo' ? body : page.getByRole('textbox', { name: '笔记标题', exact: true });
+  const undo = button('撤销编辑'), redo = button('重做编辑');
+  assert.ok(await undo.isDisabled() && await redo.isDisabled());
+  await first.focus();
+  await page.keyboard.insertText('下周');
+  await page.keyboard.insertText('开放报名');
+  await first.press('Meta+z');
+  assert.equal(await first.inputValue(), '', '空稿的第一组输入可以一次撤销');
+  assert.ok(await undo.isDisabled() && await redo.isEnabled());
+  assert.ok(await button('核对当前稿').isDisabled());
+  assert.ok(await button('下载图文包').isDisabled());
+  await page.waitForFunction(({ key, channel }) =>
+    JSON.parse(localStorage.getItem(key))?.channelContent?.[channel]?.redoHistory?.length === 1, { key, channel });
+  const saved = await page.evaluate(({ key, channel }) =>
+    JSON.parse(localStorage.getItem(key)).channelContent[channel], { key, channel });
+  assert.deepEqual(saved.extra.deliveryPhotoIds, [], '恢复空稿时参考图不能自动变成发布配图');
+  await page.reload();
+  assert.equal(await first.inputValue(), '');
+  assert.equal(await body.inputValue(), '');
+  assert.ok(await button('核对当前稿').isDisabled());
+  await first.press('Meta+Shift+z');
+  assert.equal(await first.inputValue(), '下周开放报名');
+  await body.fill('请于周五前提交报名表。');
+  await body.press('Control+z');
+  assert.equal(await first.inputValue(), '下周开放报名');
+  if (channel !== 'weibo') assert.equal(await body.inputValue(), '');
+  await undo.click();
+  assert.equal(await first.inputValue(), '');
+  await first.fill('改为现场报名');
+  assert.ok(await redo.isDisabled(), '从空稿重新写作后，不能重做旧稿');
+  await first.press('Control+z');
+  assert.equal(await first.inputValue(), '');
+}
+
+async function verifyPickerUndo(page, mock, channel) {
+  const original = '校园开放日周六举行。';
+  const edited = original + '请携带学生证。';
+  const storageKey = 'mamage.aiNewsWriter.draft.v2:71:82:' + channel;
+  await page.addInitScript(({ channel, original, storageKey }) => {
+    if (localStorage.getItem(storageKey)) return;
+    localStorage.setItem(storageKey, JSON.stringify({
+      activeChannelKey: channel, selectedChannels: [channel],
+      channelContent: { [channel]: { manual: true, markdownText: original, extra: { plainBody: true } } },
+    }));
+  }, { channel, original, storageKey });
+  await page.goto(origin + '/function/' + channel);
+  const editor = page.getByRole('tabpanel', { name: '编辑稿件' });
+  const body = editor.getByRole('textbox', { name: channel === 'weibo' ? '微博正文' : '笔记正文', exact: true });
+  assert.equal(await body.inputValue(), original);
+  await body.fill(edited);
+  assert.ok(await page.getByRole('button', { name: '撤销编辑', exact: true }).isEnabled());
+  for (const ime of [{ isComposing: true }, { keyCode: 229 }]) {
+    await body.dispatchEvent('keydown', { key: 'z', ctrlKey: true, ...ime });
+    assert.equal(await body.inputValue(), edited, '输入法组词期间不撤销稿件');
+  }
+  const topic = editor.getByRole('textbox', { name: '添加话题', exact: true });
+  await topic.press('a');
+  assert.equal(await topic.inputValue(), 'a');
+  await topic.press('ControlOrMeta+z');
+  assert.equal(await topic.inputValue(), '', '撤销未提交的话题输入');
+  assert.equal(await body.inputValue(), edited);
+  await topic.press(process.platform === 'darwin' ? 'Meta+Shift+z' : 'Control+y');
+  assert.equal(await topic.inputValue(), 'a', '重做只恢复话题输入');
+  await topic.press('ControlOrMeta+z');
+  assert.equal(await topic.inputValue(), '');
+  assert.ok(await page.getByRole('button', { name: '重做编辑', exact: true }).isDisabled());
+  await editor.getByRole('button', { name: '从图库选图', exact: true }).click();
+  const picker = page.getByRole('dialog', { name: '选择活动照片', exact: true });
+  const search = picker.getByRole('textbox', { name: '搜索活动相册', exact: true });
+  await search.click();
+  await page.keyboard.type('s');
+  assert.equal(await search.inputValue(), 's');
+  await search.press('ControlOrMeta+z');
+  assert.equal(await search.inputValue(), '', '搜索框保留原生撤销');
+  await search.fill('开放日');
+  await search.press('Control+z');
+  assert.ok(await picker.isVisible());
+  // The dialog may make the background inaccessible to role-based queries.
+  assert.equal(await page.locator('.news-note-body textarea').inputValue(), edited, '相册搜索撤销不得影响手改稿');
+  await page.keyboard.press('Escape');
+  await picker.waitFor({ state: 'hidden' });
+  assert.equal(await body.inputValue(), edited);
+  await body.press('Control+z');
+  assert.equal(await body.inputValue(), original, '关闭选图后正文仍能撤销');
+  assert.ok(await page.getByRole('button', { name: '重做编辑', exact: true }).isEnabled());
+  await topic.fill('新生报');
+  await body.click();
+  const resumeTopic = page.getByRole('button', { name: '话题待确认', exact: true });
+  const copyBody = page.getByRole('button', { name: channel === 'weibo' ? '复制全文' : '复制正文+话题', exact: true });
+  assert.equal(await topic.inputValue(), '新生报', '焦点变化不提交未完成话题');
+  assert.ok(await copyBody.isDisabled());
+  assert.ok(await page.getByRole('button', { name: '下载图文包', exact: true }).isDisabled());
+  assert.ok(await page.getByRole('button', { name: '重做编辑', exact: true }).isEnabled(), '话题输入不清空重做历史');
+  await page.waitForFunction(({ storageKey, channel }) =>
+    JSON.parse(localStorage.getItem(storageKey))?.topicDrafts?.[channel] === '新生报', { storageKey, channel });
+  await page.reload();
+  await resumeTopic.click();
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '添加话题');
+  assert.equal(await topic.inputValue(), '新生报');
+  assert.equal(await editor.locator('.news-note-topics > button').count(), 0);
+  await topic.press('Escape');
+  await resumeTopic.waitFor({ state: 'hidden' });
+  assert.equal(await topic.inputValue(), '');
+  assert.ok(await copyBody.isEnabled());
+  if (channel === 'xiaohongshu') {
+    const title = editor.getByRole('textbox', { name: '笔记标题', exact: true });
+    await title.press('ControlOrMeta+Shift+z');
+    assert.equal(await body.inputValue(), edited, '笔记标题和正文共用稿件历史');
+  }
+  assert.deepEqual(mock.errors, []);
 }
 
 main().catch(error => { console.error(error.message); process.exitCode = 1; });

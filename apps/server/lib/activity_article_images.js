@@ -7,7 +7,8 @@ const { openPublicHttps } = require('./public_remote_fetch');
 const { fetchWebContent } = require('./activity_article_content');
 const { signature } = require('./activity_article_archive');
 const { hash } = require('./wechat_monitor_content');
-const { downloadIllustration } = require('./activity_article_photos');
+const { downloadIllustration, wechatImageUrl } = require('./activity_article_photos');
+const { isRestricted } = require('./activity_web_backoff');
 const { downloadWebImage } = require('./activity_web_source');
 const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
 const { lockArchiveCapture, archivedImageInventory, insertArchivedImages } = require('./queries/activity_assets');
@@ -23,6 +24,33 @@ const archiveBytes = 4 * 1024 * 1024;
 const maxArchiveImages = 32;
 const maxArchivedImageBytes = 768 * 1024;
 const minArchivedImageBytes = 1024;
+
+// The general illustration reader collapses non-200 responses into INVALID_IMAGE.
+// The scheduled WeChat job needs the CDN status to pause the whole queue.
+async function downloadWechatImage(url, signal) {
+  const { response } = await openPublicHttps(url, {
+    signal, timeoutMs: 6000, maxRedirects: 1, validateUrl: next => wechatImageUrl(next.href),
+  });
+  const abort = () => response.destroy();
+  signal.addEventListener('abort', abort, { once: true });
+  try {
+    signal.throwIfAborted();
+    if (response.statusCode !== 200) throw Object.assign(Error('INVALID_IMAGE'), { httpStatus: response.statusCode });
+    if (!/^image\/(png|jpeg|webp|gif|avif)\s*(;|$)/i.test(response.headers['content-type'])) throw Error('INVALID_IMAGE');
+    if (Number(response.headers['content-length']) > maxImageBytes) throw Error('IMAGE_TOO_LARGE');
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of response) {
+      size += chunk.length;
+      if (size > maxImageBytes) throw Error('IMAGE_TOO_LARGE');
+      chunks.push(chunk);
+    }
+    return Buffer.concat(chunks, size);
+  } finally {
+    signal.removeEventListener('abort', abort);
+    response.destroy();
+  }
+}
 
 const maxStillPixels = 24000000;
 const maxProbeFrames = 24;
@@ -120,7 +148,8 @@ function createArchiveCapture({
       return options.validateUrl?.(next);
     },
   })),
-  download = downloadSource,
+  wechat = false, download = wechat ? downloadWechatImage : downloadSource,
+  isActive = () => true, stopSignal,
   external = archiveStorage.enabled, storage,
 } = {}) {
   const active = new Set();
@@ -131,27 +160,46 @@ function createArchiveCapture({
     if (active.size >= 2 || active.has(key)) return archiveImageResult(article, 'busy');
     active.add(key);
     try {
-      const signal = AbortSignal.timeout(12000);
+      const deadline = AbortSignal.timeout(12000);
+      const restricted = wechat && new AbortController();
+      const signal = wechat ? AbortSignal.any([deadline, restricted.signal, stopSignal].filter(Boolean)) : deadline;
+      if (!isActive()) return archiveImageResult(article, 'access_changed');
       const current = await verify(article, signal).catch(() => null);
       if (signal.aborted || !current || current.partial) return archiveImageResult(article, 'source_unavailable');
       if (signature(current.blocks) !== signature(article.blocks)) return archiveImageResult(article, 'source_changed');
 
       const bytesPerImage = Math.min(maxArchivedImageBytes, Math.floor(bytesLeft / pending.length));
       const captured = await mapConcurrent(pending, 3, async url => {
+        if (signal.aborted || !isActive()) return null;
+        let source;
+        try {
+          source = await download(url, signal);
+        } catch (error) {
+          // A storage permission error must never trigger a publisher cooldown.
+          if (wechat && isRestricted(error)) restricted.abort();
+          return null;
+        }
+        if (!isActive()) return null;
         try {
           signal.throwIfAborted();
-          const source = await download(url, signal);
-          signal.throwIfAborted();
           const bytes = await encode(source, bytesPerImage, signal);
-          signal.throwIfAborted();
+          if (signal.aborted || !isActive()) return null;
           const { sha, reference } = external()
             ? await archiveStorage.saveImage(scope, bytes, signal, storage)
             : { sha: createHash('sha256').update(bytes).digest('hex'), reference: bytes };
           return { key: hash(url), sha, reference, size: bytes.length };
         } catch { return null; }
       });
+      // The publisher cooldown also applies if a concurrent write filled the archive.
+      const cooldown = wechat && restricted.signal.aborted;
+      const finish = (copy, reason) => {
+        const result = archiveImageResult(copy, reason);
+        if (cooldown) result.reason = 'restricted';
+        return result;
+      };
+      if (!isActive()) return finish(article, 'access_changed');
       const images = captured.filter(Boolean);
-      if (!images.length) return archiveImageResult(article);
+      if (!images.length) return finish(article);
 
       // Check the edition, permission and remaining budget again under a short write lock.
       const inventory = await withTransaction(pool, async db => {
@@ -167,11 +215,17 @@ function createArchiveCapture({
           imageBytes += row.size;
           inserts.push([article.id, row.key, row.sha, row.reference]);
         }
+        if (!isActive()) return null;
         if (inserts.length) await insertArchivedImages(db, inserts);
+        if (!isActive()) throw Error('ARCHIVE_CAPTURE_STOPPED');
         return { imageKeys: [...keys], imageBytes };
+      }).catch(error => {
+        if (!cooldown) throw error;
+        // A failed transaction must still let the worker record the publisher refusal.
+        return null;
       });
-      if (!inventory) return archiveImageResult(article, 'access_changed');
-      return archiveImageResult({ ...article, ...inventory });
+      if (!inventory) return finish(article, 'access_changed');
+      return finish({ ...article, ...inventory });
     } finally { active.delete(key); }
   };
 }

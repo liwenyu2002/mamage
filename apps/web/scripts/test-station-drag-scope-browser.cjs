@@ -28,6 +28,7 @@ before(async () => {
           import TransferStation from './TransferStation';
           import CollegeWindow from './CollegeWindow';
           import useNewsStationDrop from './useNewsStationDrop';
+          import { editSocialNote, socialNote } from './utils/socialNote';
           import { addMany, setStationUser } from './services/transferStore';
           import { bindTabWorkspace, setToken } from './services/sessionToken';
           import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
@@ -43,10 +44,28 @@ before(async () => {
             const { checking, dropProps } = useNewsStationDrop({ workspaceId: unitId, selectedPhotos, onAccept: setSelectedPhotos });
             return <div id="drop" {...dropProps} aria-busy={checking}><output>{selectedPhotos.map(photo => photo.id).join(',')}</output></div>;
           }
+          function SocialTarget({ unitId, platform }) {
+            const [draft, setDraft] = React.useState({
+              markdownText: '学生展示作品', extra: { plainBody: true, deliveryPhotoIds: [1, 2] },
+              photos: [1, 2].map(id => ({ id, url: '/photo.svg?old=' + id })),
+            });
+            const note = React.useMemo(() => socialNote(draft, platform, []), [draft, platform]);
+            const edit = changes => setDraft(editSocialNote(draft, note, changes));
+            const { checking, dropProps } = useNewsStationDrop({ workspaceId: unitId, selectedPhotos: note.photos,
+              onAccept: photos => edit({ photos }) });
+            return <div id="drop" {...dropProps} aria-busy={checking}>
+              <textarea value={note.text} onChange={e => edit({ text: e.target.value })} />
+              <button onClick={() => edit({ photos: note.photos.map(p => ({ ...p, url: '/photo.svg?fresh=' + p.id })) })}>更新地址</button>
+              <button onClick={() => edit({ photos: [note.photos[1], note.photos[0], ...note.photos.slice(2)] })}>更换封面</button>
+              <button onClick={() => edit({ photos: note.photos.slice(0, -1) })}>删除末图</button>
+              <output data-cover={note.photos[0].url}>{note.photos.map(photo => photo.id).join(',')}</output>
+            </div>;
+          }
           window.show = (unitId, mode = 'news', accountWide = false) => {
             bindTabWorkspace(workspaceHeaders(unitId));
             setStationUser(7, accountWide ? undefined : { organizationId: 1, unitId });
             app.render(source ? <TransferStation enableDraftPhotoDrag /> :
+              mode === 'xiaohongshu' || mode === 'weibo' ? <SocialTarget key={mode} unitId={unitId} platform={mode} /> :
               mode === 'college' ? <CollegeWindow unitId={unitId} /> : <DropTarget unitId={unitId} />);
           };
           window.seed = addMany;
@@ -114,15 +133,16 @@ const handoff = locator => locator.evaluate(node => {
 const launcherDrag = page => handoff(page.locator('.station-trigger[draggable="true"]'));
 const accepted = (page, ids) => page.waitForFunction(ids => document.querySelector('#drop output')?.textContent === ids, ids);
 
-test('真实中转站单张和整批可跨同组标签页，跨组与无来源旧整批均不查询', async t => {
+test('真实中转站单张和整批拖入各查一次 editor 投影，已选、跨组与无来源旧整批均不查询', async t => {
   const checks = [];
   const open = await fixture(t, (route, url) => {
+    if (url.pathname === '/api/photos') checks.push(url.pathname + url.search);
     if (url.pathname !== stationItemsPath) return route.fulfill({ json: {} });
     const request = route.request();
     assert.equal(request.method(), 'POST');
-    const { photoIds } = request.postDataJSON();
-    checks.push([request.headers()['x-mamage-unit-id'], photoIds]);
-    return route.fulfill({ json: { items: photoIds.filter(id => id !== 13).map(photo) } });
+    const body = request.postDataJSON();
+    checks.push([request.headers()['x-mamage-unit-id'], body]);
+    return route.fulfill({ json: { items: body.photoIds.filter(id => id !== 13).map(photo) } });
   });
   const source = await open(1, 'source');
   await seed(source, [11, 12, 13]);
@@ -139,6 +159,10 @@ test('真实中转站单张和整批可跨同组标签页，跨组与无来源�
   assert.deepEqual(await other.evaluate(entries => window.readPayload(entries), single), []);
   await drop(same, single);
   await accepted(same, '11');
+  const first = ['1', { photoIds: [11], projection: 'editor' }];
+  assert.deepEqual(checks, [first]);
+  await drop(same, single);
+  assert.equal(await same.locator('#drop').getAttribute('aria-busy'), 'false');
 
   const all = await launcherDrag(source);
   assert.equal(new Map(all).get(stationMime), 'all');
@@ -146,10 +170,10 @@ test('真实中转站单张和整批可跨同组标签页，跨组与无来源�
   await drop(other, [[stationMime, 'all']]);
   assert.equal(await other.locator('#drop').getAttribute('aria-busy'), 'false');
   assert.equal(await other.locator('#drop output').textContent(), '');
-  assert.deepEqual(checks, [['1', [11]]]);
+  assert.deepEqual(checks, [first]);
   await drop(same, all);
   await accepted(same, '11,12');
-  assert.deepEqual(checks, [['1', [11]], ['1', [12, 13]]]);
+  assert.deepEqual(checks, [first, ['1', { photoIds: [12, 13], projection: 'editor' }]]);
 
   const photoPayload = await source.evaluate(rows => window.writePayload(rows), [photo(11)]);
   const mixed = new Map(photoPayload);
@@ -157,13 +181,57 @@ test('真实中转站单张和整批可跨同组标签页，跨组与无来源�
   assert.deepEqual(await same.evaluate(entries => window.readPayload(entries), [['application/json', mixed.get('application/json')]]), [11]);
 });
 
+for (const [platform, action, order] of [['xiaohongshu', '更换封面', '2,1,11'], ['weibo', '删除末图', '1,2']]) {
+  test(platform + ' 拖图核验中保留插字和更新后的地址，改动图序则取消', async t => {
+    const gates = [Promise.withResolvers(), Promise.withResolvers()];
+    t.after(() => gates.forEach(gate => gate.resolve()));
+    const checks = [];
+    const open = await fixture(t, async (route, url) => {
+      if (url.pathname !== stationItemsPath) return route.fulfill({ json: {} });
+      const body = route.request().postDataJSON();
+      const gate = gates[checks.length];
+      checks.push(body);
+      await gate.promise;
+      return route.fulfill({ json: { items: body.photoIds.map(photo) } }).catch(() => {});
+    });
+    const source = await open(1, 'source');
+    await seed(source, [11]);
+    const target = await open(1, platform);
+    await accepted(target, '1,2');
+    const start = async () => {
+      const payload = await launcherDrag(source);
+      const request = target.waitForRequest(req => new URL(req.url()).pathname === stationItemsPath);
+      await drop(target, payload);
+      await request;
+    };
+    await start();
+    const text = target.locator('#drop textarea');
+    await text.evaluate(el => { el.focus(); el.setSelectionRange(2, 2); });
+    await target.keyboard.insertText('现场');
+    await target.getByRole('button', { name: '更新地址' }).click();
+    assert.equal(await target.locator('#drop').getAttribute('aria-busy'), 'true');
+    gates[0].resolve();
+    await accepted(target, '1,2,11');
+    assert.equal(await text.inputValue(), '学生现场展示作品');
+    assert.equal(await target.locator('#drop output').getAttribute('data-cover'), '/photo.svg?fresh=1');
+
+    await seed(target, [12]);
+    await start();
+    await target.getByRole('button', { name: action }).click();
+    await target.locator('#drop[aria-busy="false"]').waitFor();
+    gates[1].resolve();
+    await accepted(target, order);
+    assert.deepEqual(checks, [11, 12].map(id => ({ photoIds: [id], projection: 'editor' })));
+  });
+}
+
 test('旧账号桶保留真实 legacy 拖入，已有小组绑定时仍按标签页隔离', async t => {
   const checks = [];
   const open = await fixture(t, (route, url) => {
     if (url.pathname !== stationItemsPath) return route.fulfill({ json: {} });
     const request = route.request();
     assert.equal(request.method(), 'POST');
-    checks.push([request.headers()['x-mamage-unit-id'], request.postDataJSON().photoIds]);
+    checks.push([request.headers()['x-mamage-unit-id'], request.postDataJSON()]);
     return route.fulfill({ json: { items: [photo(11)] } });
   });
   const legacy = await open(null, 'news', true);
@@ -174,7 +242,7 @@ test('旧账号桶保留真实 legacy 拖入，已有小组绑定时仍按标签
   const group2 = await open(2, 'news', true);
   await drop(group2, await launcherDrag(group1));
   assert.equal(await group2.locator('#drop output').textContent(), '');
-  assert.deepEqual(checks, [['legacy', [11]]]);
+  assert.deepEqual(checks, [['legacy', { photoIds: [11], projection: 'editor' }]]);
 });
 
 test('写稿离开小组、返回原组或退出后丢弃进行中的校验', { timeout: 15000 }, async t => {

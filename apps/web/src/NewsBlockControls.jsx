@@ -1,145 +1,173 @@
 import React from 'react';
+import { Replace } from 'lucide-react';
 import { createPortal } from 'react-dom';
 import { IconPlus, IconChevronRight, IconTrash, IconSparkleAI, IconMoreStroked, IconSimilarStack, IconInfoEdit } from './ui/icons';
 import { observeVisualViewport, readVisualViewport } from './ui/visualViewport';
-import { floatingPosition } from './utils/newsEditorSelection';
+import { editorInsertionGaps, floatingPosition } from './utils/newsEditorSelection';
 import { editorPhotoGroups } from './utils/newsEditorModel';
 import { MAX_WECHAT_GROUP_PHOTOS } from './utils/newsImageGroups';
 
-const formats = [{ value: 'paragraph', symbol: 'T', label: '正文' }, { value: 'h1', symbol: 'H1', label: '一级标题' },
-  { value: 'h2', symbol: 'H2', label: '二级标题' }, { value: 'h3', symbol: 'H3', label: '三级标题' }];
+const formats = { paragraph: '正文', h1: '一级标题', h2: '二级标题', h3: '三级标题' };
+const symbol = style => style !== 'paragraph' && formats[style] ? style.toUpperCase() : 'T';
+
+// Decoration, gutter measurement and dragging all use the same immutable document.
+const documents = new WeakMap();
+export function articleBlocksInfo(doc) {
+  if (documents.has(doc)) return documents.get(doc);
+  const cells = new Map(), groups = editorPhotoGroups(doc);
+  groups.forEach(({ items, columns, id }, i) => {
+    const last = items.at(-1), next = groups[i + 1];
+    const canMerge = next && next.items[0].pos === last.pos + last.node.nodeSize
+      && items.length + next.items.length <= MAX_WECHAT_GROUP_PHOTOS;
+    items.forEach(({ index }, j) => cells.set(index, {
+      id, columns: Math.min(columns, items.length), grouped: items.length > 1,
+      groupStart: j === 0, canSplitBefore: j > 0, canSplitAfter: j < items.length - 1, canMerge,
+    }));
+  });
+  const titleIndex = doc.children.findIndex(node => node.type.name === 'heading' && node.attrs.depth === 1);
+  const firstParagraph = doc.children.findIndex(node => node.type.name === 'paragraph');
+  const info = { groups, cells, titleIndex, titleOnly: doc.childCount === 1 && doc.firstChild.type.name === 'heading',
+    emptyParagraph: firstParagraph >= 0 && !doc.children.some(node => node.type.name === 'paragraph' && node.textContent.trim())
+      ? firstParagraph : -1 };
+  documents.set(doc, info);
+  return info;
+}
 
 export default function NewsBlockControls({ editorRef, revision, resolvePhotoId, onAction, children }) {
-  const frame = React.useRef(null), panel = React.useRef(null);
-  const [layout, setLayout] = React.useState({ doc: null, blocks: [], end: 0 });
+  const frame = React.useRef(null);
+  const [layout, setLayout] = React.useState({ doc: null, blocks: [], gaps: [] });
   const [hovered, setHovered] = React.useState(-1), [menu, setMenu] = React.useState(null);
-  const [position, setPosition] = React.useState(null);
   const measure = React.useCallback(() => {
     const editor = editorRef.current, canvas = frame.current;
     if (!editor || !canvas) return;
     const rect = canvas.getBoundingClientRect(), scale = rect.width / canvas.offsetWidth || 1;
     const blocks = [];
-    const groups = editorPhotoGroups(editor.state.doc);
-    editor.state.doc.forEach((node, pos, index) => {
+    const doc = editor.state.doc;
+    const { cells } = articleBlocksInfo(doc);
+    doc.forEach((node, pos, index) => {
       const dom = editor.nodeDOM(pos); if (!(dom instanceof Element)) return;
       const bounds = dom.getBoundingClientRect();
-      const group = groups.find(item => item.items.some(photo => photo.pos === pos));
-      const imageIndex = group?.items.findIndex(item => item.pos === pos);
-      const nextGroup = group?.items.length === 1 && groups.find(item => item.items[0].pos === pos + node.nodeSize);
-      const header = imageIndex === 0 && dom.previousElementSibling?.classList.contains('news-edit-gallery-header') ? dom.previousElementSibling : null;
+      const cell = cells.get(index);
+      const header = cell?.groupStart && dom.previousElementSibling?.classList.contains('news-edit-gallery-header') && dom.previousElementSibling;
       blocks.push({ pos, index, top: (bounds.top - rect.top) / scale, bottom: (bounds.bottom - rect.top) / scale,
         left: (bounds.left - rect.left) / scale, width: bounds.width / scale,
-        galleryId: group?.id, groupStart: imageIndex === 0, groupTop: header ? (header.getBoundingClientRect().top - rect.top) / scale : null,
-        canSplitBefore: imageIndex > 0, canSplitAfter: imageIndex >= 0 && imageIndex < group.items.length - 1,
-        canMergeNext: Boolean(nextGroup && nextGroup.items.length < MAX_WECHAT_GROUP_PHOTOS),
-        photoHref: node.type.name === 'photo' ? node.attrs.href : null,
-        hasCaption: node.type.name === 'photo' && Boolean(node.textContent.trim()),
-        style: node.type.name === 'heading' ? `h${node.attrs.depth}` : node.type.name === 'photo' ? 'photo' : 'paragraph' });
+        cell, groupStart: cell?.groupStart, groupTop: header ? (header.getBoundingClientRect().top - rect.top) / scale : null,
+        photoHref: node.attrs.href, hasCaption: cell && node.textContent.trim(),
+        style: node.type.name === 'heading' ? `h${node.attrs.depth}` : node.type.name });
     });
-    const doc = editor.state.doc;
-    setLayout(previous => previous.doc === doc && JSON.stringify(previous.blocks) === JSON.stringify(blocks)
-      ? previous : { doc, blocks, end: doc.content.size });
+    // ProseMirror documents are immutable. For the same doc only the DOM
+    // geometry can have moved (e.g. when a photo finishes loading).
+    setLayout(previous => previous.doc === doc && previous.blocks.length === blocks.length &&
+      blocks.every((item, i) => {
+        const prev = previous.blocks[i];
+        return item.pos === prev.pos && item.top === prev.top && item.left === prev.left &&
+          item.bottom === prev.bottom && item.width === prev.width && item.groupTop === prev.groupTop;
+      }) ? previous : { doc, blocks, gaps: editorInsertionGaps(blocks, doc.content.size) });
     setMenu(previous => previous && previous.doc !== doc ? null : previous);
   }, [editorRef]);
   React.useLayoutEffect(() => {
     let queued;
     const schedule = () => { cancelAnimationFrame(queued); queued = requestAnimationFrame(measure); };
     schedule();
-    const observer = new ResizeObserver(schedule); observer.observe(frame.current);
     const frameNode = frame.current;
-    frameNode?.addEventListener('load', schedule, true);
+    const observer = new ResizeObserver(schedule); observer.observe(frameNode);
+    frameNode.addEventListener('load', schedule, true);
     window.addEventListener('resize', schedule);
-    return () => { cancelAnimationFrame(queued); observer.disconnect(); frameNode?.removeEventListener('load', schedule, true); window.removeEventListener('resize', schedule); };
+    return () => { cancelAnimationFrame(queued); observer.disconnect(); frameNode.removeEventListener('load', schedule, true); window.removeEventListener('resize', schedule); };
   }, [measure]);
   React.useLayoutEffect(() => { measure(); }, [revision, measure]);
-  React.useLayoutEffect(() => {
-    if (!menu) { setPosition(null); return undefined; }
-    const place = () => {
-      setPosition(floatingPosition(menu.anchor, { width: 244, height: panel.current?.offsetHeight || 326 }, readVisualViewport()));
-    };
-    place();
-    const outside = event => {
-      if (!panel.current?.contains(event.target) && !frame.current?.querySelector(`[data-news-block-handle="${menu.index}"]`)?.contains(event.target)) setMenu(null);
-    };
-    const escape = event => {
-      if (event.key !== 'Escape') return;
-      event.preventDefault(); setMenu(null);
-      frame.current?.querySelector(`[data-news-block-handle="${menu.index}"]`)?.focus({ preventScroll: true });
-    };
-    const scroll = event => {
-      if (panel.current?.contains(event.target)) return;
-      const bounds = frame.current?.querySelector(`[data-news-block-handle="${menu.index}"]`)?.getBoundingClientRect();
-      if (!bounds || bounds.bottom < 0 || bounds.top > innerHeight) { setMenu(null); return; }
-      setMenu(previous => previous ? { ...previous, anchor: { x: bounds.left, top: bounds.top, bottom: bounds.bottom } } : null);
-    };
-    const observer = new ResizeObserver(place); if (panel.current) observer.observe(panel.current);
-    document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
-    document.addEventListener('scroll', scroll, true);
-    const stopObservingViewport = observeVisualViewport(place);
-    return () => {
-      stopObservingViewport();
-      observer.disconnect();
-      document.removeEventListener('pointerdown', outside);
-      document.removeEventListener('keydown', escape);
-      document.removeEventListener('scroll', scroll, true);
-    };
-  }, [menu]);
-  const act = (action, value) => { onAction(action, menu, value); setMenu(null); };
-  const gaps = layout.blocks.flatMap((block, index) => {
-    if (block.style === 'photo' && !block.groupStart) return [];
-    const top = block.groupTop ?? block.top;
-    const previousBottom = index ? Math.max(...layout.blocks.slice(0, index).map(item => item.bottom)) : top - 24;
-    return [{ index, pos: block.pos, top: (previousBottom + top) / 2, height: Math.max(4, Math.min(24, top - previousBottom)) }];
-  });
-  if (layout.blocks.length) gaps.push({ index: layout.blocks.length, pos: layout.end, top: Math.max(...layout.blocks.map(block => block.bottom)) + 12, height: 20 });
+  const { gaps, blocks } = layout;
+  const active = menu?.index;
   return <div ref={frame} className="news-edit-canvas" onPointerMove={event => {
     const block = event.target.closest('[data-news-index]');
     if (block && frame.current.contains(block)) setHovered(Number(block.dataset.newsIndex));
   }} onPointerLeave={() => setHovered(-1)}>
     {children}
-    {layout.blocks.map(block => <div key={block.index} className={`news-block-gutter${block.style === 'photo' ? ' is-photo' : ''}`}
-      style={block.style === 'photo' ? { top: block.top + 4, left: block.left + 4, height: 28 } : { top: block.top, height: Math.max(28, block.bottom - block.top) }}>
+    {blocks.map(block => <div key={block.index} className={`news-block-gutter${block.cell ? ' is-photo' : ''}`}
+      style={block.cell ? { top: block.top + 4, left: block.left + 4, height: 28 } : { top: block.top, height: Math.max(28, block.bottom - block.top) }}>
       <button type="button" className="news-block-handle" data-news-block-handle={block.index}
-        data-visible={hovered === block.index || menu?.index === block.index ? 'true' : undefined}
-        aria-label={`编辑第 ${block.index + 1} 个内容块`} title={block.style === 'photo' ? '图片与图题操作' : '段落样式与操作'} aria-haspopup="dialog" aria-expanded={menu?.index === block.index}
+        data-visible={hovered === block.index || active === block.index ? 'true' : undefined}
+        aria-label={`编辑第 ${block.index + 1} 个内容块`} title={block.cell ? '图片与图题操作' : '段落样式与操作'} aria-haspopup="dialog" aria-expanded={active === block.index}
         onPointerDown={event => event.preventDefault()} onClick={event => {
-          if (menu?.index === block.index) { setMenu(null); return; }
-          const bounds = event.currentTarget.getBoundingClientRect();
-          const target = { ...block, doc: layout.doc, anchor: { x: bounds.left, top: bounds.top, bottom: bounds.bottom } };
+          if (active === block.index) { setMenu(null); return; }
+          const target = { ...block, doc: layout.doc, trigger: event.currentTarget };
           onAction('menu', target); setMenu(target);
-        }}><span>{block.style === 'photo' ? <IconSimilarStack /> : formats.find(format => format.value === block.style)?.symbol || 'T'}</span><IconMoreStroked /></button>
+        }}><span>{block.cell ? <IconSimilarStack /> : symbol(block.style)}</span><IconMoreStroked /></button>
     </div>)}
     {gaps.map(gap => <div key={gap.index} className="news-block-insert" data-news-insert-index={gap.index}
       style={{ top: gap.top - gap.height / 2, height: gap.height }}>
       <button type="button" aria-label={`在第 ${gap.index + 1} 个位置插入段落`} title="插入段落"
         onPointerDown={event => event.preventDefault()} onClick={() => { onAction('insert', { pos: gap.pos, doc: layout.doc }); setMenu(null); }}><IconPlus /></button>
     </div>)}
-    {menu ? createPortal(<div ref={panel} className="news-block-menu" role="dialog" aria-label="段落操作"
+    {menu && <BlockMenu menu={menu} count={blocks.length} resolvePhotoId={resolvePhotoId} onAction={onAction} setMenu={setMenu} />}
+  </div>;
+}
+
+// Scrolling repositions just the menu, without rendering every paragraph handle.
+function BlockMenu({ menu, count, resolvePhotoId, onAction, setMenu }) {
+  const panel = React.useRef(null);
+  const [position, setPosition] = React.useState(null);
+  React.useLayoutEffect(() => {
+    const { trigger } = menu, popup = panel.current;
+    const place = event => {
+      const scrolling = event?.currentTarget === document;
+      if (scrolling && popup.contains(event.target)) return;
+      const bounds = trigger.getBoundingClientRect();
+      if (scrolling && (!trigger.isConnected || bounds.bottom < 0 || bounds.top > innerHeight)) { setMenu(null); return; }
+      setPosition(floatingPosition(bounds, { width: 244, height: popup.offsetHeight || 326 }, readVisualViewport()));
+    };
+    place();
+    const outside = event => {
+      if (!popup.contains(event.target) && !trigger.contains(event.target)) setMenu(null);
+    };
+    const escape = event => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault(); setMenu(null);
+      trigger.focus({ preventScroll: true });
+    };
+    const observer = new ResizeObserver(place); observer.observe(popup);
+    document.addEventListener('pointerdown', outside); document.addEventListener('keydown', escape);
+    document.addEventListener('scroll', place, true);
+    const stopObservingViewport = observeVisualViewport(place);
+    return () => {
+      stopObservingViewport();
+      observer.disconnect();
+      document.removeEventListener('pointerdown', outside);
+      document.removeEventListener('keydown', escape);
+      document.removeEventListener('scroll', place, true);
+    };
+  }, [menu, setMenu]);
+  const act = (action, value) => { onAction(action, menu, value); setMenu(null); };
+  const item = (action, label, Icon = IconPlus) => <button type="button" onClick={() => act(action)}>
+    <Icon aria-hidden="true" /><span>{label}</span></button>;
+  const { cell, index } = menu;
+  const move = (delta, label, disabled) => <button type="button" aria-label={`${label}内容块 ${index + 1}`}
+    disabled={disabled} onClick={() => act('move', delta)}>
+    <IconChevronRight style={{ transform: `rotate(${delta * 90}deg)` }} /><span>{label}</span></button>;
+  return createPortal(<div ref={panel} className="news-block-menu" role="dialog" aria-label="段落操作"
       style={position || { visibility: 'hidden', position: 'fixed', top: 0, left: 0, width: 244 }}>
-      {menu.style !== 'photo' ? <div className="news-block-formats" role="group" aria-label="段落样式">
-        {formats.map(format => <button key={format.value} type="button" aria-label={format.label} title={format.label}
-          aria-pressed={menu.style === format.value} onClick={() => act('format', format.value)}>{format.symbol}</button>)}
+      {!cell ? <div className="news-block-formats" role="group" aria-label="段落样式">
+        {Object.entries(formats).map(([style, label]) => <button key={style} type="button" aria-label={label} title={label}
+          aria-pressed={menu.style === style} onClick={() => act('format', style)}>{symbol(style)}</button>)}
       </div> : null}
       <div className="news-block-menu-actions">
-        {menu.photoHref && resolvePhotoId?.(menu.photoHref) ? <button type="button" onClick={() => act('source')}>
-          <IconSimilarStack /><span>核对图库原图</span></button> : null}
-        {menu.style === 'photo' ? <button type="button" onClick={() => act(menu.hasCaption ? 'removeCaption' : 'addCaption')}>
-          <IconInfoEdit /><span>{menu.hasCaption ? '移除图题' : '添加图题'}</span></button> : null}
-        {menu.style === 'photo' && menu.canSplitBefore ? <button type="button" onClick={() => act('splitBefore')}><IconSimilarStack /><span>从此图开始新组</span></button> : null}
-        {menu.style === 'photo' && menu.canSplitAfter ? <button type="button" onClick={() => act('splitAfter')}><IconSimilarStack /><span>在此图后拆分</span></button> : null}
-        {menu.canMergeNext ? <button type="button" onClick={() => act('mergeNext')}><IconSimilarStack /><span>合并下一组</span></button> : null}
-        <button type="button" onClick={() => act('ai')}><IconSparkleAI /><span>AI 辅助</span></button>
-        <button type="button" onClick={() => act('insertBefore')}><IconPlus /><span>在上方插入段落</span></button>
-        <button type="button" onClick={() => act('insertAfter')}><IconPlus /><span>在下方插入段落</span></button>
-        <button type="button" onClick={() => act('photo')}><IconPlus /><span>在下方插入图片</span></button>
+        {cell && <>
+          {menu.photoHref && resolvePhotoId(menu.photoHref) && item('source', '核对图库原图', IconSimilarStack)}
+          {item('replacePhoto', '更换此图', Replace)}
+          {menu.hasCaption ? item('removeCaption', '移除图题', IconInfoEdit) : item('addCaption', '添加图题', IconInfoEdit)}
+          {cell.canSplitBefore && item('splitBefore', '从此图开始新组', IconSimilarStack)}
+          {cell.canSplitAfter && item('splitAfter', '在此图后拆分', IconSimilarStack)}
+          {!cell.grouped && cell.canMerge && item('mergeNext', '合并下一组', IconSimilarStack)}
+        </>}
+        {item('ai', 'AI 辅助', IconSparkleAI)}
+        {item('insertBefore', '在上方插入段落')}
+        {item('insertAfter', '在下方插入段落')}
+        {item('photo', '在下方插入图片')}
       </div>
       <div className="news-block-menu-actions news-block-menu-divider">
-        <button type="button" aria-label={`上移内容块 ${menu.index + 1}`} disabled={menu.index === 0} onClick={() => act('move', -1)}>
-          <IconChevronRight style={{ transform: 'rotate(-90deg)' }} /><span>上移</span></button>
-        <button type="button" aria-label={`下移内容块 ${menu.index + 1}`} disabled={menu.index === layout.blocks.length - 1} onClick={() => act('move', 1)}>
-          <IconChevronRight style={{ transform: 'rotate(90deg)' }} /><span>下移</span></button>
-        <button type="button" className="news-block-remove" aria-label={`移除内容块 ${menu.index + 1}`} onClick={() => act('delete')}><IconTrash /><span>{menu.style === 'photo' ? '删除图片' : '删除段落'}</span></button>
+        {move(-1, '上移', index === 0)}
+        {move(1, '下移', index === count - 1)}
+        <button type="button" className="news-block-remove" aria-label={`移除内容块 ${index + 1}`} onClick={() => act('delete')}><IconTrash /><span>{cell ? '删除图片' : '删除段落'}</span></button>
       </div>
-    </div>, document.body) : null}
-  </div>;
+    </div>, document.body);
 }

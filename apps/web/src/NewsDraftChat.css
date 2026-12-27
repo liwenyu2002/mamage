@@ -1,0 +1,32 @@
+.news-context-chat { position: fixed; z-index: 1100; box-sizing: border-box; padding: 14px; max-width: calc(100vw - 24px); max-height: calc(100dvh - 24px); overflow-y: auto; overscroll-behavior: contain; border: 1px solid #ffffffdf; border-radius: 8px; background: #fbfbfbed; backdrop-filter: blur(24px); box-shadow: 0 12px 48px #32323224, 0 0 0 1px #32323213; }
+.news-chat-heading { display: flex; gap: 8px; align-items: center; font-size: 12px; color: #6f6f6f; margin-bottom: 10px; }
+.news-chat-heading svg { width: 18px; height: 18px; }
+.news-chat-heading > button { display: grid; place-items: center; margin-left: auto; width: 28px; height: 28px; padding: 4px; border: 0; border-radius: 6px; background: transparent; color: #7c7c7c; cursor: pointer; }
+.news-chat-heading > button:hover { background: #eaeaea; }
+.news-chat-presets { display: flex; gap: 5px; flex-wrap: wrap; }
+.news-chat-presets > button { border: 1px solid #e0e0e0; background: #fff9; border-radius: 5px; padding: 6px 10px; font: inherit; font-size: 12px; color: #474747; cursor: pointer; }
+.news-chat-presets > button:hover:not(:disabled) { background: #eeeeee; border-color: #acacac; }
+.news-chat-presets > button:disabled { opacity: .4; cursor: default; }
+.news-chat-pending { display: flex; gap: 8px; align-items: center; font-size: 13px; color: #656565; }
+.news-revision-resume { display: inline-flex; align-items: center; gap: 6px; margin: 8px 24px; padding: 5px 9px; border: 1px solid #e0e0e0; border-radius: 6px; background: #f8f8f8; color: #5d5d5d; font: inherit; font-size: 12px; cursor: pointer; }
+.news-revision-resume svg { width: 14px; height: 14px; }
+.news-chat-question { font-size: 13px; line-height: 1.7; margin: 12px 0; color: #555; overflow-wrap: anywhere; }
+.news-chat-input { display: flex; gap: 8px; align-items: flex-end; margin-top: 12px; }
+.news-chat-input textarea { flex: 1; min-width: 0; font-size: 14px; line-height: 1.7; padding: 9px 10px; background: #fff; border: 1px solid #dddddd; border-radius: 6px; resize: vertical; }
+.news-chat-input button { flex-shrink: 0; }
+.news-chat-proposal { padding: 12px 0 0; border-top: 1px solid #e4e4e4; margin: 12px 0 0; }
+.news-chat-proposal-preview { max-height: 240px; overflow-y: auto; overflow-wrap: anywhere; font-size: 14px; line-height: 1.85; }
+.news-chat-proposal-preview p { margin: 0 0 10px; }
+.news-chat-proposal summary { cursor: pointer; font-size: 13px; }
+.news-chat-proposal details > strong { display: block; margin: 14px 0; font-size: 16px; }
+.news-chat-proposal details > div { white-space: pre-wrap; font-size: 14px; line-height: 1.85; max-height: 320px; overflow-y: auto; overflow-wrap: anywhere; }
+.news-chat-proposal details > .news-chat-proposal-preview { white-space: normal; }
+.news-chat-proposal-preview img { display: block; max-width: 100%; max-height: 180px; object-fit: contain; margin: 14px auto; }
+.news-chat-proposal > p { font-size: 13px; color: #9b5e21; }
+.news-chat-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 10px; }
+@media (max-width: 768px) {
+  .news-chat-heading { flex-wrap: wrap; }
+}
+.news-chat-comparison { display: grid; gap: 10px; }
+.news-chat-comparison-label { display: block; margin-bottom: 4px; color: #737b85; font-size: 12px; }
+.news-chat-scope { margin: 6px 0; color: #737b85; font-size: 12px; line-height: 1.5; }

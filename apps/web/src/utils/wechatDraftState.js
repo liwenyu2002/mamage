@@ -22,6 +22,23 @@ export function hasWechatDraft(draft) {
   return Boolean(draft && (String(draft.title || '').trim() || draft.doc?.length || draft.markdown));
 }
 
+// A pagehide flush may have saved the layout before the workflow cleared its handoff.
+export function resolveWechatDraftLayout(workflow, savedDraft) {
+  const pending = workflow?.styled;
+  const revision = pending?.sourceDocument?.workspaceLayoutRevision;
+  const accepted = revision && revision === savedDraft?.sourceDocument?.workspaceLayoutRevision;
+  const staged = workflow?.pendingLayout && hasWechatDraft(pending) && !accepted;
+  const savedRevision = savedDraft?.workspaceSavedRevision ?? null;
+  const base = pending?.workspaceLayoutBaseRevision;
+  const hasSaved = hasWechatDraft(savedDraft);
+  return {
+    styled: staged || !hasSaved ? pending : savedDraft,
+    pendingLayout: staged || (!hasSaved && hasWechatDraft(pending)),
+    savedRevision,
+    layoutBlocked: Boolean(staged && base !== undefined && base !== savedRevision),
+  };
+}
+
 export function readDraftSnapshot(key) {
   // The original global record has no account or workspace provenance.
   if (key === 'wechat-composer-draft') return { key, raw: null, draft: null };

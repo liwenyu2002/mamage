@@ -1,12 +1,15 @@
 const { hash, parsed } = require('../wechat_monitor_content');
-const { xiaohongshuNoteUrl } = require('../editor_shared/xiaohongshu.mjs');
+const { webPublication } = require('../activity_values');
 const { chinaDay, albumClues } = require('../activity_candidates');
 const { assess, COPY_BODY_LIMIT } = require('../activity_web_policy');
 const { loadExclusions, wasExcluded } = require('../activity_candidate_feedback');
 const { isRejectedEdition } = require('../activity_web_feedback');
 const { MIN_POLL_MS, ATTEMPT_PENDING, NO_QUERY, storedFailure, pendingFailure, pollState } = require('../activity_web_schedule');
 const { albumSample, albumDay, webPhoto } = require('./activity_web_album');
-const { albumContext, datedEvent, readRefs, supportFor } = require('../activity_web_context');
+const { reviewContext } = require('../activity_web_sample');
+const { datedEvent, readRefs, readSceneRefs, supportFor } = require('../activity_web_context');
+const { groupRevision } = require('../activity_web_group');
+const { activeSources, sourceKey } = require('./activity_web_seeds');
 
 // A private property on an existing block preserves the legacy reference array
 // and block order. Both archive signatures and reader DTOs use explicit block fields.
@@ -49,7 +52,7 @@ const photoCursor = job => job.photoSnapshot ?? job.photoId;
 
 // Also used when presenting and accepting candidates. Re-evaluate the exact
 // scope, public album, current section and event on every read.
-async function targets(db, scope, config, { now, limit, projectId, eventId, eventIds, localOnly = false } = {}) {
+async function targets(db, scope, config, { now, limit, projectId, eventId, eventIds, localOnly = false, keys } = {}) {
   const [org, unit] = scope.split(':').map(Number);
   const params = [scope, org, unit, scope];
   const where = [];
@@ -77,12 +80,14 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     COUNT(*),SUM(p.id),SUM(p.activity_media_version),
     SUM(CRC32(CONCAT_WS(':',p.id,p.activity_media_version)))
   ),256),1,13),16,10) AS UNSIGNED) FROM photos p WHERE ${photoScope})`;
+  const edition = currentEdition(keys, 'candidate');
+  const retry = retryDue(now, config.groupFaces, 'candidate', 'visual');
   const visualRetry = `EXISTS (SELECT 1 FROM activity_web_candidates candidate
     JOIN activity_web_photo_evidence visual ON visual.candidate_key=candidate.candidate_key
     WHERE candidate.scope_key=albumScope.scopeKey AND candidate.project_id=album.id
       AND candidate.event_id IN (0,COALESCE(e.id,0))
       AND candidate.fingerprint=COALESCE(w.fingerprint,base.fingerprint)
-      AND CAST(JSON_UNQUOTE(${evidenceSql('.retryAt', 'candidate.blocks', 'visual.photo_refs')}) AS UNSIGNED)<=?
+      AND ${retry.sql} AND ${edition.sql}
       AND ${pendingEvidence('COALESCE(e.id,0)', 'candidate')}
   )`;
   const [rows] = await db.query(`SELECT * FROM (
@@ -152,9 +157,10 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     AND (fingerprint IS NULL OR effectiveNext<=? OR (effectiveFailures=0 AND (photoChanged OR approvalAt IS NOT NULL))
       OR (effectiveFailures=${NO_QUERY} AND photoChanged))
   ))`}
-    ORDER BY ${localOnly ? 'lastVisualAt' : 'effectiveNext, lastVisualAt'},createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
-  timed ? [now, now, now, chinaDay(now), ...params,
-    ...(localOnly ? [] : [Math.max(0, now - MIN_POLL_MS), now, now, now]), limit] : params);
+    ORDER BY ${localOnly ? 'lastVisualAt' : 'CASE WHEN effectiveNext<=? THEN effectiveNext ELSE ? END, lastVisualAt'},
+      createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
+  timed ? [...retry.params, ...edition.params, now, now, chinaDay(now), ...params,
+    ...(localOnly ? [] : [Math.max(0, now - MIN_POLL_MS), now, now, now, now, now]), limit] : params);
   return rows.map(row => {
     // Only the inferred date may leave this process, never the description or photo metadata.
     const date = row.eventDate || albumClues({ name: row.name, albumDescription: row.albumDescription }).date || null;
@@ -178,6 +184,39 @@ async function remaining(db, scope, day, budget) {
 
 const whereCandidate = 'scope_key=? AND project_id=? AND event_id IN (0,?) AND fingerprint=?';
 const values = job => [job.scope, job.projectId, job.eventId, job.fingerprint];
+
+// Exclude obsolete editions before LIMIT and before checking for duplicates.
+// In particular, never advance an inaccessible edition's photo cursor. When a
+// subscription is restored the pending evidence will be eligible for a refresh.
+function currentEdition(keys, candidate = 'w') {
+  const blocks = candidate + '.blocks';
+  const feed = metadataSql(blocks, '.feed');
+  if (!Array.isArray(keys) || !keys.length) return { sql: feed + ' IS NULL', params: [] };
+  return {
+    sql: `(${feed} IS NULL OR EXISTS (SELECT 1 FROM activity_intel_articles ia
+      WHERE ia.id=CAST(JSON_UNQUOTE(${metadataSql(blocks, '.feed.id')}) AS UNSIGNED)
+        AND ia.scope_key=${candidate}.scope_key AND ia.feed_key IN (?) AND ia.channel='公众号'
+        AND CAST(ia.version AS BINARY)=JSON_UNQUOTE(${metadataSql(blocks, '.feed.version')})
+        AND CAST(ia.source_url AS BINARY)=${candidate}.source_url))`,
+    params: [keys],
+  };
+}
+
+// Face indexing may finish after the photo cursor has settled. Only probe
+// pending scene pairs and only in an opted-in workspace. Existing pairs get
+// one chance on activation, without a new paid request or a face-table scan.
+function retryDue(now, groupFaces, w = 'w', v = 'v') {
+  const field = path => evidenceSql(path, w + '.blocks', v + '.photo_refs');
+  const time = path => 'CAST(JSON_UNQUOTE(' + field(path) + ') AS UNSIGNED)';
+  const retry = time('.retryAt') + '<=?';
+  if (groupFaces !== true) return { sql: retry, params: [now] };
+  return {
+    sql: `(${retry} OR (${w}.partial=0 AND JSON_LENGTH(${field('.sceneRefs')})=2
+      AND ${field('.groupRevision')} IS NULL AND ${field('.retryAt')} IS NULL
+      AND COALESCE(${time('.groupAttempts')},0)<2 AND COALESCE(${time('.groupNext')},0)<=?))`,
+    params: [now, now],
+  };
+}
 
 // Do not send unpublished notes or summaries typed into a manual entry to a provider.
 async function confirmedByEvent(db, scope, ids) {
@@ -206,13 +245,21 @@ function comparisonText(column) {
       RIGHT(${column},${width})) END`;
 }
 
-async function history(db, job) {
+function comparisonRow(row) {
+  return { ...row, imageUrls: parsed(row.imageUrls, []), photoRefs: parsed(row.photoRefs, []) };
+}
+
+async function history(db, job, keys) {
+  const edition = currentEdition(keys);
   const [seen] = await db.query(`SELECT w.title,w.source_url AS url,${comparisonText('w.plain_text')} AS plainText,
     JSON_EXTRACT(w.blocks,'$[*].url') AS imageUrls,v.photo_refs AS photoRefs
     FROM activity_web_candidates w LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
     WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=?
-    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`, values(job));
+      AND ${edition.sql}
+    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`, [...values(job), ...edition.params]);
+  // Capture the event's indexed history cursor in the same snapshot as its assets.
   const [assets] = job.eventId ? await db.query(`SELECT a.id AS assetId,a.state,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
+    (SELECT MAX(id) FROM activity_history WHERE event_id=?) AS historyId,
     ${comparisonText('c.plain_text')} AS plainText,JSON_EXTRACT(c.blocks,'$[*].url') AS imageUrls,v.photo_refs AS photoRefs,
     (SELECT MIN(UNIX_TIMESTAMP(h.created_at)*1000) FROM activity_history h
       WHERE h.event_id=a.event_id AND h.asset_id=a.id AND h.action='linked') AS approvedAt
@@ -220,22 +267,37 @@ async function history(db, job) {
     LEFT JOIN activity_article_archives c ON c.asset_id=a.id
     LEFT JOIN activity_web_reviews r ON r.asset_id=a.id
     LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=r.candidate_key
-    WHERE a.event_id=? AND e.scope_key=? ORDER BY a.id DESC LIMIT 60`, [job.eventId, job.scope]) : [[]];
+    WHERE a.event_id=? AND e.scope_key=? ORDER BY a.id DESC LIMIT 60`, [job.eventId, job.eventId, job.scope]) : [[]];
   const confirmed = (await confirmedByEvent(db, job.scope, [job.eventId].filter(Boolean))).get(job.eventId) || [];
-  const previous = [...assets, ...seen].map(row => ({ ...row,
-    imageUrls: parsed(row.imageUrls, []), photoRefs: parsed(row.photoRefs, []) }));
-  return { confirmed, previous };
+  return { confirmed, previous: [...assets, ...seen].map(comparisonRow), historyId: assets[0]?.historyId ?? 0 };
+}
+
+// A pending asset can be linked without receiving a new asset ID.
+async function linkedSince(db, job, historyId) {
+  if (!job.eventId) return [];
+  const [rows] = await db.query(`SELECT a.title,a.source_url AS url,
+    ${comparisonText('c.plain_text')} AS plainText,JSON_EXTRACT(c.blocks,'$[*].url') AS imageUrls,v.photo_refs AS photoRefs
+    FROM activity_history h JOIN activity_assets a ON a.id=h.asset_id AND a.event_id=h.event_id
+    JOIN activity_events e ON e.id=a.event_id
+    LEFT JOIN activity_article_archives c ON c.asset_id=a.id
+    LEFT JOIN activity_web_reviews r ON r.asset_id=a.id
+    LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=r.candidate_key
+    WHERE h.event_id=? AND h.id>? AND h.action='linked' AND a.state='linked' AND e.scope_key=?
+    ORDER BY h.id DESC LIMIT 60`, [job.eventId, historyId, job.scope]);
+  return rows.map(comparisonRow);
 }
 
 // The similarity window is bounded, but an old URL must never cause another
 // boost when the article reappears beyond that window.
-async function unseen(db, job, links) {
+async function unseen(db, job, links, keys) {
   if (!links.length) return [];
+  const edition = currentEdition(keys);
   const urls = links.map(row => row.url);
   const hashes = urls.flatMap(url => [hash(url), hash(otherProtocol(url))]);
-  const [rows] = await db.query('SELECT source_url AS url FROM activity_web_candidates WHERE ' + whereCandidate +
-    ' AND source_url IN (?) UNION SELECT source_url FROM activity_assets WHERE event_id=? AND url_hash IN (?)',
-  [...values(job), urls, job.eventId, hashes]);
+  const [rows] = await db.query('SELECT source_url AS url FROM activity_web_candidates w WHERE ' + whereCandidate +
+    ' AND source_url IN (?) AND ' + edition.sql +
+    ' UNION SELECT source_url FROM activity_assets WHERE event_id=? AND url_hash IN (?)',
+  [...values(job), urls, ...edition.params, job.eventId, hashes]);
   const seen = new Set(rows.flatMap(({ url }) => [url, otherProtocol(url)]));
   return links.filter(row => !seen.has(row.url));
 }
@@ -261,16 +323,32 @@ async function rejectedEditions(db, job) {
 }
 
 // Reuse the stored edition, without repeating text verification or inserting a candidate.
-async function refreshableCandidates(db, job, sample, now) {
+async function refreshableCandidates(db, job, sample, now, keys, groupFaces, { inspectGroup = false } = {}) {
+  const edition = currentEdition(keys);
+  const retry = retryDue(now, groupFaces);
+  // A change elsewhere in a large album can wake the worker. Only reload a
+  // previously used off-sample frame if that particular ID or version changed.
+  const changedPin = `EXISTS (SELECT 1 FROM JSON_TABLE(${metadataSql('w.blocks', '.pins')},
+      '$[*]' COLUMNS (photoId BIGINT PATH '$[0]', mediaVersion BIGINT PATH '$[1]')) pin
+    LEFT JOIN photos p ON p.id=pin.photoId AND p.project_id=w.project_id
+      AND p.activity_media_version=pin.mediaVersion
+    WHERE p.id IS NULL)`;
+  // The matcher may finish clustering a face without replacing the photo.
+  // Rotate just one pending edition during an existing poll, after actual
+  // media changes and failures have been handled.
+  const selection = inspectGroup
+    ? { sql: `${evidenceSql('.groupRevision')} IS NOT NULL AND ${evidenceSql('.retryAt')} IS NULL`,
+      params: [], order: 'CRC32(CONCAT(?,w.candidate_key)),w.candidate_key LIMIT 1', seed: [job.round] }
+    : { sql: `COALESCE(JSON_UNQUOTE(${evidenceSql('.sample')}),'')<>? OR ${retry.sql} OR ${changedPin}`,
+      params: [sample, ...retry.params], order: 'w.discovered_at DESC,w.candidate_key LIMIT 3', seed: [] };
   const [rows] = await db.query(`SELECT w.candidate_key AS reportKey,w.source_url AS url,w.plain_text AS plainText,
-    w.blocks,v.photo_refs AS photoRefs FROM activity_web_candidates w
+    w.blocks,w.partial,v.photo_refs AS photoRefs FROM activity_web_candidates w
     LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
     WHERE w.scope_key=? AND w.project_id=? AND w.event_id IN (0,?) AND w.fingerprint=?
       AND JSON_SEARCH(w.blocks,'one','image',NULL,'$[*].type') IS NOT NULL
-      AND (COALESCE(JSON_UNQUOTE(${evidenceSql('.sample')}),'')<>?
-        OR CAST(JSON_UNQUOTE(${evidenceSql('.retryAt')}) AS UNSIGNED)<=?)
-      AND ${pendingEvidence('?', 'w')}
-    ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 3`, [...values(job), sample, now, job.eventId]);
+      AND (${selection.sql})
+      AND ${pendingEvidence('?', 'w')} AND ${edition.sql}
+    ORDER BY ${selection.order}`, [...values(job), ...selection.params, job.eventId, ...edition.params, ...selection.seed]);
   return rows.map(row => {
     const blocks = parsed(row.blocks, []);
     return { ...row, blocks, photoRefs: readEvidence(row.photoRefs, blocks[0]?.activityWebEvidence) };
@@ -324,7 +402,15 @@ async function inheritBoundPoll(db, job, now) {
     job.lastVisualAt, job.lastVisualPhoto]);
 }
 
-async function markVisualProgress(db, job, checkedAt) {
+async function markVisualProgress(db, job, checkedAt, advance = true) {
+  // Rotate through early wakeups even if the latest approval has no text,
+  // duplicates an old edition, or the remaining candidates need a later pass.
+  if (!advance) {
+    await db.query(`UPDATE activity_web_polls SET last_visual_at=?
+      WHERE scope_key=? AND project_id=? AND event_id=? AND fingerprint=?`,
+    [checkedAt, job.scope, job.projectId, job.eventId, job.pollFingerprint]);
+    return;
+  }
   await db.query(`UPDATE activity_web_polls SET last_visual_at=?,last_visual_photo=?,
     last_photo=CASE WHEN ? AND last_photo=? THEN ? ELSE last_photo END
     WHERE scope_key=? AND project_id=? AND event_id=? AND fingerprint=?`,
@@ -347,7 +433,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
   await db.beginTransaction();
   try {
     for (const item of accepted) {
-      const key = hash([...values(job), item.url]);
+      const key = hash([...values(job), item.url, ...(item.feed ? [item.feed.id, item.feed.version] : [])]);
       const blocks = item.photoEvidence && item.blocks.length
         ? withEvidence(item.blocks, splitEvidence(item.photoEvidence).metadata) : item.blocks;
       await db.query(`INSERT INTO activity_web_candidates
@@ -372,10 +458,11 @@ async function finish(db, job, now, nextRun, accepted, charged) {
 
 // Use the same candidate predicate for the badge and for review, including
 // suggestions found on an album before an editor attached the same event.
-async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
+async function listPending(db, ctx, options, { exclusions, manualUrl, lock = false } = {}) {
   if (!ctx.web) return [];
   const jobs = await targets(db, ctx.scope, ctx.web, options);
   if (!jobs.length) return [];
+  const edition = currentEdition(ctx.intelKeys);
   const [rows] = await db.query(`SELECT t.eventId,t.projectId,w.candidate_key AS reportKey,w.title,w.source_url AS url,
     DATE_FORMAT(w.published_at,'%Y-%m-%d') AS publishedAt,w.reason AS evidence,LEFT(w.plain_text,12000) AS plainText,
     IF(w.partial=0 AND CHAR_LENGTH(w.plain_text)<=12000,1,0) AS completeText,
@@ -386,16 +473,20 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
     `) t JOIN activity_web_candidates w ON w.project_id=t.projectId AND w.scope_key=t.scopeKey
       AND w.event_id IN (0,t.eventId) AND w.fingerprint=t.fingerprint
       LEFT JOIN activity_web_photo_evidence v ON v.candidate_key=w.candidate_key
-      WHERE ${sourceUnassociated('t.eventId', 'w.source_url')}
+      WHERE ${sourceUnassociated('t.eventId', 'w.source_url')} AND ${edition.sql}
       ${manualUrl ? 'AND w.source_url=?' : ''}
       ORDER BY w.discovered_at DESC,w.candidate_key LIMIT 60`,
-  [...jobs.flatMap(values), ...(manualUrl ? [manualUrl] : [])]);
+  [...jobs.flatMap(values), ...edition.params, ...(manualUrl ? [manualUrl] : [])]);
   const eventIds = [...new Set(rows.map(r => Number(r.eventId)).filter(Boolean))];
   const confirmed = await confirmedByEvent(db, ctx.scope, eventIds);
   if (!manualUrl) exclusions ??= await loadExclusions(db, ctx.scope, eventIds);
   // A newly confirmed edition can invalidate earlier hits. Recheck the stored
   // literal quote against today's references before counting, listing or saving.
-  const seen = new Set(), pending = [], contexts = new Map();
+  const seen = new Set(), pending = [], contexts = new Map(), revisions = new Map();
+  const evidenceByRow = new Map(rows.map(row => [row.reportKey, readEvidence(row.photoRefs, row.photoMetadata)]));
+  const activeFeeds = await activeSources(db, ctx.scope, ctx.intelKeys,
+    rows.map(row => ({ url: row.url, feed: evidenceByRow.get(row.reportKey)?.feed })), { lock });
+  let faceAccess;
   for (const { eventId: rawId, projectId, evidence, plainText, completeText, photoRefs, photoMetadata, discoveredAt, partial, imageCount, ...item } of rows) {
     const eventId = Number(rawId);
     const key = eventId + ':' + item.url;
@@ -403,37 +494,58 @@ async function listPending(db, ctx, options, { exclusions, manualUrl } = {}) {
       { ...item, copyText: completeText ? plainText : null }))) continue;
     const job = jobs.find(j => j.eventId === eventId && j.projectId === Number(projectId));
     if (!job) continue;
-    let event = job.event, signals;
+    const stored = evidenceByRow.get(item.reportKey);
+    if (stored?.feed && !activeFeeds.has(sourceKey({ url: item.url, feed: stored.feed }))) continue;
+    let event = job.event, signals, groupVerified = false;
     // Never download or compare images inside the review request. A moved or
     // removed photograph no longer contributes to its old recommendation.
     if (photoRefs != null) {
       if (!contexts.has(job)) {
         const photos = await albumSample(db, job);
-        const context = albumContext(photos, !job.event.date && photos.length ? await albumDay(db, job) : null);
+        const day = !job.event.date && photos.length ? await albumDay(db, job) : null;
+        const earlier = rows.filter(r => Number(r.eventId) === eventId && Number(r.projectId) === job.projectId)
+          .map(r => evidenceByRow.get(r.reportKey));
+        const context = await reviewContext(db, job, photos, day, earlier);
         const rejected = !manualUrl && exclusions.get(eventId)?.size ? await rejectedEditions(db, job) : [];
         contexts.set(job, { context, rejected });
       }
       const { context, rejected } = contexts.get(job);
       event = datedEvent(event, context);
-      const support = supportFor(context, plainText, readRefs(context, readEvidence(photoRefs, photoMetadata)), event.date);
+      const scene = readSceneRefs(context, stored);
+      if (scene.length && stored.groupRevision && ctx.web.groupFaces === true) {
+        faceAccess ??= (await require('../face_access').getFacePermissions(ctx.workspace, db)).search;
+        if (faceAccess) {
+          const pair = JSON.stringify([job.projectId, job.sectionId, ...scene]);
+          if (!revisions.has(pair)) revisions.set(pair, await groupRevision(db, job, scene));
+          groupVerified = revisions.get(pair) === stored.groupRevision;
+        }
+      }
+      // One ambiguous photo alone gives no geometric fallback. On withdrawal
+      // of access or a changed face record, require independent evidence.
+      const support = supportFor(context, plainText, readRefs(context, stored), event.date, scene,
+        groupVerified ? stored.groupRevision : null, stored?.sceneSet);
+      if ((stored?.feed || stored?.directory) && !support.refs.length && !support.sceneRefs) continue;
       if (isRejectedEdition(event, { ...item, plainText, partial, imageCount, discoveredAt }, support, rejected)) continue;
       signals = support.signals;
     }
-    const decision = assess(event, confirmed.get(eventId) || [], { ...item, plainText },
-      { index: 0, sameEvent: true, evidence }, signals);
+    const decision = assess(event, confirmed.get(eventId) || [], { ...item, plainText, partial },
+      { index: 0, sameEvent: true, evidence }, signals, { groupVerified });
     if (decision) {
       seen.add(key);
-      pending.push({ ...item, eventId, summary: plainText.slice(0, 200), reason: decision.reason });
+      pending.push({ ...item, eventId, summary: plainText.slice(0, 200), reason: decision.reason,
+        ...(stored?.feed && { fromSubscription: true }),
+        ...(stored?.directory && { fromDirectory: true }) });
     }
   }
   return pending;
 }
 
-async function pendingCounts(db, ctx, events) {
+async function pendingCounts(db, ctx, events, unboundProjectId = null) {
   const eventIds = events.filter(e => e.canEdit).map(e => e.id);
-  if (!eventIds.length || !ctx.web) return new Map();
+  if (!ctx.web || (!eventIds.length && !unboundProjectId)) return new Map();
+  const options = unboundProjectId ? { projectId: unboundProjectId, eventId: 0 } : { eventIds };
   const counts = new Map();
-  for (const { eventId } of await listPending(db, ctx, { eventIds })) {
+  for (const { eventId } of await listPending(db, ctx, options)) {
     counts.set(eventId, (counts.get(eventId) || 0) + 1);
   }
   return counts;
@@ -441,14 +553,11 @@ async function pendingCounts(db, ctx, events) {
 
 async function recommendations(db, ctx, options, review) {
   const rows = await listPending(db, ctx, options, review);
-  return rows.slice(0, 20).map(item => {
-    const note = xiaohongshuNoteUrl(item.url);
-    return { ...item, fromWeb: true, channel: note ? '小红书' : '其他', sourceLabel: note ? '小红书' : '全网报道' };
-  });
+  return rows.slice(0, 20).map(item => ({ ...item, fromWeb: true, ...webPublication(item.url) }));
 }
 
 async function recordReview(db, assetId, key) {
   await db.query('INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (?,?)', [assetId, key]);
 }
 
-module.exports = { targets, inheritBoundPoll, refreshableCandidates, savePhotoEvidence, markVisualProgress, legacyPhotoEvidence, normalizePhotoEvidence, history, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };
+module.exports = { targets, inheritBoundPoll, refreshableCandidates, savePhotoEvidence, markVisualProgress, legacyPhotoEvidence, normalizePhotoEvidence, history, linkedSince, unseen, rejectedEditions, reserve, remaining, finish, recommendations, pendingCounts, recordReview };

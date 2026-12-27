@@ -9,6 +9,7 @@ const { parseArgs } = require('node:util');
 const { mysqlImage } = require('./verify-workspace-db.cjs');
 const { restoreContainer } = require('./verify-release-backup.cjs');
 const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
+const { newsPublications017 } = require('../apps/server/scripts/migration_schema_checks');
 
 const activity014 = '20261226_014_activity_web_progress.sql';
 const migration = filename => fs.readFileSync(path.join(__dirname,'../apps/server/scripts/migrations',filename),'utf8');
@@ -79,7 +80,11 @@ MATRIX_TRIGGER
 "\${cli[@]}" drill <<'MATRIX_COMPLETE'
 ${migration(videoPublications015)}
 INSERT INTO video_publications VALUES (1,0,'wechat',1,'synthetic',CURRENT_TIMESTAMP(3));
-INSERT INTO schema_migrations VALUES ('${activity014}'), ('${videoPublications015}');
+${migration(newsPublications017)}
+INSERT INTO news_publications (organization_id,unit_id,created_by,platform,title,body,url,content_hash,url_hash)
+  VALUES (1,NULL,7,'wechat','title','copy','https://example.invalid/',UNHEX(SHA2('copy',256)),UNHEX(SHA2('https://example.invalid/',256))),
+         (1,9,7,'wechat','title','copy','https://example.invalid/',UNHEX(SHA2('copy',256)),UNHEX(SHA2('https://example.invalid/',256)));
+INSERT INTO schema_migrations VALUES ('${activity014}'), ('${videoPublications015}'), ('${newsPublications017}');
 INSERT INTO photos (uuid,project_id,organization_id,url) VALUES (UUID(),1,1,'/matrix/photo.jpg');
 MATRIX_COMPLETE
 "\${cli[@]}" -e 'SET GLOBAL log_bin_trust_function_creators = OFF'
@@ -96,6 +101,10 @@ function restoreScript(permissions) {
     'Cannot provision the isolated fixture definer');
   return command.replace('    echo import\n', `    "\${cli[@]}" -e "${definer}"
     echo import\n`).replace('    echo checks\n', `    "\${cli[@]}" -e "${grants(permissions)}"
+    "\${cli[@]}" drill -e "SELECT 'news-017', unit_scope_id, personal_scope_id FROM news_publications
+      WHERE organization_id=1 AND created_by=7 AND platform='wechat' AND title='title' AND body='copy'
+        AND url='https://example.invalid/' AND content_hash=UNHEX(SHA2(body,256)) AND url_hash=UNHEX(SHA2(url,256))
+        AND EXISTS (SELECT 1 FROM schema_migrations WHERE filename='${newsPublications017}') ORDER BY id"
     echo checks\n`);
 }
 
@@ -130,10 +139,12 @@ function runMatrix(version, run) {
       assert.equal(result.status,0,'Restore with the intended definer failed: ' + lines.join(' '));
       assert.deepEqual(lines.at(-7)?.split('\t'),['restore-result',origin[1],'verified','verified'],
         'Expected the same MySQL version and verified 014/015');
-      assert.deepEqual(lines.slice(-6),['8','1','1','0','0','2']);
+      assert.deepEqual(lines.filter(line => line.startsWith('news-017\t')),['news-017\t0\t7','news-017\t9\t0'],
+        'Expected both 017 scopes, binary hashes and migration receipt after restore');
+      assert.deepEqual(lines.slice(-6),['9','1','1','0','0','3']);
     }
   }
-  return {mysqlVersion:origin[1],databaseSHA256:digest,activity014:'verified',videoPublications015:'verified',
+  return {mysqlVersion:origin[1],databaseSHA256:digest,activity014:'verified',videoPublications015:'verified',newsPublications017:'verified',
     binlog:{untrustedError:1419,missingTriggerGrantError:1142,trusted:'verified'},definerFailures:[1449,1142]};
 }
 
@@ -162,7 +173,7 @@ function main(args) {
   const {values} = parseArgs({args,options:{'mysql-version':{type:'string'},'docker-socket':{type:'string'},help:{type:'boolean'}}});
   if (values.help) {
     console.log('node scripts/verify-release-restore-matrix.cjs --mysql-version <8.4|9.6> [--docker-socket <local path>]');
-    console.log('Requires the pinned image already loaded. Checks 014 binlog authorization and a same-snapshot 014/015 restore.');
+    console.log('Requires the pinned image already loaded. Checks 014 binlog authorization and a same-snapshot 014/015/017 restore.');
     return;
   }
   const version = values['mysql-version'];

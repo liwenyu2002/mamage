@@ -6,6 +6,7 @@ import { indexArticlePhotoReferences } from './utils/newsPhotoSelection';
 import { getPhotoId } from './utils/photoMedia';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { socialNote } from './utils/socialNote';
+import { xhsPageKey } from './utils/xhsPages.mjs';
 import './NewsResultComparison.css';
 
 function articleVersion(content, selectedPhotos) {
@@ -31,9 +32,19 @@ function articleVersion(content, selectedPhotos) {
 function version(content, channel, selectedPhotos) {
   if (!isSocialChannel(channel)) return articleVersion(content, selectedPhotos);
   const note = socialNote(content, channel, selectedPhotos);
-  return { title: note.title, body: note.body, photos: note.photos.map(photo => {
+  const photos = note.photos.map(photo => {
     const id = getPhotoId(photo);
     return { id, key: `photo:${id}`, caption: photo.caption || photo.description || '' };
+  });
+  const { title, body, xhsPages } = note;
+  if (!xhsPages) return { title, body, photos };
+  // Only standalone placements participate in gallery photo comparisons.
+  const originals = new Map(photos.map(photo => [photo.id, photo]));
+  return { title, body, photos: xhsPages.map(page => {
+    if (page.kind === 'photo') return originals.get(page.photoId) ||
+      { id: page.photoId, key: `photo:${page.photoId}`, caption: '原图缺失' };
+    if (page.kind === 'local') return { key: xhsPageKey(page), label: '本机图片' };
+    return { key: xhsPageKey(page), label: '图卡', text: [page.title, page.body].filter(Boolean).join('\n') };
   }) };
 }
 
@@ -49,10 +60,11 @@ function photoChanges(photos, other, generated) {
     const occurrence = occurrences.get(photo.key) || 0;
     occurrences.set(photo.key, occurrence + 1);
     const position = positions.get(photo.key)?.[occurrence];
-    if (position === undefined) return generated ? '新增' : '移除';
+    if (position === undefined) return generated ? '新增' : photo.label ? '采用后移除' : '移除';
     const changes = [];
     if (position !== index) changes.push(generated ? `原在第 ${position + 1} 张` : `生成稿列为第 ${position + 1} 张`);
     if (other[position].caption !== photo.caption) changes.push('图注有变');
+    if (other[position].text !== photo.text) changes.push('图卡文字有变');
     return changes.join(' · ');
   });
 }
@@ -83,9 +95,10 @@ function DraftVersion({ label, draft, content, other, generated }) {
     <BodyComparison label={label} body={draft.body} other={other.body} />
     <h4>配图（{draft.photos.length} 张）</h4>
     {draft.photos.length ? <ol>{draft.photos.map((photo, index) => <li key={index}>
-      {photo.id ? `图库照片 #${photo.id}` : '文内图片'}
+      {photo.label || (photo.id ? `图库照片 #${photo.id}` : '文内图片')}
       {photo.caption ? ` · ${photo.caption}` : ''}
       {changes[index] ? <> · <strong>{changes[index]}</strong></> : null}
+      {photo.text && <div className="news-comparison-card">{photo.text}</div>}
     </li>)}</ol> : <p>无配图</p>}
     <h4>已记录的参考出处</h4>
     {references?.length ? <ul>{references.filter(Boolean).map((item, index) => <li key={index}>

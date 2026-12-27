@@ -13,7 +13,7 @@ const editing = 'wechat-monitor wechat-writing writer pm news-article-editor';
 const cases = [];
 
 cases.push({ name: 'direct', route: 'weibo', seed: restored, async run(p, check) {
-  await p.getByRole('button', { name: '直接写稿', exact: true }).waitFor();
+  await p.getByRole('textbox', { name: '微博正文', exact: true }).waitFor();
   await check('social', 'materials', 'writer', { idle: true });
   await menu(p);
   const shortcut = p.getByRole('menuitem', { name: '推文观察', exact: true });
@@ -23,7 +23,7 @@ cases.push({ name: 'direct', route: 'weibo', seed: restored, async run(p, check)
   await ready(p);
   await check('monitor', 'transfer', 'writer wechat-monitor', { idle: true, delta: 14000 });
   await p.goBack();
-  await p.getByRole('button', { name: '直接写稿', exact: true }).waitFor();
+  await p.getByRole('textbox', { name: '微博正文', exact: true }).waitFor();
   await p.goForward();
   await ready(p);
   await check('forward', 'transfer', 'writer wechat-monitor', { idle: true, delta: 0 });

@@ -17,6 +17,10 @@ const shortNote = 'https://xhslink.com/o/AbC123';
 const shareText = '论坛花絮 🍁 ... http://xhslink.com/o/AbC123?share_id=PRIVATE 复制后打开【小红书】查看笔记！';
 const webNote = { id: 12, title: '论坛回顾 #1 & 问答', channel: '小红书', url: trackedNote,
   sourceLabel: '全网报道', fromWeb: true };
+const webHint = { ...hint, sourceLabel: '全网报道', fromWeb: true, reportKey: 'e'.repeat(64),
+  reason: '疑似同场：报道提到的会议名称、举办日期和主办单位与本册一致，但未注明具体环节，请核对是否为同一场活动。' };
+const refreshedHint = { ...webHint, reportKey: 'f'.repeat(64), title: '秋季论坛现场回顾',
+  url: 'https://mp.weixin.qq.com/s/forum23', channel: '公众号', sourceLabel: '公众号', fromSubscription: true };
 const intelReports = [
   { ...hint, intelId: 7, version: 'a'.repeat(64) },
   { ...hint, intelId: 8, version: 'b'.repeat(64), title: '圆桌交流实录', url: 'https://example.org/talk' },
@@ -76,7 +80,7 @@ async function bundle() {
   return { html, files: new Map(output.map(item => ['/' + item.fileName, item])) };
 }
 
-function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSuggestAlbums, related, notes }) {
+function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSuggestAlbums, related, notes, web }) {
   const discovery = articles === 'empty';
   const calls = [];
   const first = { id: 21, name: '第一场', date: null, canEdit: true, sectionId: 9, needsReview: true,
@@ -84,7 +88,8 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
   const second = { id: 22, name: '只读场次', canEdit: false, date: '2026-02-01', sectionId: null, linkedCount: 1, intelCount: 99 };
   const album = { canEdit: !readOnly, canSuggestAlbums, sections: [section], events: intel || discovery ? [] : [first] };
   if (intel) album.intelHints = [hint, { ...hint }];
-  if (discovery) {
+  if (web) album.monitorHints = [web === 'directory' ? { ...webHint, fromDirectory: true } : webHint];
+  else if (discovery) {
     album.suggestedEvent = noDate ? { date: null } : suggestedEvent;
     album.monitorHints = [report, { ...report }, repost, { ...repost, url: 'https://example.org/same' }];
     album.intelHints = [intelReports[0], { ...intelReports[1], url: report.url }];
@@ -128,6 +133,7 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
     if (method === 'GET') {
       // Include explicitly excluded rows to ensure they cannot trigger a match.
       if (route === '/albums/8/articles' && discovery) return { canReview, canSuggestAlbums,
+        pendingWeb: web ? 1 : 0,
         articles: assets.map(item => ({ ...item, channel: '公众号', sourceLabel: '搜狐转载' })) };
       if (route === '/albums/8/articles') return { canReview: true, canSuggestAlbums, pendingWeb: articles === 'many' ? 2 : 0,
         articles: [{ ...report, id: 12, url: layout ? wechatUrl : report.url }, { ...hint, id: 13 }] };
@@ -150,6 +156,7 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
       ] };
       if (route === '/events/23') return { id: 23, canEdit: false, assets: [], albums: [] };
       // Include reviewed rows and duplicates to exercise client-side merging across sources.
+      if (route === '/events/21/candidates' && web) return { candidates: [] };
       if (route === '/events/21/candidates' && intel) return { candidates: [report, ...intelReports,
         { ...intelReports[0], url: 'https://example.org/updated' }, { ...intelReports[1], intelId: 9, url: report.url }] };
       if (route === '/events/21/candidates') return { candidates: assets.some(item => item.articleId) ? [] :
@@ -167,10 +174,22 @@ function fixture({ intel, readOnly, articles, layout, canReview, noDate, canSugg
       album.events = [];
       return { id: 21 };
     }
+    if (web && method === 'POST' && route === '/albums/8/articles') {
+      if (body.reportKey === webHint.reportKey) {
+        album.monitorHints = [refreshedHint];
+        return { error: 'CONFLICT', message: '报道已过期，请重新核对' };
+      }
+      // Another event now comes first. The panel must select eventId, not the asset id.
+      album.events = [second, { id: 30, name: meeting.name, canEdit: true, linkedCount: 1 }];
+      const result = { id: 12, eventId: 30, state: 'linked' };
+      assets.push({ ...refreshedHint, ...result });
+      return result;
+    }
     if (method === 'POST' && route === '/albums/8/events') {
       if (body.eventId) {
         album.events = [{ ...first, needsReview: false, sectionId: body.sectionId, sectionName: section.name }];
         if (intel) album.events[0].intelCount = intelReports.length;
+        if (web) assets.push({ ...webHint, id: 12, state: 'pending' });
         return { id: body.eventId };
       }
       album.events.push({ id: 30, ...body, linkedCount: 0, canEdit: true });
@@ -1071,21 +1090,91 @@ async function verifyArticleEdits(page, data, { width }) {
     ['POST', 'DELETE', 'POST', 'DELETE', 'POST', 'POST']);
 }
 
-async function verifyDiscovery(page, data, { canReview, noDate }) {
+async function verifyDiscovery(page, data, { canReview, noDate, web, width }) {
   const toggle = button(page, '相关文章');
   const list = page.getByRole('region', { name: '相关文章' });
   const find = button(list, '查找报道');
+  const review = button(list, '核对新报道 · 1');
   const dialog = page.getByRole('dialog', { name: '活动资料', exact: true });
   const writes = () => data.calls.filter(item => item.method !== 'GET');
   const card = (scope, item) => scope.getByRole('article').filter({ hasText: item.title });
   await toggle.waitFor();
-  assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-  await toggle.click();
-  await list.getByText('暂无相关文章').waitFor();
+  const pending = web && canReview === true;
+  if (!pending || width <= 1024) {
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    await toggle.click();
+  }
+  if (pending) {
+    await review.waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    assert.equal(await list.getByText('暂无相关文章').count(), 0);
+  } else await list.getByText('暂无相关文章').waitFor();
   assert.deepEqual(data.calls.map(item => item.path), ['/albums/8/articles']);
+  assert.equal(await review.count(), web && canReview === true ? 1 : 0);
   if (canReview !== true) {
     assert.equal(await find.count(), 0);
     assert.equal(await button(list, '添加相关文章').count(), 0);
+    return;
+  }
+  if (web) {
+    assert.equal(await find.count(), 0);
+    await review.click();
+    const preview = dialog.locator('details');
+    await preview.getByText(`按相册名「${meeting.name}」新建场次，关联整册`).waitFor();
+    assert.doesNotMatch(await preview.innerText(), /情报引擎推荐|公众号观察库/);
+    const candidate = card(preview, webHint);
+    await candidate.getByText('全网报道', { exact: true }).waitFor();
+    await candidate.getByText(web === 'directory' ? '公开目录' : 'DeepSeek 检索', { exact: true }).waitFor();
+    const reason = candidate.getByText(webHint.reason);
+    await reason.waitFor();
+    assert.ok(await reason.evaluate(el => el.scrollHeight <= el.clientHeight + 1 && el.scrollWidth <= el.clientWidth + 1));
+    const confirm = button(candidate, '确认关联本册');
+    await confirm.waitFor();
+    await checkFit(dialog);
+    assert.deepEqual(writes(), []);
+    if (width === 1440) {
+      const hold = Promise.withResolvers();
+      await page.route(origin + '/api/activity-assets/albums/8/articles', async route => {
+        const req = route.request();
+        if (req.method() !== 'POST') return route.fallback();
+        const json = data.respond(new URL(req.url()), req.method(), req.postDataJSON());
+        if (json.error) return route.fulfill({ status: 409, json });
+        await hold.promise;
+        return route.fulfill({ status: 201, json });
+      });
+      const post = item => ({ method: 'POST', path: '/albums/8/articles', body: { reportKey: item.reportKey } });
+      await confirm.click();
+      await dialog.getByRole('alert').filter({ hasText: '报道已过期' }).waitFor();
+      const retry = button(card(preview, refreshedHint), '确认关联本册');
+      await retry.waitFor();
+      const current = card(preview, refreshedHint);
+      await current.getByText('公众号', { exact: true }).waitFor();
+      await current.getByText('情报引擎', { exact: true }).waitFor();
+      assert.doesNotMatch(await current.innerText(), /DeepSeek|全网报道/);
+      const attach = button(dialog, '关联 第一场');
+      await attach.waitFor();
+      assert.equal(await candidate.count(), 0);
+      assert.deepEqual(writes(), [post(webHint)]);
+      try {
+        await retry.dblclick();
+        assert.ok(await retry.isDisabled());
+        assert.ok(await attach.isDisabled());
+      } finally { hold.resolve(); }
+      await button(card(dialog, refreshedHint), '撤销确认').waitFor();
+      assert.equal(await tab(dialog, '已确认 1').getAttribute('aria-checked'), 'true');
+      assert.deepEqual(writes(), [post(webHint), post(refreshedHint)]);
+      return;
+    }
+    await dialog.getByRole('combobox', { name: '本册范围' }).click();
+    await page.getByRole('option', { name: section.name }).click();
+    assert.equal(await confirm.count(), 0);
+    await button(dialog, '关联 第一场').click();
+    await tab(dialog, '待核对 1').waitFor();
+    assert.deepEqual(writes(), [{ method: 'POST', path: '/albums/8/events', body: { eventId: 21, sectionId: section.id } }]);
+    await button(card(dialog, webHint), '确认').click();
+    await tab(dialog, '已确认 1').waitFor();
+    assert.deepEqual(writes()[1], { method: 'PATCH', path: '/events/21/assets/12',
+      body: { previousState: 'pending', state: 'linked' } });
     return;
   }
   await button(list, '添加相关文章').click();
@@ -1375,7 +1464,9 @@ async function main() {
       { width: 1280, allowed: true, unitId: 11, articles: 'empty', canReview: true },
       { width: 320, allowed: true, unitId: 11, articles: 'empty', canReview: true },
       { width: 320, allowed: true, unitId: 11, articles: 'empty', canReview: true, noDate: true },
-      { width: 1280, allowed: true, unitId: 11, articles: 'empty', canReview: false },
+      { width: 320, allowed: true, unitId: 11, articles: 'empty', canReview: true, web: 'directory' },
+      { width: 1440, allowed: true, unitId: 11, articles: 'empty', canReview: true, web: true },
+      { width: 1280, allowed: true, unitId: 11, articles: 'empty', canReview: false, web: true },
       { width: 320, allowed: true, unitId: 11, articles: 'empty', canReview: 'true' },
       { width: 320, allowed: true, unitId: 11, articles: 'empty' },
       { width: 1280, allowed: false, unitId: 11, visible: false },

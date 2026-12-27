@@ -1,13 +1,47 @@
 import { request } from './request';
 import { clearDirectMediaUrlCache } from './directMediaCache';
+import { assertCurrentSession, getToken, subscribeSessionChange } from './sessionToken';
+import { parseRecordId } from '../utils/recordId';
 
 export const fetchWorkspaces = options => request('/api/workspaces', options);
 export const listWorkspaceAlbums = () => request('/api/workspaces/albums');
 
-export const setActiveWorkspace = async (unitId) => {
-  const result = await request('/api/workspaces/active', { method: 'POST', accountWorkspace: true, data: { unitId } });
-  clearDirectMediaUrlCache();
-  return result;
+// Only an explicit legacy selection can match a null active unit.
+const workspaceId = id => id === null || id === 'legacy' ? null : parseRecordId(id) ?? undefined;
+
+export const setActiveWorkspace = async (unitId, { signal } = {}) => {
+  signal?.throwIfAborted();
+  const target = workspaceId(unitId);
+  const token = getToken();
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  const unsubscribe = subscribeSessionChange(cancel);
+  signal?.addEventListener('abort', cancel, { once: true });
+  const checkSession = () => {
+    assertCurrentSession(token);
+    controller.signal.throwIfAborted();
+  };
+  const options = { accountWorkspace: true, signal: controller.signal };
+  try {
+    const result = await request('/api/workspaces/active', {
+      ...options, method: 'POST', data: { unitId: target === undefined ? unitId : target }, timeoutMs: 10000,
+    }).catch(async error => {
+      if (error?.status !== 408 || error.name === 'AbortError') throw error;
+      checkSession();
+      // The write may have committed. Read the account once without this tab's unit header.
+      if (target === undefined) throw error;
+      const current = await fetchWorkspaces({ ...options, cache: 'no-store', timeoutMs: 2000 }).catch(() => null);
+      checkSession();
+      if (current?.enabled !== true || workspaceId(current.activeUnitId) !== target) throw error;
+      return { activeUnitId: target };
+    });
+    checkSession();
+    clearDirectMediaUrlCache();
+    return result;
+  } finally {
+    signal?.removeEventListener('abort', cancel);
+    unsubscribe();
+  }
 };
 
 export const listReceivedShares = options => request('/api/internal-shares/received', options);

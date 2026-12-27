@@ -5,6 +5,7 @@
 //
 // blocksById 全程用内联 mock 块，不依赖 builtinBlocks.js 的具体样式细节，只验证
 // "markdownToDoc → docToHtml 这条链路本身是通的"，不测 builtinBlocks 的视觉规格（那是另一份自测的职责）。
+import { parseDocument } from 'htmlparser2';
 import {
   makeUid,
   markdownToDoc,
@@ -14,6 +15,7 @@ import {
   createHistory,
   sanitizeParaHtml,
   sanitizeRawHtml,
+  splitPastedToParagraphs,
   splitRawHtml,
   replaceRawImgSrc,
   applyRawImgStyle,
@@ -100,9 +102,10 @@ const BLOCK_CONFIG = {
 }
 
 {
-  const photosMap = { demo1: 'https://cdn.example.com/demo1.jpg' };
-  const doc = markdownToDoc('![图注文字](PHOTO:demo1)', { photosMap, blockConfig: BLOCK_CONFIG });
+  const photosMap = { 101: 'https://cdn.example.com/demo1.jpg' };
+  const doc = markdownToDoc('![图注文字](PHOTO:101)', { photosMap, blockConfig: BLOCK_CONFIG });
   check('PHOTO:id 命中 photosMap 生成 imageCard', doc.length === 1 && doc[0].kind === 'styled' && doc[0].type === 'imageCard');
+  check('图卡保留数字 photoId', doc[0].photoId === 101);
   check('src 解析为真实地址', doc[0].src === 'https://cdn.example.com/demo1.jpg');
   check('caption 取 alt 文本', doc[0].caption === '图注文字');
   check('blockConfig.imageCard 生效', doc[0].blockId === 'cfg-image');
@@ -114,9 +117,17 @@ const BLOCK_CONFIG = {
 }
 
 {
-  const doc = markdownToDoc('![丢失的图](PHOTO:not-exist)', { photosMap: {}, blockConfig: BLOCK_CONFIG });
-  check('PHOTO:id 查不到时不生成 imageCard 而是降级为 para', doc.length === 1 && doc[0].kind === 'para');
-  check('降级 para 保留占位符原文（转义后）', doc[0].html === '![丢失的图](PHOTO:not-exist)');
+  const doc = markdownToDoc('![丢失的图](PHOTO:102)', { photosMap: {}, blockConfig: BLOCK_CONFIG });
+  check('合法 ID 未命中 photosMap 时保留空图卡', doc.length === 1 && doc[0].type === 'imageCard' && doc[0].src === '');
+  check('缺图时保留照片编号和图注', doc[0].photoId === 102 && doc[0].caption === '丢失的图');
+}
+
+for (const id of ['demo1', '0']) {
+  const markdown = `![图注文字](PHOTO:${id})`;
+  const photosMap = { [id]: 'https://cdn.example.com/demo1.jpg' };
+  const doc = markdownToDoc(markdown, { photosMap, blockConfig: BLOCK_CONFIG });
+  check(`即使 photosMap 有同名键也拒绝无效 PHOTO:${id}`, doc.length === 1 && doc[0].kind === 'para');
+  check(`无效 PHOTO:${id} 保留占位符原文`, doc[0].html === markdown);
 }
 
 {
@@ -477,6 +488,49 @@ check(
 );
 
 check('空输入同样回退为 [""]', JSON.stringify(splitRawHtml('')) === JSON.stringify(['']));
+
+console.log('\n== 公众号多段粘贴 ==');
+{
+  const previous = globalThis.DOMParser;
+  // Use the existing HTML parser for the DOM child nodes needed by the clipboard reader.
+  globalThis.DOMParser = class {
+    parseFromString(html) { return { body: parseDocument(html) }; }
+  };
+  try {
+    const verify = (label, html, expected, plain = '') => {
+      const actual = splitPastedToParagraphs(html, plain);
+      check(label, JSON.stringify(actual) === JSON.stringify(expected));
+    };
+    const article = ['导语', '第一段', '第二段', '署名'];
+    verify('块前后文字不丢失，纯文本副本不重复追加',
+      '<div>导语<p>第一段</p><p>第二段</p>署名</div>', article, article.join('\r\n'));
+    verify('多层容器与行内标签不重复分段，保留块间文字',
+      '<b>导</b>语<section><div><p>第<em>一</em>段</p></div>第二段</section>署名', article);
+    verify('段内换行与空行', '<p>导语<br>第一段</p><p>第二段<br/><br>署名</p>', article);
+    verify('仅 HTML 的单链接保留可见文字', '<a href="javascript:void(0)">通知 &amp; 报名</a>', ['通知 &amp; 报名']);
+    verify('仅 HTML 的 Word 单行表按原单元格顺序分块',
+      '<table><tr><td><p>甲</p></td><td><p>12</p></td></tr></table>', ['甲', '12']);
+    verify('带纯文本的单行表仍保留一行',
+      '<table><tr><td>甲</td><td>12</td></tr></table>', ['甲 12'], '甲\t12');
+    verify('保留表格中间空列与对齐的数值',
+      '<table><tr><td>甲</td><td></td><td>12</td></tr><tr><td>乙</td><td>8</td><td>9</td></tr></table>',
+      ['甲\t\t12', '乙 8 9'], '甲\t\t12\n乙\t8\t9');
+    verify('Word 空段落也占一列',
+      '<table><tr><td><p>甲</p></td><td><p>&nbsp;</p></td><td><p>12</p></td></tr></table>', ['甲', '', '12']);
+    verify('保留图片替代文字，不提取地址、脚本或条件注释',
+      '<p>甲<img src="/logo" alt="校徽 &amp; &lt;校名&gt;">乙<img src="/other"></p>' +
+      '<!--[if supportFootnotes]><p>隐藏</p><![endif]--><script>隐藏</script><p>署名</p>',
+      ['甲校徽 &amp; &lt;校名&gt;乙', '署名']);
+    verify('仅保留链接文字，跳过脚本、样式与模板，实体只转义一次',
+      '<style>p{}</style><p><a href="javascript:void(0)">报名 &amp; 咨询</a></p>' +
+      '<script>脚本</script><template>模板</template><p>&lt;图说&gt;</p>', ['报名 &amp; 咨询', '&lt;图说&gt;']);
+    verify('无块的纯行内换行', '<span>甲</span><br>乙\n丙', ['甲', '乙', '丙']);
+    verify('无可用 HTML 文字时按原始纯文本回退', '<p>&nbsp;</p>', ['甲', '&lt;乙&gt;'], '甲\r\n<乙>');
+  } finally {
+    if (previous === undefined) delete globalThis.DOMParser;
+    else globalThis.DOMParser = previous;
+  }
+}
 
 // ===========================================================================
 // 9. replaceRawImgSrc：按 0 基 imgIndex 替换/插入指定 <img> 的 src

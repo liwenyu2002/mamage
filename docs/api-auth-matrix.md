@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 283 条显式路由。
+共 287 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -36,6 +36,10 @@
 | POST | `/api/ai/news/jobs/:jobId/retry` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/material-review` | 权限 ai.generate | `apps/server/routes/news_material_review.js` |
 | POST | `/api/ai/news/preview` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
+| GET | `/api/ai/news/publications` | 权限 ai.generate | `apps/server/routes/news_publications.js` |
+| POST | `/api/ai/news/publications` | 权限 ai.generate | `apps/server/routes/news_publications.js` |
+| DELETE | `/api/ai/news/publications/:id` | 权限 ai.generate | `apps/server/routes/news_publications.js` |
+| GET | `/api/ai/news/publications/:id` | 权限 ai.generate | `apps/server/routes/news_publications.js` |
 | GET | `/api/ai/news/recoverable-drafts` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | DELETE | `/api/ai/news/recoverable-drafts/:batchId` | 权限 ai.generate | `apps/server/routes/ai_news.js` |
 | POST | `/api/ai/news/render-preview` | 权限 ai.generate | `apps/server/routes/ai_news.js` |

@@ -1,5 +1,6 @@
 const { createHash } = require('node:crypto');
 const { readThumbnail } = require('./read_thumbnail');
+const { createSharedStore } = require('./shared_runtime_state');
 
 // Self-describing references let existing inline copies remain readable. Object
 // paths are derived only from a trusted workspace, a fixed type and a digest.
@@ -50,8 +51,16 @@ async function imageBytes(scope, image, signal, storage) {
   if (bytes.length === Number(image.bytes.toString().slice(prefix.length))) return bytes;
 }
 
-async function saveEdition(scope, { blocks, partial, layout }, storage) {
-  const bytes = Buffer.from(JSON.stringify({ blocks, partial: !!partial, layout: layout || null }));
+const editionJSON = ({ blocks, partial, layout }) => JSON.stringify({ blocks, partial: !!partial, layout: layout || null });
+
+// v1 also archived editions without HTML. Only an exact match proves the
+// reference has no layout without reading the object inside a transaction.
+function isLayoutlessEdition({ blocks, partial, layout }) {
+  return layout?.startsWith(prefix) && layout === prefix + digest(editionJSON({ blocks, partial }));
+}
+
+async function saveEdition(scope, edition, storage) {
+  const bytes = Buffer.from(editionJSON(edition));
   if (bytes.length > 8 * 1024 * 1024) throw Error('INVALID_ARCHIVE_SIZE');
   return prefix + await put(scope, 'json', bytes, AbortSignal.timeout(10000), storage);
 }
@@ -72,25 +81,98 @@ async function resolveEdition(scope, data, storage) {
   return data;
 }
 
-// Keep object I/O out of approval transactions. Replace only the exact edition
-// we just copied. A newer capture or a revoked approval wins the race.
-async function offloadEditions(db, active, storage) {
-  const [rows] = await db.query(`SELECT c.asset_id AS id,c.blocks,c.partial,c.wechat_layout AS layout,e.scope_key AS scope
-    FROM activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
-    JOIN activity_events e ON e.id=a.event_id
-    WHERE a.state='linked' AND (c.wechat_layout IS NULL OR c.wechat_layout NOT LIKE 'cos:v1:%')
-    ORDER BY c.asset_id LIMIT 8`);
-  for (const row of rows) {
-    if (!active()) return;
-    const blocks = typeof row.blocks === 'string' ? JSON.parse(row.blocks) : row.blocks;
-    const ref = await saveEdition(row.scope, { ...row, blocks }, storage);
-    if (!active()) return;
-    await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
-      JOIN activity_events e ON e.id=a.event_id SET c.wechat_layout=?
-      WHERE c.asset_id=? AND e.scope_key=? AND a.state='linked' AND c.partial=?
-      AND BINARY c.wechat_layout <=> BINARY ? AND c.blocks=CAST(? AS JSON)`,
-    [ref, row.id, row.scope, row.partial, row.layout, JSON.stringify(blocks)]);
+// Keep only IDs per pool. Bound each pass at its initial maximum so a stream
+// of new editions cannot postpone older retries indefinitely.
+const scans = new WeakMap();
+const batchSize = 8;
+const cursorKey = 'editions-v1';
+
+// Only the first sweep of a pool consults shared state. Older installations
+// without runtime_state can still scan using the in-memory position.
+async function restoreScan(db) {
+  const store = createSharedStore('activity-archive-scan', { db, enabled: true });
+  try {
+    const saved = await store.get(cursorKey);
+    const { after, end, expiresAt } = saved ?? {};
+    if (Number.isSafeInteger(expiresAt) && expiresAt > Date.now() &&
+        Number.isSafeInteger(after) && after > 0 && Number.isSafeInteger(end) && end > after) {
+      return { store, cursor: { after, end } };
+    }
+    return { store };
+  } catch {
+    return {};
   }
 }
 
-module.exports = { enabled, sizeSQL, saveImage, imageBytes, saveEdition, resolveEdition, offloadEditions };
+function pendingEditions(db, cursor, deferred) {
+  const params = cursor ? [cursor.after, cursor.end] : [0];
+  if (deferred.length) params.push(deferred);
+  return db.query(`SELECT c.asset_id AS id,c.blocks,c.partial,c.wechat_layout AS layout,e.scope_key AS scope
+    ${cursor ? '' : ',(SELECT MAX(asset_id) FROM activity_article_archives) AS scanEnd'}
+    FROM activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
+    JOIN activity_events e ON e.id=a.event_id
+    WHERE c.asset_id>? ${cursor ? 'AND c.asset_id<=?' : ''}
+    ${deferred.length ? 'AND c.asset_id NOT IN (?)' : ''}
+    AND a.state='linked' AND (c.wechat_layout IS NULL OR c.wechat_layout NOT LIKE 'cos:v1:%')
+    ORDER BY c.asset_id LIMIT ?`, [...params, batchSize]);
+}
+
+// Keep object I/O out of approval transactions. Replace only the exact edition
+// we just copied. A newer capture or a revoked approval wins the race.
+async function offloadEditions(db, active, storage, persistCursor = storage === undefined && enabled()) {
+  if (!active()) return;
+  let previous = scans.get(db);
+  if (!previous) {
+    previous = persistCursor ? await restoreScan(db) : {};
+    scans.set(db, previous);
+    if (!active()) return;
+  }
+  let cursor = previous.cursor;
+  const deferred = previous.deferred ?? [];
+  let [rows] = await pendingEditions(db, cursor, deferred);
+  if (!rows.length && cursor && active()) {
+    cursor = undefined;
+    [rows] = await pendingEditions(db, cursor, deferred);
+  }
+  const failed = [];
+  let firstError;
+  for (const row of rows) {
+    if (!active()) return;
+    try {
+      const blocks = typeof row.blocks === 'string' ? JSON.parse(row.blocks) : row.blocks;
+      const ref = await saveEdition(row.scope, { ...row, blocks }, storage);
+      if (!active()) return;
+      await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
+        JOIN activity_events e ON e.id=a.event_id SET c.wechat_layout=?
+        WHERE c.asset_id=? AND e.scope_key=? AND a.state='linked' AND c.partial=?
+        AND BINARY c.wechat_layout <=> BINARY ? AND c.blocks=CAST(? AS JSON)`,
+      [ref, row.id, row.scope, row.partial, row.layout, JSON.stringify(blocks)]);
+    } catch (error) {
+      // Keep the inline copy and report once to the worker after the batch.
+      failed.push(row.id);
+      firstError ??= error;
+    }
+  }
+  const end = cursor?.end ?? rows[0]?.scanEnd;
+  const after = rows.at(-1)?.id;
+  const next = {
+    store: previous.store,
+    cursor: rows.length === batchSize && after !== end ? { after, end } : undefined,
+    failed,
+    // Keep retry history local. A fresh pool only resumes the scan position.
+    deferred: failed.filter(id => previous.failed?.includes(id)),
+  };
+  scans.set(db, next);
+  if (next.store && active()) {
+    try {
+      if (next.cursor) await next.store.set(cursorKey, { ...next.cursor, expiresAt: Date.now() + 86400000 });
+      else if (previous.cursor) await next.store.delete(cursorKey);
+    } catch {
+      // A checkpoint is optional. Preserve the batch's original result.
+      next.store = undefined;
+    }
+  }
+  if (firstError) throw firstError;
+}
+
+module.exports = { enabled, sizeSQL, saveImage, imageBytes, saveEdition, isLayoutlessEdition, resolveEdition, offloadEditions };

@@ -41,6 +41,7 @@ function browser(t, overrides = {}) {
       globalThis.document = { createElement: element, body: element(), head: element() };
       globalThis.getComputedStyle = el => ({
         display: el.className === 'invisible' ? 'none' : 'block',
+        width: el.className === 'pixel' ? '1px' : 'auto',
         backgroundImage: el.className === 'cover' ? 'url("' + cdn + 'cover/640?from=share")' : 'none',
       });
       try { return compute(data); } finally { delete globalThis.document; delete globalThis.getComputedStyle; }
@@ -240,6 +241,53 @@ test('ordinary reporting about an experiment is distinct from a verification pro
   assert.equal($('#js_content img').attr('src'), 'https://mmbiz.qpic.cn/illustration/640');
   assert.equal($('#js_content').text(), '同学们用实验去验证假设。图注');
   assert.doesNotMatch(html, /placeholder|from=share/);
+});
+
+test('可见的正文大图被过滤时拒绝残缺版本，忽略隐藏图片、跟踪像素和装饰', async t => {
+  const valid = '<img data-src="' + cdn + 'photo/640">';
+  const missing = '<img data-src="https://invalid.example/photo.jpg" data-w="1080" data-ratio="0.667">';
+  const page = extra => original.replace('</div>', valid + extra + '</div>');
+  const open = source(t, page(missing));
+  browser(t);
+  await assert.rejects(readPublicArticle(url), { code: 'ARTICLE_CONTENT_INCOMPLETE', status: 422 });
+  const ignored = '<section class="invisible">' + missing + '</section>' +
+    missing.replace('<img ', '<img class="pixel" ') +
+    missing.replace('<img ', '<img width="1" height="1" ') +
+    missing.replace('1080', '48') + missing.replace('0.667', '0.05') +
+    '<img src="https://invalid.example/tracker"><section data-lazy-bgimg="https://invalid.example/button.png">标题</section>';
+  open.mock.mockImplementation(async () => ({ url, response: response(page(ignored) + missing) }));
+  const { html } = await readPublicArticle(url);
+  assert.equal(cheerio.load(html)('img').length, 1);
+  assert.doesNotMatch(html, /invalid\.example/);
+});
+
+test('正文大图的无效懒加载地址不能被 CDN 占位图掩盖', async t => {
+  const page = attrs => original.replace('</div>', '<img src="' + cdn + 'lead/640">' +
+    '<img data-w="1080" data-ratio="0.667" ' + attrs + '></div>');
+  const open = source(t);
+  browser(t);
+  const read = attrs => {
+    open.mock.mockImplementation(async () => ({ url, response: response(page(attrs)) }));
+    return readPublicArticle(url);
+  };
+  const placeholder = cdn + 'placeholder.jpg';
+  const invalid = 'https://invalid.example/photo.jpg';
+  for (const attrs of [
+    'data-src="' + invalid + '" src="' + placeholder + '"',
+    'data-lazy-bgimg="' + invalid + '"',
+    'data-lazy-bgimg="' + invalid + '" src="about:blank"',
+    'data-lazy-bgimg="url(' + invalid + ')" src="' + placeholder + '"',
+  ]) await assert.rejects(read(attrs), { code: 'ARTICLE_CONTENT_INCOMPLETE', status: 422 }, attrs);
+
+  for (const attrs of [
+    'data-src="' + placeholder + '" src="' + cdn + 'real/640"',
+    'data-lazy-bgimg="' + invalid + '" src="' + cdn + 'real/640"',
+  ]) {
+    const $ = cheerio.load((await read(attrs)).html);
+    assert.equal($('img').eq(1).attr('src'), cdn + 'real/640');
+  }
+  const ignored = await read('data-lazy-bgimg="https://invalid.example/blank.jpg" src="' + placeholder + '"');
+  assert.equal(cheerio.load(ignored.html)('img').length, 1);
 });
 
 test('empty or CSS-hidden content is unavailable and its browser is closed', async t => {

@@ -4,23 +4,26 @@ import { flushSync } from 'react-dom';
 import { getNavigation, navigate } from './utils/navigation';
 import { Button, Modal, Toast } from './ui';
 import { IconListView, IconDownload } from './ui/icons';
-import { wechatAiDraftKey, wechatDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, readDraftSnapshot } from './utils/wechatDraftState';
+import { wechatAiDraftKey, wechatDraftKey, wechatImportKey, hasWechatDraft, articleKey, newArticleId, readDraftSnapshot, resolveWechatDraftLayout } from './utils/wechatDraftState';
 import { hasNewsDraft, isNewsBatchDone, newsDraftKey } from './utils/newsWriterState';
 import { workflowKey, workflowDraftForStorage, hasLargeInlineImage, contentSignature, freezeContent, mergeContentIntoLayout, writeLayoutToContent } from './utils/wechatWorkflow';
-import { getComposition } from './services/wechatCompositionService';
-import { saveWechatBackup } from './services/wechatBackupService';
-import './newsWriter.css';
+import { assertCurrentSession, getToken, tabWorkspaceHeaders } from './services/sessionToken';
+import './WechatWorkspaceWriting.css';
 import WechatLayoutPanel from './WechatLayoutPanel';
 import { ManuscriptChoice, materialText } from './NewsIntake';
+import { PublicationHandoff } from './PublicationHandoff';
+import deferredDialog from './ui/deferredDialog';
 import { manuscriptTopics } from './utils/manuscriptHandoff';
 import { articleImages } from './utils/newsArticle';
 import { indexArticlePhotoReferences } from './utils/newsPhotoSelection';
-import WechatDraftBackups from './WechatDraftBackups';
 import Writer from './LazyAiNewsWriter';
-import { RestoredLayoutDraft } from './wechat/useComposerDraftQueue';
-import { THEME_PRESETS } from './wechat/themes';
 
 const Composer = React.lazy(() => import('./WechatComposer'));
+const loadBackups = () => import(/* webpackChunkName: "wechat-backups" */ './WechatDraftBackups');
+const WechatDraftBackups = deferredDialog(loadBackups, '查看备份');
+const PublicationPreview = deferredDialog(
+  () => import(/* webpackChunkName: "published-reference" */ './PublishedReferenceDialog').then(module =>
+    ({ default: module.IncomingWechatPublication })), '取用已发稿');
 const read = key => readDraftSnapshot(key).draft;
 function planArticleRemoval({ id, key, raw }, bases, activeKey) {
   const roots = bases.filter(Boolean).map(base => articleKey(base, id));
@@ -47,22 +50,7 @@ function planArticleRemoval({ id, key, raw }, bases, activeKey) {
   };
 }
 const draftName = draft => `「${String(draft?.title || draft?.name || '').trim() || '未命名稿件'}」`;
-function layoutBackupFields(layout) {
-  const sourceDocument = { ...layout.sourceDocument };
-  delete sourceDocument.workspaceLayoutRevision;
-  const themeKey = layout.themeKey || 'minimal';
-  return {
-    title: layout.title || '', digest: layout.digest || '', doc: layout.doc || [],
-    blockConfig: layout.blockConfig ?? THEME_PRESETS[themeKey] ?? THEME_PRESETS.minimal, themeKey,
-    meta: Object.fromEntries(Object.entries(layout.meta || {}).filter(([, value]) => value)),
-    sourceDocument: Object.keys(sourceDocument).length ? sourceDocument : null,
-  };
-}
-function compareBackupFields(layout) {
-  return JSON.stringify(layoutBackupFields(layout), (_, value) => value && typeof value === 'object' && !Array.isArray(value)
-    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-}
-const sameLayout = (previous, next) => previous && ['doc', 'title', 'digest', 'meta', 'blockConfig', 'themeKey', 'sourceDocument']
+const sameLayout = (previous, next) => previous && ['doc', 'title', 'digest', 'meta', 'blockConfig', 'themeKey', 'sourceDocument', 'layoutClips']
   .every(key => previous[key] === next[key]);
 function plainText(html) {
   const element = typeof document !== 'undefined' ? document.createElement('div') : null;
@@ -97,6 +85,7 @@ function ConsumeActivityIntent({ version, onConsume }) {
 }
 
 export default function WechatWorkspaceWriting({ currentUser, workspaceId, view, initialMode = 'library', incoming, onDismiss, onTransfer, activityIntent }) {
+  const handoff = React.useContext(PublicationHandoff);
   const showWriting = view === 'writing' && !incoming;
   const [writingOpened, setWritingOpened] = React.useState(false);
   React.useLayoutEffect(() => {
@@ -142,6 +131,8 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
       return openArticle({
         channelContent: mode === 'edit' ? { wechat_article: wechat } : {},
         formValues: { ...(draft.asDocument ? draft.formValues : {}), ...(mode === 'material' ? { sourceMaterial } : {}) },
+        ...(mode === 'edit' && draft.asDocument && draft.publicationClips?.length &&
+          { publicationClips: draft.publicationClips, referenceArticle: draft.referenceArticle }),
         selectedPhotos: photos, selectedChannels: ['wechat_article'], activeChannelKey: 'wechat_article',
         interviewText: draft.interviewText, participantChips: draft.participantChips,
       });
@@ -150,6 +141,8 @@ export default function WechatWorkspaceWriting({ currentUser, workspaceId, view,
     {(writingOpened || showWriting) && <ArticleWorkspace key={session.version}
       {...{ currentUser, workspaceId, initialMode, session, openArticle, onTransfer, consumeActivityIntent, view }} concealed={Boolean(incoming)} />}
     {choice}
+    {showWriting && handoff?.id && <PublicationPreview handoff={handoff} workspaceId={workspaceId}
+      onClose={handoff.dismiss} openArticle={openArticle} />}
   </>;
 }
 
@@ -173,22 +166,14 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
     const { draft: savedDraft, raw: layoutRaw } = readDraftSnapshot(draftKey);
     const storedContent = readDraftSnapshot(contentKey);
     const savedContent = session.draft || storedContent.draft;
-    const layoutRevision = workflow.styled?.sourceDocument?.workspaceLayoutRevision;
-    const layoutAccepted = layoutRevision && savedDraft?.sourceDocument?.workspaceLayoutRevision === layoutRevision;
-    const staged = workflow.pendingLayout && hasWechatDraft(workflow.styled) && !layoutAccepted;
-    const savedRevision = savedDraft?.workspaceSavedRevision ?? null;
-    const stagedBase = workflow.styled?.workspaceLayoutBaseRevision;
     const contentAccepted = workflow.pendingContent &&
       savedContent?.channelContent?.wechat_article?.extra?.workspaceRestoreId === workflow.pendingContent.restoreId;
     const pendingContent = contentAccepted ? null : workflow.pendingContent;
     const contentRevision = storedContent.raw === null ? null : storedContent.draft?.localDraftRevision;
     const contentRestoreBlocked = Boolean(pendingContent && (!Object.hasOwn(pendingContent, 'baseRevision') ||
       pendingContent.baseRevision !== contentRevision));
-    const hasSavedLayout = hasWechatDraft(savedDraft);
-    return { ...workflow, raw, layoutRaw, savedRevision, layoutBlocked: staged && stagedBase !== undefined && stagedBase !== savedRevision,
-      content: savedContent, contentRaw: storedContent.raw, pendingContent, contentRestoreBlocked,
-      styled: staged || !hasSavedLayout ? workflow.styled : savedDraft,
-      pendingLayout: staged || (!hasSavedLayout && hasWechatDraft(workflow.styled)) };
+    return { ...workflow, raw, layoutRaw, ...resolveWechatDraftLayout(workflow, savedDraft),
+      content: savedContent, contentRaw: storedContent.raw, pendingContent, contentRestoreBlocked };
   });
   const [mode, setMode] = React.useState(() => {
     if (session.mode) return session.mode;
@@ -228,6 +213,9 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
     if (needWriter) setWriterOpened(true);
   }, [needWriter]);
   const [backupsOpen, setBackupsOpen] = React.useState(false);
+  React.useLayoutEffect(() => {
+    if (concealed || view !== 'writing') setBackupsOpen(false);
+  }, [concealed, view]);
   const [splitView, setSplitView] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [replacementBlocked, setReplacementBlocked] = React.useState(false);
@@ -235,8 +223,8 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
   const [storageError, setStorageError] = React.useState('');
   const [hasPreviousLayout, setHasPreviousLayout] = React.useState(() => hasWechatDraft(read(previousLayoutKey)));
   const latest = React.useRef(null);
-  React.useLayoutEffect(() => { latest.current = { article, stage, styled, mode, composer, backupsOpen }; },
-  [article, stage, styled, mode, composer, backupsOpen]);
+  React.useLayoutEffect(() => { latest.current = { article, stage, styled, mode, composer }; },
+  [article, stage, styled, mode, composer]);
   React.useLayoutEffect(() => () => { latest.current = null; }, []);
   const savedLayoutBackup = React.useRef(null);
   const [mergeConflict, setMergeConflict] = React.useState(null);
@@ -254,7 +242,8 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
   const activeLayoutInput = React.useRef(null);
   const downloadRecovery = () => {
     commitFocusedText();
-    const stagedContent = contentRestore.current.applied ? null : pendingContent?.article;
+    const stagedContent = !contentRestore.current.applied && pendingContent?.article &&
+      { ...pendingContent.article, ...pendingContent.writeback };
     const data = { content: stagedContent || snapshotHandle.current?.read() || initialContentDraft || initial.content,
       layout: currentLayout(), confirmed };
     const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
@@ -389,12 +378,15 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
   }, [commitFocusedText, hasUnstoredLayout, flushContentForExit]);
 
   const openContentStage = React.useCallback(() => setStage('content'), []);
-  const restoreContent = next => {
+  const restoreContent = (next, fromLayout = false) => {
     const restoreId = newArticleId();
     const writer = snapshotHandle.current;
     const base = writer ? writer.prepareRestore() : localStorage.getItem(contentKey) === initial.contentRaw
       ? { baseRaw: initial.contentRaw, baseRevision: initial.contentRaw === null ? null : initial.content?.localDraftRevision } : null;
+    // Keep references beside the pending article, never in the sourceDocument used for server backups.
+    const { publicationClips, referenceArticle } = (writer ? writer.read() : initial.content) || {};
     const staged = { restoreId, article: { ...next, extra: { ...next.extra, workspaceRestoreId: restoreId } },
+      ...(fromLayout && { writeback: { publicationClips, referenceArticle } }),
       baseRevision: base?.baseRevision };
     setPendingContent(staged);
     setContentRestoreBlocked(!base);
@@ -415,6 +407,7 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       channelContent: { wechat_article: { title: old.title, markdownText: old.markdown, manual: true,
         photos: old.photos || [], extra, references: old.references, referenceStatus: old.referenceStatus, sourceJobId: old.sourceJobId } },
       formValues: old.formValues, interviewText: old.interviewText, participantChips: old.participantChips,
+      ...pendingContent.writeback,
       selectedPhotos: old.photos || [], selectedChannels: ['wechat_article'], activeChannelKey: 'wechat_article',
     });
   };
@@ -489,7 +482,7 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
         layout = mergeContentIntoLayout(snapshot, canvas, resolutions);
       }
       retainLayout();
-      if (direction === 'content' && !restoreContent(snapshot.article)) {
+      if (direction === 'content' && !restoreContent(snapshot.article, true)) {
         setStage('content');
         return false;
       }
@@ -552,56 +545,28 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
     catch (error) { reportReplacementError(error, '排版未应用，原稿已保留'); return false; }
   };
   const saveBackup = async (kind, verifyReplacement = false) => {
-    if (savingRef.current) return;
+    if (!latest.current || savingRef.current) return;
     savingRef.current = true; setSaving(true);
     try {
-      let payload;
-      if (kind === 'content') {
-        const source = freezeContent(latest.current.article);
-        // Markdown parsing assigns fresh node IDs. A backup of the same content needs stable IDs on replay.
-        const doc = source.source.doc.map((block, index) => ({ ...block, uid: `backup-${index + 1}` }));
-        payload = { title: source.source.title, doc, sourceDocument: source.article, blockConfig: null };
-      } else {
+      // Capture the clicked revision before waiting for the backup dialog's chunk.
+      let source;
+      if (kind === 'content') source = freezeContent(latest.current.article);
+      else {
         commitFocusedText();
-        payload = currentLayout();
-        if (!hasWechatDraft(payload)) throw Error('还没有排版稿');
-        if (!payload.doc?.length && payload.markdown?.trim()) throw Error('请先打开当前排版稿，再保存备份');
+        source = currentLayout();
+        if (!hasWechatDraft(source)) throw Error('还没有排版稿');
+        if (!source.doc?.length && source.markdown?.trim()) throw Error('请先打开当前排版稿，再保存备份');
       }
-      const label = kind === 'content' ? '内容稿' : '排版稿';
-      const archive = kind === 'layout' ? layoutBackupFields(payload) : payload;
-      await saveWechatBackup({
-        scopeKey: stateKey, kind, archive, headers: scopeHeaders, isCurrent: () => Boolean(latest.current),
-        verify: verifyReplacement ? async (saved, headers) => {
-          const stored = await getComposition(saved.id, headers);
-          if (compareBackupFields(stored) !== compareBackupFields(payload)) {
-            throw Error('备份与当前排版稿有差异，替换仍未进行');
-          }
-          savedLayoutBackup.current = payload;
-        } : undefined,
+      const token = getToken(), workspace = tabWorkspaceHeaders(token);
+      const { saveDraftBackup } = await loadBackups();
+      assertCurrentSession(token);
+      if (!latest.current || workspace !== tabWorkspaceHeaders(token)) throw Error('稿件或工作空间已切换');
+      await saveDraftBackup({
+        scopeKey: stateKey, kind, source, headers: scopeHeaders, isCurrent: () => Boolean(latest.current),
+        onVerified: verifyReplacement ? () => { savedLayoutBackup.current = source; } : undefined,
       });
-      Toast.success(`${label}已备份`);
     } catch (error) { Toast.error(error.message || '备份失败，当前稿件未改变'); }
     finally { savingRef.current = false; setSaving(false); }
-  };
-  const restore = full => {
-    if (!latest.current?.backupsOpen) return;
-    const isContent = full.draftKind === 'content';
-    const current = isContent ? latest.current?.article : currentLayout();
-    const kind = isContent ? '内容稿' : '排版稿';
-    if (isContent && busyRef.current) { Toast.info('内容稿仍在后台生成，请完成后再恢复'); return; }
-    Modal.confirm({ title: `恢复${kind}？`,
-      content: `将用备份${draftName(full)}恢复${current ? `当前${kind}${draftName(current)}` : `本篇${kind}`}。${isContent
-        ? '现有排版稿保持不变。' : '替换前会保留当前排版稿。'}`, okText: '确认恢复', onOk: () => {
-        if (!latest.current?.backupsOpen) return;
-        try {
-          if (full.draftKind === 'content') {
-            if (busyRef.current) throw Error('内容稿仍在生成，请完成后再恢复');
-            if (typeof full.sourceDocument?.markdown !== 'string') throw Error('这份备份缺少内容稿');
-            restoreContent(full.sourceDocument); setConfirmed(null); setStage('content');
-          } else openStyled(full);
-          setBackupsOpen(false);
-        } catch (error) { reportReplacementError(error, '恢复失败，原稿已保留'); }
-      } });
   };
   React.useEffect(() => {
     if (!importKey || session.draft || session.activityIntent) return;
@@ -696,11 +661,9 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
       <div className="wechat-split-composer" onInputCapture={event => {
         if (event.target.isContentEditable) activeLayoutInput.current = event.target;
       }} onBlurCapture={() => { activeLayoutInput.current = null; }}><React.Suspense fallback={<p role="status">正在加载排版稿…</p>}>
-        <RestoredLayoutDraft.Provider value={!pendingLayout}>
-          <Composer key={composer} currentUser={currentUser} workspaceId={workspaceId} initialArticle={styled}
-            active={stage === 'styled'} onSnapshotChange={onSnapshotChange} draftStorageKey={draftKey} guidedDraftState={guidedDraftState} draftSaveHandle={layoutSaveHandle}
-            guided onDraftSaved={onDraftSaved} onTransfer={onTransfer} />
-        </RestoredLayoutDraft.Provider>
+        <Composer key={composer} currentUser={currentUser} workspaceId={workspaceId} initialArticle={styled} loadedCanonicalDraft={!pendingLayout}
+          active={stage === 'styled'} onSnapshotChange={onSnapshotChange} draftStorageKey={draftKey} guidedDraftState={guidedDraftState} draftSaveHandle={layoutSaveHandle}
+          guided onDraftSaved={onDraftSaved} onTransfer={onTransfer} />
       </React.Suspense></div>
     </div> : null}
     <div className="wechat-local-recovery">
@@ -727,7 +690,10 @@ function ArticleWorkspace({ currentUser, workspaceId, initialMode, session, open
         </label>)}
       </fieldset>)}
     </Modal> : null}
-    {backupsOpen ? <WechatDraftBackups headers={scopeHeaders} onClose={() => setBackupsOpen(false)} onRestore={restore} /> : null}
+    {backupsOpen ? <WechatDraftBackups headers={scopeHeaders} onClose={() => setBackupsOpen(false)}
+      draftName={draftName} currentArticle={() => latest.current.article} currentLayout={currentLayout} isBusy={() => busyRef.current}
+      onRestoreContent={next => { restoreContent(next); setConfirmed(null); setStage('content'); }}
+      onRestoreLayout={openStyled} onRestoreError={reportReplacementError} /> : null}
     </>}
   </div>;
 }

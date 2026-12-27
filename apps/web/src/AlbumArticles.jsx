@@ -192,17 +192,19 @@ function ArticleList({ list, reports, photos, onPreview, onReview, onRead, onEdi
     <Button size="small" onClick={onRetry}>重试</Button>
   </p>;
   if (!articles) return <p role="status">{failed ? '文章暂时无法加载' : '加载中…'}</p>;
+  const pendingLabel = canReview === true && list.pendingWeb > 0 ? `核对新报道 · ${list.pendingWeb}` : null;
   if (!articles.length) return <p className="album-articles__empty">
-    <span role="status">{list.query ? '本册没有匹配的报道' : '暂无相关文章'}</span>
-    {canReview === true && onReview && <Button size="small" aria-haspopup="dialog" onClick={onReview}>查找报道</Button>}
+    {!pendingLabel && <span role="status">{list.query ? '本册没有匹配的报道' : '暂无相关文章'}</span>}
+    {canReview === true && onReview && <Button size="small" type={pendingLabel ? 'primary' : undefined}
+      aria-haspopup="dialog" onClick={onReview}>{pendingLabel || '查找报道'}</Button>}
   </p>;
   return <>
     {reports.map(({ article, result }) => <ArticleCard key={article.id} query={list.query} article={article} photos={photos} onRead={onRead}
       relatedAlbums={relatedAlbums}
       onRemove={canReview === true && list.editableEvents.some(item => item.id === article.eventId) ? onEdit : null}
       result={result} onPreview={onPreview} />)}
-    {list.pendingWeb > 0 && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
-      核对新报道 · {list.pendingWeb}
+    {pendingLabel && onReview && <Button size="small" theme="borderless" aria-haspopup="dialog" onClick={onReview}>
+      {pendingLabel}
     </Button>}
   </>;
 }
@@ -239,7 +241,9 @@ export default function AlbumArticles({ projectId, albumTitle, scope, compact, q
   React.useEffect(() => {
     if (enabled && visit && !reading && (list.articles || list.failed)) closeReader();
   }, [enabled, visit, reading, list.articles, list.failed, closeReader]);
-  const open = railEnabled && enabled && (manualOpen === true || Boolean(list.articles?.length || list.refreshing || list.preparing || list.retryable));
+  const pendingReview = list.canReview === true && list.pendingWeb > 0 && Boolean(onReview);
+  const open = railEnabled && enabled && (manualOpen === true || pendingReview ||
+    Boolean(list.articles?.length || list.refreshing || list.preparing || list.retryable));
   const indexes = React.useMemo(() => {
     const map = new Map();
     if (list.matches || list.query) photos.forEach((photo, i) => {

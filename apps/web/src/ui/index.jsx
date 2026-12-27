@@ -557,8 +557,9 @@ function Modal({
   const canDismiss = closable && !locked;
   useModalFocus(visible, dialogRef, lockBackground);
 
-  // Only the topmost modal handles keyboard navigation.
-  React.useEffect(() => {
+  // Attach as soon as focus enters the modal. A fast Escape must not fall
+  // between its first paint and a passive effect.
+  React.useLayoutEffect(() => {
     if (!visible || typeof document === 'undefined') return undefined;
     const onKey = (e) => {
       if (!['Tab', 'Escape'].includes(e.key) || isComposingKey(e) || e.defaultPrevented || document.querySelector('dialog:modal')) return;

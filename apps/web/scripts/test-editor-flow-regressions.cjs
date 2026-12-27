@@ -6,39 +6,80 @@ const { createRequire } = require('node:module');
 const { createServer, output } = require('./serve-news-usability.cjs');
 const { chromium } = createRequire(path.join(__dirname, '../../server/package.json'))('playwright');
 
-const inViewport = async (page, locator) => {
-  const box = await locator.boundingBox();
-  const height = page.viewportSize().height;
-  return Boolean(box) && box.y >= 0 && box.y + box.height <= height + 1;
+// gallery-dist 在当前用户的默认文章中写入测试稿。只检查这份排版稿，避免误读历史或备份。
+const draftKey = 'wechat-composer-draft.v2:900003:900003:ai';
+
+const assertFirstScreen = async (button, message) => {
+  await button.waitFor();
+  const accessible = await button.evaluate(el => {
+    const { left, top, right, bottom } = el.getBoundingClientRect();
+    return left >= 0 && top >= 0 && right <= innerWidth + 1 && bottom <= innerHeight + 1
+      && el.contains(document.elementFromPoint((left + right) / 2, (top + bottom) / 2));
+  });
+  assert.ok(accessible && await button.isEnabled(), message);
 };
 
 (async () => {
   const server = createServer({ distDirectory: path.join(output, 'gallery-dist') });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-  const base = `http://127.0.0.1:${server.address().port}/?channel=wechat`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch();
   try {
-    for (const width of [1440, 390]) {
-      const page = await browser.newPage({ viewport: { width, height: 960 }, hasTouch: width < 600 });
+    // 中间图片拆组时，前五张图的高度在解码后会变化，操作栏必须留在当前图片旁边。
+    for (const [width, height, splitIndex] of [[1440, 960, 0], [390, 960, 0], [375, 667, 5]]) {
+      const mobile = width < 600;
+      const page = await browser.newPage({ viewport: { width, height }, hasTouch: mobile, isMobile: mobile, serviceWorkers: 'block' });
+      await page.route(url => url.origin !== origin, route => route.abort());
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
-      await page.goto(base);
+      await page.goto(origin + '/?channel=wechat');
       // 内容稿：自动保存状态可见，图片数量不再误导为 0 张
-      await page.locator('.wechat-autosave').waitFor();
-      assert.match(await page.locator('.wechat-autosave').innerText(), /自动保存/);
-      assert.match(await page.locator('body').innerText(), /稿件内 \d+ 张图/);
-      await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
+      const autosave = page.locator('.wechat-autosave');
+      const confirmContent = page.getByRole('button', { name: '确认内容，选择样式', exact: true });
+      await autosave.waitFor();
+      assert.match(await autosave.innerText(), /自动保存/);
+      const summary = page.locator('.news-source-summary > div > span');
+      await summary.waitFor();
+      assert.equal(await summary.innerText(), '已选素材 0 张 · 正文 30 张图');
+      await confirmContent.click();
       // 样式步骤：模板名可见 + 主按钮 sticky 在视口内
-      await page.locator('.wechat-layout-templates button .wechat-template-name').first().waitFor();
+      const template = page.locator('.wechat-layout-templates button').filter({ hasText: '· 组图' }).first();
+      await template.locator('.wechat-template-name').waitFor();
       const apply = page.getByRole('button', { name: '整篇试排', exact: true });
-      assert.equal(await inViewport(page, apply), true, `${width}: 样式步骤主按钮应在首屏可见`);
+      await assertFirstScreen(apply, `${width}: 样式步骤主按钮应在首屏可用`);
+      await template.click();
+      assert.equal(await template.getAttribute('aria-pressed'), 'true');
       await apply.click();
-      await page.getByRole('button', { name: '使用此排版', exact: true }).click();
-      await page.locator('.cve-canvas').waitFor();
-      // 排版稿：导出入口在顶部首屏可见（guided 流程把导出卡提前）
+      await page.locator('.wechat-trial-article').filter({ hasText: '校园交流活动' }).waitFor();
+      const useLayout = page.getByRole('button', { name: '使用此排版', exact: true });
+      await assertFirstScreen(useLayout, `${width}: 试排确认按钮应在首屏可用`);
+      await useLayout.click();
+      const canvas = page.locator('.cve-canvas');
+      await canvas.waitFor();
+      // 在任何画布操作触发自动滚动之前，检查发布入口。
       const copy = page.getByRole('button', { name: '复制到公众号', exact: true });
-      assert.equal(await inViewport(page, copy), true, `${width}: 排版稿导出入口应在首屏可见`);
-      assert.match(await page.locator('.wechat-autosave').innerText(), /自动保存/);
+      await assertFirstScreen(copy, `${width}: 排版稿导出入口应在首屏可用`);
+      assert.match(await autosave.innerText(), /自动保存/);
+      // 手机端样式抽屉：关闭键和 Esc 均应退出，并恢复焦点。
+      if (mobile) {
+        const toggle = page.locator('.wxc-lib-toggle-mobile');
+        const drawer = page.getByRole('dialog', { name: '样式面板', exact: true });
+        const close = drawer.getByRole('button', { name: '关闭样式面板' });
+        await assertFirstScreen(toggle, '手机端样式入口应在首屏可用');
+        for (const byEscape of [false, true]) {
+          await toggle.tap();
+          await drawer.waitFor();
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+          await assertFirstScreen(close, '手机端抽屉关闭键应在首屏可用');
+          assert.ok(await close.evaluate(el => el === document.activeElement));
+          if (byEscape) await page.keyboard.press('Escape');
+          else await close.tap();
+          await drawer.waitFor({ state: 'hidden' });
+          await page.locator('.wxc-side-lib').waitFor({ state: 'hidden' });
+          assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+          assert.ok(await toggle.evaluate(el => el === document.activeElement));
+        }
+      }
       // 桌面左右对照：内容稿只读预览与画布并排；手机端不显示该入口
       const splitToggle = page.getByRole('button', { name: '左右对照', exact: true });
       if (width >= 1200) {
@@ -50,97 +91,104 @@ const inViewport = async (page, locator) => {
       } else {
         assert.equal(await splitToggle.isVisible(), false, `${width}: 手机端不显示左右对照入口`);
       }
-      // 组图拆分：选中一组图片 → 拆分组图 → 文档里该组 galleryId 被清空，撤销可恢复
-      const readCanvasDoc = () => page.evaluate(() => {
-        for (const key of Object.keys(localStorage)) {
-          if (!key.includes('wechat') || key.includes(':history') || key.includes(':layout-job') || key.includes(':previous')) continue;
-          try {
-            const value = JSON.parse(localStorage.getItem(key));
-            if (Array.isArray(value?.doc) && value.doc.some(block => block?.galleryId)) return value.doc;
-          } catch (e) { /* ignore */ }
-        }
-        return null;
-      });
-      const grouped = (await readCanvasDoc())?.find(block => block.galleryId);
-      if (grouped) {
-        await page.locator(`[data-cve-uid="${grouped.uid}"]`).click({ position: { x: 4, y: 4 } });
-        await page.waitForTimeout(250);
-        if (await page.locator('.mamage-modal-mask').count()) {
-          await page.keyboard.press('Escape');
-          await page.waitForTimeout(250);
-        }
-        await page.getByRole('button', { name: '拆分组图', exact: true }).click();
-        await page.waitForTimeout(400);
-        const afterSplit = await readCanvasDoc();
-        assert.equal(afterSplit?.find(block => block.uid === grouped.uid)?.galleryId, undefined, `${width}: 拆分后应清除分组`);
-        await page.getByRole('button', { name: '撤销', exact: true }).click();
-        await page.waitForTimeout(400);
-        const afterUndo = await readCanvasDoc();
-        assert.equal(afterUndo?.find(block => block.uid === grouped.uid)?.galleryId, grouped.galleryId, `${width}: 撤销应恢复分组`);
+      // 组图拆分：以画布中真实存在的整组为准，保存后逐块核对，缺块不能算作已拆分。
+      const group = canvas.locator('.cve-image-group').first();
+      await group.waitFor();
+      const uids = await group.locator('[data-cve-uid]').evaluateAll(nodes => nodes.map(node => node.dataset.cveUid));
+      assert.ok(uids.length > splitIndex + 1, `${width}: 测试组图必须包含当前图及下一张`);
+      const savedGroup = await page.waitForFunction(({ key, uid }) => {
+        const draft = JSON.parse(localStorage.getItem(key));
+        return draft?.doc.find(block => block.uid === uid)?.galleryId;
+      }, { key: draftKey, uid: uids[0] });
+      const galleryId = await savedGroup.jsonValue();
+      const waitForGroup = expected => page.waitForFunction(({ key, uids, expected }) => {
+        const doc = JSON.parse(localStorage.getItem(key))?.doc;
+        return doc && uids.every(uid => doc.some(block => block.uid === uid && block.galleryId === expected));
+      }, { key: draftKey, uids, expected });
+      await waitForGroup(galleryId);
+      // 窄屏组图的留白可能命中换图入口，弹窗按需加载，不能在点击后立刻用 count 判断。
+      const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）' });
+      await page.addLocatorHandler(picker, () => page.keyboard.press('Escape'), { times: 1 });
+      await group.locator('[data-cve-uid]').nth(splitIndex).click({ position: { x: 4, y: 4 } });
+      await page.getByRole('button', { name: '拆分组图', exact: true }).click();
+      await page.removeLocatorHandler(picker);
+      await waitForGroup(undefined);
+      const undo = page.getByRole('button', { name: '撤销', exact: true });
+      if (mobile) {
+        if (splitIndex === 0) await assertFirstScreen(undo, '拆组后浮动工具栏不得遮挡撤销按钮');
+        const selected = canvas.locator(`[data-cve-uid="${uids[splitIndex]}"]`);
+        const next = canvas.locator(`[data-cve-uid="${uids[splitIndex + 1]}"] img`);
+        const actions = selected.getByRole('group', { name: '图片操作' });
+        assert.ok(await actions.evaluate(el => document.activeElement === el), '拆组后焦点应保留在所选图的操作栏');
+        const buttons = actions.getByRole('button');
+        assert.equal(await buttons.count(), 5);
+        for (const action of await buttons.all()) await assertFirstScreen(action, '拆分后可直接操作当前照片');
+        const boxes = await buttons.evaluateAll(nodes => nodes.map(button => button.getBoundingClientRect()));
+        assert.ok(boxes.every(box => box.width >= 44 && box.height >= 44 && box.top === boxes[0].top));
+        await actions.getByRole('button', { name: '更多', expanded: false }).click();
+        await selected.getByRole('button', { name: '复制此图' }).waitFor();
+        await selected.getByRole('button', { name: '替代文本' }).waitFor();
+        const tools = await selected.locator('.cve-toolbar').boundingBox();
+        assert.ok(tools.y + tools.height <= (await next.boundingBox()).y, '图片操作不得挡住下一张图');
+        const photo = await selected.locator('img').boundingBox();
+        const visibleHeight = Math.min(photo.y + photo.height, height) - Math.max(photo.y, 0);
+        assert.ok(visibleHeight >= Math.min(photo.height, 100), '展开更多后能看到正在调节的照片');
+        await actions.getByRole('button', { name: '收起', expanded: true }).click();
       }
-      // 内容稿修改后确认：默认把改动同步进现有排版稿（保留样式），而不是要求重排
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '内容草稿' }).click();
-      const paragraph = page.locator('.news-edit-document [role="textbox"]').filter({ hasText: '这是一份用于检查配图排版' }).first();
+      await undo.click();
+      await waitForGroup(galleryId);
+      // 修改内容稿后同步到现有排版稿。
+      const step = name => page.locator('.wechat-workflow-bar nav button').filter({ hasText: name });
+      const syncDialog = page.getByRole('dialog', { name: '内容稿有改动，如何应用到排版稿？' });
+      const content = page.locator('.news-edit-document');
+      await step('内容草稿').click();
+      const paragraph = content.getByRole('textbox').filter({ hasText: '这是一份用于检查配图排版' }).first();
       await paragraph.click();
       await page.keyboard.type(' 同步测试');
-      await page.waitForTimeout(250);
-      await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
-      const syncDialog = page.getByRole('dialog', { name: '内容稿有改动，如何应用到排版稿？' });
+      await content.filter({ hasText: '同步测试' }).waitFor();
+      await confirmContent.click();
       await syncDialog.waitFor();
-      await page.getByRole('button', { name: '同步到现有排版稿', exact: true }).click();
-      await page.locator('.cve-canvas').waitFor();
-      await page.waitForTimeout(400);
-      assert.match(await page.locator('.cve-canvas').innerText(), /同步测试/);
-      assert.equal(await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '选择样式' }).isDisabled(), false);
-      // 内容没改时确认不应再弹同步框，直接进入选择样式
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '内容草稿' }).click();
-      await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
-      await page.waitForTimeout(300);
-      assert.equal(await page.getByRole('dialog', { name: '内容稿有改动，如何应用到排版稿？' }).count(), 0);
-      assert.equal(await page.locator('.wechat-layout-selection').isVisible(), true);
-      // 排版稿改字后回到内容稿：文字应自动回写，且确认时不再要求重排
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '排版稿' }).click();
-      await page.locator('.cve-canvas [contenteditable="true"]').first().click();
-      await page.keyboard.type(' 回写测试');
-      await page.locator('#wxc-title-input').click();
-      await page.waitForTimeout(250);
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '内容草稿' }).click();
-      await page.waitForTimeout(300);
+      await syncDialog.getByRole('button', { name: '同步到现有排版稿', exact: true }).click();
+      await canvas.filter({ hasText: '同步测试' }).waitFor();
+      assert.equal(await step('选择样式').isDisabled(), false);
+      // 已同步的稿件再次确认时直接进入样式步骤。
+      const confirmSynced = async () => {
+        await confirmContent.click();
+        await page.locator('.wechat-layout-selection').waitFor();
+        assert.equal(await syncDialog.count(), 0);
+        await step('排版稿').click();
+        await canvas.waitFor();
+      };
+      await step('内容草稿').click();
+      await confirmSynced();
+      // 排版稿改字后回到内容稿，按提示同步回写。
+      const editCanvas = async text => {
+        await canvas.locator('[contenteditable="true"]').first().click();
+        await page.keyboard.type(' ' + text);
+        await page.locator('#wxc-title-input').click();
+        await canvas.filter({ hasText: text }).waitFor();
+      };
+      await editCanvas('回写测试');
+      await step('内容草稿').click();
       await page.getByText('排版稿有未回写的文字改动。').first().waitFor();
       await page.getByRole('button', { name: '同步回内容稿', exact: true }).click();
-      await page.waitForTimeout(400);
-      assert.match(await page.locator('body').innerText(), /回写测试/);
-      await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
-      await page.waitForTimeout(300);
-      assert.equal(await page.getByRole('dialog', { name: '内容稿有改动，如何应用到排版稿？' }).count(), 0);
-      assert.equal(await page.locator('.wechat-layout-selection').isVisible(), true);
-      // 回到排版稿，准备手机端抽屉断言
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '排版稿' }).click();
-      // 手机端样式抽屉：打开后必须能通过关闭键/Esc 退出
-      if (width < 600) {
-        await page.locator('.wxc-lib-toggle-mobile').click();
-        await page.locator('.wxc-side-lib.is-open').waitFor();
-        await page.locator('.wxc-side-close').click();
-        await page.locator('.wxc-side-lib.is-open').waitFor({ state: 'detached' });
-        await page.locator('.wxc-lib-toggle-mobile').click();
-        await page.locator('.wxc-side-lib.is-open').waitFor();
-        await page.keyboard.press('Escape');
-        await page.locator('.wxc-side-lib.is-open').waitFor({ state: 'detached' });
-      }
-      // 撤销栈持久化：刷新后仍能撤销排版稿改动
-      await page.locator('.wechat-workflow-bar nav button').filter({ hasText: '排版稿' }).click();
-      await page.locator('.cve-canvas [contenteditable="true"]').first().click();
-      await page.keyboard.type(' 撤销测试');
-      await page.locator('#wxc-title-input').click();
-      await page.waitForTimeout(900);
+      await content.filter({ hasText: '回写测试' }).waitFor();
+      await confirmSynced();
+      // 刷新前必须等到正文和同一版本的撤销历史都已落盘。
+      const beforeEdit = await canvas.innerText();
+      await editCanvas('撤销测试');
+      await page.waitForFunction(key => {
+        const draft = JSON.parse(localStorage.getItem(key));
+        if (!draft?.doc.some(block => (block.html || block.content || '').includes('撤销测试'))) return false;
+        const history = JSON.parse(localStorage.getItem(key + ':history'));
+        return history?.undo.length > 0 && history.revision && history.revision === draft.composerHistoryRevision;
+      }, draftKey);
       await page.reload();
-      await page.locator('.cve-canvas').waitFor();
-      await page.waitForTimeout(700);
-      const undo = page.getByRole('button', { name: '撤销', exact: true });
+      await canvas.filter({ hasText: '撤销测试' }).waitFor();
       assert.equal(await undo.isDisabled(), false, `${width}: 刷新后撤销应可用`);
       await undo.click();
-      await page.waitForTimeout(300);
-      assert.equal((await page.locator('.cve-canvas').innerText()).includes('撤销测试'), false, `${width}: 撤销应回退刷新前的编辑`);
+      await canvas.filter({ hasText: '撤销测试' }).waitFor({ state: 'hidden' });
+      assert.equal(await canvas.innerText(), beforeEdit, `${width}: 撤销应回退刷新前的编辑`);
       assert.deepEqual(errors, []);
       await page.close();
     }

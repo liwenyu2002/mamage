@@ -2,6 +2,18 @@
 .news-excerpt-heading { display: flex; align-items: center; gap: 8px; margin: 0 0 8px 8px; }
 .news-excerpt-heading h3 { min-width: 0; margin: 0; font-size: 14px; font-weight: 560; overflow-wrap: anywhere; }
 .news-excerpt-heading button { margin-left: auto; white-space: nowrap; flex-shrink: 0; }
+.news-excerpt-compare { margin: 4px 0 8px; font-size: 13px; overflow-wrap: anywhere; }
+.news-excerpt-compare summary { cursor: pointer; padding: 10px 8px; line-height: 1.6; }
+.news-excerpt-compare > div {
+  max-height: min(22dvh, 180px);
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 8px 12px;
+  line-height: 1.7;
+  border-radius: 12px;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.news-excerpt-compare :focus-visible { outline: 2px solid var(--glass-focus, currentColor); outline-offset: -2px; }
 .news-excerpt label { display: flex; padding: 10px 8px; gap: 12px; line-height: 1.8; font-size: 14px; cursor: pointer; white-space: pre-wrap; border-radius: 12px; }
 .news-excerpt label:has(:checked) { background: color-mix(in srgb, currentColor 7%, transparent); }
 .news-excerpt input { margin-top: 5px; width: 16px; height: 16px; flex-shrink: 0; }

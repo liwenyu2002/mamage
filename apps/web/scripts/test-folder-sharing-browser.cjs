@@ -338,18 +338,20 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
         assert.equal(await placed.count(), 0, 'Revoked folders cannot be reopened through their cached placement');
         sharedActive = true;
         await page.reload();
+        const waitForClassicColumn = async region => {
+          if (style !== 'classic') return;
+          // Opening during the column rail's automatic scroll dismisses the menu.
+          await page.waitForFunction(column => {
+            const rail = column.closest('.acp-column-rail');
+            const destination = Math.min(rail.scrollWidth - rail.clientWidth,
+              Math.max(0, column.offsetLeft + column.offsetWidth - rail.clientWidth));
+            return Math.abs(rail.scrollLeft - destination) <= 1;
+          }, await region.elementHandle());
+        };
         const openPlacementMenu = async region => {
           const button = region.getByRole('button', { name: `${style === 'glass' ? '更多操作' : '文件操作'} 收到的文件夹`, exact: true });
           await button.waitFor();
-          if (style === 'classic') {
-            // Opening during the column rail's automatic scroll dismisses the menu.
-            await page.waitForFunction(column => {
-              const rail = column.closest('.acp-column-rail');
-              const destination = Math.min(rail.scrollWidth - rail.clientWidth,
-                Math.max(0, column.offsetLeft + column.offsetWidth - rail.clientWidth));
-              return Math.abs(rail.scrollLeft - destination) <= 1;
-            }, await region.elementHandle());
-          }
+          await waitForClassicColumn(region);
           await button.click();
           const menu = page.getByRole('menu', { name: /收到的文件夹/ });
           await menu.waitFor();
@@ -570,6 +572,7 @@ const artifacts = process.env.MAMAGE_FOLDER_SHARE_QA_DIR;
           : page.getByRole('button',{name:'浏览文件夹 子文件夹',exact:true}).locator('.card-sharing-status');
         await childBadge.waitFor();
         if(artifacts)await page.screenshot({path:path.join(artifacts,`card-status-${style}-${width}.png`),animations:'disabled'});
+        await waitForClassicColumn(folderRegion);
         await page.getByRole('button',{name:style==='glass'?'更多操作 原相册':'文件操作 原相册',exact:true}).click();
         await page.getByRole('menuitem',{name:'共享相册',exact:true}).click();
         assert.ok((await page.getByRole('dialog').innerText()).includes('分享相册'));

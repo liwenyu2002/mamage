@@ -181,6 +181,96 @@ test('Flash 仅核对一次，按白名单投影公开文本，最多三篇已�
     /图片|私图|私有|90001|过长原文|搜索摘要|2026-04-03|https?:|example\.org|data:image|base64|albumDescription|userId|site_icon/i);
 });
 
+const scene = { photos: 0, scenePhotos: 2, sections: 0, inOrder: false, steps: 2, repeated: true };
+
+test('近似场景只投影一张或两张的聚合信号，精确同图单独计数，保留字段白名单', async () => {
+  const exact = { photos: 2, sections: 2, inOrder: true, steps: 256, repeated: false };
+  const raw = { ...scene, photoIds: [321, 654], ocr: '内部文字', image: '原图地址',
+    faceMatches: ['本地人脸'], fingerprint: '本地指纹' };
+  const invalid = [
+    ...[undefined, null, true, '1', '2', 0, 1.5, 3, [1]].map(scenePhotos => ({ scenePhotos })),
+    { photos: '0' }, { photos: -1 }, { photos: 0.5 }, { scenePhotos: 1, sections: 1 },
+    { photos: 7 }, { sections: 1 }, { sections: -1 }, { sections: '0' },
+    { steps: -1 }, { steps: 257 }, { steps: 1.5 },
+  ];
+  const single = { ...raw, scenePhotos: 1 };
+  const signals = [single, raw, { ...single, photos: 1 }, { ...raw, ...exact, sampled: 'true' },
+    { ...exact, sampled: true, pins: [[90001, 1]] }, { ...raw, inOrder: 1, repeated: 'true', sampled: true },
+    ...invalid.map(change => ({ ...raw, ...change }))];
+  const client = mock(answer([]));
+  await client.verify(event, [], signals.map(signals => ({ ...row, signals })));
+  const { messages } = request(client.calls, '/chat/completions');
+  const sent = JSON.parse(messages[1].content);
+  assert.deepEqual(sent.rows.map(item => item.signals), [
+    { ...scene, scenePhotos: 1 }, scene, { photos: 1, sections: 0, inOrder: false, steps: 2, repeated: true },
+    exact, { ...exact, sampled: true }, { ...scene, repeated: false }, ...invalid.map(() => undefined),
+  ]);
+  assert.doesNotMatch(JSON.stringify(messages), /faceMatches|fingerprint|本地人脸|本地指纹|原图地址|pins|90001/i);
+  assert.match(messages[0].content, /sampled 为 true.*连拍.*不得断言已刊用/);
+  assert.match(messages[0].content, /scenePhotos 为 1.*近似场景/);
+  assert.match(messages[0].content, /scenePhotos 为 2.*同一场景.*连拍/);
+  assert.match(messages[0].content, /具体活动日期和活动行为/);
+  assert.match(messages[0].content, /不得.*刊用/);
+  assert.match(messages[0].content, /走访/);
+});
+
+const similar = { photos: 0, similarPhotos: 3, sections: 0, inOrder: false, steps: 0, repeated: false };
+
+test('三幅相似配图只传聚合数，排除人物、特征、照片明细和混用的场景信号', async () => {
+  const local = { people: ['本地人物'], features: ['本地特征'], photoIds: ['本地照片'], groupVerified: true };
+  const article = { title: row.title, plainText: row.plainText };
+  const raw = { ...similar, ...local };
+  const invalid = [{ ...raw, scenePhotos: 2 }, ...['3', 2, 4].map(similarPhotos => ({ ...raw, similarPhotos }))];
+  const client = mock(answer([]));
+  await client.verify(event, [], [raw, ...invalid].map(signals => ({ ...article, ...local, signals })));
+  const { messages } = request(client.calls, '/chat/completions');
+  assert.match(messages[0].content, /similarPhotos 为 3.*不同画面.*拼图.*不同照片/);
+  assert.deepEqual(JSON.parse(messages[1].content), { event, confirmed: [], rows: [
+    { index: 0, ...article, signals: similar }, ...invalid.map((_, i) => ({ index: i + 1, ...article })),
+  ] });
+});
+
+for (const signals of [{ ...scene, scenePhotos: 1 }, scene, similar]) {
+  const count = signals.scenePhotos ?? signals.similarPhotos;
+  test(`${count} 张近似场景须核对后段走访原句，拒绝错日、发布日期、缺机构和刊用断言`, async () => {
+    const target = { name: '走访', organization: event.organization, date: event.date };
+    const evidence = '4月1日，星港书社一行到海湾小学调研阅读情况。';
+    const snippets = [evidence, '2026-04-01 星港书社走访海湾小学', '星港书社走访海湾小学',
+      '4月1日，另一家书社走访海湾小学', '2025年4月1日，星港书社走访海湾小学',
+      '4月11日，星港书社走访海湾小学', '星港书社于近日走访海湾小学',
+      '4月1日，星港书社走访海湾小学', '4月1日 星港书社走访纪要', '4月1日，星港书社已刊用本册照片',
+      '4月1日，星港书社一行到海湾小学调研教学情况。'];
+    const rows = snippets.map(plainText => ({ title: '走访纪要', plainText, signals, publishedAt: target.date }));
+    rows[0].plainText = '走访回顾。' + '背景'.repeat(1200) + '2026年' + evidence;
+    rows[7].plainText = '2025年' + snippets[7];
+    rows[8].plainText = '发布日期：' + snippets[8];
+    rows[10].plainText = evidence; // 日期和机构一致，模型却把“阅读”改成了“教学”。
+    const votes = snippets.map((evidence, index) => ({ index, evidence, sameEvent: true }));
+    const client = mock(answer(votes));
+    assert.deepEqual(await client.verify(target, [], rows), votes.slice(0, 2));
+    const { messages } = request(client.calls, '/chat/completions');
+    const sent = JSON.parse(messages[1].content);
+    assert.ok(sent.rows[0].plainText.includes(evidence) && sent.rows[0].plainText.length <= 2000);
+    for (const missing of [{ date: null }, { organization: '' }]) {
+      assert.deepEqual(await mock(answer(votes)).verify({ ...target, ...missing }, [], rows), []);
+    }
+  });
+}
+
+test('标题含机构而正文只写师生时保留同日原句，只有本地多人复核通过后才可提示', async () => {
+  const { assess } = require('../lib/activity_web_policy');
+  const target = { name: '活动', organization: '海岚大学', date: '2026-04-01' };
+  const evidence = '4月1日，师生代表走访云帆科技';
+  const article = { title: '海岚大学校企交流', plainText: evidence, signals: scene, publishedAt: target.date };
+  const vote = { index: 0, sameEvent: true, evidence };
+  const client = mock(answer([vote]));
+  const verified = await client.verify(target, [], [{ ...article, groupRevision: 'LOCAL-EVIDENCE' }]);
+  assert.deepEqual(verified, [vote]);
+  assert.equal(assess(target, [], article, verified[0], scene), null);
+  assert.match(assess(target, [], article, verified[0], scene, { groupVerified: true }).reason, /合影中多人/);
+  assert.doesNotMatch(JSON.stringify(request(client.calls, '/chat/completions')), /LOCAL-EVIDENCE|groupRevision|groupVerified/);
+});
+
 test('证据逐条绑定原文和实际发出的片段，过滤伪造、重复、越界、拼接和摘要引用', async () => {
   const titleOnly = { title: '星港读书节启动仪式', plainText: '' };
   const rows = [

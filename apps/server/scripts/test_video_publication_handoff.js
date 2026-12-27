@@ -270,7 +270,7 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.equal(emptyMap.replayed, true);
   assert.equal(emptyMap.job.id, videoOnly.id);
   const explicitVideoOnly = expectStatus(await first(submit, 'POST', { ...submitCut, publicationRevisions: {} }), 202).job;
-  for (const job of [videoOnly, explicitVideoOnly]) assert.equal(job.options.publicationCount ?? 0, 0);
+  for (const job of [videoOnly, emptyMap.job, explicitVideoOnly]) assert.equal(job.options.publicationCount, 0);
 
   const changed = { ...project, clips: [{ ...clip, outPoint: 3 }] };
   const changedCut = videoCutFingerprint(changed);
@@ -320,11 +320,11 @@ test('video handoff binds immutable publication revisions to the rendered projec
   assert.deepEqual(expectStatus(await second('/41?includeRenderHistory=1'), 200).renderHistory.jobs, []);
   const expectedJobs = [...unmatchedJobs].reverse().map(job => [job.id, 10, 0])
     .concat([[explicitVideoOnly.id, 9, 0], [videoOnly.id, 9, 0], [later.id, 9, 2], [paired.id, 9, 2]]);
-  assert.deepEqual(listed.map(job => [job.id, job.projectVersion, job.options.publicationCount ?? 0]), expectedJobs);
+  assert.deepEqual(listed.map(job => [job.id, job.projectVersion, job.options.publicationCount]), expectedJobs);
   for (const job of listed) {
     assert.equal(job.outputUrl.split('&ma=')[0], '/api/image/' + outputKey({ orgId: 2, userId: 7, projectId, jobId: job.id }) + '?fixture=download');
     assert.equal(await download(job.outputUrl), 200);
-    assert.equal(expectStatus(await second(snapshot(job.id)), 200).items.length, job.options.publicationCount ?? 0);
+    assert.equal(expectStatus(await second(snapshot(job.id)), 200).items.length, job.options.publicationCount);
   }
 
   for (const blocked of [device(9), device(7, 9)]) {

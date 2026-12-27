@@ -4,16 +4,40 @@ const keyOf = ref => `${ref.eventId}:${ref.assetId}`;
 const lines = text => String(text || '').split(/\r?\n/);
 const references = form => Array.isArray(form.activitySources) ? form.activitySources.filter(ref => ref?.url) : [];
 
+// ActivityLookup separates the source line from its heading and optional
+// archived body. Only an exact whole-block deletion can disambiguate copies.
+function deletedCopy(previous, before, after) {
+  if (!before || after.length >= before.length || previous.length < 2) return;
+  const urls = new Set(previous.map(ref => ref.url));
+  if (urls.size === previous.length) return;
+  const compact = text => lines(text).map(line => line.trim()).filter(Boolean).join('\n');
+  const oldText = compact(before), newText = compact(after);
+  for (const url of urls) {
+    const copies = previous.filter(ref => ref.url === url);
+    if (copies.length < 2 || !after.includes(url) ||
+        copies.some(ref => !ref.version || !ref.excerpts?.[0] || ref.excerpts.length > 2)) continue;
+    if (lines(oldText).filter(line => line === url).length !== copies.length ||
+        lines(newText).filter(line => line === url).length !== copies.length - 1) continue;
+    const blocks = copies.map(({ excerpts: [head, body] }) => compact([head, url, body].join('\n')));
+    if (new Set(blocks).size !== blocks.length || !blocks.every(block => uniqueExcerpt(oldText, block))) continue;
+    const index = blocks.findIndex(block => !includesExcerpt(newText, block));
+    if (index >= 0 && removeExcerpt(oldText, blocks[index]) === newText &&
+        blocks.every((block, i) => i === index || includesExcerpt(newText, block))) return copies[index];
+  }
+}
+
 export function editSourceMaterial(form, material, added = []) {
   const previous = references(form);
   if (!previous.length && !added.length) return { ...form, sourceMaterial: material };
   const links = new Set(lines(material).map(line => line.trim()));
   const saved = new Map();
+  const removed = deletedCopy(previous, form.sourceMaterial, material);
   // A URL edit must leave the excerpt's version pinned. For tracked material,
   // decide per report so the unchanged B excerpt does not retain deleted A.
   const body = text => lines(text).map(line => line.trim()).filter(line => line && !/^https?:\/\//i.test(line));
   const keptText = material.trim() && body(form.sourceMaterial).some(line => links.has(line));
   for (const ref of previous) {
+    if (ref === removed) continue;
     const siblingLines = new Set(previous.filter(other => other !== ref)
       .flatMap(other => (other.excerpts || []).flatMap(body)));
     const keptExcerpt = ref.excerpts?.some(excerpt => includesExcerpt(material, excerpt) ||

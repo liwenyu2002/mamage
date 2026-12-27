@@ -97,17 +97,105 @@ test('a late signing response from the previous account cannot repopulate the ca
  f.setToken('actor-b');assert.equal(await f.api.getDirectMediaUrl(1),'http://storage/new');release();assert.equal(await old,null);
  assert.equal(await f.api.getDirectMediaUrl(1),'http://storage/new');assert.equal(signed,2);
 });
-test('changing the active workspace clears signed links only after the server accepts the switch',async()=>{
- const source=transformSync(fs.readFileSync(path.resolve(__dirname,'../src/services/workspaceService.js'),'utf8'),{
-  filename:'workspaceService.js',configFile:false,babelrc:false,plugins:[runtime.resolve('@babel/plugin-transform-modules-commonjs')],
- }).code;
- const module={exports:{}};let clears=0,allowed=true;
- vm.runInNewContext(source,{module,exports:module.exports,require(name){
-  if(name==='./request')return{request:async()=>{if(!allowed)throw Error('forbidden');return{ok:true};}};
-  if(name==='./directMediaCache')return{clearDirectMediaUrlCache:()=>{clears++;}};throw Error(name);
- }});
- await module.exports.setActiveWorkspace(2);assert.equal(clears,1);
- allowed=false;await assert.rejects(module.exports.setActiveWorkspace(3),/forbidden/);assert.equal(clears,1);
+const workspaceCode = compileService('workspaceService');
+function workspaceFixture(handler) {
+  let token = 'actor-a', clears = 0;
+  const calls = [], session = { exports: {} }, module = { exports: {} };
+  vm.runInNewContext(sessionCode, { module: session, exports: session.exports,
+    localStorage: { getItem: () => token, setItem: (_, value) => { token = value; } } });
+  vm.runInNewContext(workspaceCode, { module, exports: module.exports, AbortController, require(name) {
+    if (name === './sessionToken') return session.exports;
+    if (name === '../utils/recordId') return require('../src/utils/recordId.js');
+    if (name === './request') return { request: async (path, options) => {
+      calls.push({ path, ...options });
+      return handler(path, options);
+    } };
+    if (name === './directMediaCache') return { clearDirectMediaUrlCache: () => { clears++; } };
+    throw Error(name);
+  } });
+  return { calls, setActiveWorkspace: module.exports.setActiveWorkspace, setToken: session.exports.setToken,
+    get clears() { return clears; } };
+}
+
+test('changing the active workspace clears signed links only after the server accepts the switch', async () => {
+  let allowed = true;
+  const f = workspaceFixture(() => { if (!allowed) throw Error('forbidden'); return { ok: true }; });
+  await f.setActiveWorkspace(2);
+  assert.equal(f.clears, 1);
+  allowed = false;
+  await assert.rejects(f.setActiveWorkspace(3), /forbidden/);
+  assert.equal(f.clears, 1);
+  assert.deepEqual(f.calls.map(call => call.method), ['POST', 'POST']);
+});
+
+test('切组回包超时只按账号复查一次，确认数字组或历史相册后清缓存', async () => {
+  for (const [target, activeUnitId, expected] of [[22, '22', 22], ['22', 22, 22], [null, null, null], ['legacy', null, null]]) {
+    const f = workspaceFixture((path, options) => {
+      if (options.method === 'POST') throw Object.assign(Error('timeout'), { status: 408 });
+      return { enabled: true, activeUnitId };
+    });
+    const result = await f.setActiveWorkspace(target);
+    assert.equal(result.activeUnitId, expected);
+    assert.equal(f.clears, 1);
+    assert.deepEqual(f.calls.map(call => [call.method || 'GET', call.path, call.accountWorkspace]),
+      [['POST', '/api/workspaces/active', true], ['GET', '/api/workspaces', true]]);
+    assert.equal(f.calls[0].data.unitId, expected);
+    assert.equal(f.calls[0].timeoutMs, 10000);
+    assert.equal(f.calls[1].cache, 'no-store');
+    assert.ok(f.calls[1].timeoutMs > 0 && f.calls[1].timeoutMs <= 3000);
+  }
+});
+
+test('复查失败、组不匹配或未明确启用时保留原始 408 和缓存', async () => {
+  for (const [target, reply] of [[22, { enabled: true, activeUnitId: 21 }], [22, { activeUnitId: 22 }],
+    [22, { enabled: 'true', activeUnitId: 22 }], [null, { enabled: false, activeUnitId: null }],
+    [null, { enabled: true }], [null, { enabled: true, activeUnitId: 0 }], [1, { enabled: true, activeUnitId: true }],
+    [22, Object.assign(Error('unavailable'), { status: 503 })], [22, Object.assign(Error('read timeout'), { status: 408 })]]) {
+    const timeout = Object.assign(Error('write timeout'), { status: 408 });
+    const f = workspaceFixture((path, options) => {
+      if (options.method === 'POST') throw timeout;
+      if (reply instanceof Error) throw reply;
+      return reply;
+    });
+    await assert.rejects(f.setActiveWorkspace(target), error => error === timeout);
+    assert.deepEqual(f.calls.map(call => call.method || 'GET'), ['POST', 'GET']);
+    assert.equal(f.clears, 0);
+  }
+});
+
+test('取消产生的 408 或切号后才收到的 408 不发复查', async () => {
+  for (const cause of ['abort', 'account']) {
+    const caller = new AbortController();
+    const f = workspaceFixture(() => {
+      if (cause === 'abort') caller.abort();
+      else f.setToken('actor-b');
+      throw Object.assign(Error('interrupted'), { status: 408, name: cause === 'abort' ? 'AbortError' : 'Error' });
+    });
+    await assert.rejects(f.setActiveWorkspace(22, { signal: caller.signal }),
+      error => cause === 'abort' ? error.name === 'AbortError' : error.code === 'AUTH_SESSION_CHANGED');
+    assert.deepEqual(f.calls.map(call => call.method), ['POST']);
+    assert.equal(f.clears, 0);
+  }
+});
+
+test('取消或切号会中止切组请求，不让迟到的成功回执清缓存', async () => {
+  for (const phase of ['POST', 'GET']) for (const cause of ['abort', 'account']) {
+    const caller = new AbortController(), pending = Promise.withResolvers(), started = Promise.withResolvers();
+    const f = workspaceFixture((path, options) => {
+      if ((options.method || 'GET') !== phase) throw Object.assign(Error('timeout'), { status: 408 });
+      started.resolve(options.signal);
+      return pending.promise;
+    });
+    const result = f.setActiveWorkspace(22, { signal: caller.signal });
+    const signal = await started.promise;
+    if (cause === 'abort') caller.abort();
+    else f.setToken('actor-b');
+    pending.resolve({ enabled: true, activeUnitId: 22 });
+    await assert.rejects(result, error => cause === 'abort' ? error.name === 'AbortError' : error.code === 'AUTH_SESSION_CHANGED');
+    assert.equal(signal.aborted, true);
+    assert.equal(f.calls.length, phase === 'POST' ? 1 : 2);
+    assert.equal(f.clears, 0);
+  }
 });
 test('opening or saving a photo edit clears signed links through the page actual imports',async()=>{
  let signed=0;

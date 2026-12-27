@@ -2309,6 +2309,7 @@ function ProjectDetailInner({
     const showAll = timeline && visiblePhotoCount <= GALLERY_INITIAL_RENDER_LIMIT * 2 &&
       items.length <= NATIVE_TIMELINE_SECTION_LIMIT;
     return <AlbumPhotoWindow items={items} renderItem={renderPhotoItem} className={className}
+      keyForIndex={index => photoMetas[index]?.id || index}
       footerHeight={searchStationFooter ? SEARCH_STATION_FOOTER_HEIGHT : 0}
       columns={masonry ? masonryColumns : undefined} ratioFor={masonry ? ratioFor : undefined}
       focusIndex={focusIndex} anchorIndex={anchorIndex} openerIndex={viewerOpenerIndex} showAll={showAll} />;

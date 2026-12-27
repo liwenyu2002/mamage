@@ -111,6 +111,22 @@ async function seedDraftOnReload(page, key, draft) {
   await page.reload();
 }
 
+// Playwright times out the download event and element lookup, but not path() or decode().
+async function waitForMedia(stage, operation) {
+  const timeoutMs = 9000;
+  let timer;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`等待${stage}超时（${timeoutMs} ms）`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function verifyDraftImagePack(browser, base) {
   const { context, blocked } = await newOfflineContext(browser, base, { permissions: ['clipboard-read', 'clipboard-write'] });
   try {
@@ -203,7 +219,8 @@ async function verifyDraftImagePack(browser, base) {
     assert.deepEqual(await page.evaluate(() => window.packReads), [
       [1683], '/api/image/uploads/1683.jpg?ma=fresh',
     ]);
-    const zip = await require('jszip').loadAsync(fs.readFileSync(await downloaded.path()), { checkCRC32: true });
+    const zipPath = await waitForMedia('公众号图片包 ZIP 下载完成', downloaded.path());
+    const zip = await require('jszip').loadAsync(fs.readFileSync(zipPath), { checkCRC32: true });
     const names = ['图01.jpg', '图02.webp', '图03.jpg', '图04.jpg'];
     assert.deepEqual(Object.keys(zip.files), names);
     for (const [i, id] of [1683, 1685, 1682, 1683].entries()) {
@@ -222,7 +239,7 @@ async function verifyDraftImagePack(browser, base) {
     });
     const file = page.waitForEvent('download');
     await page.getByRole('button', { name: '导出 Word 文档', exact: true }).click();
-    const docx = await (await file).path();
+    const docx = await waitForMedia('图文混排稿 Word 下载完成', (await file).path());
     const xml = require('node:child_process').execFileSync('unzip', ['-p', docx, 'word/document.xml'], { encoding: 'utf8' });
     assert.equal((xml.match(/<w:drawing>/g) || []).length, 4);
     assert.match(xml, /<wp:docPr[^>]*descr="三名学生在展板前交流"/);
@@ -377,14 +394,17 @@ async function main() {
       };
       try {
         await page.goto(fixtureURL(base, { entry: 'library' }));
-        const material = page.getByRole('textbox', { name: /^(写作材料|详细信息补充)$/ });
+        const material = page.locator('#news-source-material');
         await material.waitFor();
-        assert.equal(await page.locator('.news-result-pane').isVisible(), false);
-        assert.equal(await page.getByRole('textbox').count(), 1, 'only one required material field is shown');
+        const opening = page.getByRole('region', { name: '起草新闻稿' });
+        await opening.waitFor();
+        assert.ok(await opening.getByRole('textbox', { name: '新闻导语' }).isEditable());
+        assert.equal(await page.locator('.news-material-surface').getByRole('textbox').count(), 1, 'only one source field is shown');
+        assert.equal(await page.locator('.ProseMirror').count(), 0, 'rich editor stays deferred until needed');
         await snapshot('start');
         await page.getByRole('button', { name: '生成初稿', exact: true }).click();
         await page.getByRole('alert').filter({ hasText: '再补几句' }).waitFor();
-        await page.waitForFunction(() => document.activeElement?.getAttribute('aria-label') === '写作材料');
+        await page.waitForFunction(() => document.activeElement?.id === 'news-source-material');
 
         await page.evaluate(() => { window.__newsQaFailAlbumRead = true; });
         await page.getByRole('button', { name: '添加活动照片', exact: true }).click();
@@ -451,7 +471,7 @@ async function main() {
         assert.equal(await material.isVisible(), false, 'material collapses after generation');
         assert.equal(await page.getByText('段落与来源', { exact: true }).count(), 0, 'the old paragraph panel is removed');
         await page.getByRole('complementary', { name: 'AI 建议补充' }).waitFor();
-        await page.locator('.news-edit-photo img').first().evaluate(image => image.decode());
+        await waitForMedia(`${width}px 初稿首图解码`, page.locator('.news-edit-photo img').first().evaluate(image => image.decode()));
         assert.equal(await page.locator('.news-edit-photo img').first().evaluate(image => image.naturalWidth > 0), true);
         if (width === 1440) {
           const sharp = createRequire(path.join(root, '../server/package.json'))('sharp');
@@ -460,7 +480,7 @@ async function main() {
           await page.route(imagePath, route => route.fulfill({contentType:'image/webp',body:webp}));
           const download = page.waitForEvent('download');
           await page.getByRole('button', { name: '导出 Word 文档', exact: true }).click();
-          const docx = await (await download).path();
+          const docx = await waitForMedia('含 WebP 配图的 Word 下载完成', (await download).path());
           const xml = require('node:child_process').execFileSync('unzip', ['-p', docx, 'word/document.xml'], { encoding: 'utf8' });
           assert.equal(xml.split('学生分享实践项目 师生交流推进思路').length - 1, 1);
           assert.equal((xml.match(/<w:drawing>/g) || []).length, 2);
@@ -476,7 +496,7 @@ async function main() {
           await page.route(imagePath, route => route.fulfill({contentType:'text/html',body:'<html>Temporary notice</html>'}));
           const partialDownload = page.waitForEvent('download');
           await page.getByRole('button', {name:'导出 Word 文档',exact:true}).click();
-          const partialPath = await (await partialDownload).path();
+          const partialPath = await waitForMedia('缺图稿 Word 下载完成', (await partialDownload).path());
           const partial = unzip(['-p',partialPath,'word/document.xml']).toString();
           assert.equal((partial.match(/<w:drawing>/g)||[]).length,1);
           assert.ok(partial.includes('配图待补'));
@@ -491,30 +511,78 @@ async function main() {
         const editedBody = page.getByRole('textbox', { name: '正文段落 1', exact: true });
         const editedCaption = page.getByRole('textbox', { name: '图片说明', exact: true }).first();
         const confirmedParagraph = '人工确认：学生在报告厅展示实践成果，教师参与交流。';
+        const assertManualDraft = async () => {
+          assert.equal(await textValue(editedTitle), '人工修改的标题');
+          assert.equal(await textValue(editedBody), confirmedParagraph);
+          assert.equal(await textValue(editedCaption), '人工确认的活动现场');
+        };
         await editedTitle.fill('人工修改的标题');
         await editedBody.fill(confirmedParagraph);
         await editedCaption.fill('人工确认的活动现场');
-        assert.equal(await textValue(editedTitle), '人工修改的标题');
-        assert.equal(await textValue(editedBody), confirmedParagraph);
-        assert.equal(await textValue(editedCaption), '人工确认的活动现场');
+        await assertManualDraft();
         assert.equal(await page.evaluate(() => window.__editedArticleParses), 0, 'editing must not render a hidden preview');
         await page.getByRole('tab', { name: '预览', exact: true }).click();
         const article = page.getByRole('tabpanel', { name: '稿件预览' });
         await article.getByText('人工确认的活动现场', { exact: true }).waitFor();
         const previewPhoto = article.getByRole('img', { name: '人工确认的活动现场', exact: true });
         assert.equal(await previewPhoto.getAttribute('src'), base + '/__news-qa/images/1681.jpg?original=1&label=%28A%26B%29');
-        await previewPhoto.evaluate(image => image.decode());
+        await waitForMedia(`${width}px 编辑后预览图解码`, previewPhoto.evaluate(image => image.decode()));
         assert.ok(await page.evaluate(() => window.__editedArticleParses > 0), 'preview renders current edits on demand');
         await page.getByRole('tab', { name: '编辑', exact: true }).click();
         assert.equal(await page.getByRole('textbox', { name: '稿件正文', exact: true }).isVisible(), false, 'source is optional, not the main editor');
         await snapshot('news-edit');
         await page.getByRole('button', { name: '补充材料 / 重新生成', exact: true }).click();
         await material.fill('学生在报告厅交流，教师点评，补充报道重点：实践过程。');
-        await confirmNewUsage(page, () => page.getByRole('button', { name: '重新生成', exact: true }).click());
-        assert.equal(await textValue(page.getByRole('textbox', { name: '稿件标题', exact: true })), '人工修改的标题', 'old edits remain visible during regeneration');
-        await page.waitForFunction(key => JSON.parse(localStorage.getItem(key) || '{}').channelContent?.press_release?.history?.[0]?.title === '人工修改的标题', pressKey);
-        await waitForTitle(page, '学生分享实践项目 师生交流推进思路');
-        await page.getByRole('textbox', { name: '稿件标题', exact: true }).fill('人工修改的标题');
+        const readPress = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), pressKey);
+        const secondTitle = '学生分享实践项目 师生交流推进思路';
+        const secondLead = '学校在报告厅举行学生实践交流。学生介绍了各自的项目，教师在现场进行点评。';
+        await confirmNewUsage(page, () => page.getByRole('button', { name: '保留手稿，另生成一版', exact: true }).click());
+        await page.getByText('后台生成中', { exact: true }).waitFor();
+        await assertManualDraft();
+        // Submission flushes the edited article. The fixture reuses the first title, so identify the new job too.
+        const manual = (await readPress()).channelContent.press_release;
+        assert.equal(manual.title, '人工修改的标题');
+        assert.ok(manual.markdownText.includes(confirmedParagraph) && manual.markdownText.includes('人工确认的活动现场'));
+        const review = page.getByRole('button', { name: '查看生成稿', exact: true });
+        await review.waitFor();
+        await assertManualDraft();
+        await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.pendingResults?.press_release, pressKey);
+        const pending = await readPress();
+        const offer = pending.pendingResults.press_release;
+        assert.equal(offer.keepOriginal, true);
+        assert.equal(offer.jobId, pending.channelJobs.press_release.jobId);
+        assert.notEqual(offer.jobId, manual.sourceJobId);
+        assert.equal(offer.title, secondTitle);
+        assert.deepEqual(pending.channelContent.press_release, manual, '候选到达不得覆盖手稿或改变撤销历史');
+        await review.click();
+        const comparison = page.getByRole('dialog', { name: '对照生成稿', exact: true });
+        const current = comparison.getByRole('region', { name: '当前稿', exact: true });
+        const proposed = comparison.getByRole('region', { name: '生成稿', exact: true });
+        await current.getByText(manual.title, { exact: true }).waitFor();
+        await current.getByText(confirmedParagraph, { exact: true }).waitFor();
+        await proposed.getByText(secondTitle, { exact: true }).waitFor();
+        await proposed.getByText(secondLead, { exact: true }).waitFor();
+        await comparison.getByRole('button', { name: '关闭对照', exact: true }).click();
+        await assertManualDraft();
+        await page.getByRole('button', { name: '采用生成结果', exact: true }).click();
+        await review.waitFor({ state: 'detached' });
+        await waitForTitle(page, secondTitle);
+        assert.equal(await textValue(editedBody), secondLead);
+        assert.equal(await textValue(editedCaption), '活动交流现场');
+        await page.waitForFunction(({ key, id }) => {
+          return JSON.parse(localStorage.getItem(key))?.channelContent?.press_release?.sourceJobId === id;
+        }, { key: pressKey, id: offer.jobId });
+        const accepted = await readPress();
+        assert.equal(accepted.pendingResults.press_release, undefined);
+        const second = accepted.channelContent.press_release;
+        assert.equal(second.title, secondTitle);
+        assert.equal(second.markdownText, offer.cleaned);
+        assert.equal(second.history[0].sourceJobId, manual.sourceJobId);
+        assert.equal(second.history[0].title, manual.title);
+        assert.equal(second.history[0].markdownText, manual.markdownText);
+        assert.deepEqual(second.history[0].photos, manual.photos);
+        assert.deepEqual(second.history.slice(1), manual.history);
+        await editedTitle.fill(manual.title);
 
         // Plain navigation, within the autosave debounce, does not transfer a manuscript.
         const channelSwitch = page.getByRole('group', { name: '写作类型' });
@@ -674,12 +742,23 @@ async function main() {
         assert.equal(await nav.getByRole('button', { name: /选择样式/ }).isDisabled(), true);
         await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
         await page.getByRole('dialog', { name: '内容稿有改动，如何应用到排版稿？' }).getByRole('button', { name: '重新选样式', exact: true }).click();
+        const titleConflict = page.getByRole('dialog', { name: '选择冲突段落的版本' });
+        await titleConflict.getByText('标题：排版稿单独编辑标题', { exact: true }).waitFor();
+        await titleConflict.getByRole('radio', { name: /内容稿.*内容稿第二版/ }).check();
+        await titleConflict.getByRole('button', { name: '按所选版本合并' }).click();
         await page.getByRole('button', { name: 'AI 排版', exact: true }).click();
+        const savedLayouts = () => page.evaluate(key => [key, key + ':previous'].map(id => {
+          const { title, doc, digest } = JSON.parse(localStorage.getItem(id));
+          return { title, doc, digest };
+        }), layoutKey);
+        const beforeLayoutRequest = await savedLayouts();
+        assert.deepEqual(beforeLayoutRequest.map(item => item.title), ['内容稿第二版', '排版稿单独编辑标题'],
+          'the chosen title belongs to the merged draft and the prior layout remains recoverable');
         await page.getByRole('textbox', { name: '排版风格描述', exact: true }).fill('清爽校园风，绿色点缀，保持正文内容不变。');
         await page.evaluate(() => { window.__wechatQaFailTask = true; });
         await page.getByRole('button', { name: 'AI 自动排版', exact: true }).click();
         await page.getByRole('alert').filter({ hasText: '模拟模型失败' }).waitFor();
-        assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).title, layoutKey), '排版稿单独编辑标题', 'failed AI layout cannot damage the prior styled draft');
+        assert.deepEqual(await savedLayouts(), beforeLayoutRequest, 'a failed layout must preserve both versions, including their pictures');
         await page.evaluate(() => { window.__wechatQaFailTask = false; });
         await page.evaluate(() => { window.__newsQaTaskSubmitDelay = 450; });
         await page.getByRole('button', { name: 'AI 自动排版', exact: true }).dblclick();

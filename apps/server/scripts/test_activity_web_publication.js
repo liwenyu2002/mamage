@@ -53,6 +53,59 @@ test('URL-only discovery verifies a university headline, body and matching publi
   await assert.rejects(fetchDiscoveryArticle({ ...article, title: '不同的报道' }, { open: fixture(raw) }), /NO_VERIFIED_ARTICLE/);
 });
 
+const headerPage = (info, head = '', heading = '<h1>' + title + '</h1>') =>
+  '<title>' + title + '-海岚大学新闻网</title>' + head +
+  '<div class="new-info-page-header">' + heading + '<div class="new-info-page-header-info">' +
+  info + '</div></div><div class="wp_articlecontent"><p>' + body + '</p></div>';
+const label = '<span>日期： 2025-06-27</span>';
+
+test('a labelled date under the verified headline works with or without a supplied title in one read', async () => {
+  for (const row of [article, { ...article, title: '' }, { url: article.url }]) {
+    let calls = 0;
+    const result = await fetchDiscoveryArticle(row, { open: async url => {
+      calls++;
+      return fixture(headerPage(label))(url);
+    } });
+    assert.equal(calls, 1);
+    assert.equal(result.title, title);
+    assert.equal(result.publishedAt, '2025-06-27');
+    assert.deepEqual(result.blocks, [{ type: 'paragraph', text: body }]);
+  }
+  const raw = '<article><header><h1>' + title + '</h1><div><span>来源：校报</span>' +
+    '<span>发布时间: 2025-06-27 12:30</span></div></header><p>' + body + '</p></article>';
+  assert.equal((await fetchDiscoveryArticle(article, { open: fixture(raw) })).publishedAt, '2025-06-27');
+});
+
+test('a header label cannot override publisher data or resolve invalid or conflicting publication metadata', async () => {
+  const published = meta('article:published_time', '2025-06-26');
+  const json = '<script type="application/ld+json">' + JSON.stringify({
+    '@type': 'NewsArticle', headline: title, datePublished: '2025-06-25',
+  }) + '</script>';
+  for (const [head, expected] of [[published + json, '2025-06-26'], [json, '2025-06-25'],
+    [published + meta('og:published_time', '2025-06-24'), null], [meta('article:published_time', '2025-02-30'), null]]) {
+    assert.equal((await fetchDiscoveryArticle(article, { open: fixture(headerPage(label, head)) })).publishedAt, expected);
+  }
+  const raw = headerPage(label) + '<main><time class="pubdate" datetime="2025-06-23"></time></main>';
+  assert.equal((await fetchDiscoveryArticle(article, { open: fixture(raw) })).publishedAt, '2025-06-23');
+});
+
+test('ambiguous headings, body dates, related stories and restricted pages cannot supply a header date', async () => {
+  for (const raw of [
+    headerPage('活动日期：2025-06-27'), headerPage('更新日期：2025-06-27'), headerPage('2025-06-27'),
+    headerPage('日期：2025-02-29'), headerPage(label + '<span>发布日期：2025-06-28</span>'),
+    headerPage('<a href="/related">' + label + '</a>'), headerPage('<span hidden>日期：2025-06-27</span>'),
+    headerPage('活动' + label), headerPage(label, '', '<h1>' + title + '-其他栏目</h1>'),
+    headerPage(label) + '<h1>' + title + '</h1>',
+    page('').replace('<p>', '<div>' + label + '</div><p>'),
+    headerPage(label).replace('new-info-page-header"', 'related-header"'),
+  ]) {
+    assert.equal((await fetchDiscoveryArticle(article, { open: fixture(raw) })).publishedAt, null);
+  }
+  await assert.rejects(fetchDiscoveryArticle({ url: article.url, title: '' }, {
+    open: fixture(headerPage(label) + '<form><input type="password"></form>'),
+  }), { code: 'SOURCE_RESTRICTED' });
+});
+
 test('URL-only WeChat discovery uses the imported headline and body, preserving the request boundary', async () => {
   const row = { title: '', url: 'https://mp.weixin.qq.com/s/fixture' };
   const content = '<div id="js_content"><p>' + title + '</p><p>' + body + '</p></div>';

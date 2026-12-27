@@ -12,7 +12,7 @@ const Length = React.memo(function Length({ channel, value, label, onChange }) {
     onChange={targetWords => onChange(channel, { targetWords, targetWordsEdited: true })} />;
 });
 
-export default function NewsChannelSettings({ fixed, channels, setChannels, form, setForm, overrides, setOverrides, unavailable, children }) {
+export default function NewsChannelSettings({ fixed, channels, setChannels, form, setForm, overrides, setOverrides, children }) {
   const [main = 'press_release', ...others] = channels;
   const primary = resolveAssignment(main, form);
   const setPrimary = key => {
@@ -25,12 +25,7 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
     setForm(previous => ({ ...previous, ...resolveAssignment(key, overrides[key]) }));
     setChannels([key, ...others.filter(other => other !== key)]);
   };
-  const toggle = key => setChannels(previous => previous.includes(key)
-    ? previous.filter(channel => channel !== key) : [...previous, key]);
-  const change = React.useCallback((key, patch) => {
-    if (key === main) setForm(previous => ({ ...previous, ...patch }));
-    else setOverrides(previous => ({ ...previous, [key]: { ...previous[key], ...patch } }));
-  }, [main, setForm, setOverrides]);
+  const change = React.useCallback((_, patch) => setForm(previous => ({ ...previous, ...patch })), [setForm]);
   return <details className="news-source-fields news-writing-settings">
     <summary><IconChevronRight />写作设置 <span>
       {CHANNELS.find(channel => channel.key === main)?.name} · {primary.targetWords} 字{others.length ? ` · 另 ${others.length} 个平台` : ''}
@@ -40,9 +35,28 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
         onChange={setPrimary} />}
       <Length channel={main} value={primary.targetWords} label="篇幅" onChange={change} />
     </div>
+    {children}
+  </details>;
+}
+
+export function NewsOutputChannels({ channels, setChannels, overrides, setOverrides, unavailable }) {
+  const [main = 'press_release', ...others] = channels;
+  const mainName = CHANNELS.find(channel => channel.key === main)?.name;
+  const summary = React.useRef(null);
+  const resetTargets = () => {
+    setChannels([main]);
+    summary.current?.focus();
+  };
+  const toggle = key => setChannels(previous => previous.includes(key)
+    ? previous.filter(channel => channel !== key) : [...previous, key]);
+  const change = React.useCallback((key, patch) => {
+    setOverrides(previous => ({ ...previous, [key]: { ...previous[key], ...patch } }));
+  }, [setOverrides]);
+  return <div className="news-output-channels">
     <details className="news-additional-channels">
-      <summary>同时生成其他平台</summary>
+      <summary ref={summary}>同时生成其他平台</summary>
       <div className="news-channel-checks">
+        <label><input type="checkbox" checked disabled />{mainName}（主平台）{unavailable(main) && '（未启用）'}</label>
         {CHANNELS.filter(channel => channel.key !== main).map(({ key, name }) =>
           <label key={key}><input type="checkbox" checked={others.includes(key)}
             disabled={unavailable(key) && !others.includes(key)} onChange={() => toggle(key)} />
@@ -59,6 +73,9 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
         </div>;
       })}
     </details>
-    {children}
-  </details>;
+    {others.length > 0 && <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', columnGap: 8 }}>
+      <p role="status">本次出稿 · {channels.map(key => CHANNELS.find(item => item.key === key)?.name).join('、')} · 共 {channels.length} 份</p>
+      <button type="button" className="mamage-button" onClick={resetTargets} title={`仅生成${mainName}`}>只出主稿</button>
+    </div>}
+  </div>;
 }

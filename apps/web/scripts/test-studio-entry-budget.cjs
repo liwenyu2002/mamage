@@ -61,8 +61,12 @@ const limits = {
 function features(url, js) {
   return [
     js.includes('ProseMirror-trailingBreak') && 'pm', js.includes('news-workspace') && 'writer',
+    js.includes('app-photo-search-grid') && js.includes('search-photos-title') && 'global-photo-results',
+    js.includes('project-card__thumb-grid') && js.includes('project-card__origin') && 'project-cards',
+    js.includes('ppk-search-input') && js.includes('ppk-tabs') && 'wechat-photo-picker',
     js.includes('DELIVERY_MEDIA_LIMIT') && !js.includes('wxc-manager-new') && 'media-delivery',
     js.includes('wxc-manager-new') && 'composer', js.includes('news-photo-picker') && js.includes('选择活动照片') && 'picker',
+    url.match(/\/bundle\.(photo-preview|news-draft-chat|video-render-copy|privacy-page|wechat-backup-compat)\./)?.[1],
     url.match(/\/bundle\.(news-article-editor|news-photo-picker|news-word-export|news-image-export|news-preview-export|media-delivery|news-word-photos|news-result-comparison|wechat-preview-qr|video-editor|wechat-writing|wechat-monitor)\./)?.[1],
   ].filter(Boolean);
 }
@@ -165,7 +169,11 @@ async function expectProtected(p) {
 async function inputArticle(p, expected = '') {
   const body = p.locator('.news-edit-document.ProseMirror[contenteditable=true]');
   await body.waitFor();
-  if (!expected) await field(p, '稿件标题').fill(title);
+  if (!expected) {
+    const heading = field(p, '稿件标题');
+    assert.ok(await heading.getAttribute('placeholder'), 'A new manuscript must show where to type its title');
+    await heading.fill(title);
+  }
   await p.locator('details.news-source-editor summary').click();
   assert.ok(await field(p, '稿件正文').inputValue() === expected, 'Restored article differs from saved text');
   await body.locator('.news-edit-paragraph').last().click();
@@ -176,7 +184,7 @@ async function inputArticle(p, expected = '') {
   assert.ok((await body.innerText()).includes(marker));
 }
 async function social(p, key, restored = false) {
-  if (!restored) await button(p, '直接写稿').click();
+  if (!restored) await p.locator('.news-note-editor').waitFor();
   if (key === 'xiaohongshu') {
     if (restored) assert.equal(await field(p, '笔记标题').inputValue(), title);
     else await field(p, '笔记标题').fill(title);
@@ -254,7 +262,7 @@ for (const key of ['news', 'brief']) {
 scenario('unsaved', 'news', {}, async (p, check) => {
   await button(p, '直接写稿').click({ trial: true });
   await denySave(p, draftKey + ':press_release');
-  await field(p, '写作材料').fill(text);
+  await field(p, '采访记录').fill(text);
   await button(p, '重试保存').waitFor();
   await expectProtected(p);
   await check('materials-only', 'materials', 'writer', idle);
@@ -262,7 +270,7 @@ scenario('unsaved', 'news', {}, async (p, check) => {
   const cancel = p.waitForEvent('dialog').then(dialog => dialog.dismiss());
   await Promise.all([cancel, p.getByRole('menuitemradio', { name: '推文', exact: true }).click()]);
   assert.equal(new URL(p.url()).pathname, '/function/news');
-  assert.equal(await field(p, '写作材料').inputValue(), text);
+  assert.equal(await field(p, '采访记录').inputValue(), text);
   await check('cancel', 'materials', 'writer', { idle: true, delta: 0 });
 });
 

@@ -2,18 +2,17 @@ import { CALENDAR_DATE, localMinute } from './utils/projectCalendar';
 import { isComposingKey } from './utils/keyboard';
 import { bindTabWorkspace } from './services/sessionToken';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
-import useProjectImportStatuses from './useProjectImportStatuses';
 import { setStationUser } from './services/transferStore';
 // src/App.jsx
 import { MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
+import { PublicationHandoff } from './PublicationHandoff';
 import React from 'react';
 import { flushSync } from 'react-dom';
 import useMaxWidth from './useMaxWidth';
-import { Typography, Button, Empty, Card, Toast } from './ui';
-import ProjectCard from './ProjectCard';
-import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
+import { Typography, Button, Empty, Card, Modal, Toast } from './ui';
+import { normalizeProjectCards } from './utils/projectPreviewPhotos';
 import AlbumSharingStatus from './AlbumSharingStatus';
-import SearchFeedback, { SearchCriteria, SearchEmpty, SearchFailure, PhotoSearchResult, SearchSkeleton } from './SearchFeedback';
+import { PhotoSearchResults, SearchFailure, SearchSkeleton } from './SearchStatus';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
 import ProjectLibraryToolbar from './ProjectLibraryToolbar';
 import * as authService from './services/authService';
@@ -21,10 +20,10 @@ import { clearExplicitLogout } from './services/logoutHold';
 import { hasIamHandoff, finishIamLogin, forwardIamRootCallback } from './services/iamLogin';
 import { hasOidcHandoff, finishOidcLogin } from './services/oidcLogin';
 import { buildAlbumUploadUrl, readAlbumUploadIntent, rememberAlbumUploadIntent, storedAlbumUploadIntent, clearAlbumUploadIntent } from './utils/albumUploadLink';
-import PrivacyPage from './PrivacyPage';
 import { fetchProjectList, createProject, startProjectGalleryOpening } from './services/projectService';
 import usePhotoSearchResults from './usePhotoSearchResults';
-import { fetchWorkspaces, setActiveWorkspace } from './services/workspaceService';
+import { setActiveWorkspace } from './services/workspaceService';
+import useWorkspaceSnapshot from './hooks/useWorkspaceSnapshot';
 import { resolveAssetUrl } from './services/request';
 import { canAll, clearPermissions } from './permissions/permissionStore';
 import { LiquidGlassDefs } from './liquidGlass';
@@ -53,15 +52,17 @@ const lazyWithPreload = (loader) => {
 
 const AlbumDesktop = lazyWithPreload(() => import(/* webpackChunkName: "album-desktop" */'./AlbumDesktop'));
 const ActivityLookup = lazyWithPreload(() => import(/* webpackChunkName: "activity-lookup" */'./ActivityLookup'));
+const ProjectCards = lazyWithPreload(() => import(/* webpackChunkName: "project-cards" */'./ProjectCards'));
 const RelatedAlbums = lazyWithPreload(() => import(/* webpackChunkName: "related-albums" */'./RelatedAlbums'));
 const RelatedReports = lazyWithPreload(() => import(/* webpackChunkName: "related-reports" */'./RelatedReports'));
 const MediaStudioNav = lazyWithPreload(() => import(/* webpackChunkName: "media-studio-nav" */'./MediaStudioNav'));
 const ProjectDetail = lazyWithPreload(() => import(/* webpackChunkName: "project-detail" */'./ProjectDetail'));
 const AuthPage = lazyWithPreload(() => import(/* webpackChunkName: "auth-page" */'./AuthPage'));
+const PrivacyPage = lazyWithPreload(() => import(/* webpackChunkName: "privacy-page" */'./PrivacyPage'));
 const CreateAlbumModal = lazyWithPreload(() => import(/* webpackChunkName: "create-album" */'./CreateAlbumModal'));
 const TransferStation = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./TransferStation'));
 const AlbumPhotoTransferDialog = React.lazy(() => import('./AlbumPhotoTransferDialog'));
-const BatchVideoDownload = lazyWithPreload(() => import(/* webpackChunkName: "video-download" */'./BatchVideoDownload'));
+const BatchVideoDownload = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./BatchVideoDownload'));
 const PhotoPreviewOverlay = lazyWithPreload(() => import(/* webpackChunkName: "photo-preview" */'./PhotoPreviewOverlay.jsx'));
 const Scenery = lazyWithPreload(() => import(/* webpackChunkName: "scenery" */'./Scenery'));
 const AccountPage = lazyWithPreload(() => import(/* webpackChunkName: "account-page" */'./AccountPage'));
@@ -91,14 +92,6 @@ function mediaPlatformFromPath(pathname) {
   return null;
 }
 
-function mediaCountLabel(items, total) {
-  const count = total || items.length;
-  if (count > items.length && items.some(item => item.mediaType === 'video')) return count + ' 项影像';
-  if (items.every(item => item.mediaType === 'video')) return count + ' 个视频';
-  if (items.some(item => item.mediaType === 'video')) return count + ' 项影像';
-  return count + ' 张照片';
-}
-
 function LazyPanel({ children, title = '正在加载功能' }) {
   return (
     <React.Suspense
@@ -111,63 +104,6 @@ function LazyPanel({ children, title = '正在加载功能' }) {
       {children}
     </React.Suspense>);
 
-}
-
-function normalizeProjectCards(projectResult) {
-  return projectResult.list.map((project) => {
-    const id = project?.id ?? project?.projectId ?? project?._id;
-    const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
-    const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
-    const description = project?.description ?? project?.intro ?? '';
-    const date = project?.date ?? project?.shootDate ?? project?.updatedAt ?? project?.createdAt ?? '';
-    const startDate = project?.eventDate ?? project?.startDate ?? project?.date ?? project?.shootDate ?? null;
-    const createdAt = project?.createdAt ?? project?.created_at ?? project?.updatedAt ?? null;
-    const updatedAt = project?.updatedAt ?? project?.updated_at ?? project?.modifiedAt ?? project?.modified_at ?? null;
-    const baseImages = Array.isArray(project?.previewImages) ?
-    project.previewImages :
-    Array.isArray(project?.images) ?
-    project.images :
-    [];
-    const normalizedImages = baseImages.map(pickProjectPreviewSrc).filter(Boolean).map(resolveAssetUrl);
-    const resolvedCover = [project?.coverThumbUrl, project?.coverUrl, project?.cover]
-      .map(pickProjectPreviewSrc).map(resolveAssetUrl).find(Boolean) || normalizedImages[0] || null;
-    const resolvedThumbnails = [...new Set(normalizedImages)].filter(src => src !== resolvedCover).slice(0, 6);
-    const count = project?.photoCount ?? (Array.isArray(project?.photoIds) ? project.photoIds.length : undefined) ?? project?.count ?? normalizedImages.length;
-    const shareLineage = Array.isArray(project?.meta?.shareLineage) ? project.meta.shareLineage : [];
-    const lastShare = shareLineage[shareLineage.length - 1];
-    const originLabel = [lastShare?.organizationName, lastShare?.unitName].filter(Boolean).join(' / ');
-
-    return {
-      id,
-      title,
-      subtitle,
-      description,
-      originLabel,
-      date,
-      startDate,
-      createdAt,
-      updatedAt,
-      count,
-      images: normalizedImages,
-      cover: resolvedCover,
-      coverSrc: resolvedCover,
-      thumbnails: resolvedThumbnails,
-      previewPhotos: baseImages,
-      ...(projectResult.compact && {
-        previewSeeded: Array.isArray(project?.previewImages), allowLegacyPreviewFallback: false,
-        previewVersion: projectResult.version,
-      }),
-    };
-  }).filter((project) => project.id != null);
-}
-
-function ProjectCards({ items, previewScope, onOpen, onHoverIntent, demo = false }) {
-  const projectImportStatuses = useProjectImportStatuses(items, {
-    userId: previewScope?.userId, unitId: previewScope?.unitId, demo,
-  });
-  return items.map(project => <ProjectCard key={project.id} {...project}
-    previewScope={previewScope} importStatus={projectImportStatuses[project.id]} onHoverIntent={onHoverIntent}
-    onClick={() => onOpen(project.id)} onPreviewOpen={photo => onOpen(project.id, photo)} />);
 }
 
 function LazySilent({ children }) {
@@ -260,20 +196,15 @@ function AppSession() {
   const personalOnly = Boolean(currentUser?.needsAssignment);
   const personalView = selectedNav === 'personal' || personalOnly && ['projects', 'scenery', 'function'].includes(selectedNav);
   const [folderStyle, setFolderStyle] = useFolderStyle(currentUser?.id);
-  const [workspaceSnapshot, setWorkspaceSnapshot] = React.useState(null);
-  const workspaceLoaded = Boolean(currentUser && workspaceSnapshot?.userId === currentUser.id);
-  const workspaceData = workspaceLoaded ? workspaceSnapshot.data : null;
-  const workspaceInfo = workspaceData?.enabled ? workspaceData : null;
-  // /users/me already includes the active unit on current servers. Older responses need the workspace lookup.
-  const pageWorkspaceId = workspaceData ? workspaceInfo?.activeUnitId ?? null
-    : workspaceLoaded ? currentUser?.activeUnitId ?? null : currentUser?.activeUnitId;
+  const [workspaceRevision, setWorkspaceRevision] = React.useState(0);
+  const { loaded: workspaceLoaded, data: workspaceData, info: workspaceInfo, unitId: pageWorkspaceId,
+    denied: workspaceDenied, retry: retryWorkspace } = useWorkspaceSnapshot(isDemoPath ? null : currentUser, workspaceRevision);
   const stationOrganization = currentUser?.organization_id ?? currentUser?.organizationId;
   React.useLayoutEffect(() => {
     setStationUser(currentUser?.id, { organizationId: stationOrganization, unitId: pageWorkspaceId });
   }, [currentUser?.id, stationOrganization, pageWorkspaceId]);
   const canViewScenery = Boolean(!personalOnly && currentUser?.permissions?.includes('photos.view'));
   const [sceneryPreview, setSceneryPreview] = React.useState(null);
-  const [workspaceRevision, setWorkspaceRevision] = React.useState(0);
   const [workspaceSwitching, setWorkspaceSwitching] = React.useState(false);
   const [workspacePanelOpen, setWorkspacePanelOpen] = React.useState(false);
   const [workspacePanelTab, setWorkspacePanelTab] = React.useState(null);
@@ -396,8 +327,7 @@ function AppSession() {
     return { q, demo: isDemoPath, headers: isDemoPath ? undefined : workspaceHeaders(pageWorkspaceId) };
   }, [globalQuery, currentUser?.id, pageWorkspaceId, personalOnly, isDemoPath]);
   const photoSearch = usePhotoSearchResults(searchOptions);
-  const { list: photoSearchResults, loading: photoSearchLoading, error: photoSearchError, hasMore: photoSearchHasMore,
-    total: photoSearchTotal, search: photoSearchMeta, phase: photoSearchPhase } = photoSearch;
+  const { list: photoSearchResults, loading: photoSearchLoading } = photoSearch;
 
   const preloadProjectDetail = React.useCallback(() => {
     if (ProjectDetail.preload) ProjectDetail.preload();
@@ -509,34 +439,51 @@ function AppSession() {
   }, [currentProjectId]);
 
 
-  React.useEffect(() => {
-    if (!currentUser || isDemoPath) {
-      setWorkspaceSnapshot(null);
-      return undefined;
+  const pendingSwitch = React.useRef(null);
+  React.useLayoutEffect(() => () => pendingSwitch.current?.(), [route.entry.key, route.url]);
+
+  const handleWorkspaceChange = React.useCallback(async (raw, upload = null) => {
+    if (pendingSwitch.current) return;
+    const focusAccount = () => document.querySelector('.mamage-header .mamage-user-chip')?.focus({ preventScroll: true });
+    // Let editors flush drafts and uploads veto the switch before the account changes.
+    if (!window.dispatchEvent(new Event('beforeunload', { cancelable: true }))) {
+      if (upload) handleInitialUploadHandled();
+      if (document.activeElement === document.body) focusAccount();
+      Toast.warning('请先保存修改或完成当前任务，再切换工作空间。');
+      return;
+    }
+    // The account popover will unmount. Give the modal a stable focus return target.
+    if (!upload || document.activeElement === document.body) {
+      setHeaderPanel(null);
+      focusAccount();
     }
     const controller = new AbortController();
-    const save = data => {
-      if (!controller.signal.aborted) setWorkspaceSnapshot({userId:currentUser.id, data});
+    const unblock = getNavigation().block(() => false);
+    const release = () => {
+      controller.abort();
+      unblock();
+      pendingSwitch.current = null;
+      setWorkspaceSwitching(false);
     };
-    const options = { signal: controller.signal, timeoutMs: 10000 };
-    fetchWorkspaces(options).catch(error => {
-      // The page's membership may have been removed since /users/me was read.
-      if (error.status === 403 && !controller.signal.aborted) return fetchWorkspaces({ ...options, accountWorkspace: true });
-      throw error;
-    }).then(save, () => save(null));
-    return () => controller.abort();
-  }, [currentUser, isDemoPath, workspaceRevision]);
-
-  const handleWorkspaceChange = React.useCallback(async raw => {
+    pendingSwitch.current = release;
     setWorkspaceSwitching(true);
     try {
-      await setActiveWorkspace(raw === 'legacy' ? null : Number(raw));
-      window.location.assign('/');
+      await setActiveWorkspace(raw === 'legacy' ? null : Number(raw), { signal: controller.signal });
+      if (pendingSwitch.current !== release) return;
+      if (upload) {
+        // A cancelled full-page navigation must not leave the old tab waiting for this upload.
+        handleInitialUploadHandled();
+        window.location.replace(buildAlbumUploadUrl(upload.projectId, upload.unitId, window.location.origin));
+      } else window.location.assign('/');
     } catch (error) {
-      Toast.error(error?.message || '切换工作空间失败');
-      setWorkspaceSwitching(false);
+      if (pendingSwitch.current !== release) return;
+      if (upload) handleInitialUploadHandled();
+      if (error?.status === 408) Toast.warning('未收到切换结果，请保存修改后刷新页面核对工作空间。');
+      else Toast.error(error?.message || (upload ? '无法进入上传相册' : '切换工作空间失败'));
+    } finally {
+      if (pendingSwitch.current === release) release();
     }
-  }, []);
+  }, [handleInitialUploadHandled]);
 
   React.useEffect(() => {
     if (!currentUser || !albumUploadIntent?.unitId || !workspaceInfo ||
@@ -546,18 +493,8 @@ function AppSession() {
       Toast.warning('当前账号无权进入该相册所属的小组');
       return undefined;
     }
-    let cancelled = false;
-    setWorkspaceSwitching(true);
-    setActiveWorkspace(Number(albumUploadIntent.unitId)).then(() => {
-      if (!cancelled) window.location.replace(buildAlbumUploadUrl(albumUploadIntent.projectId, albumUploadIntent.unitId, window.location.origin));
-    }).catch((error) => {
-      if (!cancelled) {
-        setWorkspaceSwitching(false);handleInitialUploadHandled();
-        Toast.error(error?.message || '无法进入上传相册');
-      }
-    });
-    return () => {cancelled = true;};
-  }, [currentUser, albumUploadIntent, workspaceInfo, handleInitialUploadHandled]);
+    void handleWorkspaceChange(albumUploadIntent.unitId, albumUploadIntent);
+  }, [currentUser, albumUploadIntent, workspaceInfo, handleInitialUploadHandled, handleWorkspaceChange]);
 
   const openAlbumShare = React.useCallback((album) => {
     if (!album?.id || !workspaceInfo?.activeUnitId ||
@@ -766,6 +703,18 @@ function AppSession() {
     Array.isArray(currentUser.permissions) &&
     currentUser.permissions.includes('ai.generate')
   );
+  // Start the code download alongside membership verification, but don't open
+  // a draft under /users/me's provisional unit while a 403 fallback is pending.
+  const waitingForWorkspace = !isDemoPath && !workspaceLoaded;
+  const workspacePending = retryWorkspace ? <div className="photo-search-error" role="alert">
+    <span>原工作空间已无法访问，暂时未能获取当前工作空间。</span>
+    <Button size="small" onClick={retryWorkspace}>重新加载工作空间</Button>
+  </div> : <AppLoadingState title="正在打开工作空间" compact />;
+  React.useEffect(() => {
+    if (waitingForWorkspace && canUseMediaStudio && activeMediaPlatform && !personalView) {
+      preloadMediaPlatform(activeMediaPlatform)?.catch(() => {});
+    }
+  }, [waitingForWorkspace, canUseMediaStudio, activeMediaPlatform, personalView]);
   const [reportLookup, showReportLookup, closeReportLookup] = useNavigationLayer('reportLookup', previewScope);
   const openReportLookup = canUseMediaStudio && libraryRoute && !routeUrl.searchParams.has('sharedFolder') &&
     previewScope && !personalView && !workspaceSwitching && !reviewingAlbumTransfer
@@ -782,18 +731,26 @@ function AppSession() {
         intent: { eventId, assetId: id, name: title, projectId, matchAlbums } });
     } : undefined;
   // Drafts travel in memory only. Bind to the new history entry so Back never replays an import.
-  const transferManuscript = canUseMediaStudio && previewScope && !workspaceSwitching
-    ? (destination, draft) => {
-      if (!destination?.path || !navigate(destination.path)) return false;
-      setWritingFrom({ key: getNavigation().getSnapshot().entry.key, scope: previewScope, draft });
+  const goToEditor = canUseMediaStudio && previewScope && !workspaceSwitching
+    ? (destination, source, initialViews) => {
+      if (!destination?.path || !navigate(destination.path, { initialViews })) return false;
+      setWritingFrom({ key: getNavigation().getSnapshot().entry.key, scope: previewScope, ...source });
       return true;
     } : undefined;
   const writingHere = writingFrom && writingFrom.key === route.entry.key && writingFrom.scope === previewScope;
+  const publicationHandoff = goToEditor && activeMediaPlatform && {
+    destination: activeMediaPlatform,
+    id: writingHere ? writingFrom.publicationId : undefined,
+    paragraphs: writingHere ? writingFrom.paragraphs : undefined,
+    dismiss: () => setWritingFrom(previous => previous === writingFrom ? null : previous),
+    open: (destination, publicationId, videoPublication, paragraphs) => goToEditor(destination, { publicationId, paragraphs },
+      videoPublication ? { videoPublication } : undefined),
+  };
   const manuscriptProps = {
     incoming: writingHere ? writingFrom.draft : null,
     activityIntent: writingHere ? writingFrom.intent : undefined,
     onDismiss: () => setWritingFrom(null),
-    onTransfer: transferManuscript,
+    onTransfer: goToEditor && ((destination, draft) => goToEditor(destination, { draft })),
   };
   React.useEffect(() => {
     if (writingFrom && !writingHere) setWritingFrom(null);
@@ -811,10 +768,14 @@ function AppSession() {
 
   const normalizedProjects = React.useMemo(() => {
     if (!projectResult || projectResult.scope !== listScope) return [];
-    return normalizeProjectCards(projectResult);
+    return normalizeProjectCards(projectResult, resolveAssetUrl);
   }, [projectResult, listScope]);
 
   const showLibraryCards = isDemoPath && selectedNav === 'projects' && !personalView && !currentProjectId;
+  React.useEffect(() => {
+    // Start the demo card code alongside the list request, before the first page arrives.
+    if (showLibraryCards) ProjectCards.preload().catch(() => {});
+  }, [showLibraryCards]);
   const currentProject = React.useMemo(() => {
     if (!currentProjectId || reviewingAlbumTransfer) return null;
     const sid = String(currentProjectId);
@@ -1005,8 +966,9 @@ function AppSession() {
       {loading ? <div className="mamage-grid-state"><AppLoadingState title="正在加载相册" compact /></div>
         : error ? <div className="mamage-grid-state"><SearchFailure error={error}
           onRetry={() => loadProjects(projectQuery, error.page)} /></div>
-        : normalizedProjects.length ? <ProjectCards items={normalizedProjects} demo
-          onOpen={handleSelectProject} onHoverIntent={preloadProjectDetail} />
+        : normalizedProjects.length ? <React.Suspense fallback={<SearchSkeleton count={4} />}>
+          <ProjectCards items={normalizedProjects} demo onOpen={handleSelectProject} onHoverIntent={preloadProjectDetail} />
+        </React.Suspense>
         : <div className="mamage-grid-state"><Empty description="暂无相册" /></div>}
     </div>
     {!loading && !error && (projectPage > 1 || projectHasMore) && <nav className="app-project-pager" aria-label="相册分页">
@@ -1102,6 +1064,8 @@ function AppSession() {
     <div className="mamage-shell" style={{ '--glass-blur': `${displaySettings.appearance.blur}px` }}>
       <LiquidGlassDefs />
       <div className="mamage-dynamic-backdrop" aria-hidden="true" />
+      {workspaceSwitching && <Modal visible lockBackground title="正在切换工作空间" closable={false}
+        maskClosable={false} footer={null} width={340}>请稍候…</Modal>}
       <header className={`mamage-header${currentProjectId ? ' is-project-detail' : ''}${isMobileHeader ? ' is-mobile-header' : ' is-desktop-header'}`}
       data-title-open={isMobileHeader && projectInfoOpen} data-search-open={isMobileHeader && headerPanel === 'search'}
       data-nav-folded={foldAlbumNav} data-header-panel={headerPanel || 'idle'}>
@@ -1278,9 +1242,10 @@ function AppSession() {
 
       <main ref={contentRef} className="mamage-content" style={{ padding: 'clamp(10px, 2.5vw, 24px)' }}>
         <div className="project-page">
-          {currentProjectId && !isDemoPath ? <AlbumSharingStatus
+          {currentProjectId && !isDemoPath && !workspaceDenied ? <AlbumSharingStatus
             projectId={currentProjectId} unitId={workspaceInfo?.activeUnitId} suspended={workspacePanelOpen} /> : null}
-          {personalView ? <LazyPanel title="正在打开个人工具"><PersonalWorkspace /></LazyPanel> : currentProjectId ?
+          {personalView ? <LazyPanel title="正在打开个人工具"><PersonalWorkspace /></LazyPanel> :
+          workspaceDenied && !['function', 'about', 'account'].includes(selectedNav) ? workspacePending : currentProjectId ?
           <LazyPanel title="正在加载相册">
               {uploadWorkspacePending || (!isDemoPath && pageWorkspaceId === undefined) ? <AppLoadingState title="正在打开相册" /> : <ProjectDetail
               key={`project-${currentProjectId}:${isDemoPath ? 'demo' : pageWorkspaceId ?? 'legacy'}${reviewingAlbumTransfer ? `:${route.entry.key}` : ''}`}
@@ -1321,9 +1286,8 @@ function AppSession() {
             <div className="app-search-related">
               {searchOptions && previewScope && !workspaceSwitching && !photoSearch.unconfirmed && <LazySilent>
                 <RelatedAlbums key={JSON.stringify([previewScope, workspaceRevision, globalQuery])}
-                  query={searchOptions.q} scope={previewScope} onOpenAlbum={id => handleSelectProject(id)}
-                  renderPreviews={list => <ProjectCards items={normalizeProjectCards({ list })} previewScope={previewScope}
-                    onOpen={handleSelectProject} onHoverIntent={preloadProjectDetail} />} />
+                  query={searchOptions.q} scope={previewScope} onOpenAlbum={handleSelectProject}
+                  onHoverIntent={preloadProjectDetail} />
               </LazySilent>}
               {openReportLookup && !photoSearch.unconfirmed && <LazySilent>
                 <RelatedReports key={JSON.stringify([previewScope, globalQuery])} query={globalQuery.trim()} scope={previewScope} onWrite={openWriting}
@@ -1331,31 +1295,9 @@ function AppSession() {
                   onOpenAlbum={(projectId, activitySectionId) => handleSelectProject(projectId, null, { activitySectionId })} />
               </LazySilent>}
             </div>
-            {!photoSearchLoading && <SearchCriteria search={photoSearchMeta} query={globalQuery} />}
-            <SearchFeedback search={photoSearchMeta} loading={photoSearchLoading}
-              phase={photoSearchPhase} found={photoSearchResults.length} displayedTotal={photoSearchResults.length}
-              onRefresh={photoSearch.refresh}
-              unconfirmed={photoSearch.unconfirmed} onUnconfirmed={() => photoSearch.setUnconfirmed(true)}
-              onRelated={() => photoSearch.setRelated(true)}
-              onStrict={() => photoSearch.setRelated(false)} />
-            <SearchFailure error={photoSearchError} onRetry={photoSearch.retry} />
-
-            {photoSearchLoading && !photoSearchResults.length && <SearchSkeleton count={4} />}
-            {!photoSearchLoading && !photoSearchError && !photoSearchResults.length &&
-              <SearchEmpty search={photoSearchMeta} unconfirmed={photoSearch.unconfirmed} />}
-
-            {photoSearchResults.length > 0 && <section aria-labelledby={photoSearch.unconfirmed ? undefined : 'search-photos-title'}
-              aria-label={photoSearch.unconfirmed ? '未确认照片列表' : undefined}>
-              {!photoSearch.unconfirmed && <h2 id="search-photos-title">找到 {mediaCountLabel(photoSearchResults, photoSearchTotal)}</h2>}
-              <div className="app-photo-search-grid">
-                {photoSearchResults.map((photo, index) => <PhotoSearchResult key={photo.id ?? index}
-                  photo={photo} index={index} demo={isDemoPath} workspaceId={pageWorkspaceId} onPreview={photo => openMediaRoute(photo.id, 'previewId')}
-                  onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />)}
-              </div>
-              {photoSearchHasMore && <div className="app-search-page__more">
-                <Button loading={photoSearchLoading} onClick={photoSearch.loadMore}>加载更多</Button>
-              </div>}
-            </section>}
+            <PhotoSearchResults state={photoSearch} query={globalQuery} demo={isDemoPath} workspaceId={pageWorkspaceId}
+              onPreview={photo => openMediaRoute(photo.id, 'previewId')}
+              onAlbum={url => { handleInitialUploadHandled(); navigate(url); }} />
 
             {isDemoPath && !photoSearch.unconfirmed && (error || normalizedProjects.length > 0 || (loading && !photoSearchLoading)) && <section
               className="app-search-project-results" aria-labelledby="search-albums-title">
@@ -1411,7 +1353,8 @@ function AppSession() {
                     onSelect={preloadMediaPlatform} onPreload={preloadMediaPlatform} />
                 </LazySilent>
                 <div className="media-studio-workspace">
-                  {pageWorkspaceId === undefined ? <AppLoadingState title="正在打开工作空间" compact /> : activeMediaPlatform.editor === 'wechat' ?
+                  <PublicationHandoff.Provider value={publicationHandoff}>
+                  {waitingForWorkspace || pageWorkspaceId === undefined ? workspacePending : activeMediaPlatform.editor === 'wechat' ?
               <LazyPanel title="正在加载推文编辑台">
                       <WechatComposer key={`${currentUser?.id}:${pageWorkspaceId || 'legacy'}`}
                 currentUser={currentUser} workspaceId={pageWorkspaceId} {...manuscriptProps} />
@@ -1420,15 +1363,17 @@ function AppSession() {
               <LazyPanel title="正在加载视频剪辑工作台">
                       <VideoEditor key={`${currentUser.id}:${pageWorkspaceId || 'legacy'}`} userId={currentUser.id} workspaceId={pageWorkspaceId}
                        incoming={manuscriptProps.incoming} activityIntent={manuscriptProps.activityIntent}
+                       publicationIntent={route.entry.views?.videoPublication}
                        onDismiss={manuscriptProps.onDismiss} />
                     </LazyPanel> :
 
               <LazyPanel title={`正在加载${activeMediaPlatform.label}编辑台`}>
                       <AiNewsWriter key={`${currentUser?.id}:${pageWorkspaceId || 'legacy'}`}
                 currentUser={currentUser} workspaceId={pageWorkspaceId}
-                initialChannelKey={activeMediaPlatform.key} {...manuscriptProps} />
+                initialChannelKey={activeMediaPlatform.key} requestedDraft={route.entry.views?.studioDraft} {...manuscriptProps} />
                     </LazyPanel>
               }
+                  </PublicationHandoff.Provider>
                 </div>
               </section> :
 
@@ -1484,7 +1429,7 @@ function AppSession() {
         </div>
       </main>
 
-      {previewPhoto && <LazySilent>
+      {previewPhoto && !workspaceDenied && <LazySilent>
         <PhotoPreviewOverlay key={previewPhoto.id} visible
           mediaType={previewPhoto.mediaType} src={previewPhoto.thumbUrl} originalSrc={previewPhoto.url}
           videoSrc={previewPhoto.mediaType === 'video' ? previewPhoto.playbackUrl || previewPhoto.url : null}

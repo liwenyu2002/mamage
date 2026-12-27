@@ -1,7 +1,7 @@
 import React from 'react';
 import { getBatch } from './services/newsMatrixService';
 import { pollNewsBatch } from './services/newsBatchPolling';
-import { isNewsBatchDone } from './utils/newsWriterState';
+import { isNewsBatchDone, newsBatchBase } from './utils/newsWriterState';
 
 const emptyJobs = {};
 const sourceUnavailable = job => job.errorCode === 'ACTIVITY_SOURCE_UNAVAILABLE';
@@ -45,7 +45,7 @@ export default function useNewsBatchProgress(headers, processedJobIds, onResults
 
   const restoreBatchTracking = React.useCallback((draft, { revalidate = Boolean(draft.revalidateNewsSources), suspend = false } = {}) => {
     activePoll.current?.abort();
-    generationBaseRef.current = draft.generationBase || {};
+    generationBaseRef.current = newsBatchBase(draft);
     setTracking({ id: draft.batchId || null, scope: currentScope.current, revalidate });
     const status = draft.batchStatus === 'unavailable' ? '' : draft.batchStatus;
     setBatchStatus(suspend ? 'unavailable' : status || (draft.batchId ? 'pending' : ''));

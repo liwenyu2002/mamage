@@ -6,6 +6,7 @@ import { layoutToMarkdown } from './wechatWorkflow';
 import { newsPlainText } from './newsPlainText';
 import { articleBodyMarkdown } from './newsArticle';
 import { socialNote } from './socialNote';
+import { xhsManuscriptText } from './xhsCardText.mjs';
 
 const wechatChannel = CHANNELS.find(({ key }) => key === 'wechat_article');
 
@@ -67,12 +68,14 @@ export function currentManuscriptSources(userId, workspaceId, excludeChannel) {
       // The unqualified legacy record may hold drafts since cleared in standalone editors.
       if (isWechat && !activeArticleId && key !== origin.key) continue;
       const content = draft.channelContent[key];
-      if (typeof content?.markdownText !== 'string') continue;
+      const cardDraft = key === 'xiaohongshu' && content?.extra?.xhsPages;
+      if (typeof content?.markdownText !== 'string' && !(cardDraft && content.markdownText == null)) continue;
       try {
-        const title = String(content.title || '').trim();
-        const body = isSocialChannel(key)
-          ? socialNote(content, key, []).text
-          : newsPlainText(articleBodyMarkdown(content.markdownText, title));
+        const headline = String(content.title || '').trim();
+        const note = isSocialChannel(key) ? socialNote(content, key, []) : null;
+        const text = note ? note.text : newsPlainText(articleBodyMarkdown(content.markdownText, headline));
+        const { title, body } = note?.xhsPages ? xhsManuscriptText(note.xhsPages, headline, text)
+          : { title: headline, body: text };
         if (body.trim()) sources.push({
           id: JSON.stringify([store, key]), editAt: content.editAt, revision: draft.localDraftRevision,
           title, name, originName: origin.name,

@@ -1,12 +1,14 @@
-import { articleBodyMarkdown, articleImageSources } from './newsArticle';
+import { articleBodyMarkdown, articleImages } from './newsArticle';
 import { newsPlainText } from './newsPlainText';
-import { indexArticlePhotoReferences, mergeNewsPhotos } from './newsPhotoSelection';
+import { indexArticlePhotoReferences, mergeNewsPhotos, NEWS_PHOTO_LIMIT, normalizeNewsPhoto } from './newsPhotoSelection';
 import { parseRecordId } from './recordId';
+import { normalizeXhsPages, xhsPhotoIds } from './xhsPages.mjs';
 
 const topicKey = topic => topic.normalize('NFKC').toLowerCase();
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const TOPIC_BOUNDARY = String.raw`[\s#＃，。、！？,.!?；;：:()（）\[\]［］【】「」『』“”‘’…"']`;
-const WEB_LINK = String.raw`https?://[^\s<>"、。]+`;
+const TOPIC_BOUNDARY = String.raw`\s#＃，。、！？,.!?；;：:()（）\[\]［］【】「」『』“”‘’…"'`;
+const TOPIC_WORD = String.raw`[^${TOPIC_BOUNDARY}\\]+`;
+const WEB_LINK = String.raw`https?://[^\s<>"，。、！？；）】]+`;
 
 export function topicNames(values) {
   const result = new Map();
@@ -21,24 +23,17 @@ export function topicNames(values) {
 }
 
 export function parseTopics(value) {
-  return topicNames(String(value || '').split(/[,，、\n]+|\s+(?=[#＃])/u));
+  return topicNames(String(value || '').split(/[,，、\n]+|\s+(?=[#＃])|[#＃]{2}/u));
 }
 
 export function displayTopic(platform, topic) {
   return platform === 'weibo' ? `#${topic}#` : `#${topic}`;
 }
 
-function topicsInText(text, topics) {
-  if (!/[#＃]/.test(text)) return [];
-  const prose = topicKey(text).replace(new RegExp(WEB_LINK, 'gu'), '');
-  return topics.filter(topic =>
-    new RegExp(`(?<![#\\\\])#${escapeRegExp(topicKey(topic))}(?=$|${TOPIC_BOUNDARY})`, 'u').test(prose));
-}
-
 function topicPattern(topic) {
   return Array.from(topicKey(topic), char => {
     const code = char.codePointAt(0);
-    if (char === ' ') return '[ 　]';
+    if (char === ' ') return '[ \u3000]';
     if (code < 33 || code > 126) return escapeRegExp(char);
     return `(?:${escapeRegExp(char)}|${String.fromCodePoint(code + 0xfee0)})`;
   }).join('');
@@ -48,29 +43,33 @@ export function inlineTopicMatches(text, topics) {
   if (!topics.length || !/[#＃]/.test(text)) return [];
   const names = new Map(topics.map(topic => [topicKey(topic), topic]));
   const alternatives = [...topics].sort((a, b) => b.length - a.length).map(topicPattern).join('|');
-  const token = new RegExp(`${WEB_LINK}|[#＃](${alternatives})([#＃]|(?=$|${TOPIC_BOUNDARY}))`, 'giu');
+  // Consume complete tags even when unselected. In #迎新#校园 the second hash
+  // belongs to 迎新, while in #迎新##校园# the third opens a new tag.
+  // Don't extend a spaced name through prose into the next complete tag.
+  const closer = String.raw`(?:\[话题\])?[#＃]`;
+  const spaced = `(?:[ \u3000]+${TOPIC_WORD})+(?![#＃]${TOPIC_WORD}${closer})`;
+  const closedName = `${TOPIC_WORD}(?:${spaced})?(?=${closer})`;
+  const literal = String.raw`\\[#＃]+|[#＃]{2,}`;
+  const token = new RegExp(`${WEB_LINK}|${literal}|[#＃](${closedName}|${alternatives})(${closer}|(?=$|[${TOPIC_BOUNDARY}]))`, 'giu');
   const matches = [];
-  let previousEnd = -1;
-  for (const { 0: match, 1: name, 2: closing, index: start } of text.matchAll(token)) {
-    if (!name) continue;
-    const previous = text[start - 1];
-    if (previous === '\\' || (previousEnd !== start && (previous === '#' || previous === '＃'))) continue;
-    const topic = names.get(topicKey(name));
-    if (!topic) continue;
-    const end = start + match.length;
-    matches.push({ topic, name, start, end, closed: Boolean(closing) });
-    previousEnd = closing ? end : -1;
+  for (const { 0: match, 1: base, 2: closing, index: start } of text.matchAll(token)) {
+    if (!base) continue;
+    // Keep the literal [话题] in delivery and match the full span for removal.
+    const name = closing.length > 1 ? match.slice(1, -1) : base;
+    const topic = names.get(topicKey(name)) ?? (name !== base ? names.get(topicKey(base)) : undefined);
+    if (topic) matches.push({ topic, name, start, end: start + match.length, closed: Boolean(closing) });
   }
   return matches;
 }
 
 // Repair only explicitly selected topics. Preserve the editor text, links and literal hashes.
-function formatWeiboTopics(text, topics) {
+function formatInlineTopics(text, topics, platform) {
   const inline = new Set();
   const insertedClosers = [];
   let formatted = '', cursor = 0;
   for (const { topic, name, start, end, closed } of inlineTopicMatches(text, topics)) {
     inline.add(topic);
+    if (platform !== 'weibo') continue;
     // Keep offsets in the delivered body. The editor still has the author's original text.
     if (!closed) insertedClosers.push(end + insertedClosers.length);
     formatted += text.slice(cursor, start) + displayTopic('weibo', name);
@@ -89,13 +88,11 @@ function appendTopics(text, topics, inline, platform) {
 }
 
 function formatSocialBody(text, topics, platform) {
-  const formatted = platform === 'weibo' && topics.length && /[#＃]/.test(text)
-    ? formatWeiboTopics(text, topics)
-    : { text, inline: topicsInText(text, topics) };
+  const formatted = formatInlineTopics(text, topics, platform);
   return {
     body: appendTopics(formatted.text, topics, formatted.inline, platform),
     inlineHashtags: formatted.inline,
-    insertedClosers: formatted.insertedClosers || [],
+    insertedClosers: formatted.insertedClosers,
   };
 }
 
@@ -122,7 +119,7 @@ export function restoreSocialDeliveryText(note, platform, deliveryBody) {
   const inline = new Set(note.inlineHashtags);
   const footer = hashtags.filter(tag => !inline.has(tag));
   if (!footer.length) return null;
-  const body = normalize(platform === 'weibo' ? formatWeiboTopics(text, hashtags).text : text);
+  const body = normalize(platform === 'weibo' ? formatInlineTopics(text, hashtags, platform).text : text);
   if (sameText(imported, body)) return { title, text, hashtags: hashtags.filter(tag => inline.has(tag)) };
   const footerText = footer.map(tag => displayTopic(platform, tag)).join(' ');
   const prefix = delivered.slice(0, -footerText.length);
@@ -138,22 +135,73 @@ export function restoreSocialDeliveryText(note, platform, deliveryBody) {
   return remaining ? null : { title, text, hashtags: hashtags.filter(tag => inline.has(tag)) };
 }
 
-export function notePhotos(content, selection) {
+const hasDesign = pages => pages?.some(page => page.kind !== 'photo');
+
+function sharePhotos(saved, current) {
+  return saved.length === current.length && current.every((p, i) =>
+    saved[i] && Object.keys(p).every(key => p[key] === saved[i][key])) ? saved : current;
+}
+
+export function resolveNotePhotos(content, selection = [], pages = normalizeXhsPages(content.extra?.xhsPages)) {
   // A saved empty list means the author has explicitly removed all the pictures.
-  const order = content.extra?.deliveryPhotoIds;
+  const design = hasDesign(pages);
+  const savedOrder = content.extra?.deliveryPhotoIds;
+  const sources = design ? xhsPhotoIds(pages) : null;
+  const order = design && (!Array.isArray(savedOrder) || sources.length !== savedOrder.length ||
+    sources.some((id, i) => id !== savedOrder[i])) ? sources : savedOrder;
+  const hasOrder = Array.isArray(order);
   const included = content.extra?.photoCoverage?.included;
   const hasCoverage = Number.isSafeInteger(included) && included >= 0;
-  if (!Array.isArray(order) && included === 0) return [];
-  const available = Array.isArray(order) || hasCoverage
-    ? mergeNewsPhotos(content.photos || [], selection || [])
-    : mergeNewsPhotos(selection || [], content.photos || []);
-  const byId = new Map(available.map(p => [String(p.id), p]));
-  const resolve = ids => [...new Set(ids.map(String))].map(id => byId.get(id)).filter(Boolean);
-  if (Array.isArray(order)) return resolve(order);
-  const idFor = indexArticlePhotoReferences(available);
-  const references = articleImageSources(content.markdownText).map(idFor).filter(Boolean);
-  const ordered = resolve(references.length ? references : (content.photos || []).map(p => p.id));
-  return ordered.length || hasCoverage ? ordered : available;
+  if ((!hasOrder && included === 0) || (hasOrder && !order.length)) {
+    return { photos: [], deliveryPhotoIds: hasOrder ? order : [] };
+  }
+  // When the draft already supplies every slot, selection cannot override it.
+  // Keep the array shared across text edits only if normalization changed nothing.
+  const saved = Array.isArray(content.photos) ? content.photos : [];
+  if (hasOrder && saved.length === order.length && saved.length <= NEWS_PHOTO_LIMIT) {
+    const current = mergeNewsPhotos(saved);
+    if (current.length === order.length && current.every((p, i) => String(p.id) === String(order[i]))) {
+      return { photos: sharePhotos(saved, current), deliveryPhotoIds: order };
+    }
+  }
+  // The limit applies to the post, not the combined pool of draft and reference photos.
+  const byId = new Map();
+  for (const candidate of [...saved, ...(selection || [])]) {
+    const photo = normalizeNewsPhoto(candidate);
+    if (photo && !byId.has(photo.id)) byId.set(photo.id, photo);
+  }
+  let deliveryPhotoIds = order;
+  if (!hasOrder) {
+    const images = content.extra?.plainBody ? [] : articleImages(content.markdownText);
+    const ids = new Set();
+    if (images.length) {
+      const idFor = indexArticlePhotoReferences([...byId.values()]);
+      for (const { href, caption } of images) {
+        const id = idFor(href) || parseRecordId(/^PHOTO:(\d+)$/.exec(href)?.[1]);
+        if (!id || ids.has(id)) continue;
+        ids.add(id);
+        const photo = byId.get(id);
+        if (photo && caption !== undefined) byId.set(id, { ...photo, caption, manuscriptCaption: caption });
+      }
+    } else if (saved.length) {
+      for (const photo of saved) {
+        const id = parseRecordId(photo?.id);
+        if (id) ids.add(id);
+      }
+    } else if (!hasCoverage && content.sourceJobId && !content.manual && !content.extra?.plainBody) {
+      // Only pre-coverage generated posts without any placement information used the whole selection.
+      for (const id of byId.keys()) ids.add(id);
+    }
+    deliveryPhotoIds = [...ids];
+  }
+  // A collage can reference several sources but occupies only one page.
+  const photos = design ? order.map(id => byId.get(id)).filter(Boolean)
+    : [...new Set(deliveryPhotoIds.map(parseRecordId))].map(id => byId.get(id)).filter(Boolean).slice(0, NEWS_PHOTO_LIMIT);
+  return { photos: design ? sharePhotos(saved, photos) : photos, deliveryPhotoIds };
+}
+
+export function notePhotos(content, selection) {
+  return resolveNotePhotos(content, selection).photos;
 }
 
 function withoutRepeatedHeadline(markdown, title) {
@@ -183,15 +231,54 @@ export function socialNote(content, platform, selection) {
   const hashtags = topicNames(content.extra?.hashtags);
   // A microblog has a single text box. Keep an existing headline when converting old rich drafts.
   if (!literal && platform === 'weibo') text = weiboTextWithTitle(text, title);
-  return { title: platform === 'weibo' ? '' : title, text, hashtags,
-    ...formatSocialBody(text, hashtags, platform), photos: notePhotos(content, selection) };
+  const rawPages = platform === 'xiaohongshu' ? content.extra?.xhsPages : undefined;
+  const pages = normalizeXhsPages(rawPages);
+  const invalid = rawPages !== undefined && !pages;
+  const { photos, deliveryPhotoIds } = invalid ? { photos: [], deliveryPhotoIds: [] }
+    : resolveNotePhotos(content, selection, pages);
+  const missingPhotoIds = [], missingPhotoPositions = [];
+  if (deliveryPhotoIds.length) {
+    const available = new Set(photos.map(photo => String(photo.id)));
+    deliveryPhotoIds.forEach((id, index) => {
+      if (available.has(String(id))) return;
+      missingPhotoIds.push(id);
+      missingPhotoPositions.push(index + 1);
+    });
+  }
+  return { platform, title: platform === 'weibo' ? '' : title, text, hashtags,
+    ...(hasDesign(pages) && { xhsPages: pages }), ...(invalid && { xhsPagesInvalid: true }),
+    ...formatSocialBody(text, hashtags, platform), photos, deliveryPhotoIds, missingPhotoIds, missingPhotoPositions };
 }
 
-export function editSocialNote(content, note, changes) {
+export function editSocialNote(content, note, changes = {}) {
   const next = { ...note, ...changes };
+  const xhs = note.platform === 'xiaohongshu';
+  const selecting = Array.isArray(changes.photos);
+  const extra = { ...content.extra, plainBody: true, hashtags: next.hashtags };
+  let photos = next.photos;
+  // An explicit page edit owns the source order, even while some are missing.
+  if (xhs && changes.xhsPages !== undefined) {
+    const pages = normalizeXhsPages(changes.xhsPages);
+    if (!pages) return content;
+    if (hasDesign(pages)) extra.xhsPages = pages;
+    else {
+      delete extra.xhsPages;
+      extra.deliveryPhotoIds = pages.length ? xhsPhotoIds(pages) : (changes.photos || []).map(p => p.id);
+    }
+    const resolved = resolveNotePhotos({ photos, extra }, [], pages);
+    photos = resolved.photos;
+    extra.deliveryPhotoIds = resolved.deliveryPhotoIds;
+  } else if (xhs && note.xhsPagesInvalid && !selecting) {
+    // Keep the original records recoverable until an explicit replacement.
+    photos = content.photos;
+  } else {
+    if (xhs && !selecting && note.xhsPages) extra.xhsPages = note.xhsPages;
+    else delete extra.xhsPages;
+    const order = note.xhsPages ? note.deliveryPhotoIds : extra.deliveryPhotoIds ?? note.deliveryPhotoIds;
+    extra.deliveryPhotoIds = !selecting && Array.isArray(order) ? order : photos.map(p => p.id);
+  }
   return {
     ...content, title: next.title, markdownText: next.text, generatedHtml: '', factCheck: null,
-    photos: next.photos,
-    extra: { ...content.extra, plainBody: true, hashtags: next.hashtags, deliveryPhotoIds: next.photos.map(p => p.id) },
+    photos, extra,
   };
 }

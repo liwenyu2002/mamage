@@ -576,8 +576,17 @@ async function revokedBetweenReads(browser, base, images, viewport, status) {
       page.waitForResponse(response => new URL(response.url()).pathname === '/api/projects/search' && response.ok()),
       page.goto(base + '/?q=' + encodeURIComponent('共享相册')),
     ]);
-    await exact(page, '预览相册').click();
+    const showPreviews = exact(page, '预览相册');
+    await showPreviews.waitFor();
+    const extraCode = [];
+    const trackPreview = request => {
+      if (['script', 'stylesheet'].includes(request.resourceType())) extraCode.push(new URL(request.url()).pathname);
+    };
+    page.on('request', trackPreview);
+    await showPreviews.click();
     await exact(page, `打开相册 ${staleTitle}`).locator(`img[src*="${staleMedia}"]`).waitFor();
+    page.off('request', trackPreview);
+    assert.deepEqual(extraCode, [], '切换到相关相册预览时不再等待额外代码');
     await exact(page, `打开相册 ${sourceName}`).first().click();
     const { dialog } = await openAlbum(page);
     await sharedRow(dialog).getByRole('radio').check();

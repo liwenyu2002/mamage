@@ -954,6 +954,150 @@ async function main() {
         }
       }
     },
+    async videoWorkspaceBootstrap(page) {
+      // /users/me supplies unit 1. Neither that hint nor a 403 authorizes opening its draft.
+      const lookup = base + '/api/workspaces';
+      const scoped = Promise.withResolvers(), fallback = Promise.withResolvers();
+      let attempts = 0;
+      await page.route(lookup, async route => {
+        if (++attempts === 1) {
+          await scoped.promise;
+          return route.fulfill({ status: 403, json: { message: '原工作组权限已撤销' } });
+        }
+        await fallback.promise;
+        return route.fulfill({ json: { enabled: true, activeUnitId: 2, units: [{ id: 2, name: '当前工作组' }] } });
+      });
+      const projects = base + '/api/video-projects';
+      const reads = [];
+      page.on('request', request => {
+        if (request.url() === projects) reads.push([request.method(), request.headers()['x-mamage-unit-id']]);
+      });
+      const editor = page.locator('.video-editor');
+      const assertPending = async () => {
+        await page.locator('.media-studio-workspace').getByText('正在打开工作空间', { exact: true }).waitFor();
+        assert.equal(await editor.count(), 0);
+        assert.deepEqual(reads, []);
+      };
+      try {
+        const [initial] = await Promise.all([
+          page.waitForRequest(lookup),
+          page.goto(base + '/function/video', { waitUntil: 'domcontentloaded' }),
+        ]);
+        assert.equal(initial.headers()['x-mamage-unit-id'], '1');
+        await assertPending();
+        const retry = page.waitForRequest(lookup);
+        scoped.resolve();
+        assert.equal((await retry).headers()['x-mamage-unit-id'], undefined);
+        await assertPending();
+        const loaded = page.waitForResponse(projects);
+        fallback.resolve();
+        await Promise.all([loaded, editor.getByRole('textbox', { name: '工程名称' }).waitFor()]);
+        assert.equal(attempts, 2);
+        assert.deepEqual(reads, [['GET', '2']]);
+      } finally {
+        scoped.resolve();
+        fallback.resolve();
+      }
+
+      // The revoked unit and the account lookup can both fail. Keep both drafts
+      // on the same account so a premature mount cannot pass as an empty editor.
+      await page.addInitScript(() => {
+        for (const [unit, name] of [[1, '原组采访'], [2, '当前组剪辑']]) {
+          localStorage.setItem('mamage_video_editor_project_v2:7:' + unit,
+            JSON.stringify({ name, clips: [], captions: [], sources: [] }));
+        }
+      });
+      const failed = Promise.withResolvers(), recovered = Promise.withResolvers();
+      const lookups = [];
+      reads.length = 0;
+      const captureOldProject = request => {
+        if (request.url().startsWith(projects + '/') && request.headers()['x-mamage-unit-id'] === '1') {
+          reads.push([request.method(), '1', new URL(request.url()).pathname]);
+        }
+      };
+      page.on('request', captureOldProject);
+      await page.route(lookup, async route => {
+        const request = route.request(), unit = request.headers()['x-mamage-unit-id'];
+        lookups.push([request.method(), unit]);
+        if (unit === '1') return route.fulfill({ status: 403, json: { message: '原工作组权限已撤销' } });
+        if (lookups.length === 2) {
+          await failed.promise;
+          return route.fulfill({ status: 503, json: { message: '工作空间暂不可用' } });
+        }
+        await recovered.promise;
+        return route.fulfill({ json: { enabled: true, activeUnitId: 2, units: [{ id: 2, name: '当前工作组' }] } });
+      });
+      const accountLookup = request => request.url() === lookup && request.headers()['x-mamage-unit-id'] === undefined;
+      try {
+        await Promise.all([page.waitForRequest(accountLookup), page.reload({ waitUntil: 'domcontentloaded' })]);
+        await assertPending();
+        failed.resolve();
+        const reload = page.getByRole('button', { name: '重新加载工作空间', exact: true });
+        await reload.waitFor();
+        assert.deepEqual(lookups, [['GET', '1'], ['GET', undefined]]);
+        assert.equal(await editor.count(), 0);
+        assert.deepEqual(reads, []);
+        await Promise.all([page.waitForRequest(accountLookup), reload.click()]);
+        await assertPending();
+        const loaded = page.waitForResponse(projects);
+        recovered.resolve();
+        await loaded;
+        await page.waitForFunction(() => document.querySelector('.video-editor input[aria-label="工程名称"]')?.value === '当前组剪辑');
+        assert.deepEqual(reads, [['GET', '2']]);
+      } finally {
+        failed.resolve();
+        recovered.resolve();
+        page.off('request', captureOldProject);
+      }
+    },
+    async workspaceRefreshAfterRecovery(page) {
+      // A same-college organization change refreshes the snapshot without reloading /users/me.
+      const lookup = base + '/api/workspaces', scopes = [];
+      const units = [{ id: 2, name: '当前工作组' }];
+      await page.route(base + '/api/users/me', route => route.fulfill({ json: {
+        id: 7, name: '测试管理员', role: 'superadmin', organization_id: 8, activeUnitId: 1,
+        collegeAdmin: true, canManageUserAccess: true, permissions: ['photos.view', 'users.manage_roles'],
+      } }));
+      await page.route(lookup, route => {
+        scopes.push(route.request().headers()['x-mamage-unit-id']);
+        if (scopes.length === 1) return route.fulfill({ status: 403, json: { message: '原工作组已归档' } });
+        if (scopes.length === 2) return route.fulfill({ json: { enabled: true, collegeAdmin: true, activeUnitId: 2, units } });
+        return route.fulfill({ status: 503, json: { message: '工作空间暂不可用' } });
+      });
+      const access = url => url.pathname === '/api/users/access';
+      await page.route(access, route => route.fulfill({ json: {
+        organizationId: 8, organizations: [{ id: 8, name: '测试学院' }], canManageUnits: true,
+        units, users: [], total: 0, page: 1, pageSize: 50,
+      } }));
+      await page.route(base + '/api/users/access/units', route => {
+        const unit = { id: 3, ...route.request().postDataJSON() };
+        units.push(unit);
+        return route.fulfill({ status: 201, json: unit });
+      });
+
+      await page.goto(base + '/account');
+      const current = page.locator('.mamage-user-chip').getByText('当前工作组', { exact: true });
+      await current.waitFor();
+      assert.deepEqual(scopes, ['1', undefined]);
+      const panel = page.getByRole('region', { name: '用户与权限', exact: true });
+      await panel.getByRole('button', { name: '组织管理', exact: true }).click();
+      const dialog = page.getByRole('dialog', { name: '组织管理', exact: true });
+      await dialog.getByRole('button', { name: '新增组织' }).click();
+      await dialog.getByRole('textbox', { name: '组织名称' }).fill('校园影像社');
+      const [refresh] = await Promise.all([
+        page.waitForResponse(lookup), dialog.getByRole('button', { name: '创建组织' }).click(),
+      ]);
+      assert.equal(refresh.status(), 503);
+      await refresh.finished();
+      assert.deepEqual(scopes, ['1', undefined, '2']);
+      await dialog.getByRole('button', { name: '关闭组织管理' }).click();
+      const [next] = await Promise.all([
+        page.waitForRequest(request => access(new URL(request.url()))),
+        panel.getByRole('button', { name: '刷新', exact: true }).click(),
+      ]);
+      assert.equal(next.headers()['x-mamage-unit-id'], '2');
+      assert.equal(await current.isVisible(), true);
+    },
     async searchPageRecovery(page) {
       await page.goto(base + '/?q=speaker');
       const cards = page.locator('.app-photo-search-card');
@@ -1976,9 +2120,11 @@ async function main() {
       await page.getByRole('button', { name: '立即保存' }).click();
       await received;
       await page.getByRole('button', { name: '新建工程' }).click();
-      await name.fill('第二份采访');
+      assert.equal(await name.inputValue(), '第一份采访', 'Do not discard the draft until the save is acknowledged');
       const ack = page.waitForResponse(response => response.url().endsWith('/api/video-projects') && response.request().method() === 'POST');
       release(); await ack;
+      await page.waitForFunction(() => document.querySelector('input[aria-label="工程名称"]')?.value === '未命名视频工程');
+      await name.fill('第二份采访');
       await page.getByRole('button', { name: '立即保存' }).click();
       await page.getByText('剪辑工程已保存到服务端', { exact: true }).waitFor();
       assert.deepEqual(writes, ['第一份采访','第二份采访']);
@@ -2108,41 +2254,94 @@ async function main() {
     },
     async mediaStudio(page) {
       const routes = [
-        ['推文', 'wechat-composer', '.wechat-workspace .wxc-manager'],
-        ['小红书', 'xiaohongshu', '.news-writer'],
-        ['新闻稿', 'news', '.news-writer'],
-        ['工作简报', 'brief', '.news-writer'],
-        ['视频剪辑', 'video', '.video-editor'],
-        ['微博', 'weibo', '.news-writer'],
+        ['推文', 'wechat-composer', '图文排版', '.wechat-workspace .wxc-manager', '新建推文'],
+        ['小红书', 'xiaohongshu', '封面与图序', '.news-writer[data-platform="xiaohongshu"]', '笔记正文'],
+        ['新闻稿', 'news', '导语与图说', '.news-writer[data-platform="press_release"]', '新闻导语'],
+        ['工作简报', 'brief', '工作进展表', '.news-writer[data-platform="report_brief"]', '事项 1'],
+        ['视频剪辑', 'video', '剪辑与发布文案', '.video-editor', '工程名称'],
+        ['微博', 'weibo', '快讯与话题', '.news-writer[data-platform="weibo"]', '微博正文'],
       ];
+      const videoShortcuts = [['视频号', '报道与署名'], ['抖音', '开场与互动'], ['小红书视频', '封面与看点']];
       for (const width of [1440, 390]) {
         await page.setViewportSize({ width, height: 900 });
         await page.goto(base + '/function/weibo');
         const nav = page.locator('.media-studio-nav');
         const trigger = nav.getByRole('button', { name: /切换编辑类型/ });
+        const station = nav.getByRole('button', { name: width > 900 ? '中转站' : '中转站菜单', exact: true });
         const menu = page.getByRole('menu', { name: '切换编辑类型', exact: true });
         const workspace = page.locator('.media-studio-workspace');
-        await workspace.locator('.news-writer').waitFor();
+        const assertSelected = async name => {
+          const current = menu.getByRole('menuitemradio', { name, exact: true, checked: true });
+          await current.waitFor();
+          assert.equal(await menu.getByRole('menuitemradio', { checked: true }).count(), 1);
+          assert.equal(await current.getAttribute('aria-current'), 'page');
+          const [, , hint] = routes.find(([label]) => label === name);
+          assert.ok(await current.getByText(hint, { exact: true }).isVisible(), name + ' 选中项提示');
+        };
+        await workspace.getByRole('textbox', { name: '微博正文', exact: true }).waitFor();
+        await station.waitFor();
         const y = (await workspace.boundingBox()).y;
         assert.ok((await nav.boundingBox()).height <= 40);
         assert.equal(await menu.isVisible(), false);
         await trigger.press('Enter');
+        await menu.waitFor();
         assert.equal(await menu.getByRole('menuitemradio').count(), routes.length);
-        assert.equal(await menu.getByRole('menuitemradio', { checked: true }).innerText(), '微博');
+        await assertSelected('微博');
+        // The visible task hint is deliberately excluded from the accessible name.
+        for (const [name, hint] of videoShortcuts) {
+          const shortcut = menu.getByRole('menuitem', { name, exact: true });
+          assert.ok(await shortcut.getByText(hint, { exact: true }).isVisible(), name + ' 快捷入口提示');
+        }
         assert.equal((await workspace.boundingBox()).y, y);
         const bounds = await menu.boundingBox();
         assert.ok(bounds.x >= 0 && bounds.x + bounds.width <= width);
         await page.keyboard.press('Escape');
         assert.equal(await menu.isVisible(), false);
         assert.ok(await trigger.evaluate(button => button === document.activeElement));
-        for (const [label, slug, editor] of routes) {
+        let active = '微博';
+        for (const [label, slug, hint, editor, entry] of routes) {
           await trigger.click();
-          await menu.getByRole('menuitemradio', { name: label, exact: true }).click();
+          await menu.waitFor();
+          await assertSelected(active);
+          const option = menu.getByRole('menuitemradio', { name: label, exact: true, checked: false });
+          assert.equal(await option.getAttribute('href'), '/function/' + slug);
+          assert.ok(await option.getByText(hint, { exact: true }).isVisible(), label + ' 入口提示');
+          await option.click();
           await page.waitForURL('**/function/' + slug);
           await nav.getByRole('button', { name: '切换编辑类型，当前' + label, exact: true }).waitFor();
-          await workspace.locator(editor).waitFor();
+          const surface = workspace.locator(editor);
+          await surface.waitFor();
+          const library = slug === 'wechat-composer';
+          const control = surface.getByRole(library ? 'button' : 'textbox', { name: entry, exact: true });
+          await control.waitFor();
+          assert.ok(library ? await control.isEnabled() : await control.isEditable(), label + ' 可直接开始操作');
+          active = label;
           assert.equal(await menu.isVisible(), false);
+          await station.waitFor();
+          assert.ok(await station.evaluate(button => {
+            const box = button.getBoundingClientRect();
+            const platform = document.querySelector('.media-studio-trigger');
+            return Boolean(button.closest('.media-studio-station-slot')) &&
+              box.left >= platform.getBoundingClientRect().right && box.right <= innerWidth &&
+              box.top >= 0 && box.bottom <= document.querySelector('.media-studio-workspace').getBoundingClientRect().top &&
+              button.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+          }), `${label} at ${width}px keeps the station reachable above the editor`);
         }
+        await station.press('Enter');
+        const actions = page.getByRole(width > 900 ? 'menu' : 'region', { name: '中转站操作', exact: true });
+        const preview = actions.getByRole(width > 900 ? 'menuitem' : 'button', { name: '预览', exact: true });
+        await preview.press('Enter');
+        const panel = page.locator('.station-panel.is-preview');
+        await panel.waitFor();
+        const box = await panel.boundingBox();
+        const anchor = await station.boundingBox();
+        assert.ok(box.y >= anchor.y + anchor.height && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= 900);
+        await page.keyboard.press('Escape');
+        await panel.waitFor({ state: 'hidden' });
+        await preview.waitFor();
+        await page.keyboard.press('Escape');
+        await actions.waitFor({ state: 'hidden' });
+        await page.locator('.station-trigger:focus').waitFor();
       }
     },
     async stationBatch(page) {

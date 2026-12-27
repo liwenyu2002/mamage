@@ -3,6 +3,7 @@ import { createClientRequestId } from '../utils/clientRequestId';
 import { startVideoRender } from '../services/videoEditorService';
 import { assertCurrentSession, getToken } from '../services/sessionToken';
 import { Modal } from '../ui';
+import { rememberActiveVideoRender } from '../utils/videoDeliveryVersion.mjs';
 import { pendingPublicationWrites, renderPublicationPlan, validPublicationRevisions } from '../utils/videoPublicationReceipt.mjs';
 
 function confirmDelivery(signal, reason, withReviewed = false) {
@@ -14,7 +15,7 @@ function confirmDelivery(signal, reason, withReviewed = false) {
   }));
 }
 
-async function preparePublications(storageKey, fingerprint, signal) {
+async function preparePublications(storageKey, fingerprint, signal, project) {
   const pending = pendingPublicationWrites(storageKey);
   if (pending) {
     // Closing the publication panel flushes its debounced PUT. Don't wait
@@ -31,12 +32,14 @@ async function preparePublications(storageKey, fingerprint, signal) {
     });
   }
   if (signal.aborted) return null;
-  const { revisions, skipped } = renderPublicationPlan(storageKey, fingerprint);
+  const { revisions, skipped } = renderPublicationPlan(storageKey, fingerprint, project);
   if (!skipped.length) return revisions;
-  if (!await confirmDelivery(signal, skipped.join('，'), Object.keys(revisions).length > 0)) return null;
+  const platforms = Object.keys(revisions);
+  if (!await confirmDelivery(signal, skipped.join('，'), platforms.length > 0)) return null;
+  if (!platforms.length) return revisions;
   // The dialog may have been open while another tab edited the same copy.
-  const current = renderPublicationPlan(storageKey, fingerprint).revisions;
-  if (Object.keys(revisions).some(key => revisions[key] !== current[key])) throw Error('文案已更新，请重新导出');
+  const current = renderPublicationPlan(storageKey, fingerprint, project).revisions;
+  if (platforms.some(key => revisions[key] !== current[key])) throw Error('文案已更新，请重新导出');
   return revisions;
 }
 
@@ -65,7 +68,7 @@ export function useVideoRenderSubmission(historyKey) {
     setPending(readAttempt(key));
   }, [historyKey]);
 
-  const submit = React.useCallback(async (history, projectId, options, headers, signal, storageKey) => {
+  const submit = React.useCallback(async (history, projectId, options, headers, signal, storageKey, project) => {
     const token = getToken();
     const key = attemptKey(history);
     const signature = JSON.stringify([projectId, options]);
@@ -73,7 +76,7 @@ export function useVideoRenderSubmission(historyKey) {
     const replay = previous?.signature === signature;
     // Retry must use the original selection even when newer copy has synced in the meantime.
     const revisions = replay ? previous.publicationRevisions
-      : token && storageKey ? await preparePublications(storageKey, options.publicationCutFingerprint, signal) : {};
+      : token && storageKey ? await preparePublications(storageKey, options.publicationCutFingerprint, signal, project) : {};
     if (revisions === null || signal.aborted) return null;
 
     async function send(publicationRevisions, clientRequestId) {
@@ -96,6 +99,7 @@ export function useVideoRenderSubmission(historyKey) {
       try {
         const response = await startVideoRender(projectId, { ...options, publicationRevisions, clientRequestId }, headers, signal);
         if (!response?.job?.id || String(response.job.projectId) !== String(projectId)) throw new Error('无法核对导出任务');
+        rememberActiveVideoRender(history, response.job);
         clear();
         return response;
       } catch (error) {

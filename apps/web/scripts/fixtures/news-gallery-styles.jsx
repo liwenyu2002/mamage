@@ -1,6 +1,7 @@
 import React from 'react';
 import { isObservedGallery, observedGalleryHtml } from '../../src/wechat/observedGallery';
 import { sanitizeRawHtml, unproxyWeChatImages } from '../../src/wechat/docModel';
+import images from './news-image-ids.json';
 
 // QA-only：给源图 URL 加一次性查询参数，击穿浏览器/上游 CDN 里可能残留的防盗链占位图缓存。
 // 真正让 mmbiz 原图能加载的是文档级 <meta name="referrer" content="no-referrer">
@@ -26,7 +27,6 @@ export default function GalleryStylePreview() {
   const [loaded, setLoaded] = React.useState(false);
   const [loadError, setLoadError] = React.useState(false);
   const [replaced, setReplaced] = React.useState(false);
-  const images = [1681, 1685, 1687, 1693, 1682, 1683, 1684, 1686];
   const styles = (window.__newsObservedLibrary?.blocks || []).filter(isObservedGallery);
   React.useEffect(() => {
     let cancelled = false;

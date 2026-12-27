@@ -11,6 +11,7 @@ import { floatingPosition } from './utils/newsEditorSelection';
 import { parseNewsMarkdown } from './utils/newsMarkdown';
 import DOMPurify from './utils/articlePurifier';
 import PreviewBody from './ui/PreviewBody';
+import './NewsDraftChat.css';
 
 export const NewsRevisionEnvironment = React.createContext('api');
 function read(key, execution) {
@@ -35,8 +36,13 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
   const [question, setQuestion] = React.useState(initial.version === 2 ? initial.question || '' : '');
   const [instruction, setInstruction] = React.useState('');
   const [scope, setScope] = React.useState(initial.proposal ? 'proposal' : 'selection');
-  const [open, setOpen] = React.useState(() => Boolean(initial.pending ||
-    (initial.proposal && contentSignature(article) === contentSignature(initial.proposal.base))));
+  const current = React.useMemo(() => {
+    const base = proposal?.base;
+    // AiNewsWriter requires exact text before writing. Only photo descriptions use the normalized signature.
+    if (!base || (article.title || '') !== base.title || article.markdown !== base.markdown) return false;
+    return article.photos === base.photos || contentSignature({ photos: article.photos }) === contentSignature({ photos: base.photos });
+  }, [article, proposal]);
+  const [open, setOpen] = React.useState(() => Boolean(initial.pending || current));
   const openReason = React.useRef(initial.pending || initial.proposal ? 'resume' : 'selection');
   const [anchor, setAnchor] = React.useState(initial.pending?.anchor || initial.proposal?.anchor || null);
   const [position, setPosition] = React.useState({ left: 12, top: 100, width: 420 });
@@ -51,7 +57,6 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
   const knownReceipt = React.useRef(initial.pending ? null : initial.knownReceipt || initial.context?.clientRequestId);
   const receiptKey = storageKey && `${storageKey}:revision:${execution}`;
   const alive = React.useRef(true);
-  const current = proposal && contentSignature(article) === contentSignature(proposal.base);
   const working = React.useMemo(() => current ? { ...article, title: proposal.title, markdown: proposal.markdown } : article, [article, current, proposal]);
   const selectionCurrent = selection?.markdown === article.markdown;
   const highlight = pending?.highlight || (scope === 'proposal' ? proposal?.highlight : selectionCurrent ? selection : context?.highlight);
@@ -316,7 +321,7 @@ export default function NewsDraftChat({ article, storageKey, headers, disabled, 
             <PreviewBody value={change.text} render={proposalPreview} /></div>
         </div>)}
       </div>
-      {!current ? <p role="status">正文已修改，这份建议不能覆盖当前稿件。</p> : null}
+      {!current ? <p role="status">稿件已修改，无法直接采用。你可以复制需要的内容。</p> : null}
       <div className="news-chat-actions">
         <Button size="small" type="primary" disabled={!current || disabled || submitting} onClick={() => resolveProposal(true)}>采用修改</Button>
         <Button size="small" theme="borderless" disabled={submitting} onClick={() => resolveProposal(false)}>放弃建议</Button>

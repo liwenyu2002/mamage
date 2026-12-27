@@ -47,6 +47,7 @@ async function verify(page, base) {
   }, { key: legacyKey, seed });
   const posts = [], polls = [], verifications = [], errors = [];
   const comparisonReads = [];
+  const historyReads = [];
   let comparing = false;
   const candidate = { ...generated(),
     markdown: generated().markdown + '\n\n![生成稿配图](/api/image/candidate.jpg)\n\n<img src="https://example.invalid/unrequested.jpg" alt="文内配图">',
@@ -64,6 +65,10 @@ async function verify(page, base) {
     const url = new URL(route.request().url());
     if (comparing && (url.origin !== base || url.pathname.startsWith('/api/'))) comparisonReads.push(url.pathname);
     if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/photos/station-items') {
+      historyReads.push([route.request().method(), route.request().postDataJSON()]);
+      return route.fulfill({ json: { items: [{ id: 301, url: '/api/image/current.jpg' }] } });
+    }
     if (url.pathname.endsWith('/generate/batch')) {
       const payload = route.request().postDataJSON();
       posts.push(payload);
@@ -95,7 +100,7 @@ async function verify(page, base) {
   });
 
   const title = page.getByRole('textbox', { name: '稿件标题', exact: true });
-  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const material = page.locator('#news-source-material');
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const showMaterial = async () => {
     if (!await material.isVisible()) await click('补充材料 / 重新生成');
@@ -189,8 +194,10 @@ async function verify(page, base) {
   await click('保留我的修改');
   await click('打开新闻稿');
   await expectTitle('模型新闻稿');
+  assert.deepEqual(historyReads, [], '撤销前不应重新读取历史配图');
   await click('撤销编辑');
   await expectTitle('编辑核实后的新闻标题');
+  assert.deepEqual(historyReads, [['POST', { photoIds: [301], projection: 'editor' }]]);
   await click('打开工作简报');
   await expectTitle('编辑核实后的工作简报');
   assert.equal(await page.getByRole('textbox', { name: '正文段落 1', exact: true }).innerText(), '确认补记的工作简报正文。');
@@ -252,9 +259,12 @@ async function verifyActivityAndReview(page, base) {
   });
 
   const click = name => page.getByRole('button', { name, exact: true }).click();
-  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const material = page.locator('#news-source-material');
   await page.goto(base + '/?activity');
+  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
   await click('追加到写作材料');
+  // The preview rechecks the source before appending it to the draft.
+  await dialog.waitFor({ state: 'hidden' });
   assert.equal(await material.inputValue(), '共用旧材料\n\n存档报道摘要\n' + url);
   const reviewStarted = page.waitForRequest(req => req.url().endsWith('/api/ai/news/check'));
   await click('核对当前稿');
@@ -278,7 +288,6 @@ async function verifyActivityAndReview(page, base) {
   ]);
 
   await click('打开新闻稿');
-  const dialog = page.getByRole('dialog', { name: '预览活动资料' });
   if (await dialog.isVisible()) await dialog.getByRole('button', { name: '取消', exact: true }).click();
   await click('补充材料 / 重新生成');
   assert.match(await material.inputValue(), /存档报道摘要/);
@@ -331,7 +340,7 @@ async function verifyPartialBatch(page, base) {
   const newsButton = result.getByRole('button', { name: '新闻稿', exact: true });
   const title = result.getByRole('textbox', { name: '稿件标题', exact: true });
   await page.goto(base);
-  await page.getByRole('textbox', { name: '写作材料', exact: true }).fill('离线模拟活动材料');
+  await page.locator('#news-source-material').fill('离线模拟活动材料');
   await page.getByText('更多设置', { exact: false }).click();
   await page.getByText('写作设置', { exact: false }).click();
   await page.getByText('同时生成其他平台', { exact: true }).click();
@@ -412,7 +421,7 @@ async function verifyChannelSettings(page, base) {
   assert.match(settings.xiaohongshu.tone, /参加方式/);
   assert.equal(settings.weibo.targetWords, '80-140');
   await click('检查写作材料');
-  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const material = page.locator('#news-source-material');
   assert.equal(await material.inputValue(), body);
   assert.ok(await material.evaluate(field => field === document.activeElement));
   await material.fill('确认活动日期，材料已核对。');
@@ -536,7 +545,7 @@ async function verifyReceiptRecovery(page, base) {
     return route.continue();
   });
   await page.goto(base);
-  const material = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const material = page.locator('#news-source-material');
   const click = name => page.getByRole('button', { name, exact: true }).click();
   const showMaterial = async () => { if (!await material.isVisible()) await click('补充材料 / 重新生成'); };
   await material.fill('参会人员核对完毕。');
@@ -565,12 +574,93 @@ async function verifyReceiptRecovery(page, base) {
   await title.fill('已核实后的标题');
   const [replayed] = await Promise.all([
     waitForPost(page, '/api/ai/news/generate/batch'),
-    click('重新生成'),
+    click('保留手稿，另生成一版'),
   ]);
   assert.equal(replayed.status(), 202);
   assert.equal(requests[2].clientRequestId, requests[3].clientRequestId);
+  await page.getByText('已保留手稿。可对照生成稿后再决定是否替换。', { exact: true }).waitFor();
   await click('保留我的修改');
   await title.filter({ hasText: '已核实后的标题' }).waitFor();
+}
+
+async function verifyInterruptedAcknowledgement(page, base) {
+  const key = legacyKey + ':' + news;
+  const requests = [], received = [];
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname.endsWith('/generate/batch')) {
+      requests.push(route.request().postDataJSON().clientRequestId);
+      // The intent is committed before the POST. Hold only the acknowledgement.
+      await page.evaluate(key => {
+        const open = indexedDB.open.bind(indexedDB);
+        indexedDB.open = (...args) => {
+          const request = open(...args);
+          if (args[0] !== 'mamage-ai-submissions') return request;
+          indexedDB.open = open;
+          request.addEventListener('success', event => {
+            event.stopImmediatePropagation();
+            window.releaseAck = () => new Promise((resolve, reject) => {
+              request.onsuccess();
+              const check = request.result.transaction('receipts').objectStore('receipts').get(key);
+              check.onsuccess = () => resolve(check.result?.completed);
+              check.onerror = () => reject(check.error);
+            });
+          }, { once: true });
+          return request;
+        };
+      }, key);
+      return route.fulfill({ status: 202, json: { batchId: 610, jobs: [{ jobId: 611, channelKey: news }] } });
+    }
+    if (url.pathname.endsWith('/batches/610')) {
+      received.push(url.searchParams.get('received'));
+      return route.fulfill({ json: { batchId: 610, status: 'succeeded',
+        jobs: [{ jobId: 611, channelKey: news, status: 'succeeded', result: generated() }] } });
+    }
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const title = page.getByRole('textbox', { name: '稿件标题', exact: true });
+  await page.goto(base);
+  await page.locator('#news-source-material').fill('活动甲的时间和地点已核实。');
+  await button('生成初稿').click();
+  await page.waitForFunction(() => !!window.releaseAck);
+  await title.filter({ hasText: '模型新闻稿' }).waitFor();
+  await page.reload();
+  await title.fill('编辑核实的标题');
+  await button('补充材料 / 重新生成').click();
+  const replay = page.waitForResponse(res => res.url().includes('/batches/610') && !res.url().includes('verifySources'));
+  await button('保留手稿，另生成一版').click();
+  await replay;
+  await page.waitForFunction(() => !!window.releaseAck);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1], requests[0]);
+  assert.equal(received.at(-1), '611', '重放沿用已交付的任务，不能再次采用原结果');
+  await button('离开写稿').click();
+  const draft = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  assert.deepEqual(draft.processedJobIds, [611]);
+  assert.equal(draft.generationBase[news].keepOriginal, true);
+  assert.equal(draft.channelContent[news].title, '编辑核实的标题');
+  await button('打开新闻稿').click();
+  await title.filter({ hasText: '编辑核实的标题' }).waitFor();
+  assert.equal(await page.evaluate(() => window.releaseAck()), true);
+  await button('补充材料 / 重新生成').click();
+  await button('保留手稿，另生成一版').waitFor();
+  assert.equal(await button('清空草稿').isEnabled(), true, '确认期间重开不应卡在正在提交');
+  assert.equal(await button('采用生成结果').count(), 0, '已交付的结果也不重复提示采用');
+
+  // Older drafts can have the edited source job without either tracking field.
+  await button('离开写稿').click();
+  await page.evaluate(key => {
+    const draft = JSON.parse(localStorage.getItem(key));
+    delete draft.generationBase;
+    delete draft.processedJobIds;
+    localStorage.setItem(key, JSON.stringify(draft));
+  }, key);
+  await button('打开新闻稿').click();
+  await button('采用生成结果').waitFor();
+  await title.filter({ hasText: '编辑核实的标题' }).waitFor();
 }
 
 async function verifyRevokedSource(page, base, sourceKind) {
@@ -657,9 +747,15 @@ async function verifyRevokedSource(page, base, sourceKind) {
   await button('确认移除').click();
   assert.equal(await input.inputValue(), text);
   await warning.waitFor({ state: 'detached' });
-  await button('重新生成').click();
+  await button('保留手稿，另生成一版').click();
   await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).batchStatus === 'succeeded' &&
     JSON.parse(localStorage.getItem(key)).batchId === 912, key);
+  await button('查看生成稿').waitFor();
+  assert.equal((await saved()).channelContent[news].title, '编辑的稿件');
+  assert.equal((await saved()).pendingResults[news].keepOriginal, true);
+  await button('保留我的修改').click();
+  await button('查看生成稿').waitFor({ state: 'detached' });
+  assert.equal((await saved()).channelContent[news].title, '编辑的稿件');
   assert.deepEqual(errors, []);
   assert.equal(submitted.length, 1);
   assert.equal(submitted[0].form.sourceMaterial, text);
@@ -714,6 +810,54 @@ async function verifyLateReceipt(page, base) {
   await page.getByText('本稿已切换生成任务，保留了当前任务').first().waitFor();
   assert.deepEqual(calls, ['/api/ai/news/batches/917']);
   assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).batchId, key), 917);
+}
+
+async function verifyClearedReceipt(context, base) {
+  const key = legacyKey + ':' + news;
+  const submit = deferred(), polls = [];
+  await context.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname.endsWith('/generate/batch')) {
+      const { channels } = route.request().postDataJSON();
+      assert.deepEqual(channels, [news, 'weibo']);
+      await submit.wait;
+      return route.fulfill({ status: 202, json: { batchId: 920,
+        jobs: channels.map((channelKey, index) => ({ channelKey, jobId: 921 + index })) } });
+    }
+    if (url.pathname.includes('/batches/')) polls.push(url.pathname);
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const a = await context.newPage(), b = await context.newPage();
+  const click = (page, name) => page.getByRole('button', { name, exact: true }).click();
+  await a.goto(base);
+  await a.locator('#news-source-material').fill('活动甲的材料');
+  for (const selector of ['.news-more-options', '.news-writing-settings', '.news-additional-channels'])
+    await a.locator(selector + ' > summary').click();
+  await a.getByRole('checkbox', { name: '微博', exact: true }).check();
+  const posted = a.waitForRequest(req => req.url().endsWith('/generate/batch'));
+  await click(a, '生成初稿');
+  await posted;
+  await click(a, '离开写稿');
+  await b.goto(base);
+  const material = b.locator('#news-source-material');
+  assert.equal(await material.inputValue(), '活动甲的材料');
+  await click(b, '清空草稿');
+  await click(b.getByRole('dialog'), '清空草稿');
+  await b.getByRole('dialog').waitFor({ state: 'hidden' });
+  assert.equal(await material.inputValue(), '');
+  await material.fill('活动乙的材料');
+  await click(b, '离开写稿');
+  const before = await b.evaluate(key => localStorage.getItem(key), key);
+  const response = waitForPost(a, '/api/ai/news/generate/batch');
+  submit.release();
+  await (await response).finished();
+  await click(a, '打开新闻稿');
+  await a.getByRole('button', { name: '生成初稿', exact: true }).waitFor();
+  assert.equal(await a.locator('#news-source-material').inputValue(), '活动乙的材料');
+  assert.equal(await a.evaluate(key => localStorage.getItem(key), key), before);
+  assert.deepEqual(polls, [], '清空后不得接回上一活动的新闻稿和微博');
 }
 
 async function verifyRetryRecovery(page, base) {
@@ -822,6 +966,24 @@ async function main() {
     const recoveryPage = await recover.newPage();
     recoveryPage.setDefaultTimeout(7000);
     await verifyReceiptRecovery(recoveryPage, `http://127.0.0.1:${server.address().port}`);
+    const interrupted = await browser.newPage();
+    interrupted.setDefaultTimeout(7000);
+    await verifyInterruptedAcknowledgement(interrupted, `http://127.0.0.1:${server.address().port}`);
+    await interrupted.close();
+    const cleared = await browser.newContext();
+    cleared.setDefaultTimeout(7000);
+    await verifyClearedReceipt(cleared, `http://127.0.0.1:${server.address().port}`);
+    await cleared.close();
+    for (const decision of ['采用生成结果', '保留我的修改', '放弃待选稿']) {
+      const pending = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+      pending.setDefaultTimeout(7000);
+      await verifyPendingBatch(pending, `http://127.0.0.1:${server.address().port}`, decision);
+      await pending.close();
+    }
+    const scopePage = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+    scopePage.setDefaultTimeout(7000);
+    await verifySecondaryDraftScope(scopePage, `http://127.0.0.1:${server.address().port}`);
+    await scopePage.close();
     console.log('通过：回执丢失与重连、稿件切换与重试、草稿冲突、活动资料与核对、矩阵部分成功后的结果切换');
   } finally {
     await browser?.close();
@@ -831,3 +993,207 @@ async function main() {
 }
 
 main().catch(error => { console.error(error.stack || error.message); process.exitCode = 1; });
+
+async function verifyPendingBatch(page, base, decision) {
+  const missing = decision === '放弃待选稿';
+  const key = legacyKey + ':' + news;
+  const channels = [news, brief, 'weibo'];
+  const jobs = channels.map((channelKey, i) => ({ channelKey, jobId: 941 + i, status: 'succeeded' }));
+  const candidate = generated(brief);
+  const seed = {
+    batchId: 940, batchStatus: 'succeeded', activeChannelKey: missing ? brief : news, selectedChannels: channels,
+    formValues: { sourceMaterial: '校园开放日接待情况及志愿服务记录。' },
+    channelJobs: Object.fromEntries(jobs.map(job => [job.channelKey, job])),
+    processedJobIds: jobs.map(job => job.jobId),
+    channelContent: {
+      [news]: { title: '新闻定稿', markdownText: '# 新闻定稿\n\n开放日新闻正文。', sourceJobId: 941, references: [] },
+      [brief]: { title: '手改简报', markdownText: '# 手改简报\n\n已核实的接待数据。', manual: true },
+      weibo: { title: '微博定稿', markdownText: '志愿者服务快讯。', sourceJobId: 943, references: [] },
+    },
+    pendingResults: { [brief]: { jobId: 942, result: candidate, cleaned: candidate.markdown,
+      title: candidate.title, keepOriginal: true } },
+  };
+  await page.addInitScript(({ key, seed }) => {
+    // A reload must read the editor's saved draft, even if a regression removed it.
+    if (sessionStorage.getItem('pending-seeded')) return;
+    localStorage.setItem(key, JSON.stringify(seed));
+    sessionStorage.setItem('pending-seeded', '1');
+  }, { key, seed });
+  const posts = [], checks = [];
+  const submit = '/api/ai/news/generate/batch';
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/ai/news/batches/940') {
+      checks.push(url.searchParams.get('verifySources'));
+      if (missing) return route.fulfill({ status: 404, json: { message: '原批次已删除' } });
+      return route.fulfill({ json: { batchId: 940, status: 'succeeded', jobs } });
+    }
+    if (url.pathname === submit) {
+      posts.push(route.request().postDataJSON().channels);
+      return route.fulfill({ status: 202, json: { batchId: 950, jobs: [{ channelKey: news, jobId: 951 }] } });
+    }
+    if (url.pathname === '/api/ai/news/batches/950') return route.fulfill({ json: {
+      batchId: 950, status: 'succeeded', jobs: [{ channelKey: news, jobId: 951, status: 'succeeded', result: generated() }],
+    } });
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const tabs = page.getByRole('group', { name: '稿件渠道', exact: true });
+  const review = button('先处理「工作简报」待选稿');
+  const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  const showMaterial = async () => {
+    if (await button('补充材料 / 重新生成').isVisible()) await button('补充材料 / 重新生成').click();
+  };
+  const verified = () => page.waitForResponse(res => new URL(res.url()).pathname === '/api/ai/news/batches/940');
+  await Promise.all([verified(), page.goto(base)]);
+  await tabs.getByRole('button', { name: /工作简报.*待采用/ }).waitFor();
+  if (!missing) {
+    await tabs.getByRole('button', { name: '微博', exact: true }).click();
+    await button('打开工作简报').click();
+    await page.getByRole('textbox', { name: '简报标题', exact: true }).waitFor();
+    await button('打开新闻稿').click();
+    await tabs.getByRole('button', { name: '微博', pressed: true }).waitFor();
+    await page.reload();
+    await tabs.getByRole('button', { name: '微博', pressed: true }).waitFor();
+    await button('清空草稿').click();
+    const clear = page.getByRole('dialog', { name: '清空这组稿件？' });
+    const text = await clear.innerText();
+    for (const name of ['新闻稿', '工作简报', '微博', '待采用的生成稿']) assert.ok(text.includes(name), text);
+    await clear.getByRole('button', { name: '取消', exact: true }).click();
+  }
+  await showMaterial();
+  await review.waitFor();
+  assert.equal(await page.getByRole('button', { name: /^(只生成|重新生成所选)/ }).count(), 0);
+  if (missing) {
+    await button('放弃待选稿').waitFor();
+    assert.ok(await review.isDisabled());
+    assert.equal(await button('采用生成结果').count(), 0);
+    const [retry] = await Promise.all([verified(), button('重新连接').click()]);
+    assert.equal(retry.status(), 404);
+    await button('放弃待选稿').click();
+    await button('确认放弃').waitFor();
+    assert.match(await page.getByRole('dialog').innerText(), /工作简报/);
+  } else {
+    await review.click();
+    await tabs.getByRole('button', { name: /工作简报/, pressed: true }).waitFor();
+    await button('查看生成稿').waitFor();
+    assert.equal(await page.getByRole('textbox', { name: '正文段落 1' }).innerText(), '已核实的接待数据。');
+  }
+  assert.ok(checks.length >= 2 && checks.every(value => value === '1'), JSON.stringify(checks));
+  assert.deepEqual(posts, [], '处理待选稿前不可发起新批次');
+  assert.deepEqual((await saved()).pendingResults, seed.pendingResults);
+  await button(missing ? '确认放弃' : decision).click();
+  await page.waitForFunction(key => {
+    const draft = JSON.parse(localStorage.getItem(key));
+    return draft?.channelContent && !Object.keys(draft.pendingResults || {}).length;
+  }, key);
+  const draft = await saved();
+  if (missing) assert.ok(!draft.batchId, '放弃后不再跟踪无法核验的旧批次');
+  assert.equal(draft.formValues.sourceMaterial, seed.formValues.sourceMaterial);
+  for (const channel of [news, 'weibo', brief]) {
+    const expected = channel === brief && decision === '采用生成结果' ? candidate.markdown : seed.channelContent[channel].markdownText;
+    assert.equal(draft.channelContent[channel].markdownText, expected);
+  }
+  assert.deepEqual(posts, [], '采用、保留或放弃均不能自动提交');
+  await tabs.getByRole('button', { name: '新闻稿', exact: true }).click();
+  await showMaterial();
+  await Promise.all([waitForPost(page, submit), button('只生成新闻稿').click()]);
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.batchId === 950, key);
+  assert.deepEqual(posts, [[news]]);
+}
+
+async function verifySecondaryDraftScope(page, base) {
+  const key = legacyKey + ':' + news;
+  const seed = {
+    activeChannelKey: brief, selectedChannels: [news, brief, 'weibo'],
+    formValues: { sourceMaterial: '学院开放日的采访记录。', targetWords: '500-800' },
+    channelSettings: { [brief]: { targetWords: '300-500', targetWordsEdited: true } },
+    channelContent: {
+      [news]: { title: '原新闻稿', markdownText: '# 原新闻稿\n\n开放日新闻。' },
+      [brief]: { title: '核定简报', markdownText: '# 核定简报\n\n接待人数已核实。', manual: true },
+    },
+  };
+  await page.addInitScript(({ key, seed }) => {
+    if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify(seed));
+  }, { key, seed });
+  const posts = [], firstResult = deferred();
+  const submit = '/api/ai/news/generate/batch';
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== base) return route.abort();
+    if (url.pathname === '/api/ai/news/capabilities') return route.fulfill({ json: {
+      channels: [{ key: news }, { key: brief }], generationAvailable: true,
+    } });
+    if (url.pathname === submit) {
+      const payload = route.request().postDataJSON();
+      posts.push(payload);
+      const batchId = 960 + posts.length;
+      return route.fulfill({ status: 202, json: { batchId,
+        jobs: [{ channelKey: payload.channels[0], jobId: batchId + 10 }] } });
+    }
+    const batchId = Number(url.pathname.match(/^\/api\/ai\/news\/batches\/(961|962)$/)?.[1]);
+    if (batchId) {
+      if (batchId === 961) await firstResult.wait;
+      const channelKey = posts[batchId - 961].channels[0];
+      return route.fulfill({ json: { batchId, status: 'succeeded', jobs: [
+        { channelKey, jobId: batchId + 10, status: 'succeeded', result: generated(channelKey) },
+      ] } });
+    }
+    if (url.pathname.startsWith('/api/')) return route.fulfill({ status: 404, json: {} });
+    return route.continue();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const primary = platform => page.getByRole('button', {
+    name: new RegExp('^(仅|只)生成' + platform + '$'),
+  }).and(page.locator('.news-generate-button'));
+  const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)), key);
+  await page.goto(base);
+  await button('补充材料 / 重新生成').click();
+  await page.getByText(/微博未启用/).first().waitFor();
+  assert.ok(await button('重新生成所选 3 份').isDisabled());
+  await button('只出主稿').click();
+  await primary('新闻稿').waitFor();
+  await page.getByRole('group', { name: '稿件渠道' }).getByRole('button', { name: '工作简报', pressed: true }).waitFor();
+  assert.ok(await primary('新闻稿').isEnabled());
+  assert.deepEqual(posts, [], '恢复只出主稿仅调整目标');
+  try {
+    await Promise.all([waitForPost(page, submit), primary('新闻稿').click()]);
+    await button('后台生成中').waitFor();
+    assert.ok(await button('后台生成中').isDisabled());
+    assert.deepEqual(posts.map(p => p.channels), [[news]]);
+    assert.deepEqual(Object.keys(posts[0].channelSettings), [news]);
+  } finally {
+    firstResult.release();
+  }
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent?.press_release?.sourceJobId === 971, key);
+  const updated = await saved();
+  assert.equal(updated.activeChannelKey, brief);
+  assert.deepEqual(updated.selectedChannels, [news]);
+  assert.equal(updated.channelContent[brief].markdownText, seed.channelContent[brief].markdownText);
+  assert.ok(await primary('新闻稿').isEnabled());
+
+  await button('将工作简报加入本次出稿').click();
+  await primary('工作简报').waitFor();
+  assert.ok(await button('重新生成所选 2 份').isEnabled());
+  assert.equal(posts.length, 1, '加入副稿不能直接启动生成');
+  await button('只出主稿').click();
+  await primary('新闻稿').waitFor();
+  await page.getByText('同时生成其他平台', { exact: true }).click();
+  const checkbox = page.getByRole('checkbox', { name: '工作简报', exact: true });
+  assert.equal(await checkbox.isChecked(), false);
+  assert.ok(await page.getByRole('checkbox', { name: /微博.*未启用/ }).isDisabled());
+  await checkbox.check();
+  await page.getByText(/本次出稿.*新闻稿.*工作简报.*2 份/).waitFor();
+  assert.ok(await button('重新生成所选 2 份').isEnabled());
+  await clickWithNewUsageConfirmation(page, primary('工作简报'));
+  await button('查看生成稿').waitFor();
+  assert.deepEqual(posts.map(p => p.channels), [[news], [brief]]);
+  assert.deepEqual(Object.keys(posts[1].channelSettings), [brief]);
+  assert.equal(posts[1].channelSettings[brief].targetWords, '300-500');
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.pendingResults?.report_brief?.jobId === 972, key);
+  const finalDraft = await saved();
+  assert.equal(finalDraft.channelContent[brief].markdownText, seed.channelContent[brief].markdownText);
+  assert.equal(finalDraft.channelContent[news].markdownText, updated.channelContent[news].markdownText);
+}

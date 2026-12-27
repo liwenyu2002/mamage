@@ -2,6 +2,7 @@ const cheerio = require('cheerio');
 const remote = require('./public_remote_fetch');
 const { assertAllowedWechatUrl } = require('./wechat_article_source');
 const { canonicalUrl, scriptValue } = require('./wechat_monitor_content');
+const { imageDimensions, lazySrc } = require('./activity_web_source');
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const TOTAL_MS = 15000;
@@ -80,11 +81,15 @@ async function fetchOriginal(url, signal) {
   }
 }
 
-function imageUrl(raw) {
+function imageSource(raw) {
   if (!raw || raw.length > 4096 || /[\\\x00-\x1f]/.test(raw)) return;
   raw = raw.trim();
-  raw = /^url\(\s*['"]?([^'")]+)['"]?\s*\)$/i.exec(raw)?.[1] || raw;
-  if (!/^(?:https?:)?\/\//i.test(raw)) return;
+  return /^url\(\s*['"]?([^'")]+)['"]?\s*\)$/i.exec(raw)?.[1] || raw;
+}
+
+function imageUrl(value) {
+  const raw = imageSource(value);
+  if (!raw || !/^(?:https?:)?\/\//i.test(raw)) return;
   let url;
   try { url = new URL(raw, 'https://mp.weixin.qq.com'); } catch { return; }
   // Same CDN scope as activity_article_photos. Keep only the format hint, never a token or referrer.
@@ -106,19 +111,38 @@ const presentation = new Set(('text-align font-size font-weight font-style line-
   'min-height max-width max-height margin margin-left margin-right margin-top margin-bottom padding padding-left ' +
   'padding-right padding-top padding-bottom').split(' '));
 
+// The edition parser drops placeholders even on a trusted CDN. Skip them
+// before choosing a fallback so they cannot mask a missing or usable photo.
+function photoUrl(value) {
+  const src = imageUrl(value);
+  return src && lazySrc({ attribs: { src } });
+}
+
 function safeAttributes(attrs, name) {
   const safe = {};
   for (const [key, value] of Object.entries(attrs)) {
     if (geometry.test(key) && /^[\w.,% +-]{1,80}$/.test(value)) safe[key] = value;
   }
   if (name === 'img' || name === 'image') {
-    const src = imageUrl(attrs['data-src']) || imageUrl(attrs['data-lazy-bgimg']) || imageUrl(attrs['data-original']) ||
-      imageUrl(attrs.src) || imageUrl(attrs.href) || imageUrl(attrs['xlink:href']);
+    const src = photoUrl(attrs['data-src']) || photoUrl(attrs['data-lazy-bgimg']) || photoUrl(attrs['data-original']) ||
+      photoUrl(attrs.src) || photoUrl(attrs.href) || photoUrl(attrs['xlink:href']);
     if (!src) return {};
     safe[name === 'img' ? 'src' : 'href'] = src;
     if (attrs.alt) safe.alt = attrs.alt.slice(0, 256);
   }
   return safe;
+}
+
+// Only flag an actual illustration with explicit photo-sized geometry. Page
+// chrome, background artwork and unlabelled external pixels are not evidence.
+function missingPhoto(node, safe) {
+  if ((node.name !== 'img' && node.name !== 'image') || safe.src || safe.href) return false;
+  const attrs = node.attribs;
+  const { width, height } = imageDimensions(attrs);
+  if (!(width > 160 && height > 160 && width / height <= 4)) return false;
+  if ([attrs.width, attrs.height].some(value => /^\s*[012](?:px)?\s*$/i.test(value))) return false;
+  const photo = src => /^(?:https?:)?\/\//i.test(src) && !/(?:_gif\/|\.gif\b|wx_fmt=gif\b)/i.test(src);
+  return !!(lazySrc(node, photo) || lazySrc({ attribs: { src: imageSource(attrs['data-lazy-bgimg']) } }, photo));
 }
 
 function extract(raw, url) {
@@ -169,13 +193,15 @@ function extract(raw, url) {
     const attrs = node.attribs;
     if (!tags.has(node.name)) node.name = 'span';
     $(node).contents().filter((_, child) => child.type === 'comment').remove();
-    node.attribs = safeAttributes(attrs, node.name);
+    const safe = safeAttributes(attrs, node.name);
+    const missing = missingPhoto(node, safe);
+    node.attribs = safe;
     if (!index) node.attribs.id = 'js_content';
     if (node.name !== 'img' && node.name !== 'image' && attrs['data-lazy-bgimg']) {
       lazy.set(index, imageUrl(attrs['data-lazy-bgimg']));
     }
     return {
-      tag: node.name, parent: indexes.get(node.parent), className: attrs.class || '',
+      tag: node.name, parent: indexes.get(node.parent), className: attrs.class || '', missing,
       style: attrs.style || '', hasText: node.children.some(child => child.type === 'text'),
     };
   });
@@ -199,18 +225,29 @@ function computedLayout({ elements, css }) {
     (nodes[item.parent] || doc.body).append(el);
     nodes.push(el);
   }
-  return nodes.map(el => {
+  return nodes.map((el, index) => {
     const style = globalThis.getComputedStyle(el);
     if (style.display === 'none' || style.contentVisibility === 'hidden') return null;
+    if (elements[index].missing) {
+      // The offline tree has no image sources, so auto dimensions may resolve
+      // to zero even for a large photo. Only trust explicit small sizes.
+      const small = [style.width, style.height].some(value => parseFloat(value) > 0 && parseFloat(value) <= 2);
+      if (small || style.visibility === 'hidden' || style.opacity === '0') return null;
+    }
     const background = style.backgroundImage;
     return { background: background.length <= 4096 ? background : '', inline: el.style.cssText };
   });
 }
 
-function serialize({ $, body, result, nodes, lazy }, layout) {
+function serialize({ $, body, result, nodes, lazy, elements }, layout) {
   if (!layout[0] || layout.length !== nodes.length) throw unavailable();
   nodes.forEach((node, index) => {
     const attrs = node.attribs;
+    // A child can have display:block even inside a display:none ancestor.
+    if (index && !layout[elements[index].parent]) layout[index] = null;
+    if (layout[index] && elements[index].missing) {
+      throw new SourceError('ARTICLE_CONTENT_INCOMPLETE', '正文配图无法完整核验', 422);
+    }
     if (!layout[index] || (node.name === 'img' && !attrs.src) || (node.name === 'image' && !attrs.href)) {
       $(node).remove();
       return;

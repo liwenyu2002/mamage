@@ -42,6 +42,20 @@ router.get('/', requirePermission('photos.view'), async (req, res) => {
 });
 
 router.post('/active', requirePermission('photos.view'), async (req, res) => {
+  let conn;
+  let needsRollback = false;
+  async function rollback() {
+    if (!needsRollback) return;
+    needsRollback = false;
+    try {
+      await conn.rollback();
+    } catch {
+      // The transaction state is unknown. Never return this session to the pool.
+      const dirty = conn;
+      conn = null;
+      dirty.destroy();
+    }
+  }
   try {
     const workspace = await resolveWorkspace(req);
     if (!workspace.enabled) throw new WorkspaceAccessError('WORKSPACES_NOT_ENABLED', 404);
@@ -50,12 +64,35 @@ router.post('/active', requirePermission('photos.view'), async (req, res) => {
     if (req.body?.unitId !== null && req.body?.unitId !== 'legacy' && !unitId) {
       throw new WorkspaceAccessError('INVALID_UNIT', 400);
     }
-    if (unitId && !await getUnitRole(workspace, unitId)) {
-      throw new WorkspaceAccessError('UNIT_FORBIDDEN');
+    if (req.aborted || res.destroyed) return;
+    conn = await pool.getConnection();
+    needsRollback = true;
+    await conn.beginTransaction();
+    if (unitId) {
+      // Lock the account before the membership, as in member removal and access changes.
+      const account = await wsDao.lockUserRole(conn, {
+        userId: workspace.userId, orgId: workspace.orgId, includeCollegeAdmin: true,
+      });
+      if (!account || !await getUnitRole({ ...workspace, collegeAdmin: Number(account.collegeAdmin) === 1 }, unitId, conn, true)) {
+        throw new WorkspaceAccessError('UNIT_FORBIDDEN');
+      }
     }
-    await wsDao.setActiveUnit(pool, { unitId, userId: workspace.userId, orgId: workspace.orgId });
+    if (req.aborted || res.destroyed) return await rollback();
+    const matched = await wsDao.setActiveUnit(conn, {
+      unitId, userId: workspace.userId, orgId: workspace.orgId, expectedUnitId: req.accountActiveUnitId,
+    });
+    if (req.aborted || res.destroyed) return await rollback();
+    if (!matched) {
+      await rollback();
+      return res.status(409).json({ error: 'ACTIVE_UNIT_CHANGED', message: '工作空间已在其他页面切换，请刷新后重试。' });
+    }
+    await conn.commit();
+    needsRollback = false;
     res.json({ activeUnitId: unitId });
-  } catch (err) { fail(res, err); }
+  } catch (err) {
+    await rollback();
+    if (!req.aborted && !res.destroyed) fail(res, err);
+  } finally { conn?.release(); }
 });
 
 router.get('/stats/ai', requirePermission('photos.view'), async (req, res) => {
@@ -179,10 +216,11 @@ router.delete('/:unitId/members/:userId', requirePermission('photos.view'), asyn
     // 分配/变更成员角色属于权限管理，统一收口到超级管理员（历史实现允许小组 manager 越权分配）。
     const admin = await accessAdministrator(conn, workspace.userId);
     if (!admin.allowed) throw new WorkspaceAccessError('ACCESS_ADMIN_REQUIRED', 403);
-    const target = await wsDao.findMembershipRole(conn, { unitId, userId });
+    await conn.beginTransaction();
+    const account = await wsDao.lockUserRole(conn, { userId, orgId: workspace.orgId });
+    const target = account && await wsDao.lockMembershipRole(conn, { unitId, userId });
     if (!target) throw new WorkspaceAccessError('MEMBERSHIP_NOT_FOUND', 404);
     if (target.role === 'manager' && !workspace.collegeAdmin) throw new WorkspaceAccessError('COLLEGE_ADMIN_REQUIRED');
-    await conn.beginTransaction();
     await wsDao.removeMembership(conn, { unitId, userId });
     await writeAudit(conn, workspace, 'membership.remove', unitId, 'user', userId);
     await conn.commit();

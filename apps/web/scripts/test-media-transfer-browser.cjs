@@ -161,7 +161,7 @@ test('直接编辑原文后，从新闻稿到小红书，再传为独立公众�
   const title = '校园开放日手记';
   const original = '学生在开放日向来访家长演示作品。';
   const material = `# ${title}\n\n${original}`;
-  await textbox(page, '写作材料').fill(material);
+  await page.locator('#news-source-material').fill(material);
   await button(page, '直接编辑原文').click();
   assert.equal(await readTitle(page), title);
   const news = await markdownField(page);
@@ -237,6 +237,63 @@ const draftWith = (key, photos = []) => ({ activeChannelKey: key, selectedChanne
     extra: { deliveryPhotoIds: photos.map(p => p.id), plainBody: true } } } });
 const testImage = id => ({ id, url: `/test-image/${id}`, type: 'normal' });
 
+test('小红书手写纯文字后导入 TXT，刷新和撤销均不把活动参考图用作发布配图', async t => {
+  // Start with activity material only. No post or delivery order has been saved yet.
+  const draft = { activeChannelKey: 'xiaohongshu', selectedChannels: ['xiaohongshu'],
+    selectedPhotos: [testImage(301)], channelContent: {} };
+  const page = await setup(t, { drafts: [[noteKey, draft]] });
+  await page.goto(origin + '/function/xiaohongshu');
+  const body = textbox(page, '笔记正文');
+  const pictures = page.getByRole('region', { name: '发布配图', exact: true });
+  const checkTextOnly = async text => {
+    await button(pictures, '加入素材中的 1 张图').waitFor();
+    assert.equal(await body.inputValue(), text);
+    assert.equal(await pictures.getAttribute('data-empty'), 'true');
+    assert.equal(await pictures.locator('img').count(), 0);
+  };
+  const reloadSaved = async text => {
+    await page.waitForFunction(([key, expected]) =>
+      JSON.parse(localStorage.getItem(key))?.channelContent?.xiaohongshu?.markdownText === expected, [noteKey, text]);
+    await page.reload();
+    await checkTextOnly(text);
+    const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), noteKey);
+    assert.deepEqual(saved.selectedPhotos, draft.selectedPhotos);
+    assert.deepEqual(saved.channelContent.xiaohongshu.photos, []);
+    assert.deepEqual(saved.channelContent.xiaohongshu.extra.deliveryPhotoIds, []);
+  };
+
+  await checkTextOnly('');
+  await body.fill(exampleText);
+  await checkTextOnly(exampleText);
+  await reloadSaved(exampleText);
+
+  const imported = '交流结束后，校友为同学们解答了求职问题。';
+  await page.getByLabel('选择本地文稿').setInputFiles({
+    name: '交流会简讯.txt', mimeType: 'text/plain', buffer: Buffer.from(imported),
+  });
+  const dialog = page.getByRole('dialog', { name: '导入文稿', exact: true });
+  await button(dialog, '替换本稿').click();
+  await dialog.waitFor({ state: 'hidden' });
+  await checkTextOnly(imported);
+  await reloadSaved(imported);
+  await button(page, '撤销编辑').click();
+  await checkTextOnly(exampleText);
+  await reloadSaved(exampleText);
+});
+
+async function stepWithPhotoCheck(page, action, photoIds, draft) {
+  const url = origin + '/api/photos/station-items';
+  const items = draft.selectedPhotos.filter(photo => photoIds.includes(photo.id));
+  await page.route(url, route => route.fulfill({ json: { items } }), { times: 1 });
+  const [response] = await Promise.all([page.waitForResponse(url), button(page, action).click()]);
+  const request = response.request();
+  assert.equal(request.method(), 'POST');
+  assert.equal(request.headers()['x-mamage-unit-id'], '11');
+  assert.deepEqual(request.postDataJSON(), { photoIds, projection: 'editor' });
+  assert.equal(response.status(), 200);
+  assert.equal(await response.finished(), null);
+}
+
 test('目标平台恢复过其他渠道的结果，无图转稿不会借用旧图，撤销和重做一起还原选图', async t => {
   const original = draftWith('xiaohongshu', [testImage(302)]);
   original.channelContent.report_brief = { title: '另一份简报', markdownText: '独立内容' };
@@ -245,14 +302,14 @@ test('目标平台恢复过其他渠道的结果，无图转稿不会借用旧�
   await page.goto(origin + '/function/news');
   const dialog = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
   await button(dialog, '替换本稿').click();
-  await button(page, '选择封面和配图').waitFor();
+  await page.locator('.news-note-images[data-empty=true]').waitFor();
   assert.equal(await textbox(page, '笔记正文').inputValue(), exampleText);
-  await button(page, '撤销编辑').click();
-  await button(page, '已是封面').waitFor();
+  await stepWithPhotoCheck(page, '撤销编辑', [302], original);
+  await page.locator('.news-note-cover-label').getByText('封面', { exact: true }).waitFor();
   await page.reload();
-  await button(page, '已是封面').waitFor();
+  await page.locator('.news-note-cover-label').getByText('封面', { exact: true }).waitFor();
   await button(page, '重做编辑').click();
-  await button(page, '选择封面和配图').waitFor();
+  await page.locator('.news-note-images[data-empty=true]').waitFor();
   await page.reload();
   const restored = await page.evaluate(k => JSON.parse(localStorage.getItem(k)), noteKey);
   assert.deepEqual(restored.selectedPhotos, []);
@@ -635,19 +692,33 @@ test('图文本机选段只列同用户同组的其他平台，追加材料和�
   await check(exampleText);
   await button(picker, '追加到材料').click();
   const material = note.formValues.sourceMaterial + '\n\n' + exampleText + '\n\n' + last;
-  assert.equal(await textbox(page, '写作材料').inputValue(), material);
+  assert.equal(await page.locator('#news-source-material').inputValue(), material);
   assert.equal(await textbox(page, '笔记正文').inputValue(), '手写开头');
   const afterMaterial = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), noteKey);
   assert.deepEqual(afterMaterial.selectedPhotos, note.selectedPhotos);
   assert.deepEqual(afterMaterial.channelContent.xiaohongshu, content);
   await openLocalExcerpt(page);
   await list.selectOption(String(index));
+  const search = picker.getByRole('searchbox', { name: '按人名或关键词查找段落' });
+  const paragraphs = picker.locator('.news-excerpt label span');
+  await search.fill('提问');
+  assert.deepEqual(await paragraphs.allTextContents(), [last]);
   await check(last);
+  await search.fill('实习');
+  assert.deepEqual(await paragraphs.allTextContents(), [exampleText]);
+  await check(exampleText);
+  await search.fill('运动会');
+  await picker.getByRole('status').filter({ hasText: /没有匹配的段落.*另有 2 段已选/ }).waitFor();
+  assert.equal(await picker.getByRole('checkbox').count(), 0);
+  await button(picker, '只看已选').click();
+  assert.deepEqual(await paragraphs.allTextContents(), [exampleText, last]);
+  assert.equal(await picker.getByRole('checkbox', { checked: true }).count(), 2);
   await button(picker, '稿件正文').click();
   await button(picker, '追加到正文末尾').click();
   await picker.waitFor({ state: 'hidden' });
   await page.reload();
-  assert.equal(await textbox(page, '笔记正文').inputValue(), '手写开头\n\n' + last);
+  const appended = ['手写开头', exampleText, last].join('\n\n');
+  assert.equal(await textbox(page, '笔记正文').inputValue(), appended);
   assert.equal(await textbox(page, '笔记标题').inputValue(), content.title);
   const [saved, original] = await page.evaluate(keys => keys.map(key => JSON.parse(localStorage.getItem(key))), [noteKey, newsKey]);
   assert.deepEqual(original, source);
@@ -659,7 +730,7 @@ test('图文本机选段只列同用户同组的其他平台，追加材料和�
   await button(page, '撤销编辑').click();
   assert.equal(await textbox(page, '笔记正文').inputValue(), '手写开头');
   await button(page, '重做编辑').click();
-  assert.equal(await textbox(page, '笔记正文').inputValue(), '手写开头\n\n' + last);
+  assert.equal(await textbox(page, '笔记正文').inputValue(), appended);
 });
 
 test('图文本机选段复查来源版本和删除，社交稿字面标记安全插入空白新闻稿', async t => {
@@ -672,6 +743,8 @@ test('图文本机选段复查来源版本和删除，社交稿字面标记安�
   await button(page.getByRole('dialog', { name: '清空当前草稿？' }), '清空草稿').click();
   const picker = await openLocalExcerpt(page);
   const box = picker.getByRole('checkbox', { name: literal, exact: true });
+  const search = picker.getByRole('searchbox', { name: '按人名或关键词查找段落' });
+  await search.fill('手写说明');
   await box.check();
   await button(picker, '稿件正文').click();
   await page.evaluate(key => {
@@ -679,7 +752,9 @@ test('图文本机选段复查来源版本和删除，社交稿字面标记安�
     localStorage.setItem(key, JSON.stringify({ ...source, localDraftRevision: 'updated' }));
   }, noteKey);
   await button(picker, '插入正文').click();
+  assert.equal(await search.inputValue(), '');
   assert.equal(await box.isChecked(), false, 'same text in a new revision still needs a new confirmation');
+  assert.equal(await button(picker, '插入正文').isDisabled(), true);
   await box.check();
   await button(picker, '插入正文').click();
   await picker.waitFor({ state: 'hidden' });
@@ -694,7 +769,7 @@ test('图文本机选段复查来源版本和删除，社交稿字面标记安�
   await page.evaluate(key => localStorage.removeItem(key), noteKey);
   await button(picker, '追加到材料').click();
   await picker.waitFor({ state: 'hidden' });
-  assert.equal(await textbox(page, '写作材料').inputValue(), '');
+  assert.equal(await page.locator('#news-source-material').inputValue(), '');
 });
 
 test('图文本机选段按追加后的完整长度校验，拒绝超长后可减少选段重试', async t => {
@@ -919,17 +994,121 @@ test('添加前阻止另一标签页更新过的本机稿件，并允许重新�
   assert.equal(await body.inputValue(), '保留视频开场\n\n' + revision);
 });
 
-test('活动报道版本变化须重选，出处可恢复，原相册环节只在点选后载入', async t => {
+test('已发稿链接只直达唯一同址报道，预览和复核都不读活动其他文章', async t => {
+  const report = { id: 42, title: '校友圆桌实录', url: 'https://news.example.org/post/42' };
+  const event = { id: 24, name: '校友圆桌', albums: [], reports: [report] };
+  const shared = 'https://news.example.org/post/43';
+  const version = 'c'.repeat(64);
+  const queries = [], reads = [];
+  const page = await setup(t, { routeFixture({ pathname, searchParams }) {
+    if (pathname === '/api/ai/news/publications') return { json: { items: [] } };
+    if (pathname === '/api/activity-assets/search') {
+      const q = searchParams.get('q');
+      queries.push(q);
+      const reports = q === shared ? [41, 43].map(id => ({ ...report, id, url: shared })) : [report];
+      return { json: { events: [{ ...event, reports }] } };
+    }
+    if (pathname === '/api/activity-assets/events/24/material') {
+      reads.push(Object.fromEntries(searchParams));
+      return { json: searchParams.get('ifVersion') === version ? { unchanged: true }
+        : { ...report, version, hasOriginal: true, text: [report.title, report.url, '', '存档原文', '开场。', exampleText].join('\n') } };
+    }
+  } });
+  await page.goto(origin + '/function/news');
+  const field = page.locator('#news-source-material');
+  await field.fill('手写记录');
+  await button(page, '参考已发稿').click();
+  const library = page.getByRole('dialog', { name: '参考已发稿' });
+  await library.getByRole('searchbox', { name: '搜索已发稿' }).fill(report.url);
+  await button(library, '从活动报道选').click();
+  const preview = page.getByRole('dialog', { name: '预览活动资料' });
+  await button(preview, '选段追加').click();
+  assert.equal(await field.inputValue(), '手写记录');
+  const picker = page.getByRole('dialog', { name: '选择报道原文段落' });
+  await picker.getByRole('checkbox', { name: exampleText }).check();
+  await button(picker, '确认选段').click();
+  await button(preview, '追加到写作材料').click();
+  await preview.waitFor({ state: 'detached' });
+  assert.equal(await field.inputValue(), ['手写记录', exampleText, report.url].join('\n\n'));
+  const single = { versioned: '1', assetId: '42' };
+  assert.deepEqual(reads, [single, { ...single, ifVersion: version }]);
+
+  await button(page, '参考已发稿').click();
+  await library.getByRole('searchbox', { name: '搜索已发稿' }).fill(shared);
+  await button(library, '从活动报道选').click();
+  const lookup = page.getByRole('dialog', { name: '取用活动资料' });
+  await lookup.getByText('命中 2 篇报道').waitFor();
+  const input = textbox(lookup, '报道标题、正文、要点或链接');
+  const citation = 'https://news.example.org/post/4';
+  await input.fill(citation);
+  await input.press('Enter');
+  await lookup.getByText('命中 1 篇报道').waitFor();
+  assert.deepEqual(queries, [report.url, shared, citation]);
+  assert.equal(reads.length, 2);
+});
+
+test('短视频按报道只取命中篇目，抖音和小红书独立追加，失效报道不写入', async t => {
+  const report = { id: 42, title: '实习经验交流', url: 'https://report.invalid/42' };
+  const event = { id: 24, name: '校友圆桌', albums: [], reports: [report] };
+  const version = 'd'.repeat(64);
+  const reads = [];
+  let revoked = false;
+  const page = await setup(t, { routeFixture({ pathname, searchParams }) {
+    if (pathname === '/api/activity-assets/events') return { json: { events: [] } };
+    if (pathname === '/api/activity-assets/search') return { json: { events: [event] } };
+    if (pathname === '/api/activity-assets/events/24') return { json: event };
+    if (pathname === '/api/activity-assets/events/24/material') {
+      const checked = searchParams.get('ifVersion');
+      reads.push([searchParams.get('assetId'), checked]);
+      if (revoked) return { status: 404, json: { message: '该报道已不可用' } };
+      return { json: checked === version ? { unchanged: true }
+        : { ...report, version, hasOriginal: false, text: [report.title, exampleText, report.url].join('\n') } };
+    }
+  } });
+  await page.goto(origin + '/function/video');
+  await button(page, '发布文案').click();
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const body = textbox(panel, '正文');
+  const picker = page.getByRole('dialog', { name: '选段写视频文案' });
+  for (const [platform, intro] of [['douyin', '抖音开场'], ['xiaohongshu', '笔记开场']]) {
+    await panel.getByRole('combobox', { name: '发布平台' }).selectOption(platform);
+    assert.equal(await body.inputValue(), '');
+    await body.fill(intro);
+    await button(panel, '从活动报道选段').click();
+    const lookup = page.getByRole('dialog', { name: '取用活动资料' });
+    await button(lookup, '按报道').click();
+    const query = textbox(lookup, '报道标题、正文、要点或链接');
+    await query.fill('实习');
+    await query.press('Enter');
+    await button(lookup, '选段 实习经验交流').click();
+    await picker.getByRole('checkbox', { name: exampleText }).check();
+    if (platform === 'douyin') {
+      revoked = true;
+      await button(picker, '追加到文案').click();
+      await picker.getByText('该报道已不可用').waitFor();
+      assert.equal(await body.inputValue(), intro);
+      revoked = false;
+    }
+    await button(picker, '追加到文案').click();
+    await picker.waitFor({ state: 'detached' });
+    assert.equal(await body.inputValue(), intro + '\n\n' + exampleText);
+  }
+  assert.deepEqual(reads, [['42', null], ['42', version], ['42', version], ['42', null], ['42', version]]);
+});
+
+test('视频号活动报道只选一次段，版本变化须重选，出处可恢复，原相册环节只在点选后载入', async t => {
   const articleUrl = 'https://report.invalid/42';
-  const event = { id: 24, name: '校友圆桌', linkedCount: 1, albums: [
+  const event = { id: 24, name: '校友圆桌', linkedCount: 2, albums: [
     { projectId: 55, title: '活动相册', sectionId: 8, sectionName: '圆桌交流' },
     { projectId: 56, title: '旧相册', sectionId: 9, needsReview: true },
   ] };
   const report = { id: 42, title: '校友活动报道', url: articleUrl, hasOriginal: true };
   const firstText = '旧稿记载有十位校友参加。';
   const newText = '复核后确认有十二位校友参加。';
-  const first = { ...report, text: firstText, version: 'a'.repeat(64), sources: [report] };
-  const latest = { ...first, text: newText, version: 'b'.repeat(64) };
+  const closing = '交流结束后，校友与同学们合影。';
+  const archived = paragraph => [event.name, report.title, articleUrl, '', '存档原文', paragraph, '略去这段。', closing].join('\n');
+  const first = { ...report, text: archived(firstText), version: 'a'.repeat(64) };
+  const latest = { ...first, text: archived(newText), version: 'b'.repeat(64) };
   const requests = [];
   let activeReport = first;
   let changedBinding = false;
@@ -939,6 +1118,9 @@ test('活动报道版本变化须重选，出处可恢复，原相册环节只�
     requests.push({ path: pathname, query: Object.fromEntries(url.searchParams), scope: req.headers()['x-mamage-unit-id'] });
     if (pathname.endsWith('/events')) return { json: { events: [event] } };
     if (pathname.endsWith('/events/24/material')) {
+      if (url.searchParams.get('catalog') === '1') return { json: { sources: [
+        { id: 41, title: '活动预告', url: 'https://report.invalid/41' }, report,
+      ] } };
       const match = url.searchParams.get('ifVersion');
       return { json: match === activeReport.version ? { unchanged: true } : activeReport };
     }
@@ -956,22 +1138,31 @@ test('活动报道版本变化须重选，出处可恢复，原相册环节只�
   await body.fill('手写开场  ');
   await textbox(panel, '话题').fill('#校友');
   await button(panel, '从活动报道选段').click();
-  await button(page.getByRole('dialog', { name: '取用活动资料' }), '预览资料').click();
-  const activity = page.getByRole('dialog', { name: '预览活动资料' });
-  await activity.getByRole('combobox', { name: '取用范围' }).selectOption('42');
-  await button(activity, '追加到写作材料').click();
+  await button(page.getByRole('dialog', { name: '取用活动资料' }), '选择报道').click();
+  const activity = page.getByRole('dialog', { name: '选择活动报道' });
+  await button(activity, '选段 活动预告').waitFor();
+  assert.equal(await button(activity, '追加到写作材料').count(), 0);
+  const reads = () => requests.filter(r => r.path.endsWith('/material') && !r.query.catalog)
+    .map(({ query }) => [query.assetId, query.versioned, query.ifVersion]);
+  assert.deepEqual(reads(), []);
+  await button(activity, '选段 校友活动报道').click();
   const picker = page.getByRole('dialog', { name: '选段写视频文案' });
   await picker.getByRole('checkbox', { name: firstText, exact: true }).check();
+  assert.equal(await picker.getByRole('checkbox').count(), 3);
+  assert.deepEqual(reads(), [['42', '1', undefined]]);
   activeReport = latest;
   await button(picker, '追加到文案').click();
   await picker.getByRole('alert').getByText('报道已更新，请按新版本重新选择段落。').waitFor();
   const fresh = picker.getByRole('checkbox', { name: newText, exact: true });
   assert.equal(await fresh.isChecked(), false);
   assert.equal(await body.inputValue(), '手写开场  ');
+  await picker.getByRole('checkbox', { name: closing, exact: true }).check();
   await fresh.check();
   await button(picker, '追加到文案').click();
   await picker.waitFor({ state: 'hidden' });
-  assert.equal(await body.inputValue(), '手写开场  \n\n' + newText);
+  await activity.waitFor({ state: 'detached' });
+  assert.deepEqual(reads(), [['42', '1', undefined], ['42', '1', first.version], ['42', '1', latest.version]]);
+  assert.equal(await body.inputValue(), ['手写开场  ', newText, closing].join('\n\n'));
   assert.equal(await textbox(panel, '话题').inputValue(), '#校友');
   assert.equal(requests.filter(request => request.path === '/api/photos').length, 0);
   await page.reload();
@@ -1090,7 +1281,7 @@ for (const mode of ['替换本稿', '用作材料']) {
     assert.equal(await page.evaluate(k => localStorage.getItem(k), noteKey), saved);
     await button(dialog, '取消').click();
     assert.equal(await textbox(page, '笔记正文').inputValue(), '待确认的笔记底稿');
-    await button(page, '已是封面').waitFor();
+    await page.locator('.news-note-cover-label').getByText('封面', { exact: true }).waitFor();
     await page.reload();
     assert.equal(await textbox(page, '笔记正文').inputValue(), edit);
     await second.close();
@@ -1263,7 +1454,7 @@ test('磁盘写入失败时保留确认框，重试成功立即保存正文和�
   assert.deepEqual(immediate.channelContent.xiaohongshu.extra.deliveryPhotoIds, [3]);
   await page.reload();
   assert.equal(await textbox(page, '笔记正文').inputValue(), exampleText);
-  await button(page, '已是封面').waitFor();
+  await page.locator('.news-note-cover-label').getByText('封面', { exact: true }).waitFor();
 });
 
 
@@ -1326,7 +1517,8 @@ test('新闻稿转微博确认前提示无法带入的正文配图并保留已�
   await button(incoming, '取消').click();
   assert.equal(await readTarget(), null);
   await page.reload();
-  const material = textbox(page, '写作材料');
+  await button(page, '展开素材与生成').click();
+  const material = textbox(page, '内容要点');
   await material.waitFor();
   assert.equal(await readTarget(), null, '取消后离开页面也不能写入空草稿');
   const source = '仅补充材料，尚未写正文';
@@ -1413,11 +1605,14 @@ test('纯图稿可接力并保留封面和 ZIP 顺序，须确认替换，撤销
   await page.reload();
   assert.equal(await textbox(page, '微博正文').inputValue(), '');
   assert.deepEqual((await saved()).extra.deliveryPhotoIds, [8, 7]);
-  await button(page, '撤销编辑').click();
-  assert.equal(await textbox(page, '微博正文').inputValue(), '已有微博正文');
+  await stepWithPhotoCheck(page, '撤销编辑', [9], prior);
   await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent?.weibo?.markdownText === '已有微博正文', weiboKey);
+  assert.equal(await textbox(page, '微博正文').inputValue(), '已有微博正文');
   assert.deepEqual((await saved()).extra.deliveryPhotoIds, [9]);
-  await button(page, '重做编辑').click();
+  await stepWithPhotoCheck(page, '重做编辑', [8, 7], note);
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key))?.channelContent?.weibo?.markdownText === '', weiboKey);
+  assert.equal(await textbox(page, '微博正文').inputValue(), '');
+  assert.deepEqual((await saved()).extra.deliveryPhotoIds, [8, 7]);
   const downloading = page.waitForEvent('download', { timeout: 7500 });
   await button(page, '下载图文包').click();
   const archive = await JSZip.loadAsync(await fs.readFile(await (await downloading).path()));
@@ -1482,7 +1677,7 @@ test('仅标题的新闻稿可接到简报作为稿件或写作材料，视频�
   const incoming = page.getByRole('dialog', { name: '取用新闻稿稿件' });
   await incoming.getByText(exampleTitle, { exact: true }).waitFor();
   await button(incoming, '用作材料').click();
-  assert.equal(await textbox(page, '写作材料').inputValue(), exampleTitle);
+  assert.equal(await page.locator('#news-source-material').inputValue(), exampleTitle);
   assert.equal(await textbox(page, '稿件标题').count(), 0);
 
   await switchPlatform(page, '新闻稿', 'news');

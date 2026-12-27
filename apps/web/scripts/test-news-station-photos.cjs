@@ -16,6 +16,7 @@ function compile(file) {
 const loadService = compile('services/newsStationPhotos.js');
 const loadShared = compile('services/stationItems.js');
 const loadSelection = compile('utils/newsPhotoSelection.js');
+const loadDrop = compile('useNewsStationDrop.js');
 
 function fixture(read, { bound = true } = {}) {
   const calls = [];
@@ -55,7 +56,27 @@ function fixture(read, { bound = true } = {}) {
   loadSelection(selection, selection.exports, requireFixture);
   loadShared(shared, shared.exports, requireFixture);
   loadService(service, service.exports, requireFixture);
-  return { calls, read: service.exports.readableStationPhotos, sharedCalls: () => sharedCalls,
+  async function drop(station, selectedPhotos = []) {
+    const hook = { exports: {} };
+    loadDrop(hook, hook.exports, name => {
+      switch (name) {
+        case 'react': return { useRef: current => ({ current }), useState: value => [value, () => {}],
+          useEffect() {}, useLayoutEffect() {} };
+        case './ui': return { Toast: { info() {}, warning() {}, success() {} } };
+        case './services/transferStore': return { getAll: () => station, getMediaKind, canDragStationPhotos: () => true };
+        case './services/newsStationPhotos': return service.exports;
+        case './utils/newsPhotoSelection': return selection.exports;
+        case './utils/photoDrag': return { hasDragType: () => true, readStationPhotoDrag: () => 'all',
+          captureStationDragScope: () => ({ isCurrent: () => true }), watchStationDragScope: () => () => {} };
+        default: assert.fail('Unexpected drop dependency ' + name);
+      }
+    });
+    const accepted = [];
+    const { dropProps } = hook.exports.default({ workspaceId: 23, selectedPhotos, onAccept: rows => accepted.push(rows) });
+    await dropProps.onDrop({ preventDefault() {} });
+    return accepted;
+  }
+  return { calls, drop, read: service.exports.readableStationPhotos, sharedCalls: () => sharedCalls,
     changeUnit(unit) { binding = workspaceHeaders(unit); scope = 'station:' + unit; },
     changeToken(next) { token = next; },
   };
@@ -65,6 +86,25 @@ const old = (id, fields = {}) => ({ id, url: '/old.jpg', thumbUrl: '/old-thumb.j
   projectTitle: '旧相册', originalFilename: '旧文件.jpg', eventDate: '2000-01-01', description: '旧说明',
   caption: '旧图注', tags: ['旧标签'], photographerName: '旧作者', fullUrl: '/old-full.jpg', ...fields });
 const row = (id, fields = {}) => ({ id, url: '/api/image/fresh-' + id + '.jpg', projectId: 20, ...fields });
+
+test('dropping into a draft requests editor URLs and appends only authorized photos in station order', async () => {
+  const f = fixture(async (url, { data }) => ({ items: [2, 3].map(id =>
+    row(id, { url: data.projection === 'editor' ? '/editor/' + id + '.jpg' : '/temporary.jpg' })) }));
+  const accepted = await f.drop([old(3), old(1), old(4), old(2)], [row(1)]);
+  assert.deepEqual(f.calls.map(call => call.data), [{ photoIds: [3, 4, 2], projection: 'editor' }]);
+  assert.equal(f.sharedCalls(), 0);
+  assert.deepEqual(accepted.map(rows => rows.map(photo => photo.url)),
+    [[row(1).url, '/editor/3.jpg', '/editor/2.jpg']]);
+});
+
+test('dropping rejects legacy responses without a confirmed station projection', async () => {
+  const f = fixture(async url => {
+    if (url.endsWith('station-items')) throw Object.assign(new Error('missing route'), { status: 404 });
+    return { list: [row(5)] };
+  });
+  assert.deepEqual(await f.drop([old(5)]), []);
+  assert.equal(f.calls.length, 2);
+});
 
 test('reuses the bound station reader and discards all local metadata and denied items', async () => {
   const current = [row(3, { mediaType: 'video' }), row(2, { projectTitle: null, originalFilename: null }),

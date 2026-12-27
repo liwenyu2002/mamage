@@ -18,6 +18,7 @@ const externalImportFixtures = new Set(['test_external_import_jobs_db', 'test_pr
 const mysqlFixtures = new Map([
   ['test_account_merge_mysql', 'test_account_merge_mysql.js'],
   ['test_video_publications', 'test_video_publications.js'],
+  ['test_news_publications_db', 'test_news_publications_db.js'],
   ['test_video_publication_handoff', 'test_video_publication_handoff.js'],
   ['test_editor_ai_jobs_mysql', 'test_editor_ai_jobs_mysql.js'],
   ['test_release_database_probe_mysql', '../../../scripts/deploy-database-probe.mysql.test.cjs'],
@@ -317,7 +318,7 @@ async function main(signal) {
         await conn.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [database]);
         await conn.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, password]);
         // The child owns the fixture tables but cannot access another schema.
-        const migrated = externalImportFixtures.has(test);
+        const migrated = externalImportFixtures.has(test) || test === 'test_news_publications_db';
         const triggers = test === collegeWindowSuite || migrated ? ', TRIGGER' : '';
         const privileges = mysqlFixturePrivileges.get(test) ??
           `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers}`;
@@ -331,6 +332,8 @@ async function main(signal) {
           await conn.changeUser({ database });
           await conn.query(fs.readFileSync(path.join(serverRoot, 'db/mamage_schema_only.sql'), 'utf8'));
           await run(['scripts/run_migrations.js'], fixtureEnv);
+        }
+        if (externalImportFixtures.has(test)) {
           const [org] = await conn.query("INSERT INTO organizations (name) VALUES ('External import fixture')");
           await conn.query(`INSERT INTO users (student_no, name, role, organization_id, view_organization_photos)
             VALUES ('external-test', 'External import fixture', 'admin', ?, 1)`, [org.insertId]);

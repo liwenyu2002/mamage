@@ -227,6 +227,12 @@ async function main() {
           await noDropPresentation(modal);
           const bounds = await add.boundingBox(); assert.ok(bounds.height >= 44 && bounds.height <= 56, 'Mobile picker is a tap button, not a dropzone');
         }
+        const albumName = modal.getByRole('textbox', { name: /相册名称/ });
+        const title = 'Created upload fixture';
+        const create = modal.getByRole('button', { name: '创建', exact: true });
+        await albumName.click();
+        await albumName.fill(title);
+        assert.ok(await create.isEnabled(), 'The album name alone enables creation before staging files');
         await addDragFile(!mobile);
         await modal.locator('.cam-upload-group').first().dispatchEvent('dragover', { dataTransfer: drag });
         assert.equal(await modal.locator('.cam-upload-group.is-drag-over').count(), mobile ? 0 : 1);
@@ -246,22 +252,26 @@ async function main() {
         }
         const accept = await modal.locator('input[type=file]').getAttribute('accept');
         if (mobile) assert.equal(accept, 'image/*,video/*'); else assert.match(accept, /\.heic/);
-        await modal.getByRole('textbox', { name: /相册名称/ }).fill('Created upload fixture');
         await modal.getByRole('button', { name: '时间轴', exact: true }).click();
         await modal.locator('.cam-timeline-toggle input[type=checkbox]').check();
-        await modal.getByPlaceholder('环节 1', { exact: true }).fill('Opening');
+        const firstSection = modal.getByPlaceholder('环节 1', { exact: true });
+        await firstSection.fill('Opening');
         await modal.getByRole('button', { name: '添加环节', exact: true }).click();
         await modal.getByPlaceholder('环节 2', { exact: true }).fill('Closing');
         await modal.locator('.cam-preview-section').first().selectOption('1');
         await modal.locator('.cam-preview-section').last().selectOption('2');
-        const firstSection = modal.getByPlaceholder('环节 1', {exact:true});
+        await firstSection.click();
         await firstSection.fill('');
+        assert.equal(await firstSection.inputValue(), '');
+        assert.equal(await albumName.inputValue(), title, 'Clearing a section must preserve the album name');
         if (width === 1440) {
-          await modal.getByRole('button', {name:'创建', exact:true}).click();
+          await modal.getByRole('status').filter({ hasText: '正在检查所选文件' }).waitFor({ state: 'detached' });
+          assert.ok(await create.isEnabled(), 'An unnamed assigned section is validated on submit');
+          await create.click();
           await page.getByText('请先为已分配媒体的环节填写名称', {exact:true}).waitFor();
           assert.equal(creates.length, 0);
           await firstSection.fill('Closing');
-          await modal.getByRole('button', {name:'创建', exact:true}).click();
+          await create.click();
           await page.getByText('环节名称重复，请改名后再创建', {exact:true}).waitFor();
           assert.equal(creates.length, 0);
         }
@@ -290,12 +300,12 @@ async function main() {
         }
         lostReceipt = width === 320 && !dark;
         uploadGate = new Promise(resolve => { releaseUploads = resolve; });
-        await modal.getByRole('button', { name: '创建', exact: true }).click();
+        await create.click();
         if (lostCreate) {
           await page.getByText('尚未收到建册确认，可以重试本次创建', {exact:true}).waitFor();
           assert.equal(uploads.length, 0);
           assert.match(creates[0].clientRequestId, /^[a-zA-Z0-9_-]{16,64}$/);
-          await modal.getByRole('button', { name:'创建', exact:true }).click();
+          await create.click();
         }
         if (incompleteSections) {
           const recovery = page.getByRole('dialog', {name:'相册已创建'});
@@ -574,7 +584,8 @@ async function main() {
         console.error({ width, dark, errors, unexpected, uploads }); throw error;
       } finally { releaseUploads?.(); await context.close(); }
     }
-    console.log(JSON.stringify({ passed: true, results, output, dist, indexSha256: createHash('sha256').update(index).digest('hex'), fixtureOnly: true, buildRun: false }));
+    await checkRefreshRecovery({ base, browser, fullApp: true });
+    console.log(JSON.stringify({ passed: true, results, refreshRecovery: true, output, dist, indexSha256: createHash('sha256').update(index).digest('hex'), fixtureOnly: true, buildRun: false }));
   } finally {
     await close();
   }
@@ -616,7 +627,11 @@ async function refreshRecovery() {
     css.map(name => '<link rel="stylesheet" href="/' + name + '">').join('') +
     '<div id="fixture"></div><script type="module" src="/entry.js"></script>');
 
-  const { base, browser, close } = await openOfflineWeb(chromium, outDir);
+  const web = await openOfflineWeb(chromium, outDir);
+  try { await checkRefreshRecovery(web); } finally { await web.close(); }
+}
+
+async function checkRefreshRecovery({ base, browser, fullApp = false }) {
   const posts = [], records = new Map(), errors = [];
   const storageKey = 'mamage:photo-upload-recovery:v1';
   const photo = (name, buffer = png) => ({ ...media[0], name, buffer });
@@ -627,9 +642,15 @@ async function refreshRecovery() {
   const album = () => ({ id: 9001, unitId: 1, title: 'Local album', adminId: 7,
     timelineEnabled: true, timelineSections: sections.slice(0, 2),
     images: Array.from(records.values(), row => row.photo) });
+  const context = await browser.newContext({ viewport: { width: 390, height: 850 }, isMobile: true,
+    hasTouch: true, reducedMotion: 'reduce', serviceWorkers: 'block' });
   try {
-    const context = await browser.newContext({ viewport: { width: 390, height: 850 }, isMobile: true,
-      hasTouch: true, reducedMotion: 'reduce', serviceWorkers: 'block' });
+    if (fullApp) {
+      await context.addInitScript(() => {
+        localStorage.setItem('mamage_jwt_token', 'local-fixture-user-7');
+        window.__MAMAGE_DISABLE_DIRECT_UPLOAD__ = true;
+      });
+    }
     if (process.argv.includes('--without-subtle')) {
       await context.addInitScript(() => Object.defineProperty(crypto, 'subtle', { value: undefined }));
     }
@@ -639,6 +660,18 @@ async function refreshRecovery() {
       const req = route.request(), url = new URL(req.url());
       if (url.origin !== base) { errors.push(url.origin); return route.abort(); }
       if (!url.pathname.startsWith('/api/')) return route.continue();
+      if (fullApp && req.method() === 'GET') {
+        // Vary the account per page without resetting the peer tab via a token storage event.
+        if (url.pathname === '/api/users/me') {
+          const id = Number(new URL(req.frame().url()).searchParams.get('user')) || 7;
+          return route.fulfill({ json: { id, name: 'Fixture', organization_id: 2, activeUnitId: 1,
+            workspaceEnabled: true, role: 'admin', unitRole: 'manager',
+            permissions: ['projects.view', 'photos.view', 'upload.photo'] } });
+        }
+        if (url.pathname === '/api/workspaces') return route.fulfill({ json: {
+          enabled: true, activeUnitId: 1, units: [{ id: 1, name: 'Fixture workspace', role: 'manager' }],
+        } });
+      }
       if (url.pathname === '/api/upload/photo' && req.method() === 'POST') {
         const form = await new Response(req.postDataBuffer(), { headers: { 'Content-Type': req.headers()['content-type'] } }).formData();
         const file = form.get('file');
@@ -737,7 +770,7 @@ async function refreshRecovery() {
       await modal.getByRole('button', { name: '取消', exact: true }).click();
       await modal.waitFor({ state: 'hidden' });
       assert.deepEqual(errors, []);
-      console.log('PASS: cancelling a pending comparison keeps the dialog closed and discards that selection');
+      if (!fullApp) console.log('PASS: cancelling a pending comparison keeps the dialog closed and discards that selection');
     };
     try {
       await page.goto(base + '/?projectId=9001');
@@ -854,12 +887,12 @@ async function refreshRecovery() {
       assert.ok(unclassifiedRequests.every(post => post.section === null));
       assert.equal(records.size, 3);
       assert.deepEqual(errors, []);
-      console.log('PASS: real browser refresh recovery, cross-tab review and unclassified retry preserve the original request');
+      if (!fullApp) console.log('PASS: real browser refresh recovery, cross-tab review and unclassified retry preserve the original request');
     } catch (error) {
       console.error({ errors, posts, text: (await page.locator('body').innerText()).slice(0, 1500) });
       throw error;
-    } finally { unblock(); await context.close(); }
-  } finally { await close(); }
+    } finally { unblock(); }
+  } finally { await context.close(); }
 }
 
 async function digestBundleFixture() {

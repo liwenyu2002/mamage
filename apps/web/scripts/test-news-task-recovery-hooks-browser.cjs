@@ -317,6 +317,28 @@ test('news tracking and recovery hooks', { timeout: 35000 }, async t => {
     assert.equal(draft.channelJobs[wechat].sourceKind, 'activity');
   });
 
+  await t.test('revoked activity recovery saves the independent publication and later interview notes in the editor', async t => {
+    const source = { eventId: 4, assetId: 12, url: 'https://activity.test/12', version: 'a'.repeat(64), excerpts: ['过期报道'] };
+    const clip = { kind: 'material', title: '另一篇报道', platformName: '公众号', url: 'https://published.test/9',
+      text: '另一篇报道\n\n学生给出了新的方案。', separator: '\n\n' };
+    const expected = clip.text + '\n\n采访记录：下周公布结果。';
+    const page = await pageFor(t, (route, url) => {
+      if (url.pathname.endsWith('/batches/71')) {
+        return route.fulfill({ json: batch(71, 'succeeded', [job(72, 'succeeded', blocked)], recovery) });
+      }
+      return route.fulfill({ json: { items: [] } });
+    }, { ...localDraft, selectedPhotos: [], publicationClips: [clip],
+      formValues: { activitySources: [source], sourceMaterial: '过期报道\n\n' + source.url + '\n\n' + expected } }, '?editor');
+    await openLocalDraft(page);
+    await page.waitForFunction(() => localStorage.getItem('fixture-editor:21'));
+    const saved = await page.evaluate(() => JSON.parse(localStorage.getItem('fixture-editor:21')));
+    assert.equal(saved.formValues.sourceMaterial, expected);
+    assert.deepEqual(saved.formValues.activitySources, []);
+    assert.deepEqual(saved.publicationClips, [clip]);
+    assert.deepEqual(saved.pendingResults, {});
+    assert.equal(saved.channelContent[wechat].markdownText, '手改正文');
+  });
+
   await t.test('offline local recovery opens the manual draft and marks it for revalidation', async t => {
     const page = await pageFor(t, (route, url) => url.pathname.endsWith('/recoverable-drafts')
       ? route.fulfill({ json: { items: [] } }) : route.abort('internetdisconnected'), localDraft);

@@ -234,6 +234,28 @@ async function main() {
     await page.keyboard.press('Escape');
     await orderDialog.waitFor({ state: 'hidden' });
 
+    // Reopen with the tools already loaded. Dispatch before a Playwright round trip
+    // can give a passive keydown listener time to attach.
+    await page.evaluate(() => {
+      const observer = new MutationObserver(() => {
+        const dialog = document.querySelector('.acp-order-modal[role="dialog"]');
+        if (!dialog) return;
+        observer.disconnect();
+        const target = document.activeElement;
+        const focused = dialog.contains(target);
+        const escape = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        target.dispatchEvent(escape);
+        window.firstOrderEscape = { focused, handled: escape.defaultPrevented };
+      });
+      observer.observe(document.body, { childList: true });
+    });
+    const orderButton = page.getByRole('button', { name: '调整本层文件夹顺序' });
+    await orderButton.press('Enter');
+    const firstEscape = await page.waitForFunction(() => window.firstOrderEscape);
+    assert.deepEqual(await firstEscape.jsonValue(), { focused: true, handled: true });
+    await orderDialog.waitFor({ state: 'detached' });
+    assert.ok(await orderButton.evaluate(button => button === document.activeElement));
+
     sharedAccess = false;
     const desktopReadsBeforeDeepLink = desktopReads;
     await page.goto(origin + '/?sharedFolder=6');

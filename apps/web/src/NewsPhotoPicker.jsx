@@ -78,9 +78,9 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
     if (focus) (handle || clearRef.current)?.focus({ preventScroll: true });
   }, [photos, clearRef]);
 
-  const move = (id, index) => {
+  const move = (id, index, focusHandle = false) => {
     if (index < 0 || index >= photos.length || photos[index].id === id) return;
-    nextFocus.current = { id, focus: false };
+    nextFocus.current = { id, focus: focusHandle };
     onMove(id, index);
   };
   const remove = (id, index) => {
@@ -93,8 +93,10 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
     return strip.current?.contains(card) ? Number(card.dataset.photoId) : null;
   };
   const startDrag = (event, id) => {
-    if (!event.isPrimary || event.button !== 0 || photos.length < 2) return;
-    drag.current = { pointerId: event.pointerId, id, x: event.clientX, y: event.clientY, moved: false };
+    if (drag.current || !event.isPrimary || event.button !== 0 || photos.length < 2) return;
+    drag.current = { pointerId: event.pointerId, id, x: event.clientX, y: event.clientY,
+      scrollLeft: strip.current.scrollLeft, moved: false };
+    event.currentTarget.focus({ preventScroll: true });
     event.currentTarget.setPointerCapture(event.pointerId);
   };
   const updateDrag = event => {
@@ -103,21 +105,26 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
     if (!active.moved && Math.hypot(event.clientX - active.x, event.clientY - active.y) < 6) return;
     active.moved = true;
     const bounds = strip.current?.getBoundingClientRect();
-    if (bounds && event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+    if (bounds && event.clientY >= bounds.top && event.clientY <= bounds.bottom &&
+        event.clientX >= bounds.left && event.clientX <= bounds.right) {
       if (event.clientX < bounds.left + 20) strip.current.scrollLeft -= 16;
       if (event.clientX > bounds.right - 20) strip.current.scrollLeft += 16;
     }
     setDropId(dropTarget(event.clientX, event.clientY));
   };
+  const cancelDrag = () => {
+    if (drag.current.moved) strip.current.scrollLeft = drag.current.scrollLeft;
+    drag.current = null;
+    setDropId(null);
+  };
   const finishDrag = event => {
     const active = drag.current;
     if (active?.pointerId !== event.pointerId) return;
+    const target = event.type === 'pointerup' && active.moved ? dropTarget(event.clientX, event.clientY) : null;
+    if (target == null || target === active.id) return cancelDrag();
     drag.current = null;
     setDropId(null);
-    if (event.type === 'pointerup' && active.moved) {
-      const target = dropTarget(event.clientX, event.clientY);
-      move(active.id, photos.findIndex(photo => photo.id === target));
-    }
+    move(active.id, photos.findIndex(photo => photo.id === target));
   };
 
   if (!photos.length) return null;
@@ -126,14 +133,19 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
       const { id } = photo;
       return <li key={id} data-photo-id={id} data-drop-target={dropId === id || undefined}>
         <button type="button" className="news-picker-sort-handle" aria-label={`调整照片 ${id} 的顺序`}
-          aria-description={`第 ${index + 1} 张，共 ${photos.length} 张。可拖动或用左右方向键调整顺序`}
+          aria-description={`第 ${index + 1} 张，共 ${photos.length} 张。可拖动或用左右方向键调整顺序，Home 移至首位，End 移至末位`}
           onPointerDown={event => startDrag(event, id)} onPointerMove={updateDrag}
           onPointerUp={finishDrag} onPointerCancel={finishDrag} onLostPointerCapture={finishDrag}
           onKeyDown={event => {
+            if (event.key === 'Escape' && drag.current) {
+              event.preventDefault();
+              cancelDrag();
+              return;
+            }
             const target = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: photos.length - 1 }[event.key];
             if (target == null) return;
             event.preventDefault();
-            move(id, target);
+            move(id, target, true);
           }}>
           <PickerThumbnail photo={photo} />
           <span className="news-picker-selection-position" aria-hidden="true">{index + 1}</span>
@@ -146,6 +158,9 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
             onClick={() => move(id, index + 1)}><IconChevronRight /></button>
           <button type="button" aria-label={`查看原图 ${id}`} onClick={() => onPreview(photo)}><Maximize2 aria-hidden="true" /></button>
           <button type="button" aria-label={`移除照片 ${id}`} onClick={() => remove(id, index)}><IconClose /></button>
+          {photos.length > 1 && <button type="button" className="news-picker-move-first"
+            aria-label={`将照片 ${id} 移至首位`} disabled={index === 0}
+            onClick={() => move(id, 0, true)}>移至首位</button>}
         </div>
       </li>;
     })}
@@ -154,12 +169,13 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
 
 // Only mounted while open. Aborted requests cannot replace a newer album or search.
 export default function NewsPhotoPicker(props) {
-  return <ScopedNewsPhotoPicker key={props.workspaceId || 'legacy'} {...props} />;
+  return <ScopedNewsPhotoPicker key={`${props.workspaceId || 'legacy'}:${props.single ? 'single' : 'multi'}`} {...props} />;
 }
 
-function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm, onClose }) {
-  const [selected, setSelected] = React.useState(() => mergeNewsPhotos(photos));
-  const [materials] = React.useState(() => mergeNewsPhotos(materialPhotos || []));
+function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = false, maxPhotos = NEWS_PHOTO_LIMIT, onConfirm, onClose }) {
+  const limit = Math.max(0, Math.min(NEWS_PHOTO_LIMIT, Math.trunc(maxPhotos) || 0));
+  const [selected, setSelected] = React.useState(() => single ? [] : mergeNewsPhotos(photos).slice(0, limit));
+  const [materials, setMaterials] = React.useState(() => mergeNewsPhotos(materialPhotos || []));
   const [stationPhotos, setStationPhotos] = React.useState([]);
   const [source, setSource] = React.useState(() => materials.some(row => !selected.some(p => p.id === row.id)) ? 'materials' : 'albums');
   const sources = [
@@ -174,14 +190,39 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   const [limitNotice, setLimitNotice] = React.useState(false);
   const [preview, setPreview] = React.useState(null);
   const clearRef = React.useRef(null);
+  const pickerRef = React.useRef(null);
+  const focusSearchFromEmpty = React.useRef(false);
+  const confirmRef = React.useRef(null);
+  const selectionId = React.useId();
   const confirmingRequest = React.useRef(null);
   const [confirming, setConfirming] = React.useState(false);
   const [confirmNotice, setConfirmNotice] = React.useState('');
   const [unavailableIds, setUnavailableIds] = React.useState([]);
   React.useLayoutEffect(() => () => confirmingRequest.current?.abort(), []);
-  const selectedOrder = React.useMemo(() => new Map(selected.map((photo, index) => [photo.id, index + 1])), [selected]);
+  const selectedOrder = React.useMemo(() => new Map(selected.map((photo, index) => [photo.id, single ? '✓' : index + 1])), [selected, single]);
+  const needsPhoto = single && selected.length !== 1;
+  // Entering or leaving an album unmounts the button that opened the next view.
+  React.useLayoutEffect(() => {
+    if (!single || document.activeElement !== document.body) return;
+    pickerRef.current.querySelector(album ? '.news-picker-path button' : '.news-picker-toolbar [aria-pressed="true"]')?.focus();
+  }, [single, album]);
+
+  // Loading disables the submit button. Recover lost focus without interrupting a new choice.
+  React.useLayoutEffect(() => {
+    if (!single || !confirmNotice || (document.activeElement !== document.body && document.activeElement !== confirmRef.current)) return;
+    const picker = pickerRef.current;
+    const target = needsPhoto
+      ? picker.querySelector('.news-picker-photo') || picker.querySelector('.news-picker-toolbar [aria-pressed="true"]')
+      : confirmRef.current;
+    target?.focus();
+  }, [single, confirmNotice, needsPhoto]);
   const headers = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const browsingAlbums = source === 'albums' && !album;
+  React.useLayoutEffect(() => {
+    if (!focusSearchFromEmpty.current) return;
+    focusSearchFromEmpty.current = false;
+    if (browsingAlbums) pickerRef.current?.querySelector('.news-picker-toolbar input')?.focus();
+  }, [browsingAlbums]);
   const albumPages = useAlbumPages(keyword, { enabled: browsingAlbums, headers });
   const filteredSection = albumSections && section !== 'all'
     ? section === 'unassigned' ? section : section.startsWith('id:') ? parseRecordId(section.slice(3)) || undefined : undefined
@@ -220,18 +261,23 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
     setConfirming(false);
     setConfirmNotice('');
   };
-  const confirm = async () => {
+  React.useLayoutEffect(() => {
+    if (selected.length <= limit) return;
+    resetConfirmation();
+    setSelected(selected.slice(0, limit));
+    setLimitNotice(true);
+  }, [selected, limit]);
+  const checkPhotos = async (candidates, onChecked, failure = '暂时无法核对所选照片，请重试。') => {
     if (confirmingRequest.current) return;
-    if (!selected.length) { onConfirm([]); return; }
     const controller = new AbortController();
     confirmingRequest.current = controller;
     setConfirming(true);
     setConfirmNotice('');
     let current;
     try {
-      current = await readableStationPhotos(selected, { workspaceId, signal: controller.signal, requireScopedProjection: true });
+      current = await readableStationPhotos(candidates, { workspaceId, signal: controller.signal, requireScopedProjection: true });
     } catch {
-      if (!controller.signal.aborted) setConfirmNotice('暂时无法核对所选照片，请重试。');
+      if (!controller.signal.aborted) setConfirmNotice(failure);
       return;
     } finally {
       if (confirmingRequest.current === controller) {
@@ -239,19 +285,40 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
         if (!controller.signal.aborted) setConfirming(false);
       }
     }
-    if (controller.signal.aborted) return;
+    if (!controller.signal.aborted) onChecked(current);
+  };
+  const retryMaterials = () => checkPhotos(materials, current => {
+    if (!current.length) {
+      setConfirmNotice('重新核验后仍无可用配图，请从相册选图。');
+      return;
+    }
+    // Restore only freshly authorized records. Picking and confirming remain separate.
+    const restored = new Map(current.map(photo => [photo.id, photo]));
+    setMaterials(previous => previous.map(photo => restored.get(photo.id) || photo));
+    setUnavailableIds(previous => previous.filter(id => !restored.has(id)));
+  }, '暂时无法核验本稿配图，请重试。');
+  const finishConfirmation = current => {
     const currentIds = new Set(current.map(photo => photo.id));
     const removed = selected.flatMap((photo, index) => currentIds.has(photo.id) ? [] : [{ id: photo.id, position: index + 1 }]);
     setSelected(current);
     setLimitNotice(false);
     if (removed.length) {
       setUnavailableIds(previous => [...previous, ...removed.map(photo => photo.id)]);
+      if (single) {
+        setConfirmNotice('这张照片在当前小组已不可用，请重新选图。');
+        return;
+      }
       const positions = removed.map(photo => photo.position).join('、');
       const prompt = current.length ? '请核对剩余选择后继续。' : '请重新选图，或确认清空。';
       setConfirmNotice(`原第 ${positions} 张照片在当前小组已不可用，已移除。${prompt}`);
       return;
     }
     onConfirm(current);
+  };
+  const confirm = () => {
+    if (needsPhoto || confirmingRequest.current) return;
+    if (!selected.length) { onConfirm([]); return; }
+    return checkPhotos(selected, finishConfirmation);
   };
 
   const remove = id => {
@@ -261,9 +328,9 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   };
   const choose = photo => {
     if (selectedOrder.has(photo.id)) remove(photo.id);
-    else if (selected.length < NEWS_PHOTO_LIMIT) {
+    else if (single ? limit > 0 : selected.length < limit) {
       resetConfirmation();
-      setSelected(previous => mergeNewsPhotos(previous, [photo]));
+      setSelected(previous => single ? [photo] : mergeNewsPhotos(previous, [photo]));
       setLimitNotice(false);
     }
     else setLimitNotice(true);
@@ -281,24 +348,44 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
   };
   const selectVisible = () => {
     resetConfirmation();
-    setLimitNotice(selected.length + visibleRows.filter(photo => !selectedOrder.has(photo.id)).length > NEWS_PHOTO_LIMIT);
-    setSelected(previous => mergeNewsPhotos(previous, visibleRows));
+    // Paged rows are already normalized and unique by ID.
+    const next = [...selected];
+    for (const photo of visibleRows) {
+      if (selectedOrder.has(photo.id)) continue;
+      if (next.length >= limit) {
+        setLimitNotice(true);
+        break;
+      }
+      next.push(photo);
+    }
+    if (next.length !== selected.length) setSelected(next);
   };
   const loadingText = source === 'materials' ? '正在读取配图…' : source === 'station' ? '正在核对中转站照片…' : album ? '正在读取照片…' : '正在读取相册…';
   const emptyText = source === 'materials' ? '暂无配图' : source === 'station' ? '中转站暂无当前小组可用的照片' : album ? '相册暂无照片' : '没有找到相册';
 
   return <>
-    <Modal visible className="news-photo-picker" title="选择活动照片" width={820} onCancel={onClose} footer={
+    <Modal visible className="news-photo-picker" title={single ? '选择替换照片' : '选择活动照片'} width={820} onCancel={onClose} footer={
       <div className="news-picker-bottom">
-        <SelectedPhotos photos={selected} onMove={move} onRemove={remove} onPreview={setPreview} clearRef={clearRef} />
+        {!single && <SelectedPhotos photos={selected} onMove={move} onRemove={remove} onPreview={setPreview} clearRef={clearRef} />}
         {confirmNotice && <p role="alert" className="news-picker-message">{confirmNotice}</p>}
         <div className="news-picker-footer">
-          <span role="status">已选 {selected.length} / {NEWS_PHOTO_LIMIT} 张{limitNotice ? '，已达上限' : ''}</span>
-          <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); setLimitNotice(false); }}>清空选择</Button>
-          <Button type="primary" loading={confirming} onClick={confirm}>使用所选照片</Button>
+          {single ? <>
+            <span role="status" id={selectionId} aria-atomic="true">
+              {!limit ? '已达上限，无法再添加照片' : confirming ? '正在核对照片权限…' : selected.length ? `已选照片 ${selected[0].id}，可换选` : '请选择一张照片'}
+            </span>
+            {selected.length > 0 && <Button theme="borderless" disabled={confirming} aria-describedby={selectionId}
+              onClick={() => setPreview(selected[0])}>查看原图</Button>}
+          </> : <>
+            <span role="status">已选 {selected.length} / {limit} 张{!limit || (limitNotice && selected.length === limit) ? '，已达上限' : ''}</span>
+            <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); setLimitNotice(false); }}>清空选择</Button>
+          </>}
+          <Button type="primary" ref={single ? confirmRef : undefined} aria-describedby={single ? selectionId : undefined}
+            disabled={needsPhoto} loading={confirming} onClick={confirm}>
+            {single ? '确认更换' : '使用所选照片'}
+          </Button>
         </div>
       </div>}>
-      <div className="news-picker">
+      <div className="news-picker" ref={pickerRef}>
         <div className="news-picker-toolbar" data-with-materials={materials.length > 0 || undefined}>
           <SegmentedControl label="照片来源" value={source} options={sources}
             onChange={value => {
@@ -310,9 +397,10 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
         </div>
         {album ? <>
           <div className="news-picker-path">
-            <Button icon={<IconChevronLeft />} size="small" theme="borderless" onClick={() => openAlbum(null)}>相册</Button>
+            <Button icon={<IconChevronLeft />} size="small" theme="borderless" aria-label={single ? '返回相册列表' : undefined}
+              onClick={() => openAlbum(null)}>相册</Button>
             <strong>{album.projectName || album.name || album.title}</strong>
-            <Button size="small" theme="borderless" disabled={busy || !visibleRows.length} onClick={selectVisible}>选择本页</Button>
+            {!single && <Button size="small" theme="borderless" disabled={busy || !visibleRows.length} onClick={selectVisible}>选择本页</Button>}
           </div>
           {hasTimeline && <div className="news-picker-timeline">
             <label>时间线环节 <select value={section} onChange={event => setSection(event.target.value)}>
@@ -338,7 +426,14 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, onConfirm,
         {source === 'station' && !busy && !pages.error && hasMore && !rows.length &&
           <p className="news-picker-message">已核对的照片在当前小组不可用，可继续加载。</p>}
         <div className="news-picker-pagination">
-          <PageControls pages={pages} loadingText={loadingText} emptyText={section === 'all' ? emptyText : ''} />
+          {source === 'materials' && !busy && !pages.error && !visibleRows.length ? <>
+            <p role="status">本稿配图暂不可用，可切换到相册选图。</p>
+            <Button onClick={() => {
+              focusSearchFromEmpty.current = true;
+              setSource('albums');
+            }}>从相册选图</Button>
+            <Button disabled={confirming} onClick={retryMaterials}>重新核验本稿配图</Button>
+          </> : <PageControls pages={pages} loadingText={loadingText} emptyText={section === 'all' ? emptyText : ''} />}
         </div>
       </div>
     </Modal>

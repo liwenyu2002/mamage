@@ -68,7 +68,16 @@ function visibleEntries(layout, range, pins) {
   return [...entries].sort((a, b) => a.position - b.position);
 }
 
-export default function AlbumPhotoWindow({ items, renderItem, className, columns, ratioFor, focusIndex, anchorIndex, openerIndex, showAll, footerHeight = 0 }) {
+const WindowCard = React.memo(function WindowCard({ entry, renderItem }) {
+  const { item, top, left, width, height } = entry;
+  const card = React.useMemo(() => renderItem(item.src, item.idx), [item, renderItem]);
+  return React.cloneElement(card, {
+    'data-window-photo': item.idx,
+    style: { ...card.props.style, position: 'absolute', top, left, width, height },
+  });
+});
+
+export default function AlbumPhotoWindow({ items, renderItem, keyForIndex, className, columns, ratioFor, focusIndex, anchorIndex, openerIndex, showAll, footerHeight = 0 }) {
   const root = React.useRef(null);
   const pendingTab = React.useRef(null);
   const previousLayout = React.useRef(null);
@@ -77,7 +86,6 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
   const [range, setRange] = React.useState({ top: 0, bottom: 0 });
   const [focusedIndex, setFocusedIndex] = React.useState(null);
   const [draggedIndex, setDraggedIndex] = React.useState(null);
-  const positionByIndex = React.useMemo(() => new Map(items.map((item, index) => [item.idx, index])), [items]);
   const layout = React.useMemo(() => tracks && placeItems(items, tracks, ratioFor, footerHeight), [items, tracks, ratioFor, footerHeight]);
 
   React.useLayoutEffect(() => {
@@ -121,6 +129,9 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
       cleanup();
     };
     for (const event of events) window.addEventListener(event, interrupt, { passive: true });
+    // A zoom or rotation can put this section entirely outside the old range.
+    // Commit its visible cards before paint, then correct any late sidebar resize.
+    restore();
     frame = requestAnimationFrame(() => {
       // Route restoration can apply its saved offset as the resized document commits.
       frame = requestAnimationFrame(() => {
@@ -173,11 +184,12 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
         return;
       }
       setRange(previous => previous.top === top && previous.bottom === bottom ? previous : { top, bottom });
+      return true;
     };
     const scheduleRange = () => { if (!frame) frame = requestAnimationFrame(updateRange); };
     const syncRange = () => {
       cancelAnimationFrame(frame);
-      updateRange();
+      return updateRange();
     };
     syncVisibleRange.current = syncRange;
     const onScroll = () => { if (nearViewport) scheduleRange(); };
@@ -197,9 +209,12 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
     updateRange();
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(onResize);
     resize?.observe(node);
-    const intersection = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(([entry]) => {
-      nearViewport = entry.isIntersecting;
+    const intersection = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver(entries => {
+      nearViewport = entries[entries.length - 1].isIntersecting;
       if (nearViewport) scheduleRange();
+      // A queued exit can describe the old geometry from before anchor restoration.
+      // Recheck just the active section instead of unmounting its visible cards.
+      else if (galleryAnchors.get(gallery)?.node === node) nearViewport = Boolean(syncRange());
       else {
         cancelAnimationFrame(frame);
         frame = 0;
@@ -223,15 +238,15 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
     };
   }, [className, columns]);
 
-  const cardIndex = target => {
+  const cardIndex = React.useCallback(target => {
     const card = target?.closest?.('[data-window-photo]');
     return card && root.current?.contains(card) ? Number(card.dataset.windowPhoto) : null;
-  };
+  }, []);
   const buttons = card => [...(card?.querySelectorAll('button:not([disabled]):not([tabindex="-1"])') ?? [])];
   const handleTab = event => {
     if (event.key !== 'Tab' || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
     const card = event.target.closest('[data-window-photo]');
-    const position = positionByIndex.get(cardIndex(event.target));
+    const position = layout?.byIndex.get(cardIndex(event.target))?.position;
     if (position === undefined) return;
     const cardButtons = buttons(card);
     const atEdge = event.shiftKey ? event.target === card || event.target === cardButtons[0]
@@ -255,6 +270,11 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
     target?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }, [focusedIndex]);
 
+  React.useLayoutEffect(() => {
+    // A refresh can move the focused photo without firing a new focus event.
+    if (!pendingTab.current) setFocusedIndex(cardIndex(document.activeElement));
+  }, [items, cardIndex]);
+
   const entries = layout && (showAll ? [...layout.byIndex.values()] : visibleEntries(layout, range,
     [focusIndex, anchorIndex, openerIndex, focusedIndex, draggedIndex, cardIndex(pendingTab.current?.from)]));
   return <div ref={root} className={`${className} album-photo-window${layout && ratioFor ? ' album-photo-window--masonry' : ''}`}
@@ -263,12 +283,6 @@ export default function AlbumPhotoWindow({ items, renderItem, className, columns
     onBlurCapture={event => setFocusedIndex(cardIndex(event.relatedTarget))}
     onDragStart={event => { if (!event.defaultPrevented) setDraggedIndex(cardIndex(event.target)); }}
     onDragEndCapture={() => setDraggedIndex(null)} onKeyDown={handleTab}>
-    {entries ? entries.map(({ item, top, left, width, height }) => {
-      const card = renderItem(item.src, item.idx);
-      return React.cloneElement(card, {
-        'data-window-photo': item.idx,
-        style: { ...card.props.style, position: 'absolute', top, left, width, height },
-      });
-    }) : null}
+    {entries?.map(entry => <WindowCard key={keyForIndex(entry.item.idx)} entry={entry} renderItem={renderItem} />)}
   </div>;
 }

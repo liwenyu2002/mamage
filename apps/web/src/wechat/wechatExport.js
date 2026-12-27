@@ -1,7 +1,8 @@
 // Keep clipboard compatibility transformations separate from the canvas and preview.
 import { copyContent } from '../utils/clipboard';
 import { hasAsciiControl } from '../utils/asciiControl';
-import { dequoteWeChatCssUrls, docToHtmlRaw, safeLayoutHref, sanitizeWechatHtml, unproxyWeChatImages } from './docModel';
+import { BACKGROUND_IMAGE, COPY_IMAGE_SRC, RAW_CROP_STYLE, backgroundPhoto, dequoteWeChatCssUrls,
+  docToHtmlRaw, removeRawSizingImages, safeLayoutHref, sanitizeWechatHtml, unproxyWeChatImages } from './docModel';
 import { galleryDeliveryUrl, galleryOriginalId, isGalleryImageAddress, photoAddress, PHOTO_SOURCE_BATCH,
   requestOriginalBatch, withGalleryPhotoId } from '../utils/galleryOriginals';
 import { assertCurrentSession, getToken, sessionHeaders, tabWorkspaceHeaders } from '../services/sessionToken';
@@ -16,15 +17,7 @@ function clipboardTemplate(html) {
   return template;
 }
 
-const COPY_IMAGE_SRC = /^(?:https?:\/\/|\/(?!\/)|data:image\/(?:png|jpeg|webp|gif);base64,)/i;
 const SVG_METADATA = new Set(['title', 'desc', 'metadata', 'defs', 'script', 'style']);
-const BACKGROUND_IMAGE = /(?:^|;)\s*background-image\s*:\s*url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)\s*(?:!important\s*)?(?=;|$)/i;
-
-function backgroundPhoto(node) {
-  const match = BACKGROUND_IMAGE.exec(node.getAttribute('style') || '');
-  const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
-  return COPY_IMAGE_SRC.test(src) ? src : '';
-}
 
 function copyPicture(node, src) {
   const image = node.ownerDocument.createElement('img');
@@ -121,6 +114,7 @@ function flattenSvg(svg) {
 }
 
 function preserveClipboardBlocks(fragment, raw) {
+  if (raw) removeRawSizingImages(fragment);
   let flattenedSvg = false, retainedSvgCrop = false;
   for (const svg of fragment.querySelectorAll('svg')) {
     if (!fragment.contains(svg) || svg.parentElement?.closest('svg')) continue;
@@ -132,17 +126,7 @@ function preserveClipboardBlocks(fragment, raw) {
     const background = backgroundPhoto(node);
     if (!background) continue;
     const originalStyle = node.getAttribute('style');
-    if (raw && /(?:^|;)\s*background-(?:size|position)\s*:/i.test(originalStyle)) {
-      // These hidden images are sizing placeholders, not image placements.
-      for (const image of node.querySelectorAll('img[style]')) {
-        let owner = image.parentElement;
-        while (owner && !backgroundPhoto(owner)) owner = owner.parentElement;
-        if (owner === node && /(?:^|;)\s*(?:opacity\s*:\s*0(?:\.0+)?|visibility\s*:\s*hidden)\s*(?:!important\s*)?(?:;|$)/i.test(image.getAttribute('style'))) {
-          image.remove();
-        }
-      }
-      continue;
-    }
+    if (raw && RAW_CROP_STYLE.test(originalStyle)) continue;
     const style = originalStyle.replace(BACKGROUND_IMAGE, '').replace(/^;\s*/, '');
     node.setAttribute('style', style);
     node.prepend(copyPicture(node, background));
@@ -367,7 +351,9 @@ function clipboardArticle(doc, options) {
     }
     if (!missing && (simplifiedStyle || (!duplicate && !reordered))) restoreClipboardDescriptions(node, items);
     restoreImageLinks(node, items, false, true);
-    imageSources.push(...urls);
+    // Image cards receive their placement IDs above. Inspect the URLs actually
+    // copied, while retaining the pre-mark comparison for style fallbacks.
+    imageSources.push(...(items.some(item => item.block.photoId) && !raw ? imageSourcesIn(node) : urls));
     imageCount += sources.length;
     if (missing || hasPlaceholder || simplifiedStyle || flattenedSvg || retainedSvgCrop) diagnostics.push({
       index: items[0].index, missingImages: missing, hasPlaceholder, simplifiedStyle, flattenedSvg, retainedSvgCrop,
@@ -384,6 +370,14 @@ function clipboardArticle(doc, options) {
  */
 const MISSING_GALLERY_SOURCE = new Set(['PHOTO_NOT_FOUND', 'PHOTO_ORIGINAL_UNAVAILABLE', 'PHOTOS_ONLY']);
 
+// undefined = not managed here, null = needs renewal but lacks a usable ID.
+export function deliveryPhotoId(src, photoId) {
+  if (!src || !src.includes('?')) return undefined;
+  const url = photoAddress(src);
+  if (isGalleryImageAddress(url) && url.searchParams.has('ma')) return galleryOriginalId(src, photoId);
+  return undefined;
+}
+
 async function prepareWechatImages(html, { preview = false, workspaceId, signal } = {}) {
   const retry = preview ? '重新选图后再生成手机预览' : '重新选图后再复制';
   const startedAt = Date.now();
@@ -391,13 +385,13 @@ async function prepareWechatImages(html, { preview = false, workspaceId, signal 
   resolveClipboardLinks(template.content, window.location.href);
   const images = [...template.content.querySelectorAll('img,image,[style]')].flatMap(element => {
     const src = clipboardImageUrl(element);
-    return src ? [{ element, src, address: photoAddress(src), id: galleryOriginalId(src) }] : [];
+    return src ? [{ element, src, id: deliveryPhotoId(src) }] : [];
   });
   const placements = new Map();
   for (const [index, image] of images.entries()) {
-    if (!isGalleryImageAddress(image.address) || !image.address.searchParams.has('ma')) continue;
+    if (image.id === undefined) continue;
     if (!image.id) throw Object.assign(new Error(`第 ${index + 1} 张配图无法核对图库编号，请${retry}`),
-      { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions: [index + 1] });
+      { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions: [index + 1], photoIds: [null] });
     if (!placements.has(image.id)) placements.set(image.id, []);
     placements.get(image.id).push({ ...image, index });
   }
@@ -414,10 +408,10 @@ async function prepareWechatImages(html, { preview = false, workspaceId, signal 
     const ids = [...placements.keys()];
     const headers = sessionHeaders(token, { 'Content-Type': 'application/json' });
     const deadline = requestDeadline(signal, 12000);
-    function unavailable(batch) {
+    function unavailable(batch, identified = true) {
       const positions = batch.flatMap(id => placements.get(id).map(image => image.index + 1)).sort((a, b) => a - b);
       return Object.assign(new Error(`第 ${positions.join('、')} 张图库配图无法核对或已失效，请在画布${retry}`),
-        { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions });
+        { code: 'WECHAT_CLIPBOARD_PHOTO_UNAVAILABLE', positions, photoIds: identified ? batch : undefined });
     }
     async function refresh(batch) {
       check();
@@ -425,7 +419,8 @@ async function prepareWechatImages(html, { preview = false, workspaceId, signal 
       try { urls = await requestOriginalBatch(batch, headers, deadline.signal); }
       catch (error) {
         check();
-        if (batch.length === 1 || !MISSING_GALLERY_SOURCE.has(error.code)) throw unavailable(batch);
+        if (!MISSING_GALLERY_SOURCE.has(error.code)) throw unavailable(batch, false);
+        if (batch.length === 1) throw unavailable(batch);
         const middle = Math.ceil(batch.length / 2);
         await refresh(batch.slice(0, middle));
         await refresh(batch.slice(middle));

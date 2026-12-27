@@ -67,7 +67,11 @@ async function testColors(browser, unavailable) {
 }
 
 async function main() {
-  const browser = await chromium.launch({ args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] });
+  // Headless Chromium may disable WebGL by default. Exercise the engine here,
+  // not the CSS fallback covered separately in the appearance suite.
+  const browser = await chromium.launch({ args: [
+    '--enable-gpu', '--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND',
+  ] });
   try {
     for (const mode of [null, 'null', 'throw']) await testColors(browser, mode);
     console.log('Glass colour resolution passed');

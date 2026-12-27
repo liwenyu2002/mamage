@@ -28,7 +28,7 @@ const { wechatDraftKey, wechatAiDraftKey, wechatImportKey, hasWechatDraft } = lo
 const { articleBlocks, resolveNewsPhotos, changeArticleBlock, articleBodyMarkdown, withoutImageCaptions, withoutImageGroupMarkers, normalizeReviewCredits, renderDraftArticle } = load('src/utils/newsArticle.js');
 const { freezeContent, materializeLayout, templateLayout, contentSignature, workflowKey, addObservedBrandAssets, normalizeLayoutLibrary, mergeContentIntoLayout, layoutToMarkdown, writeLayoutToContent, workflowDraftForStorage } = load('src/utils/wechatWorkflow.js');
 const { revisionSource, revisionPhotoReferences, applyRevision, revisionTarget, contextualRevisionTarget, revisionContinuation, REVISION_ACTIONS } = load('src/utils/newsRevision.js');
-const { sourceRanges, floatingPosition } = load('src/utils/newsEditorSelection.js');
+const { sourceRanges, floatingPosition, editorInsertionGaps } = load('src/utils/newsEditorSelection.js');
 const { editorDocument, editorMarkdown, editorSelection, editorPhotoGroups, changeEditorImageGroup, moveEditorPhoto } = load('src/utils/newsEditorModel.js');
 const { photoDropPlacement } = load('src/utils/newsEditorPhotoDrag.js');
 const { imageGroupMarker, parseImageGroupMarker, MAX_WECHAT_GROUP_PHOTOS } = load('src/utils/newsImageGroups.js');
@@ -62,6 +62,9 @@ test('preview preserves authored indentation and encoded URLs when repairing leg
   const href = 'https://campus.test:8080/a%28B%29.jpg?title=A%26B';
   const text = '  - 项目\n    - 子项\n\n\u3000正文＃保留\n\n~~~text\n＃示例\n~~~';
   assert.equal(normalizeDraftMarkdown('＃标题\n' + text), '# 标题\n' + text);
+  for (const topic of ['#校园初雪#', '＃校园初雪＃', '#新生杯# #校园生活#', '#现场花絮# 来看看吧']) {
+    assert.equal(normalizeDraftMarkdown(topic), topic);
+  }
   assert.equal(normalizeDraftMarkdown(`![我的图说](![旧图说](${href}))`), `![我的图说](${href})`);
   assert.equal(normalizeDraftMarkdown(`![](${encodeURIComponent('![原题](' + href + ')')})`), `![原题](${href})`);
   assert.equal(normalizeDraftMarkdown(`![原图](${href})`), `![原图](${href})`);
@@ -110,6 +113,270 @@ test('Word credits follow the actual manuscript images and preserve authored byl
   assert.equal(newsPhotoSupplyLine('![归属不清](/copy.jpg)\n\n![缺失](PHOTO:99)', photos), '');
   assert.equal(newsPhotoSupplyLine('![一](PHOTO:1)\n\n**摄影：编辑确认的姓名**', photos), '');
 });
+
+test('Word credits and preview descriptions follow the placed link when one ID has multiple sources', () => {
+  const { indexArticleDescriptions, withArticleDescriptions } = load('src/utils/newsPhotoSelection.js');
+  const selected = { id: 7, url: '/a(1).png', thumbUrl: '/thumb/a.png', photographerName: '甲', altText: '开幕现场' };
+  const placed = { id: 7, url: '/b.png', photographer_name: '乙', alt: '闭幕现场', caption: '旧图注' };
+  const photos = [selected, placed];
+  const first = '![手改图注](/a%281%29.png)';
+  const second = '![另一张](PHOTO:7)';
+  assert.equal(newsPhotoSupplyLine(first, photos), '供图：甲');
+  assert.equal(newsPhotoSupplyLine(second, photos), '供图：乙');
+  assert.equal(newsPhotoSupplyLine(first + '\n\n' + second, photos), '供图：甲、乙');
+  assert.equal(newsPhotoSupplyLine('![缩略图](/thumb/a.png)', photos), '供图：甲');
+  assert.equal(newsPhotoSupplyLine(first + '\n\n摄影：李明。', photos), '');
+  const describe = indexArticleDescriptions(withArticleDescriptions(photos, [placed]));
+  assert.equal(describe('/a%281%29.png'), '开幕现场');
+  assert.equal(describe('PHOTO:7'), '闭幕现场');
+  assert.equal(describe('/b.png'), '闭幕现场');
+  assert.equal(withArticleDescriptions([{ id: 7, url: '/a.png' }], [placed])[0].altText, undefined);
+});
+
+test('Word credits reject conflicting names and unverified placements but accept renewed gallery links', t => {
+  const previous = global.window;
+  global.window = { location: { origin: 'https://campus.test' } };
+  t.after(() => { if (previous === undefined) delete global.window; else global.window = previous; });
+  const photo = { id: 7, url: '/api/image/a.png?ma=fresh', photographerName: '甲' };
+  const photos = [photo, { id: 7, url: '/b.png', photographerName: '乙' }];
+  const image = '![手改图注](/api/image/a.png?ma=old#mamage-photo=7)';
+  assert.equal(newsPhotoSupplyLine(image, photos), '供图：甲');
+  assert.equal(newsPhotoSupplyLine(image.replace('a.png', 'other.png'), photos), '');
+  assert.equal(newsPhotoSupplyLine(image.replace('photo=7', 'photo=8'), photos), '');
+  assert.equal(newsPhotoSupplyLine(image, [photo, { ...photo, photographerName: '乙' }]), '');
+  assert.equal(newsPhotoSupplyLine(image, [photo, { ...photo, url: '/api/image/a.png?ma=old', photographerName: '乙' }]), '');
+  assert.equal(newsPhotoSupplyLine('![未署名](/b.png)', [photo, { id: 7, url: '/b.png' }]), '');
+});
+
+test('Word credits never recover a cleared gallery name from old placements of the same photo', t => {
+  const previous = global.window;
+  global.window = { location: { origin: 'https://campus.test' } };
+  t.after(() => { if (previous === undefined) delete global.window; else global.window = previous; });
+  const current = { id: 7, url: '/api/image/a.png?ma=fresh' };
+  const old = { id: 7, url: '/api/image/a.png?ma=old', photographer_name: '旧姓名' };
+  for (const href of ['PHOTO:7', current.url, old.url + '#mamage-photo=7']) {
+    const image = `![手写图说](${href})`;
+    for (const fields of [{}, { photographerName: '' }, { photographer_name: '  ' },
+      { photographerName: null, photographer_name: '历史别名' }]) {
+      assert.equal(newsPhotoSupplyLine(image, [{ ...current, ...fields }, old]), '', href);
+    }
+    assert.equal(newsPhotoSupplyLine(image, [{ ...current, photographerName: '新姓名' }, { ...old, photographer_name: '' }]), '供图：新姓名');
+    assert.equal(newsPhotoSupplyLine(image, [old]), '供图：旧姓名');
+  }
+  const other = { id: 8, url: '/b.png', photographerName: '另一位' };
+  assert.equal(newsPhotoSupplyLine('![甲](PHOTO:7)\n\n![乙](PHOTO:8)', [current, other, old]), '供图：另一位');
+});
+
+test('Word credits respect punctuated bylines without mistaking reported speech for a credit', () => {
+  const photos = [{ id: 1, url: '/a.png', photographerName: '图库账号' }];
+  const auto = line => newsPhotoSupplyLine('![现场](/a.png)\n\n' + line, photos);
+  for (const byline of ['摄影：李明。', '摄影 李明。', '**摄影：李明、王芳。**', '供图：校团委。',
+    '文字：王芳  \n摄影：李明。\n编辑：校报', '图片来源：校融媒体中心。']) {
+    assert.equal(auto(byline), '', byline);
+  }
+  for (const prose of ['摄影 李明表示。', '摄影：李明发言。', '摄影 李明介绍了拍摄过程。',
+    '摄影：李明在7月8日记录活动。', '摄影：李明表示，活动很精彩。',
+    '摄影 李明说：“欢迎大家。”', '编辑：王芳。', '摄影比赛结束。']) {
+    assert.equal(auto(prose), '供图：图库账号', prose);
+  }
+});
+
+test('Word credits recognise HTML bylines without treating prose, examples or photo labels as credits', () => {
+  const photos = [{ id: 1, url: '/a.png', photographerName: '图库账号' }];
+  const auto = line => newsPhotoSupplyLine('![现场](PHOTO:1)\n\n' + line, photos);
+  for (const byline of ['<p>供图：李明</p>', '<section><span>摄</span>影：李明</section>',
+    '<strong>摄影：李明</strong>', '文字：王芳<br>摄影：李明', '编辑：王芳<BR />供图：校团委。',
+    '<div>活动结束。</div><div>摄影&nbsp;李明</div>', '<p><b>供图</b>：校团委</p>', '**编辑：王芳<br/>供图：李明**']) {
+    assert.equal(auto(byline), '', byline);
+  }
+  for (const prose of ['<p>校报组织供图培训。</p>', '<p>现场介绍了<span>供图</span>流程。</p>',
+    '<p>摄影：李明表示，活动很精彩。</p>', '<p title="供图：甲">现场</p>',
+    '<pre>供图：甲</pre>', '<blockquote>摄影：李明</blockquote>', '<figcaption>供图：示例</figcaption>',
+    '<!-- 供图：甲 -->', '`<p>供图：甲</p>`', '<p><code>供图：甲</code></p>']) {
+    assert.equal(auto(prose), '供图：图库账号', prose);
+  }
+});
+
+function offlineWordExport(t) {
+  const { exportNewsDocx } = load('src/utils/newsWordExport.js');
+  const cheerio = Module.createRequire(path.resolve(__dirname, '../../server/package.json'))('cheerio');
+  const session = load('src/services/sessionToken.js');
+  t.mock.method(session, 'getToken', () => null);
+  t.mock.method(session, 'assertCurrentSession', () => {});
+  t.mock.method(load('src/utils/downloadBlob.js'), 'downloadBlob', () => {});
+  const readImage = t.mock.method(load('src/utils/imageFile.js'), 'readImageFile', async src => {
+    if (src === '/b.png') throw new Error('expired');
+    return { format: 'png', blob: new Blob([Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')]) };
+  });
+  for (const key of ['DOMParser', 'Image']) {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => {
+      if (previous) Object.defineProperty(globalThis, key, previous);
+      else delete globalThis[key];
+    });
+  }
+  globalThis.Image = class { naturalWidth = 1; naturalHeight = 1; async decode() {} };
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const $ = cheerio.load(html);
+      for (const node of $('*')) {
+        Object.defineProperty(node, 'tagName', { value: node.name.toUpperCase() });
+        for (const child of node.childNodes) if (child.nodeType === 3) child.textContent = child.data;
+        node.getAttribute = key => node.attribs[key] ?? null;
+        node.closest = selector => $(node).closest(selector)[0] || null;
+        node.parentElement = node.parent;
+        node.textContent = $(node).text();
+        node.querySelectorAll = selector => $(node).find(selector).toArray();
+        node.querySelector = selector => node.querySelectorAll(selector)[0] || null;
+      }
+      return { body: $('body')[0] };
+    }
+  };
+  return { exportNewsDocx, readImage };
+}
+
+test('新闻稿交付 Word 同图两处保留各自图说，仅为安全链接的图片生成点击关系', async t => {
+  const { exportNewsDocx, readImage } = offlineWordExport(t);
+  const url = 'https://campus.invalid/details/relay';
+  const html = '<figure><a href="javascript:alert(1)"><img src="/a.png" alt="图库描述"></a><figcaption>接力交棒</figcaption></figure>'
+    + '<figure><a href="' + url + '"><img src="/a.png" alt="图库描述"><figcaption>裁判复核</figcaption></a></figure>';
+  const blob = await exportNewsDocx({ title: '校运会接力赛', html });
+  const zip = await require('jszip').loadAsync(await blob.arrayBuffer());
+  const xml = await zip.file('word/document.xml').async('string');
+  const rels = await zip.file('word/_rels/document.xml.rels').async('string');
+  assert.deepEqual(readImage.mock.calls.map(call => call.arguments[0]), ['/a.png']);
+  const drawings = xml.match(/<w:drawing>.*?<\/w:drawing>/g);
+  assert.equal(drawings.length, 2);
+  assert.deepEqual([...xml.matchAll(/<w:t\b[^>]*>([^<]+)<\/w:t>/g)].map(m => m[1]), ['校运会接力赛', '接力交棒', '裁判复核']);
+  assert.doesNotMatch(drawings[0], /a:hlinkClick/);
+  const id = drawings[1].match(/<a:hlinkClick\b[^>]*r:id="([^"]+)"/)?.[1];
+  assert.ok(id);
+  const targets = rels.match(/<Relationship\b[^>]*\/hyperlink"[^>]*>/g);
+  assert.equal(targets.length, 1);
+  assert.ok(targets[0].includes('Id="' + id + '"') && targets[0].includes('Target="' + url + '"'));
+});
+
+test('新闻稿交付 Word 直接导出 Markdown 保留中文脚注原文', async t => {
+  const { exportNewsDocx } = offlineWordExport(t);
+  const blob = await exportNewsDocx({ markdown: '接力赛[^1]\n\n[^1]: 成绩复核后公布。' });
+  const zip = await require('jszip').loadAsync(await blob.arrayBuffer());
+  const xml = await zip.file('word/document.xml').async('string');
+  assert.match(xml, /接力赛\[\^1\]/);
+  assert.match(xml, /\[\^1\]: 成绩复核后公布。/);
+  assert.doesNotMatch(xml, /<w:hyperlink/);
+});
+
+test('Word credits omit the automatic line on partial export and retain the original manual credit', async t => {
+  const { exportNewsDocx } = offlineWordExport(t);
+  const photos = [{ id: 1, url: '/a.png', photographerName: '甲' }, { id: 2, url: '/b.png', photographerName: '乙' }];
+  const doc = async (markdown, sources = photos) => {
+    let missing = 0;
+    const blob = await exportNewsDocx({ markdown, photographerLine: newsPhotoSupplyLine(markdown, sources),
+      onImageUnavailable: () => { missing++; } });
+    const zip = await require('jszip').loadAsync(await blob.arrayBuffer());
+    const xml = await zip.file('word/document.xml').async('string');
+    assert.equal(missing, markdown.includes('/b.png') ? 1 : 0);
+    assert.equal((xml.match(/<w:drawing>/g) || []).length, markdown.includes('/a.png') ? 1 : 0);
+    return xml;
+  };
+  const both = '![开幕](/a.png)\n\n![交流](/b.png)';
+  const partial = await doc(both);
+  assert.match(partial, /【配图待补：交流】/);
+  assert.doesNotMatch(partial, /供图：/);
+  assert.doesNotMatch(await doc('![交流](/b.png)'), /供图：/);
+  for (const images of [both, '![开幕](/a.png)']) {
+    const manual = await doc(images + '\n\n摄影：李明。');
+    assert.equal(manual.split('摄影：李明。').length, 2);
+    assert.doesNotMatch(manual, /供图：/);
+  }
+  assert.match(await doc('![开幕](/a.png)'), /供图：甲/);
+  const duplicate = await doc('![手改图注](/a.png)', [photos[0], { ...photos[1], id: 1 }]);
+  assert.match(duplicate, /手改图注/);
+  assert.match(duplicate, /供图：甲/);
+  assert.doesNotMatch(duplicate, /供图：乙/);
+  for (const credit of ['<p>供图：李明</p>', '文字：王芳<br>摄影：李明']) {
+    const manual = await doc('![手写图说](/a.png)\n\n' + credit);
+    assert.equal(manual.split('李明').length, 2);
+    assert.match(manual, /手写图说/);
+    assert.doesNotMatch(manual, /供图：甲/);
+  }
+});
+
+test('Word credits and the review panel recognise the same photo bylines without changing the manuscript', () => {
+  const { articleToolItems } = load('src/utils/newsArticleTools.js');
+  const photos = [{ id: 1, url: '/photo.jpg', photographerName: '图库账号' }];
+  const image = '![现场](/photo.jpg)\n\n';
+  for (const [body, expected] of [
+    ['摄影 李明', '摄影 李明'],
+    ['文字 王芳  \n摄影　李明  \n编辑 校报', '摄影　李明'],
+    ['文字：王芳　摄影：李明　编辑：校报', '摄影：李明'],
+    ['文字 王芳    摄影 李明    编辑 校报', '摄影 李明'],
+    ['文字：甲（摄影：李明）', '（摄影：李明）'],
+    ['文字：甲；摄影：李明；编辑：乙', '摄影：李明'],
+    ['文：甲｜摄影：李明', '摄影：李明'],
+    ['- 摄影 李明', '- 摄影 李明'],
+    ['摄影\\|李明\n\n编辑：校报', '摄影\\|李明'],
+    ['**摄影**：李明', '**摄影**：李明'],
+    ['（通讯员 王芳）（摄影 李明）', '（摄影 李明）'],
+    ['图片来源／校团委', '图片来源／校团委'],
+    ['图源｜资料室', '图源｜资料室'],
+    ['文/图：李明', '文/图：李明'],
+  ]) {
+    const doc = editorDocument(image + body);
+    const selected = articleToolItems(doc, 'credits').map(({ from, to }) => doc.textBetween(from, to));
+    assert.equal(selected.filter(text => text === expected).length, 1, body);
+    assert.equal(newsPhotoSupplyLine(image + body, photos), '', body);
+    assert.equal(editorMarkdown(doc).markdown, image + body);
+  }
+  for (const body of ['文字 王芳\n编辑 校报', '摄影比赛开幕。', '师生参加摄影 李明专题讲座。', '图 1 校园活动',
+    '- ~~~\n  摄影 李明\n  ~~~',
+    '（摄影展现场）', '~~~\n摄影 李明\n~~~', '> 摄影 李明', '## 摄影 李明', '![现场（摄影 李明）](/photo.jpg)']) {
+    assert.equal(newsPhotoSupplyLine(image + body, photos), '供图：图库账号', body);
+  }
+});
+
+test('editing hand-written credits leaves same-name reporting in the body intact', () => {
+  const { articleToolItems } = load('src/utils/newsArticleTools.js');
+  const body = '摄影 李明在7月8日向同学们介绍构图方法。  \n记者 王芳随后采访了参赛学生。';
+  const text = body + '\n\n摄影 李明  \n记者 王芳';
+  const doc = editorDocument(text);
+  const credits = articleToolItems(doc, 'credits');
+  assert.deepEqual(credits.map(item => item.value), ['摄影 李明', '记者 王芳']);
+  const { from, to } = credits[0];
+  const edited = EditorState.create({ doc }).tr.insertText('摄影 张华', from, to).doc;
+  assert.equal(editorMarkdown(edited).markdown, body + '\n\n摄影 张华  \n记者 王芳');
+  assert.equal(articleToolItems(doc, 'lead')[0].from, 1);
+  const photos = [{ id: 1, url: '/photo.jpg', photographerName: '图库账号' }];
+  assert.equal(newsPhotoSupplyLine('![现场](/photo.jpg)\n\n' + body, photos), '供图：图库账号');
+  assert.equal(newsPhotoSupplyLine('![现场](/photo.jpg)\n\n' + text, photos), '');
+  for (const prose of ['摄影 李明于7月8日介绍构图方法', '摄影 李明表示：“同学们热情高涨”']) {
+    const draft = editorDocument(prose + '\n\n摄影 李明');
+    assert.deepEqual(articleToolItems(draft, 'credits').map(item => item.value), ['摄影 李明']);
+  }
+});
+
+test('lead dates span Word line breaks but exclude the byline and next paragraph', () => {
+  const { articleToolItems } = load('src/utils/newsArticleTools.js');
+  const { leadDates } = load('src/utils/newsArticleReview.js');
+  const doc = editorDocument('供稿：校报  \n活动于2026年7月  \n８日举行，\n7月14日发稿。  \n摄影 李明\n\n8月10日另有活动。');
+  const [lead] = articleToolItems(doc, 'lead');
+  const dates = leadDates(lead);
+  assert.deepEqual(dates.map(item => item.value), ['2026年7月８日', '7月14日']);
+  assert.deepEqual(dates.map(({ from, to }) => doc.textBetween(from, to)), ['2026年7月  \n８日', '7月14日']);
+  assert.equal(doc.textBetween(lead.from, lead.to), '活动于2026年7月');
+});
+
+test('lead dates retain separate source ranges for every occurrence', () => {
+  const { articleToolItems } = load('src/utils/newsArticleTools.js');
+  const { leadDates } = load('src/utils/newsArticleReview.js');
+  const doc = editorDocument('摄影\\|李明  \n7月8日举行，７月１４号发稿，7月8日另有活动。2026-07-15修订。');
+  const [lead] = articleToolItems(doc, 'lead');
+  const dates = leadDates(lead);
+  assert.deepEqual(dates.map(({ from, to }) => doc.textBetween(from, to)), ['7月8日', '７月１４号', '7月8日', '2026-07-15']);
+  assert.ok(dates[0].to < dates[2].from);
+  assert.deepEqual(leadDates({ from: 1, value: '近日，学校举行交流会。' }), []);
+});
+
 test('gallery, transfer and writing tools read the same legacy names and face records', () => {
   assert.deepEqual(toNameList('甲、乙，甲| 丙 '), ['甲', '乙', '丙']);
   assert.deepEqual(extractFaceNames({ people: [{ name: '甲' }, { person_name: '乙' }, { label: '甲' }, {}, 'face#99'] }), ['甲', '乙']);
@@ -560,6 +827,9 @@ test('drafts, pending results and undo omit temporary archive evidence but retai
   const content = { title: '原稿', factCheck: { ...check, activity: { sources: [{ title: '报道' }] },
     issues: [...check.issues, { type: 'activity_role', assetId: 1, evidence: '摘录' }] } };
   const draft = { channelContent: { news: content }, pendingResults: { wechat: { result: content } } };
+  const firstEdit = { channelContent: {}, formValues: { sourceMaterial: '已发稿选段' } };
+  assert.equal(withoutActivityReviews(firstEdit), firstEdit, 'cleared drafts have no pending results');
+  assert.deepEqual(withoutActivityReviews({ channelContent: draft.channelContent }).channelContent.news.factCheck, check);
   const saved = withoutActivityReviews(draft);
   assert.deepEqual(saved.channelContent.news.factCheck, check);
   assert.deepEqual(saved.pendingResults.wechat.result.factCheck, check);
@@ -767,6 +1037,21 @@ test('document editor maps cross-paragraph selections to fresh token ranges with
   assert.equal(sourceRanges(markdown, markdown.indexOf('第一'), markdown.length).length, 2);
 });
 
+test('insertion controls skip gallery cells and clear the tallest column, including at document end', () => {
+  assert.deepEqual(editorInsertionGaps([], 0), []);
+  const cells = [
+    { pos: 0, style: 'photo', groupStart: true, groupTop: 0, top: 25, bottom: 104 },
+    { pos: 2, style: 'photo', top: 25, bottom: 240 },
+    { pos: 4, style: 'photo', top: 25, bottom: 182 },
+  ];
+  assert.deepEqual(editorInsertionGaps(cells, 6), [
+    { index: 0, pos: 0, top: -12, height: 24 }, { index: 3, pos: 6, top: 252, height: 20 },
+  ]);
+  const gaps = editorInsertionGaps([...cells, { pos: 6, top: 248, bottom: 266 }], 10);
+  assert.deepEqual(gaps[1], { index: 3, pos: 6, top: 244, height: 8 });
+  assert.deepEqual(gaps[2], { index: 4, pos: 10, top: 278, height: 20 });
+});
+
 test('context popups stay within resized or zoomed visual viewports, including the mobile keyboard', () => {
   for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 370, top: 120, left: 15 }]) {
     const position = floatingPosition({ x: 1400, top: 850, bottom: 880 }, { width: 420, height: 240 }, viewport);
@@ -819,6 +1104,158 @@ test('clearing draft captions keeps photo URLs, explicit groups, body text, and 
   assert.equal(withoutImageCaptions(cleared), cleared);
   assert.equal(withoutImageCaptions('只有正文和 [链接][ref]\n\n[ref]: https://example.test'), '只有正文和 [链接][ref]\n\n[ref]: https://example.test');
 });
+test('连续图片逐张定位图题，改第二张后 Word 预览和公众号仍按正文顺序', () => {
+  const { articleToolItems } = load('src/utils/newsArticleTools.js');
+  const source = '导语**原文**。\n\n![合影](/2.jpg "原图")\n![合影](/1.jpg "现场")\n\n[详情](/more)';
+  const doc = editorDocument(source);
+  const captions = articleToolItems(doc, 'captions');
+  assert.deepEqual(captions.map(item => item.value), ['合影', '合影']);
+  const { from, to } = captions[1];
+  assert.equal(doc.resolve(from).parent.attrs.href, '/1.jpg');
+  const state = EditorState.create({ doc });
+  const edited = editorMarkdown(state.tr.insertText('致辞', from, to).doc).markdown;
+  const body = withoutImageGroupMarkers(edited);
+  assert.equal(body, '导语**原文**。\n\n![合影](/2.jpg "原图")\n\n![致辞](/1.jpg "现场")\n\n[详情](/more)');
+  assert.deepEqual([...renderDraftArticle(body).matchAll(/<img src="([^"]+)" alt="([^"]*)"/g)].map(m => m.slice(1)),
+    [['/2.jpg', '合影'], ['/1.jpg', '致辞']]);
+  assert.deepEqual(freezeContent({ markdown: edited }).source.doc.filter(b => b.type === 'imageCard').map(b => [b.src, b.caption]),
+    [['/2.jpg', '合影'], ['/1.jpg', '致辞']]);
+});
+test('清空连续图片图题只改标签，保留原始换行、网址、标题与混排正文', () => {
+  const prose = ['请见 ![内文](/a)\n![附图](/b)', '![甲](/a)\n![乙](/b) 正文',
+    '[![链接](/a)](/more)\n![乙](/b)', '~~~md\n![甲](/a)\n![乙](/b)\n~~~', '> ![甲](/a)\n> ![乙](/b)'].join('\n\n');
+  const photos = '![现场[左]](/2(1).jpg "原题")  \r\n![合影](/1.jpg?a=1&b=2)\r\n![](/3.jpg)';
+  const marker = imageGroupMarker({ galleryId: 'news', galleryColumns: 2 });
+  const source = prose + '\r\n\r\n' + marker + photos;
+  assert.equal(articleBlocks(source).map(block => block.raw).join(''), source.replace(/\r\n/g, '\n'));
+  assert.equal(withoutImageGroupMarkers(source), source.replace(marker, ''));
+  const cleared = withoutImageCaptions(source);
+  assert.equal(cleared, source.replace('![现场[左]]', '![]').replace('![合影]', '![]'));
+  assert.equal(withoutImageCaptions(cleared), cleared);
+  assert.equal(editorPhotoGroups(editorDocument(prose)).length, 0);
+  assert.deepEqual(editorPhotoGroups(editorDocument(cleared)).flatMap(group => group.items.map(item => item.node.textContent)), ['', '', '']);
+});
+test('连续图片保留无法预览的源地址和清空时的引用语法', () => {
+  const raw = '![甲](PHOTO:31)\n![乙](relative.jpg)';
+  assert.equal(editorMarkdown(editorDocument(raw)).markdown.replace(/\n\n/g, '\n'), raw);
+  const refs = '![甲][a]\n![乙](/b)\n\n[a]: /a "原图"';
+  assert.equal(withoutImageCaptions(refs), '![][a]\n![](/b)\n\n[a]: /a "原图"');
+});
+test('共享引用：编辑正文、改图题、原位换图和撤销均保留另一处图片及原始定义', () => {
+  const { articleImageSources } = load('src/utils/newsArticle.js');
+  const { recordArticlePhotoReplacement } = load('src/utils/newsArticlePlacement.js');
+  const definition = '[校运会]: </relay(1).jpg> "接力决赛"';
+  const source = ['![起跑][校运会]', '同学为选手加油。', '![冲线][校运会]', definition].join('\n\n');
+  const doc = editorDocument(source);
+  assert.equal(doc.childCount, 3, '定义不能成为可编辑的空段或正文');
+  assert.equal(editorMarkdown(doc).markdown, source);
+  const body = doc.firstChild.nodeSize + 1;
+  const edited = EditorState.create({ doc }).tr.insertText('现场', body).doc;
+  assert.equal(editorMarkdown(edited).markdown, source.replace('同学', '现场同学'));
+  const caption = EditorState.create({ doc: edited }).tr.insertText('选手', 1).doc;
+  const before = editorMarkdown(caption).markdown;
+  assert.equal(before, source.replace('同学', '现场同学').replace('起跑', '选手起跑'));
+  assert.deepEqual(articleImageSources(editorMarkdown(caption, { omitPos: 0 }).markdown), ['/relay(1).jpg']);
+  const old = { id: 11, url: '/relay(1).jpg' }, photo = { id: 12, url: '/new.jpg' };
+  const tr = EditorState.create({ doc: caption }).tr.setNodeMarkup(0, null,
+    { ...caption.firstChild.attrs, original: null, href: photo.url });
+  const after = editorMarkdown(tr.doc).markdown;
+  assert.equal(after, before.replace('[选手起跑][校运会]', '[选手起跑](/new.jpg)'));
+  assert.deepEqual(articleImageSources(after), [photo.url, old.url]);
+  const { content } = recordArticlePhotoReplacement({ markdownText: before, photos: [old] }, { markdownText: after }, [],
+    { photoReplacement: { previousId: old.id, previousHref: old.url, photo } });
+  const undo = stepNewsEdit(content, 'undo');
+  assert.equal(editorMarkdown(editorDocument(undo.markdownText)).markdown, before);
+  assert.equal(editorMarkdown(editorDocument(stepNewsEdit(undo, 'redo').markdownText)).markdown, after);
+});
+
+test('共享引用：删除最后一处图片才去掉旧地址，正文链接和行内图片仍可共用定义', () => {
+  const definition = '[Track  A]: /old.jpg "照片"';
+  const head = '![接棒][track a]';
+  const remove = body => {
+    const doc = editorDocument([head, body, definition, '[其他]: /more'].join('\n\n'));
+    return editorMarkdown(EditorState.create({ doc }).tr.delete(0, doc.firstChild.nodeSize).doc).markdown;
+  };
+  for (const body of ['[查看][TRACK A]', '正文 ![冲线][Track A]', '> ![冲线][track a]', '- [track a]']) {
+    assert.equal(remove(body), [body, definition, '[其他]: /more'].join('\n\n'));
+  }
+  const marker = imageGroupMarker({ galleryId: 'draft-group-0', galleryColumns: 2 });
+  assert.equal(remove('![track a][]'), marker + ['![track a][]', definition, '[其他]: /more'].join('\n\n'));
+  for (const body of ['正文', '`![示例][Track A]`', '~~~md\n![示例][Track A]\n~~~', '    ![示例][Track A]']) {
+    assert.equal(remove(body), body + '\n\n[其他]: /more');
+  }
+  const doc = editorDocument(head + '\n\n' + definition);
+  const swapped = EditorState.create({ doc }).tr.setNodeMarkup(0, null, { href: '/new.jpg' }).doc;
+  assert.equal(editorMarkdown(swapped).markdown, '![接棒](/new.jpg)');
+  assert.equal(editorMarkdown(doc).markdown, head + '\n\n' + definition);
+});
+
+test('共享引用：脚注续行、缩进与围栏代码原样往返，不把示例或定义变成图片', () => {
+  const { articleImageSources } = load('src/utils/newsArticle.js');
+  const code = '~~~md\n[图]: /example.jpg\n![示例][图]\n~~~\n\n    [图]: /sample.jpg';
+  const source = [code, '活动见[校报][出处]。[^1]', '![现场][图]', '[图]: /actual.jpg\n[出处]: <https://school.test/news> "原文"',
+    '[^1]: 采访记录\n    经指导教师核对。'].join('\n\n');
+  const doc = editorDocument(source);
+  assert.equal(editorMarkdown(doc).markdown, source);
+  assert.equal(editorMarkdown(editorDocument(editorMarkdown(doc).markdown)).markdown, source);
+  assert.deepEqual(articleImageSources(source), ['/actual.jpg']);
+  assert.equal(editorPhotoGroups(doc).length, 1);
+  assert.equal(articleBlocks(source).some(block => block.type === 'def'), false);
+  assert.equal(withoutImageCaptions(source), source.replace('![现场]', '![]'));
+  const note = '[^1]: 采访记录\n    见[现场照片][图]。';
+  const shared = editorDocument(['![现场][图]', '报道[^1]', note, '[图]: /actual.jpg'].join('\n\n'));
+  assert.equal(editorMarkdown(shared, { omitPos: 0 }).markdown, ['报道[^1]', note, '[图]: /actual.jpg'].join('\n\n'));
+});
+
+test('共享引用：保留文首和文中定义的先后次序、代码示例及正文选区', () => {
+  const { articleImageSources } = load('src/utils/newsArticle.js');
+  const source = ['[校报]: /news', '![开幕][现场]', '[现场]: /first.jpg', '> [现场]: /other.jpg', '[^1]: 备注\n    采访记录',
+    '正文见[校报]。', '![闭幕][现场]', '~~~md\n[现场]: /example.jpg\n~~~'].join('\n\n');
+  const doc = editorDocument(source);
+  assert.equal(editorMarkdown(doc).markdown, source);
+  const entry = editorMarkdown(doc).entries.find(item => item.raw.startsWith('正文'));
+  const selected = editorSelection(doc, TextSelection.create(doc, entry.pos + 1, entry.pos + 3));
+  const target = articleBlocks(source).find(block => block.text.startsWith('正文'));
+  assert.deepEqual(selected.ranges, [{ uid: 'b-' + target.id, start: 0, end: 2 }]);
+  const photo = editorPhotoGroups(doc).at(-1).items[0];
+  const caption = editorSelection(doc, TextSelection.create(doc, photo.pos + 1, photo.pos + 3));
+  const image = articleBlocks(source).find(block => block.text === '闭幕');
+  assert.deepEqual(caption.ranges, [{ uid: 'b-' + image.id, start: 0, end: 2 }]);
+  const edited = EditorState.create({ doc }).tr.insertText('活动', entry.pos + 1).doc;
+  assert.equal(editorMarkdown(edited).markdown, source.replace('正文', '活动正文'));
+  assert.deepEqual(articleImageSources(editorMarkdown(edited).markdown), ['/first.jpg', '/first.jpg']);
+});
+
+test('共享引用：简写图题改名后仍指向原标签，最后的文字引用改成代码才移除旧图定义', () => {
+  const definition = '[校队]: /team.jpg "原片"';
+  for (const image of ['![校队]', '![校队][]']) {
+    const doc = editorDocument([image, '查看[校队]。', definition].join('\n\n'));
+    const state = EditorState.create({ doc });
+    const caption = state.tr.insertText('参赛', 1).doc;
+    assert.equal(editorMarkdown(caption).markdown, ['![参赛校队][校队]', '查看[校队]。', definition].join('\n\n'));
+    const removed = state.apply(state.tr.delete(0, doc.firstChild.nodeSize));
+    const edited = removed.apply(removed.tr.insertText('请', 1));
+    assert.equal(editorMarkdown(edited.doc).markdown, '请查看[校队]。\n\n' + definition);
+    const literal = edited.tr.insertText('`[校队]`', 4, 8).doc;
+    assert.equal(editorMarkdown(literal).markdown, '请查看`[校队]`。');
+  }
+});
+
+test('共享引用：连续输入只解析改动过的引用块', t => {
+  const { marked } = require('marked');
+  const definition = '[会场]: /hall.jpg';
+  const doc = editorDocument(['![会场]', '[查看][会场]', '正文', definition].join('\n\n'));
+  const lex = t.mock.method(marked.Lexer.prototype, 'lex');
+  let state = EditorState.create({ doc });
+  state = state.apply(state.tr.insertText('可', doc.firstChild.nodeSize + 1));
+  assert.equal(editorMarkdown(state.doc).markdown, ['![会场]', '可[查看][会场]', '正文', definition].join('\n\n'));
+  for (const char of '学生正在入场') {
+    state = state.apply(state.tr.insertText(char, state.doc.content.size - 1));
+    assert.ok(editorMarkdown(state.doc).markdown.endsWith(definition));
+  }
+  assert.deepEqual(lex.mock.calls.map(call => call.arguments[0]), ['可[查看][会场]']);
+});
+
 test('export and layout do not duplicate the title, or remove a different body heading', () => {
   assert.equal(articleBodyMarkdown('# 已确认标题\n\n正文。\n\n![图注](/image.jpg)', '已确认标题'), '正文。\n\n![图注](/image.jpg)');
   assert.equal(articleBodyMarkdown('# 正文内不同标题\n\n正文。', '稿件标题'), '# 正文内不同标题\n\n正文。');
@@ -1023,9 +1460,177 @@ test('syncing text preserves a manually replaced photo, caption and gallery; con
   const conflict = change(text.replace('/a.jpg', '/other.jpg'));
   assert.throws(() => mergeContentIntoLayout(conflict, edited), { code: 'PHOTO_EDIT_CONFLICT' });
   const chosen = mergeContentIntoLayout(conflict, edited, true).doc.find(b => b.uid === image.uid);
-  assert.equal(chosen.src, '/other.jpg'); assert.equal(chosen.caption, '手动图题');
+  // The manual caption belongs to /replacement.jpg, not the incoming photo.
+  assert.equal(chosen.src, '/other.jpg'); assert.equal(chosen.caption, image.caption);
+  assert.equal(chosen.galleryId, 'manual');
   const reordered = change('活动。\n\n![另一张](/b.jpg)\n\n![原图](/a.jpg)');
   assert.deepEqual(mergeContentIntoLayout(reordered, edited).doc.filter(b => b.src).map(b => b.src), ['/b.jpg','/replacement.jpg']);
+});
+
+test('WeChat title sync preserves a single edit and resolves competing titles in both directions', () => {
+  const article = { title: '团代会', markdown: '大会开幕。' };
+  const source = freezeContent(article);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  layout.title = '团代会闭幕';
+  const edited = { ...article, markdown: '7 月 8 日，大会开幕。' };
+  const merged = mergeContentIntoLayout(freezeContent(edited), layout);
+  assert.equal(merged.title, layout.title);
+  assert.equal(writeLayoutToContent(edited, merged).snapshot.article.title, layout.title);
+  assert.equal(writeLayoutToContent(article, { ...layout, title: '' }).snapshot.article.title, '');
+  const competing = { ...edited, title: '团代会现场' };
+  let uid;
+  assert.throws(() => mergeContentIntoLayout(freezeContent(competing), layout), error => {
+    assert.equal(error.code, 'TEXT_EDIT_CONFLICT');
+    uid = error.conflicts[0].uid;
+    assert.match(error.conflicts[0].content, /团代会现场/);
+    assert.match(error.conflicts[0].layout, /团代会闭幕/);
+    return true;
+  });
+  for (const side of ['content', 'layout']) {
+    const written = writeLayoutToContent(competing, layout, { text: { [uid]: side } });
+    const chosen = side === 'content' ? competing.title : layout.title;
+    assert.equal(written.snapshot.article.title, chosen);
+    assert.equal(written.layout.title, chosen);
+    assert.equal(written.layout.sourceDocument.title, chosen);
+  }
+});
+
+test('WeChat style selection keeps the edited layout title across imports, restyling and save', () => {
+  // Render the actual selection panel without running effects or loading workspace services.
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const file = path.resolve(__dirname, '../src/WechatLayoutPanel.jsx');
+  const panel = new Module(file, module);
+  const workflow = load('src/utils/wechatWorkflow.js');
+  const imports = {
+    react: React, './utils/wechatWorkflow': workflow, './wechat/themes': load('src/wechat/themes.js'),
+    './wechat/imageGroups': load('src/wechat/imageGroups.js'), './wechat/docModel': load('src/wechat/docModel.js'),
+    './services/sessionToken': { getToken: () => null }, './ui/icons': { IconChevronLeft: () => null },
+    './ui': { Button: () => null, SegmentedControl: () => null },
+  };
+  panel.require = name => imports[name] || {};
+  panel._compile(babel.transformSync(fs.readFileSync(file, 'utf8'), {
+    filename: file, configFile: false, babelrc: false,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }], ['@babel/preset-react', { runtime: 'classic' }]],
+  }).code, file);
+
+  const original = freezeContent({ title: '团代会', markdown: '大会开幕。' });
+  const existing = materializeLayout(original, templateLayout(original.source, THEME_PRESETS.minimal));
+  existing.title = '团代会闭幕';
+  for (const markdown of [original.article.markdown, '7 月 8 日，大会开幕。\n\n![开幕致辞](/opening.jpg)']) {
+    const confirmed = freezeContent({ ...original.article, markdown });
+    const html = renderToStaticMarkup(React.createElement(panel.exports.default, { current: true, confirmed, existing }));
+    assert.match(html, /<h2>团代会闭幕<\/h2>/);
+    const base = mergeContentIntoLayout(confirmed, existing);
+    const source = workflow.captureStyleSource(base.doc, base.title);
+    const plan = templateLayout(source, { ...THEME_PRESETS.minimal, accent: '#a12536' });
+    const styled = workflow.layoutArtwork(workflow.buildStyleTrial(base, { source, plan }), [], '');
+    const saved = JSON.parse(JSON.stringify(workflowDraftForStorage({ stage: 'styled', confirmed, styled })));
+    assert.equal(saved.styled.blockConfig.accent, '#a12536');
+    assert.equal(saved.styled.title, '团代会闭幕');
+    assert.equal(saved.styled.sourceDocument.title, '团代会');
+    assert.equal(saved.confirmed.article.title, '团代会');
+    assert.equal(layoutToMarkdown(saved.styled.doc), markdown);
+    assert.equal(writeLayoutToContent(saved.confirmed.article, saved.styled).snapshot.article.title, '团代会闭幕');
+  }
+});
+
+test('WeChat photo swaps and caption edits on opposite sides require choosing a complete placement', () => {
+  const original = { title: '团代会', markdown: '![现场](/opening.jpg)' };
+  const source = freezeContent(original);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  const [image] = layout.doc;
+  const swapped = { ...image, src: '/voting.jpg' };
+  const captioned = { ...image, caption: '开幕发言' };
+  const linked = { ...image, linkHref: 'https://campus.test/opening' };
+  for (const [incoming, existing] of [[swapped, captioned], [captioned, swapped], [linked, swapped]]) {
+    const draft = { ...original, markdown: layoutToMarkdown([incoming]) };
+    const canvas = { ...layout, doc: [existing] };
+    assert.throws(() => mergeContentIntoLayout(freezeContent(draft), canvas), { code: 'PHOTO_EDIT_CONFLICT' });
+    assert.throws(() => writeLayoutToContent(draft, canvas), { code: 'PHOTO_EDIT_CONFLICT' });
+    for (const [side, chosen] of [['content', incoming], ['layout', existing]]) {
+      const written = writeLayoutToContent(draft, canvas, { photos: { [image.uid]: side } });
+      assert.equal(written.snapshot.article.markdown, layoutToMarkdown([chosen]));
+    }
+  }
+});
+
+test('WeChat link target and label edits show both destinations and respect the chosen paragraph', () => {
+  const article = { title: '宣讲会', markdown: '[报名](https://campus.test/old)' };
+  const source = freezeContent(article);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  const [first] = layout.doc;
+  const updated = article.markdown.replace('/old', '/new');
+  const renamed = article.markdown.replace('报名', '现场报名');
+  assert.equal(writeLayoutToContent({ ...article, markdown: updated }, layout).snapshot.article.markdown, updated);
+  for (const [content, canvas] of [[updated, renamed], [renamed, updated], [updated, updated.replace('/new', '/other')]]) {
+    const draft = { ...article, markdown: content };
+    const html = freezeContent({ ...article, markdown: canvas }).source.doc[0].html;
+    const edited = { ...layout, doc: [{ ...first, html }] };
+    assert.throws(() => mergeContentIntoLayout(freezeContent(draft), edited), {
+      code: 'TEXT_EDIT_CONFLICT', conflicts: [{ uid: first.uid, content, layout: canvas }],
+    });
+    for (const [side, expected] of [['content', content], ['layout', canvas]]) {
+      const written = writeLayoutToContent(draft, edited, { text: { [first.uid]: side } });
+      assert.equal(written.snapshot.article.markdown, expected);
+      const target = expected.match(/\]\(([^)]+)\)/)[1];
+      assert.ok(docToHtmlRaw(written.layout.doc, {}).html.includes('href="' + target + '"'));
+    }
+  }
+});
+
+test('已发稿选段在画布编辑、回写和再次排版后仍是字面文字', () => {
+  const { plainTextToManuscriptMarkdown } = load('src/utils/manuscriptHandoff.js');
+  const excerpt = '**保留原样**\n# 现场记录\n> 并非引用\n---\n[报名](/join) 与 ![示例](PHOTO:31)\\结束';
+  const article = { title: '现场记录', markdown: plainTextToManuscriptMarkdown(excerpt) };
+  const source = freezeContent(article);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  assert.equal(layout.doc.length, 1);
+  layout.doc[0].html += '，<strong>补充</strong>了<em>时间</em>和<a href="/sign_up?a=1&amp;b=2">入口[一]</a>。';
+  const { snapshot } = writeLayoutToContent(article, layout);
+  const expected = article.markdown + '，**补充**了*时间*和[入口\\[一\\]](/sign_up?a=1&b=2)。';
+  assert.equal(snapshot.article.markdown, expected);
+  assert.deepEqual(snapshot.source.doc.map(block => block.type), ['body']);
+  assert.equal(renderDraftArticle(snapshot.article.markdown), '<p>' + excerpt.replace('>', '&gt;') +
+    '，<strong>补充</strong>了<em>时间</em>和<a href="/sign_up?a=1&b=2">入口[一]</a>。</p>\n');
+  const reopened = { ...snapshot.article, markdown: editorMarkdown(editorDocument(snapshot.article.markdown)).markdown };
+  const confirmed = freezeContent(reopened);
+  const restyled = materializeLayout(confirmed, templateLayout(confirmed.source, THEME_PRESETS.formal));
+  assert.equal(writeLayoutToContent(reopened, restyled).snapshot.article.markdown, expected);
+});
+
+test('画布标题、引用和分隔线保留编排，块内的字面符号不产生新格式', () => {
+  const markdown = String.raw`## 访谈 \*\*原文\*\*
+
+> \# 记录
+> \> 回答
+
+---
+
+### [**报名**](/sign_up) 与 *说明*`;
+  const source = freezeContent({ title: '开放日', markdown });
+  assert.equal(layoutToMarkdown(source.source.doc), markdown);
+});
+
+test('两端替换同一链接时，字面星号与真实加粗仍是不同的改稿', () => {
+  const article = { title: '开放日', markdown: '## [报名](/join)' };
+  const source = freezeContent(article);
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  const [heading] = layout.doc;
+  layout.doc[0] = { ...heading, content: '**现场报名**', html: undefined };
+  const draft = { ...article, markdown: '## **现场报名**' };
+  assert.throws(() => writeLayoutToContent(draft, layout), {
+    code: 'TEXT_EDIT_CONFLICT',
+    conflicts: [{ uid: heading.uid, content: '**现场报名**', layout: String.raw`\*\*现场报名\*\*` }],
+  });
+});
+
+test('画布回写不改变原稿的列表、代码和表格', () => {
+  const markdown = ['- 会场\n- 主持人', '* 讲座\n* 讨论', '1. 签到\n2. 领取 `活动_ID`',
+    '日期 | 地点\n--- | ---\n周一 | 礼堂', '~~~md\n# 示例\n**加粗**\n~~~'].join('\n\n');
+  const source = freezeContent({ title: '日程', markdown });
+  const layout = materializeLayout(source, templateLayout(source.source, THEME_PRESETS.minimal));
+  assert.equal(writeLayoutToContent(source.article, layout).snapshot.article.markdown, markdown);
 });
 
 test('layoutToMarkdown writes layout text/images back and refuses raw blocks', () => {
@@ -1254,6 +1859,44 @@ test('storing a full album writes and notifies once and counts repeated media ID
   }
 });
 
+test('WeChat image pack skips empty crop spacers without renumbering editable photos or dropping authored images', t => {
+  const { listLayoutPhotos, listRawPhotos } = load('src/wechat/docModel.js');
+  // Use the existing offline HTML parser for the DOM surface used by the photo list.
+  const cheerio = Module.createRequire(path.resolve(__dirname, '../../server/package.json'))('cheerio');
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'DOMParser');
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'DOMParser', previous);
+    else delete globalThis.DOMParser;
+  });
+  globalThis.DOMParser = class {
+    parseFromString(html) {
+      const $ = cheerio.load(html);
+      for (const node of $('*')) {
+        node.parentElement = node.parent;
+        node.localName = node.name;
+        node.getAttribute = key => node.attribs[key] ?? null;
+        node.querySelectorAll = selector => $(node).find(selector).toArray();
+        node.closest = selector => $(node).closest(selector)[0] || null;
+        node.style = $(node).css();
+        node.remove = () => $(node).remove();
+      }
+      return { body: $('body')[0] };
+    }
+  };
+  const html = '<section style="background-image:url(/1.png);background-size:40px 20px">'
+    + '<span><img src="/spacer.png" style="opacity:0"></span><img src="/2.png">'
+    + '<img alt="" src="/blank.png" style="visibility:hidden">'
+    + '<img src="/3.png" alt="作者原图" style="opacity:0"><img src="/2.png" style="opacity:0.2">'
+    + '<section style="background-image:url(/4.png)"><img src="/5.png" style="opacity:0"></section>'
+    + '</section><img src="/6.png" style="opacity:0">';
+  const raw = { kind: 'raw', html };
+  const card = { kind: 'styled', type: 'imageCard', src: '/7.png', photoId: 7 };
+  const pack = listLayoutPhotos([raw, card]);
+  assert.deepEqual(pack.map(photo => photo.url), ['/1.png', '/2.png', '/3.png', '/2.png', '/4.png', '/5.png', '/6.png', '/7.png']);
+  assert.equal(pack.at(-1).photoId, 7);
+  assert.equal(listRawPhotos(html)[2].url, '/2.png');
+});
+
 test('cropped images and inline artwork count in the layout and export while saved template slots remain available', () => {
   const { PLACEHOLDER_IMAGE, PREVIEW_IMG, isPlaceholderImage } = load('src/wechat/imagePlaceholders.js');
   const { computeDocStats, markdownToDoc } = load('src/wechat/docModel.js');
@@ -1328,6 +1971,162 @@ test('layout image matches keep external URL parameters and recognize refreshed 
   assert.ok(!matches({id: 24, url:'https://example.test/api/image/uploads/banner.jpg?ma=other'}));
   assert.ok(!matches({id: 25, url:'/render?slide=2'}));
   assert.ok(!matches({id: 90, url:'/another.jpg'}));
+});
+
+test('公众号恢复同批稿时，编辑器加载期间另一标签保存或删除的稿件不会被覆盖', async t => {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { default: useStorage } = load('src/useNewsDraftStorage.js');
+  const { articleKey, readDraftSnapshot } = load('src/utils/wechatDraftState.js');
+  const base = newsDraftKey(7, 9), key = articleKey(base, 'school');
+  const raw = JSON.stringify({ batchId: 7, selectedChannels: ['wechat_article'],
+    channelContent: { wechat_article: { title: '旧标题' } } });
+  const data = new Map([[key, raw]]);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: name => data.get(name) ?? null, setItem: (name, value) => data.set(name, value),
+  } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else delete globalThis.localStorage;
+  });
+  const file = path.resolve(__dirname, '../src/useWechatDraftRecovery.js');
+  const recovery = new Module(file, module);
+  const imports = {
+    react: { ...React, useLayoutEffect: React.useMemo },
+    './useWechatDraftSnapshots': { useWechatDraftSnapshots: () => ({ snapshots: [{ ...readDraftSnapshot(key), id: 'school' }] }) },
+    './services/newsMatrixService': { getBatch: async () => ({ batchId: 7, status: 'succeeded', recovery: {},
+      jobs: [{ channelKey: 'wechat_article', jobId: 4, status: 'succeeded' }] }) },
+    './services/sessionToken': { getToken: () => null },
+    './services/wechatRecoveryPhotosService': { recoveryPhotoReferences: () => [] },
+    './ui': { Toast: { error: assert.fail, warning: assert.fail } },
+  };
+  recovery.require = name => imports[name] || load('src/' + name.slice(2) + (path.extname(name) ? '' : '.js'));
+  recovery._compile(babel.transformFileSync(file, { configFile: false, babelrc: false,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }]] }).code, file);
+  let library, initialDraft;
+  renderToStaticMarkup(React.createElement(() => {
+    library = recovery.exports.default(base, (draft, id) => { assert.equal(id, 'school'); initialDraft = draft; });
+    return null;
+  }));
+  await library.open(library.drafts[0]);
+  assert.equal(initialDraft.batchStatus, 'succeeded');
+  assert.ok(!JSON.stringify(initialDraft).includes(key));
+  const newer = JSON.stringify({ ...JSON.parse(raw), channelContent: { wechat_article: { title: '新标题' } } });
+  for (const current of [newer, null, raw]) {
+    if (current === null) data.delete(key);
+    else data.set(key, current);
+    let storage, failure;
+    renderToStaticMarkup(React.createElement(() => {
+      storage = useStorage(key, (_, reason) => { failure = reason; });
+      return null;
+    }));
+    const { draft } = storage.readDraft(initialDraft);
+    assert.equal(storage.storeDraft(draft), current === raw);
+    assert.equal(failure, current === raw ? undefined : 'conflict');
+    storage.publish({ ...draft })?.();
+    assert.equal(storage.flush(), current === raw);
+    if (current !== raw) assert.equal(localStorage.getItem(key), current);
+    else assert.equal(JSON.parse(data.get(key)).batchStatus, 'succeeded');
+  }
+});
+
+// Run the actual writer and its draft store in memory. Server rendering skips browser
+// effects, so run the writer's restore/publish callbacks when their dependencies change.
+function renameAndReopenWechatDraft(t, content, title, selectedPhotos = []) {
+  const React = require('react');
+  const { renderToStaticMarkup } = require('react-dom/server');
+  const { default: useStorage } = load('src/useNewsDraftStorage.js');
+  const { articleKey } = load('src/utils/wechatDraftState.js');
+  const key = articleKey(newsDraftKey(7, 9), 'legacy');
+  const channel = 'wechat_article';
+  const data = new Map([[key, JSON.stringify({ activeChannelKey: channel, selectedChannels: [channel],
+    channelContent: { [channel]: content }, selectedPhotos })]]);
+  const previous = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: name => data.get(name) ?? null, setItem: (name, value) => data.set(name, value),
+  } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, 'localStorage', previous);
+    else delete globalThis.localStorage;
+  });
+
+  let storage, editor, toolbar, article;
+  const progress = { restoreBatchTracking() {}, generationBaseRef: { current: {} }, channelJobs: {} };
+  const imports = {
+    react: { ...React, useLayoutEffect: React.useMemo, createElement(type, props) {
+      if (props?.onChangeTitle) editor = props;
+      if (props?.onCompose) toolbar = props;
+      return { type, props };
+    } },
+    './useNewsDraftStorage': (...args) => (storage = useStorage(...args)),
+    './useNewsContent': load('src/useNewsContent.js'),
+    './services/newsMatrixService': load('src/utils/mediaPlatforms.js'),
+    './services/transferStore': load('src/utils/photoMedia.js'),
+    './services/sessionToken': { getToken: () => null }, './ui': { Layout: {}, Toast: { warning: assert.fail } },
+    './useNewsBatchProgress': () => progress,
+    './wechat/useNewsImageDownload': { useNewsImageDownload: () => [] },
+    './useNewsStationDrop': () => ({}), './useNewsCapabilities': () => ({ generationDisabled: true }),
+    './useNewsDispatch': () => ({}), './useNewsEditHistory': () => ({}), './useMaxWidth': () => false,
+  };
+  const file = path.resolve(__dirname, '../src/AiNewsWriter.jsx');
+  const writer = new Module(file, module);
+  writer.require = name => imports[name] || (name.startsWith('./utils/')
+    ? load('src/' + name.slice(2) + (path.extname(name) ? '' : '.js')) : {});
+  writer._compile(babel.transformFileSync(file, { configFile: false, babelrc: false,
+    presets: [['@babel/preset-env', { targets: { node: 'current' } }], ['@babel/preset-react', { runtime: 'classic' }]],
+  }).code, file);
+
+  function open(rename) {
+    editor = toolbar = null;
+    let pending = rename;
+    function Session() {
+      const writerElement = writer.exports.default({ currentUser: { id: 7 }, workspaceId: 9,
+        initialChannelKey: channel, draftStorageKey: key, onOpenComposer: value => { article = value; } });
+      writerElement.type(writerElement.props);
+      if (editor && pending) {
+        assert.equal(editor.title, content.title);
+        pending = false;
+        editor.onChangeTitle(title);
+      }
+      return null;
+    }
+    renderToStaticMarkup(React.createElement(Session));
+    assert.ok(editor && toolbar);
+  }
+  open(true);
+  assert.equal(storage.flush(), true);
+  open();
+  const persisted = JSON.parse(data.get(key));
+  assert.ok(persisted.localDraftRevision);
+  assert.equal(editor.title, title);
+  assert.deepEqual(toolbar.content, persisted.channelContent[channel]);
+  return { saved: toolbar.content, compose() { toolbar.onCompose(); return article; } };
+}
+
+test('微信旧稿：仅改标题保留 HTML 正文、署名、图片和手写题注', t => {
+  const generatedHtml = '<p>现场手改正文</p><figure><img src="/31.jpg"><figcaption>毕业合影</figcaption></figure><p>初审：周老师</p>';
+  const { saved } = renameAndReopenWechatDraft(t, { title: '旧标题', markdownText: '', generatedHtml }, '毕业典礼回顾');
+  assert.equal(saved.title, '毕业典礼回顾');
+  assert.equal(saved.generatedHtml, generatedHtml);
+});
+
+test('微信旧稿：改标题再套模板时合并稿件自带图片与所选图片，保留正文图序和题注', t => {
+  const draft = renameAndReopenWechatDraft(t, {
+    title: '旧标题', markdownText: '现场手改正文\n\n![毕业合影](PHOTO:31)\n\n![校友发言](PHOTO:32)\n\n初审：周老师',
+    photos: [{ id: 31, url: '/31.jpg', caption: '旧题注' }],
+  }, '毕业典礼回顾', [{ id: 32, url: '/32.jpg' }]);
+  const article = draft.compose();
+  assert.equal(article.markdown, draft.saved.markdownText);
+  assert.deepEqual(article.photos.map(photo => photo.id).sort(), [31, 32]);
+  const confirmed = freezeContent(article);
+  const layout = materializeLayout(confirmed, templateLayout(confirmed.source, THEME_PRESETS.minimal));
+  assert.equal(layout.title, '毕业典礼回顾');
+  assert.deepEqual(layout.doc.filter(b => b.type === 'imageCard').map(b => [b.photoId, b.src, b.caption]),
+    [[31, '/31.jpg', '毕业合影'], [32, '/32.jpg', '校友发言']]);
+  const { html, imageCount } = docToHtmlRaw(layout.doc);
+  assert.equal(imageCount, 2);
+  assert.match(html, /现场手改正文.*\/31\.jpg.*毕业合影.*\/32\.jpg.*校友发言.*初审：周老师/s);
 });
 
 test('confirmed photo references retain their selected record when two photos share the same URL', () => {

@@ -30,6 +30,7 @@ before(async () => {
         import { THEME_PRESETS } from './wechat/themes';
         import { bindTabWorkspace, setToken } from './services/sessionToken';
         import './global.css';
+        import './newsWriter.css';
 
         const headers = { 'x-mamage-unit-id': '23' };
         setToken('fixture-token');

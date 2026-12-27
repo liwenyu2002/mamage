@@ -204,7 +204,7 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
       const framing = clip.kind === 'blank' ? 'setsar=1' : framingFilter(clip, canvas);
       filters.push(
         `[${index}:v]${sourceClock},fps=${canvas.fps}:start_time=0:round=up:eof_action=pass,` +
-        `tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames},${framing},format=yuv420p,${frameClock}[v${index}]`
+        `tpad=stop_mode=clone:stop=${frames},trim=end_frame=${frames},${framing},format=yuv420p,settb=AVTB[v${index}]`
       );
       videoParts.push({ index, startFrame, endFrame });
     }
@@ -221,21 +221,37 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
     }
   });
 
-  let videoLabel = 'v' + videoParts[0].index;
+  // Join each run of hard cuts once. Chaining one concat per cut makes early
+  // frames pass through every later join, even in a timeline without effects.
+  let run = ['v' + videoParts[0].index];
+  const joinCuts = label => {
+    if (run.length === 1) return run[0];
+    // concat infers zero duration for a one-frame input. Rebuild the clock
+    // from the absolute frame counts allocated above.
+    filters.push(`[${run.join('][')}]concat=n=${run.length}:v=1:a=0,${frameClock}[${label}]`);
+    return label;
+  };
   for (let slot = 1; slot < videoParts.length; slot++) {
     const { index, startFrame } = videoParts[slot];
     const { start, overlap } = offsets[index];
-    const next = 'vjoin' + index;
     const previous = videoParts[slot - 1];
     const canBlend = overlap > 0 && previous.index === index - 1 && startFrame < previous.endFrame;
-    const join = canBlend
-      ? `xfade=transition=${xfadeTransition(clips[index].transition)}:duration=${overlap.toFixed(6)}:offset=${start.toFixed(6)}`
-      : 'concat=n=2:v=1:a=0';
-    // concat infers the length of single-frame inputs as zero. Reset PTS from
-    // the joined frame sequence before the next transition uses its timeline.
-    filters.push(`[${videoLabel}][v${index}]${join},${frameClock}[${next}]`);
-    videoLabel = next;
+    if (!canBlend) {
+      run.push('v' + index);
+      continue;
+    }
+    let left = joinCuts('cut' + index);
+    // FFmpeg 7 drops the frame-rate metadata after setpts. xfade requires
+    // two explicit equal rates as well as a shared microsecond time base.
+    if (slot > 1) {
+      filters.push(`[${left}]fps=${canvas.fps},settb=AVTB[cfr${index}]`);
+      left = 'cfr' + index;
+    }
+    const transition = xfadeTransition(clips[index].transition);
+    filters.push(`[${left}][v${index}]xfade=transition=${transition}:duration=${overlap.toFixed(6)}:offset=${start.toFixed(6)},${frameClock}[blend${index}]`);
+    run = ['blend' + index];
   }
+  const videoLabel = joinCuts('cuts');
 
   let audioLabel = 'a0';
   const expectedDuration = offsets.at(-1).end;
@@ -300,7 +316,9 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
     args.push(
       '-filter_complex', filters.join(';'),
       '-map', '[vout]', '-map', '[aout]',
-      '-c:v', 'libx264', '-preset', options.preset || 'veryfast', '-crf', String(clamp(options.crf || 23, 16, 32)),
+      // Explicit duration for the last packet also keeps it visible in MP4
+      // players when the filter graph no longer advertises its frame rate.
+      '-r', String(canvas.fps), '-c:v', 'libx264', '-preset', options.preset || 'veryfast', '-crf', String(clamp(options.crf || 23, 16, 32)),
       '-c:a', 'aac', '-b:a', '192k'
     );
     if (subtitlePath) args.push('-map', `${subtitleInputIndex}:s:0`, '-c:s', 'mov_text', '-metadata:s:s:0', 'language=chi');

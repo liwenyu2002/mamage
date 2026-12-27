@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { sandbox, addPhotoFields, activityDbTest } = require('./test_activity_assets_mysql');
-const { forPhotos, material } = require('../lib/activity_writing');
+const { forPhotos, material, archivedSources } = require('../lib/activity_writing');
+const { loadArchives } = require('../lib/activity_article_archive');
+const { forReader } = require('../lib/activity_article_content');
+const { hash } = require('../lib/wechat_monitor_content');
 const { loadActivityEvidence, selectedSources } = require('../lib/news_activity_evidence');
 const activities = require('../lib/activity_assets');
 
@@ -71,6 +74,67 @@ test('automatic selection requires one authorized event covering every selected 
   assert.deepEqual(await match('35,36'), { events: [], ambiguous: true });
   assert.deepEqual(await match('34,37'), { events: [] });
   assert.deepEqual((await forPhotos(db, ctx, '34,35')).events.map(event => event.id), [1, 2]);
+});
+
+test('图片说明保留在阅读器原位，不写入原文，真实图注和段落仍按顺序取用', async () => {
+  const image = { type: 'image', url: 'https://mmbiz.qpic.cn/album/a/640', alt: '替代说明' };
+  const caption = { type: 'caption', text: '现场图注' };
+  const paragraph = { type: 'paragraph', text: '采访正文' };
+  for (const [blocks, expected] of [[[image], ''], [[image, caption, paragraph, image], '现场图注\n采访正文']]) {
+    let stored;
+    const article = { id: 8, url: 'https://mp.weixin.qq.com/s/mock' };
+    const db = { async query(sql, params) {
+      if (sql.startsWith('SELECT')) return [[{ id: article.id }]];
+      assert.match(sql, /^INSERT INTO activity_article_archives/);
+      stored = params;
+      return [{}];
+    } };
+    await loadArchives(db, ctx, [article], { approvedReport: { url: article.url, blocks } });
+    assert.deepEqual(JSON.parse(stored[0]), blocks);
+    assert.equal(stored[1], expected);
+    const reader = forReader(article.archive);
+    assert.deepEqual(reader.blocks.map(block => block.alt || block.text), blocks.map(block => block.alt || block.text));
+  }
+});
+
+test('旧稿取材和事实核对都排除图片说明，保留独立正文和锁定版本', async () => {
+  const image = { type: 'image', url: 'https://mmbiz.qpic.cn/album/a/640', alt: '师生合影' };
+  const rows = [
+    { archiveText: '师生合影\n师生合影', blocks: [image, image] },
+    { archiveText: '报道正文\n师生合影\n真实图注', blocks: [{ type: 'paragraph', text: '报道正文' }, image,
+      { type: 'caption', text: '真实图注' }] },
+    { archiveText: '编辑核对后的正文', blocks: [image] },
+    { archiveText: '师生合影', blocks: [image], revisionText: '锁定版本正文' },
+  ].map((row, i) => ({ ...row, id: i + 1, assetId: i + 1, state: 'linked', title: '校园新闻',
+    url: 'https://mp.weixin.qq.com/s/item' + i, channel: '公众号', summary: '已确认摘要', partial: 0 }));
+  let checks = 0;
+  const db = { async query(sql, params) {
+    if (sql.includes('AS eventId')) return [[{ eventId: 1, eventName: '活动', id: 1, bindingCount: 1 }]];
+    if (sql.includes('AS altBlocks')) {
+      checks++;
+      assert.match(sql, /e.scope_key=\? AND e.id=\? AND a.state='linked'/);
+      assert.deepEqual(params.slice(0, 2), [ctx.scope, 1]);
+      return [rows.filter(row => params.at(-1).includes(row.id)).map(row =>
+        ({ assetId: row.id, altBlocks: row.id % 2 ? JSON.stringify(row.blocks) : row.blocks }))];
+    }
+    const ids = params.at(-1);
+    return [rows.filter(row => [ids].flat().includes(row.id)).map(({ blocks, ...row }) =>
+      sql.includes('AS archiveText') ? row : { ...row, archiveDigest: hash(row.archiveText), revisionDigest: null })];
+  } };
+  const sources = await archivedSources(db, ctx, 1, [1, 2, 3, 4]);
+  assert.equal(checks, 1);
+  assert.equal(sources.get(1).hasOriginal, false);
+  assert.equal(sources.get(2).original, '报道正文\n真实图注');
+  assert.equal(sources.get(3).original, '编辑核对后的正文');
+  assert.equal(sources.get(4).original, '锁定版本正文');
+  const selection = { assetId: '1', versioned: '1' };
+  const preview = await material(db, ctx, 1, selection);
+  assert.equal(preview.hasOriginal, false);
+  assert.match(preview.text, /已确认摘要/);
+  assert.doesNotMatch(preview.text, /存档原文|师生合影/);
+  assert.deepEqual(await material(db, ctx, 1, { ...selection, ifVersion: preview.version }), { unchanged: true });
+  const mixed = await material(db, ctx, 1, { assetId: '2' });
+  assert.ok(mixed.hasOriginal && mixed.text.endsWith('报道正文\n真实图注'));
 });
 
 test('writing uses the full approved archive and preserves the original notes', async () => {

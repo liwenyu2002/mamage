@@ -12,7 +12,7 @@ const { localStorage } = require('./storage.cjs');
 const { localPlugin } = require('./web.cjs');
 const { cacheReport, wechatReport, indexFile, imageFile } = require('./reports.cjs');
 
-const { localArticleSources, installArticleSources } = require('./article-sources.cjs');
+const { localArticleSources, installArticleSources, localWebReview, reviewFile } = require('./article-sources.cjs');
 const { importIntel, localFeeds, runImport } = require('./intel.cjs');
 
 function sandbox(t) {
@@ -20,6 +20,35 @@ function sandbox(t) {
   t.after(() => fs.rmSync(base, { force: true, recursive: true }));
   return base;
 }
+
+test('offline web review is limited to declared albums and cached page images, without enabling discovery', async t => {
+  const profile = version('20261226100000000', sandbox(t));
+  assert.equal(localWebReview(profile).scopes.size, 0);
+  fs.mkdirSync(profile.snapshot, { recursive: true });
+  fs.mkdirSync(path.dirname(indexFile(profile)), { recursive: true });
+  fs.writeFileSync(path.join(profile.snapshot, 'catalog.json'), JSON.stringify({
+    unit: { organization: '海岚大学' }, projects: [{ id: 1 }, { id: 2, restricted_to_user_id: 3 }],
+  }));
+  const image = 'https://example.org/visit.jpg';
+  const page = { projectId: 1, url: 'https://example.org/news/visit', blocks: [
+    { type: 'paragraph', text: '海岚大学师生参访' }, { type: 'image', url: image },
+  ] };
+  const load = change => {
+    fs.writeFileSync(reviewFile(profile), JSON.stringify([{ ...page, ...change }]));
+    return localWebReview(profile);
+  };
+  const { scopes, pages } = load();
+  assert.deepEqual([...scopes], [['1:1', { organization: '海岚大学', projects: [1] }]]);
+  assert.equal(serverRequire('./lib/activity_web_config').configuredWebScopes(environment(profile)).size, 0);
+  const local = localArticleSources(profile, null, pages);
+  fs.writeFileSync(imageFile(profile, image), 'cached');
+  assert.equal((await local.download(image)).toString(), 'cached');
+  await assert.rejects(local.download(image + '.jpg'), /Unknown local/);
+  assert.deepEqual((await local.verify(page)).blocks, page.blocks);
+  assert.equal(await local.verify({ url: 'https://example.org/other' }), null);
+  for (const change of [{ projectId: 2 }, { projectId: 3 }, { url: 'http://localhost' },
+    { blocks: [] }, { partial: true }]) assert.throws(() => load(change));
+});
 
 test('editorial report cache is per snapshot, validates first and publishes only complete downloads', async t => {
   const base = sandbox(t);

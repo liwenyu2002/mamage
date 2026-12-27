@@ -132,7 +132,7 @@ function paragraph(page) {
 }
 
 function material(page) {
-  return page.getByRole('textbox', { name: '写作材料', exact: true });
+  return page.getByRole('textbox', { name: '采访记录', exact: true });
 }
 
 async function chooseManuscript(page, file) {
@@ -240,12 +240,75 @@ test('Word 配图只在手动确认后带入原文，替换可以撤销，刷新
   await page.locator('.news-markdown-editor img[src*="/api/image/52.png"]').waitFor();
 }));
 
+test('正文单选换图保留手写图题和位置，撤销、重做和刷新只用已核验的原片', async () => offlineWriter(async page => {
+  const photo = (id, version) => ({ id, projectId: 33, url: `/api/image/${id}.png?ma=${version}` });
+  const calls = [];
+  await page.route('**/api/projects/list**', route => route.fulfill({ json: { list: [{ id: 33, projectName: '活动拍摄', photoCount: 2 }] } }));
+  await page.route('**/api/photos?**', route => route.fulfill({ json: { list: [photo(72, 'preview'), photo(73, 'preview')] } }));
+  await page.route('**/api/image/**', route => route.fulfill({ contentType: 'image/png', body: pixel }));
+  await mockWordPhotoPermissions(page, (id, projection) => {
+    assert.equal(projection, 'editor');
+    calls.push(id);
+    return photo(id, 'current' + calls.length);
+  });
+  await material(page).fill(body);
+  await button(page, '直接编辑原文').click();
+  await savedDraft(page, body);
+  await page.evaluate(({ key, picture, body }) => {
+    const saved = JSON.parse(localStorage.getItem(key));
+    saved.selectedPhotos = [picture];
+    saved.channelContent.press_release.markdownText = body + '\n\n![现场交流](' + picture.url + '#mamage-photo=71)\n\n活动结束。';
+    localStorage.setItem(key, JSON.stringify(saved));
+  }, { key: draftKey, picture: photo(71, 'old'), body });
+  await page.reload();
+  const article = result(page);
+  const image = article.locator('.news-edit-photo img');
+  await image.waitFor();
+  const block = button(article, '编辑第 2 个内容块');
+  await block.hover();
+  await block.click();
+  await button(page, '更换此图').click();
+  const picker = page.getByRole('dialog', { name: '选择替换照片' });
+  await picker.getByRole('button', { name: /活动拍摄/ }).click();
+  const confirm = button(picker, '确认更换');
+  assert.ok(await confirm.isDisabled());
+  assert.equal(await button(picker, '选择本页').count(), 0);
+  await button(picker, '选择照片 72').click();
+  await button(picker, '选择照片 73').click();
+  assert.equal(await button(picker, '选择照片 72').getAttribute('aria-pressed'), 'false');
+  await confirm.click();
+  await picker.waitFor({ state: 'hidden' });
+  const check = async (id, version) => {
+    const saved = await savedDraft(page, id + '.png?ma=current' + version);
+    const content = saved.channelContent.press_release;
+    assert.match(content.markdownText, /同学分组展示作品[\s\S]+!\[现场交流\]\([^)]+\)[\s\S]+活动结束。/);
+    assert.deepEqual(content.photos.map(item => item.id), [id]);
+    assert.equal(await image.count(), 1);
+    assert.ok((await image.getAttribute('src')).includes(id + '.png?ma=current' + version));
+  };
+  await check(73, 1);
+  await button(article, '撤销编辑').click();
+  await check(71, 2);
+  await button(article, '重做编辑').click();
+  await check(73, 3);
+  assert.deepEqual(calls, [73, 71, 73]);
+  await page.reload();
+  await image.waitFor();
+  await check(73, 3);
+}));
+
 test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图确认及撤销', async () => offlineWriter(async page => {
   const galleryPhoto = id => ({
     id, projectId: 33, url: `/api/image/${id}.png?ma=test`, thumbUrl: `/api/image/${id}-thumb.png?ma=test`,
   });
   const selected = [galleryPhoto(52), galleryPhoto(53)];
-  await mockWordPhotoPermissions(page, id => selected.find(photo => photo.id === id));
+  const rechecked = [];
+  let undoing = false;
+  await mockWordPhotoPermissions(page, (id, projection) => {
+    if (undoing) rechecked.push([id, projection]);
+    const photo = selected.find(photo => photo.id === id);
+    return undoing && photo ? { ...photo, url: photo.url.replace('ma=test', 'ma=renewed') } : photo;
+  });
   const compared = [];
   await page.route('**/api/image/**', route => {
     const request = route.request();
@@ -305,10 +368,14 @@ test('手机 Word 导入一键比对本稿配图，仍可更换候选、逐图�
   assert.match(markdown, /\/api\/image\/53\.png/);
   assert.doesNotMatch(markdown, /\/api\/image\/52\.png|blob:|data:image/);
   assert.deepEqual(saved.selectedPhotos.slice(0, 2).map(photo => photo.id), [52, 53]);
+  undoing = true;
   await button(result(page), '撤销编辑').click();
   const previous = await savedDraft(page, previousText);
   assert.equal(previous.channelContent.press_release.markdownText, previousText);
-  assert.deepEqual(previous.selectedPhotos.map(photo => photo.id), [52, 53, 60, 61, 62]);
+  assert.deepEqual(rechecked, [52, 53, 60, 61, 62].map(id => [id, 'editor']));
+  assert.deepEqual(previous.selectedPhotos.map(photo => photo.id), [52, 53],
+    '撤销不应重新引入服务端已排除的视频、占位图或失效图片');
+  assert.ok(previous.selectedPhotos.every(photo => photo.url.endsWith('ma=renewed')), '撤销采用当前授权的图片地址');
 }));
 
 test('Word 配图权限撤回时不确认，重试采用新核验的本地或外部地址', async () => offlineWriter(async page => {
@@ -427,7 +494,9 @@ test('空白写作台可将 Word 用作材料，手写和导入仍可使用', as
   await button(dialog, '用作材料').click();
   await dialog.waitFor({ state: 'hidden' });
   assert.ok((await material(page).inputValue()).startsWith(`${title}\n\n${section}`));
-  assert.equal(await result(page).isVisible(), false, '取用材料不应创建稿件');
+  assert.equal(await page.getByRole('textbox', { name: '新闻标题' }).inputValue(), '');
+  assert.equal(await page.getByRole('textbox', { name: '新闻导语' }).inputValue(), '', '取用材料不应填充正文');
+  assert.equal(await paragraph(page).count(), 0, '取用材料不应进入成稿编辑');
   assert.equal(await button(page, '直接编辑原文').isEnabled(), true);
   assert.equal(await button(page, '导入文稿').isEnabled(), true);
   assert.equal(await button(page, '生成初稿').isEnabled(), false);

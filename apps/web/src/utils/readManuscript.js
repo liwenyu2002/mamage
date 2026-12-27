@@ -1,6 +1,7 @@
 import JSZip from 'jszip';
 import { marked } from 'marked';
 import { hasAsciiControl } from './asciiControl';
+import { demoteBodyHeadings } from './bodyHeadings';
 import { parseRecordId } from './recordId';
 import { extractWordImages, WORD_IMAGE_LIMIT, wordImagePart } from './wordEmbeddedImages';
 
@@ -736,30 +737,7 @@ function readMarkdown(source, { title: textTitle = null, gfm = true } = {}) {
 }
 
 function separateBodyHeadings(result) {
-  if (!result.title) return result;
-  const { markdown } = result;
-  const tokens = marked.lexer(markdown);
-  if (!tokens.some(token => token.type === 'heading' && token.depth === 1)) return result;
-
-  // The writer uses the first body H1 as its title. Shift the whole outline
-  // together, leaving fenced code and already subordinate outlines alone.
-  const chunks = [];
-  let cursor = 0;
-  let copied = 0;
-  for (const token of tokens) {
-    const start = markdown.indexOf(token.raw, cursor);
-    if (start < 0) continue;
-    cursor = start + token.raw.length;
-    if (token.type !== 'heading' || token.depth === 6) continue;
-    const prefix = '#'.repeat(token.depth + 1);
-    const atx = /^( {0,3})#{1,6}(?=[ \t\n]|$)/;
-    const value = atx.test(token.raw) ? token.raw.replace(atx, '$1' + prefix)
-      : prefix + ' ' + token.text.replace(/\n/g, ' ') + /\n*$/.exec(token.raw)[0];
-    chunks.push(markdown.slice(copied, start), value);
-    copied = cursor;
-  }
-  chunks.push(markdown.slice(copied));
-  return { ...result, markdown: chunks.join('') };
+  return result.title ? { ...result, markdown: demoteBodyHeadings(result.markdown) } : result;
 }
 
 function readPlainText(source) {

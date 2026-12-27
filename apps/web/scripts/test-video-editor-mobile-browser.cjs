@@ -36,15 +36,15 @@ async function bundle() {
   return { html, assets: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
-async function mockRequests(page, app) {
+async function mockRequests(page, app, initial = {}) {
   const state = { allowUpload: false, saves: [], uploads: 0, copies: [] };
   await page.exposeFunction('recordCopy', value => { state.copies.push(value); });
-  await page.addInitScript(key => {
+  await page.addInitScript(({ key, initial }) => {
     if (!localStorage.getItem(key)) localStorage.setItem(key, JSON.stringify({
-      serverProjectId: '42', cloudVersion: 1, cloudSynced: true, name: '离线工程', clips: [], sources: [],
+      serverProjectId: '42', cloudVersion: 1, cloudSynced: true, name: '离线工程', clips: [], sources: [], ...initial,
     }));
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: value => window.recordCopy(value) } });
-  }, draftKey);
+  }, { key: draftKey, initial });
   let version = 1;
   await page.route('**/*', route => {
     const req = route.request();
@@ -267,6 +267,211 @@ test('窄屏视频工作台保存失败可恢复，片段可排序，键盘下�
   const app = await bundle();
   const browser = await chromium.launch();
   t.after(() => browser.close());
+  await t.test('两页离线工程分别改片名，刷新后字幕只回到它所在的工程', async t => {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    t.after(() => context.close());
+    const tabs = [await context.newPage(), await context.newPage()];
+    const name = tab => tab.getByLabel('工程名称');
+    const input = tab => tab.getByPlaceholder(/添加字幕/);
+    for (const tab of tabs) {
+      tab.setDefaultTimeout(4000);
+      tab.on('dialog', dialog => dialog.accept());
+      await mockRequests(tab, app, {
+        serverProjectId: null, cloudSynced: false,
+        sources: [{ id: 'camera', name: '采访', duration: 12 }],
+        clips: [{ id: 'intro', sourceId: 'camera', inPoint: 0, outPoint: 4 }],
+      });
+      await tab.goto(origin);
+      await tab.locator('.ve-save-status.is-media-local').waitFor();
+    }
+    await name(tabs[0]).fill('团代会');
+    assert.equal(await tabs[1].evaluate(key => JSON.parse(localStorage.getItem(key)).name, draftKey), '团代会',
+      '另一页仅查看不能抢走本机持久草稿');
+    await input(tabs[0]).fill('大会开幕');
+    await name(tabs[1]).fill('迎新赛');
+    const isolatedTab = tabs[await tabs[0].evaluate(key => !!sessionStorage.getItem(key + ':tab'), draftKey) ? 0 : 1];
+    const protectedOnClose = page => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+    assert.ok(await protectedOnClose(isolatedTab), '关闭只剩本标签页副本的工程前需提醒');
+    for (const index of [0, 1]) {
+      const tab = tabs[index];
+      await tab.reload();
+      await tab.locator('.ve-save-status.is-media-local').waitFor();
+      assert.equal(await name(tab).inputValue(), ['团代会', '迎新赛'][index]);
+      assert.equal(await input(tab).inputValue(), index ? '' : '大会开幕');
+      assert.equal(await protectedOnClose(tab), tab === isolatedTab);
+    }
+  });
+  for (const away of [false, true]) await t.test(away
+    ? '暂离剪辑页后另一页更换工程，回来时按原片恢复未提交的字幕'
+    : '仅输入字幕后另一页换了工程，刷新仍按原片恢复', async t => {
+    const context = await browser.newContext({ serviceWorkers: 'block' });
+    t.after(() => context.close());
+    const page = await context.newPage();
+    const other = await context.newPage();
+    await mockRequests(page, app, {
+      serverProjectId: null, cloudSynced: false,
+      sources: [{ id: 'camera', name: '采访', duration: 12 }],
+      clips: [{ id: 'intro', sourceId: 'camera', inPoint: 0, outPoint: 4 }],
+    });
+    page.on('dialog', dialog => dialog.accept());
+    page.setDefaultTimeout(4000);
+    await page.goto(origin);
+    await page.locator('.ve-save-status.is-media-local').waitFor();
+    const caption = page.getByPlaceholder(/添加字幕/);
+    await caption.fill('嘉宾致辞');
+    if (away) {
+      await page.route(origin + '/away', route => route.fulfill({ contentType: 'text/html', body: '<html></html>' }));
+      await page.goto(origin + '/away');
+    }
+    await other.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<html></html>' }));
+    await other.goto(origin);
+    await other.evaluate(key => localStorage.setItem(key, JSON.stringify({
+      name: '另一场活动', clips: [], serverProjectId: null,
+    })), draftKey);
+    if (away) await page.goto(origin);
+    else await page.reload();
+    await page.locator('.ve-save-status').waitFor();
+    assert.equal(await page.getByLabel('工程名称').inputValue(), '离线工程');
+    assert.equal(await caption.inputValue(), '嘉宾致辞');
+    assert.equal(await other.evaluate(key => JSON.parse(localStorage.getItem(key)).name, draftKey), '另一场活动');
+    await page.getByLabel('工程名称').fill('继续编辑采访');
+    assert.equal(await other.evaluate(key => JSON.parse(localStorage.getItem(key)).name, draftKey), '另一场活动');
+  });
+  await t.test('等待载入期间导入本机视频，元数据读取结束前不能切换工程', async t => {
+    const page = await browser.newPage({ hasTouch: true, serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(4500);
+    await mockRequests(page, app);
+    const other = { id: '43', name: '另一场活动', version: 1, project: { clips: [] } };
+    const gate = Promise.withResolvers();
+    const path = origin + '/api/video-projects/43';
+    await page.route(origin + '/api/video-projects', route => route.fulfill({ json: { projects: [other] } }));
+    await page.route(path, async route => {
+      await gate.promise;
+      await route.fulfill({ json: { project: other } });
+    });
+    await page.goto(origin);
+    const pending = page.waitForRequest(path);
+    await page.getByLabel('载入云端工程').selectOption('43');
+    await pending;
+    await page.evaluate(() => {
+      const property = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+      Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+        ...property,
+        set(url) {
+          if (!String(url).startsWith('blob:') || this.isConnected) return property.set.call(this, url);
+          window.readMetadata = () => property.set.call(this, url);
+        },
+      });
+    });
+    await upload(page);
+    await page.waitForFunction(() => Boolean(window.readMetadata));
+    gate.resolve();
+    await page.locator('.ve-topbar').getByText('立即保存').waitFor();
+    assert.equal(await page.getByLabel('工程名称').inputValue(), '离线工程');
+    await page.evaluate(() => window.readMetadata());
+    await page.locator('.ve-video-track .ve-clip').waitFor();
+  });
+  await t.test('换一份有字幕的工程不沿用上一份的烧录选项', async t => {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(4000);
+    const project = {
+      clips: [{ id: 'one', kind: 'blank', inPoint: 0, outPoint: 6 }],
+      captions: [{ id: 'subtitle', at: 0, duration: 3, text: '发言' }],
+    };
+    await mockRequests(page, app, project);
+    const other = { id: '43', name: '另一场活动', version: 1, project };
+    await page.route(origin + '/api/video-projects', route => route.fulfill({ json: { projects: [other] } }));
+    await page.route(origin + '/api/video-projects/43', route => route.fulfill({ json: { project: other } }));
+    await page.goto(origin);
+    const burn = page.getByRole('checkbox', { name: '烧录字幕' });
+    await burn.check();
+    await page.getByLabel('载入云端工程').selectOption('43');
+    await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '另一场活动');
+    assert.ok(await burn.isEnabled());
+    assert.equal(await burn.isChecked(), false);
+  });
+  await t.test('载入工程的回执不能关掉用户刚打开的字幕校对或发布文案', async t => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+      reducedMotion: 'reduce', serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(4000);
+    await mockRequests(page, app, {
+      clips: [{ id: 'one', kind: 'blank', inPoint: 0, outPoint: 6 }],
+      captions: [{ id: 'subtitle', at: 0, duration: 3, text: '发言' }],
+    });
+    const other = { id: '43', name: '另一场活动', version: 1, project: { clips: [] } };
+    await page.route(origin + '/api/video-projects', route => route.fulfill({ json: { projects: [other] } }));
+    await page.goto(origin);
+    for (const copy of [false, true]) {
+      const gate = Promise.withResolvers();
+      const path = origin + '/api/video-projects/43';
+      await page.route(path, async route => {
+        await gate.promise;
+        await route.fulfill({ json: { project: other } });
+      }, { times: 1 });
+      const pending = page.waitForRequest(path);
+      await page.getByLabel('载入云端工程').selectOption('43');
+      await pending;
+      const title = copy ? '发布文案' : '编辑字幕';
+      const modal = page.getByRole('dialog', { name: title, exact: true });
+      await button(page, copy ? '发布文案' : '发言').tap();
+      const cue = copy ? modal.getByRole('textbox', { name: '正文', exact: true }) : modal.getByLabel('字幕内容');
+      await cue.fill('现场校对尚未提交');
+      gate.resolve();
+      await page.locator('.ve-topbar').getByText('立即保存').waitFor();
+      assert.equal(await page.getByLabel('工程名称').inputValue(), '离线工程');
+      assert.equal(await cue.inputValue(), '现场校对尚未提交');
+      await button(modal, '取消').tap();
+    }
+  });
+  await t.test('切换前保存刚校对的字幕，保存失败或等待中继续编辑都保留当前工程', async t => {
+    const page = await browser.newPage({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
+      reducedMotion: 'reduce', serviceWorkers: 'block' });
+    t.after(() => page.close());
+    page.setDefaultTimeout(4500);
+    const state = await mockRequests(page, app, {
+      clips: [{ id: 'one', kind: 'blank', inPoint: 0, outPoint: 6 }],
+      captions: [{ id: 'subtitle', at: 0, duration: 3, text: '原话' }],
+    });
+    const other = { id: '43', name: '迎新系列赛', version: 1, project: { clips: [] } };
+    await page.route(origin + '/api/video-projects', route => route.fulfill({ json: { projects: [
+      { id: '42', name: '离线工程' }, other,
+    ] } }));
+    let reads = 0, finishRead;
+    const paused = new Promise(resolve => { finishRead = resolve; });
+    await page.route(origin + '/api/video-projects/43', async route => {
+      if (++reads === 1) await paused;
+      await route.fulfill({ json: { project: other } });
+    });
+    await page.goto(origin);
+    const projects = page.getByLabel('载入云端工程');
+    const name = page.getByRole('textbox', { name: '工程名称' });
+    await button(page.locator('.ve-caption-track'), '原话').tap();
+    const modal = page.getByRole('dialog', { name: '编辑字幕' });
+    await modal.getByLabel('字幕内容').fill('已核对的原话');
+    await button(modal, '应用').tap();
+    await page.route(origin + '/api/video-projects/42', route =>
+      route.fulfill({ status: 422, json: { error: 'SAVE_FAILED' } }), { times: 1 });
+    await projects.selectOption('43');
+    await page.locator('.ve-save-status').filter({ hasText: '服务端保存失败' }).waitFor();
+    assert.equal(reads, 0);
+    assert.equal(await name.inputValue(), '离线工程');
+    assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).captions[0].text, draftKey), '已核对的原话');
+    const changing = page.waitForRequest(origin + '/api/video-projects/43');
+    await projects.selectOption('43');
+    await changing;
+    assert.equal(state.saves.length, 1);
+    assert.equal(state.saves[0].captions[0].text, '已核对的原话');
+    await name.fill('刚修改的片名');
+    finishRead();
+    await button(page, '立即保存').waitFor();
+    assert.equal(await name.inputValue(), '刚修改的片名');
+    await projects.selectOption('43');
+    await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '迎新系列赛');
+    assert.deepEqual(state.saves.map(project => project.name), ['离线工程', '刚修改的片名']);
+  });
   for (const [width, height] of [[320, 568], [390, 844]]) {
     await t.test(`${width}×${height}`, async t => {
       const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true,

@@ -119,7 +119,7 @@ class LocalIndex:
         self.owner = np.repeat(np.arange(len(samples)), [len(g[2]) for g in self.samples])
         self.search = cv.flann_Index(np.vstack([s[2] for s in self.samples]), dict(algorithm=1, trees=4))
 
-    def rank(self, sample, article_overlay=None):
+    def rank(self, sample, article_overlay=None, scene_data=None):
         if len(sample[2]) < 8:
             return []
         indices, distances = self.search.knnSearch(sample[2], 3, params=dict(checks=40))
@@ -133,12 +133,89 @@ class LocalIndex:
             result = verify(sample, self.samples[i], self.overlays, article_overlay)
             if result:
                 pool.append((*result, int(i)))
-        return sorted(pool, reverse=True)[:2]
+        pool.sort(reverse=True)
+        # Preserve both leaders for the exact-match margin. Scene hints only
+        # need the first distinct thumbnail from the already verified pool.
+        leaders = pool[:2]
+        if scene_data is not None and len(pool) > 2:
+            first = scene_data[pool[0][2]]
+            if scene_data[pool[1][2]] == first:
+                for candidate in pool[2:]:
+                    if scene_data[candidate[2]] != first:
+                        leaders.append(candidate)
+                        break
+        return leaders
+
+
+def decode_gray(data):
+    return cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_GRAYSCALE)
 
 
 def decode(data):
-    image = cv.imdecode(np.frombuffer(base64.b64decode(data), np.uint8), cv.IMREAD_GRAYSCALE)
-    return features(image)
+    return features(decode_gray(data))
+
+
+def split_panels(gray):
+    """Only accept one axis of uninterrupted light or dark gutters."""
+    if gray is None or min(gray.shape) < 98 or max(gray.shape) > 3 * min(gray.shape):
+        return []
+    axes = []
+    for axis, size in enumerate(gray.shape[::-1]):
+        lo, hi = gray.min(axis=axis), gray.max(axis=axis)
+        blank = (lo >= 240) | (hi <= 15)
+        spans = np.flatnonzero(np.diff(~blank, prepend=False, append=False)).reshape(-1, 2)
+        # A re-encoded outer border can have a few non-white pixels. Ignore
+        # slivers only within the outer trim, never across an internal gutter.
+        spans = spans[(spans[:, 1] > .06 * size) & (spans[:, 0] < .94 * size)]
+        if not 1 <= len(spans) <= 3 or spans[0, 0] > .06*size or spans[-1, 1] < .94*size:
+            return []
+        for start, end in zip(spans[:-1, 1], spans[1:, 0]):
+            if not 3 <= end-start <= .06*size or hi[start:end].max() - lo[start:end].min() > 15:
+                return []
+        # Drop the interpolated pixel beside each seam and along the outer frame.
+        pad = int(len(spans) > 1)
+        axes.append([slice(max(1, a+pad), min(size-1, b-pad)) for a, b in spans])
+    xs, ys = axes
+    if len(xs) * len(ys) not in (2, 3):
+        return []
+    parts = [gray[y, x] for y in ys for x in xs]
+    for part in parts:
+        if (min(part.shape) < 96 or max(part.shape) > 2.5 * min(part.shape)
+                or cv.meanStdDev(part)[1][0, 0] < 14
+                or cv.countNonZero(cv.inRange(part, 16, 239)) < .3 * part.size):
+            return []
+    return parts
+
+
+def rank_panels(queries, gallery, sources):
+    panels = [[] for _ in queries]
+    remaining = 6
+    for n, query in enumerate(queries):
+        if remaining < 2:
+            break
+        try:
+            # Even an absent section consumes the same slots in each gallery round.
+            if n in sources:
+                gray, index, eligible = sources[n]
+            else:
+                gray, index, eligible = decode_gray(query["data"]), None, []
+            parts = split_panels(gray)
+        except Exception:
+            continue
+        if not parts or len(parts) > remaining:
+            continue
+        remaining -= len(parts)
+        panels[n] = [[] for _ in parts]
+        if index is None:
+            continue
+        for j, part in enumerate(parts):
+            try:
+                panels[n][j] = [(score, reliable, gallery[eligible[i]]["id"])
+                                for score, reliable, i in index.rank(features(part))]
+            except Exception:
+                # Leave just this slot empty without changing the budget.
+                continue
+    return panels
 
 
 def compare(batch):
@@ -147,11 +224,13 @@ def compare(batch):
     samples = [decode(item["data"]) for item in gallery]
     queries = batch["queries"]
     results = [[] for _ in queries]
+    sources = {} if batch.get("panelCandidates") is True else None
     for section in dict.fromkeys(q["section"] for q in queries):
         eligible = [i for i, p in enumerate(gallery) if section is None or p["section"] == section]
         if sum(len(samples[i][2]) for i in eligible) < 4:
             continue
         index = LocalIndex([samples[i] for i in eligible])
+        scene_data = [gallery[i]["data"] for i in eligible] if batch.get("sceneCandidates") is True else None
         # Votes must come from distinct pictures in the same article. The
         # reverse album lookup supplies one article without a group number.
         groups = {}
@@ -162,11 +241,15 @@ def compare(batch):
             images = [decode(data) for data in group]
             overlays = shared_corner_edges(images)
             for image, positions in zip(images, group.values()):
-                ranked = index.rank(image, overlays.get(image[0].shape))
+                ranked = index.rank(image, overlays.get(image[0].shape), scene_data)
                 for n in positions:
                     results[n] = [(score, reliable, gallery[eligible[i]]["id"])
                                   for score, reliable, i in ranked]
-    return results
+                    if sources is not None:
+                        sources[n] = (image[0], index, eligible)
+    if sources is None:
+        return results
+    return {"matches": results, "panels": rank_panels(queries, gallery, sources)}
 
 
 if __name__ == "__main__":

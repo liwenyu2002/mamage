@@ -1,6 +1,6 @@
 import React from 'react';
 import { ChartColumn, ClipboardCheck, Code, Copy, Download, Ellipsis, Eye, FileUp, LayoutGrid, Link, LoaderCircle,
-  ScanLine, SlidersHorizontal, Smartphone, Text, X } from 'lucide-react';
+  QrCode, ScanLine, SlidersHorizontal, Text, X } from 'lucide-react';
 import { ArchiveCount } from '../useMediaArchive';
 import { computeDocStats } from './docModel.js';
 import NumInput from './NumInput.jsx';
@@ -18,17 +18,22 @@ const MORE_ACTIONS = [
   { key: 'draft', label: '发送到草稿箱（即将开放）', icon: FileUp, disabled: true },
 ];
 
+const PREVIEW_ACTIONS = [
+  { key: 'articlePreview', label: '推文预览', shortLabel: '本页预览', icon: Eye, hint: '在本页对比文章效果和复制效果' },
+  { key: 'mobilePreview', label: '手机预览', shortLabel: '扫码预览', icon: QrCode, hint: '生成二维码和链接，20 分钟内有效' },
+];
+
 const COMPACT_ACTIONS = [
   { tool: 'props', label: '全局属性', icon: SlidersHorizontal },
   { tool: 'stats', label: '全文统计', icon: ChartColumn },
   { tool: 'aids', label: '编辑辅助', icon: ScanLine },
-  { key: 'articlePreview', label: '推文预览', icon: Eye },
-  { key: 'mobilePreview', label: '手机预览', icon: Smartphone },
+  ...PREVIEW_ACTIONS,
   ...MORE_ACTIONS,
 ];
 
-function RailButton({ label, shortLabel, name = label, icon: Icon, className = '', busy, ...props }) {
-  return <button type="button" className={`ctr-icon ${className}`} aria-label={name} title={name}
+function RailButton({ label, shortLabel, name = label, hint, icon: Icon, className = '', busy, ...props }) {
+  return <button type="button" className={`ctr-icon ${className}`} aria-label={name} aria-description={hint}
+    title={hint ? `${name}：${hint}` : name}
     disabled={busy} aria-busy={busy || undefined} {...props}>
     {busy ? <LoaderCircle className="ctr-spinner" size={18} aria-hidden="true" /> : <Icon size={18} strokeWidth={1.8} aria-hidden="true" />}
     <span className={`ctr-icon-label${shortLabel ? ' has-short-label' : ''}`}>{label}</span>
@@ -123,12 +128,12 @@ export default function ComposerToolRail({
         <div className="ctr-group ctr-group--publish" role="group" aria-label="发布操作">
           <RailButton label="交稿检查" shortLabel="检查" name="交稿前检查" icon={ClipboardCheck} aria-haspopup="dialog"
             onClick={() => runPublish(publish.check)} />
-          <RailButton label="复制推文" shortLabel="复制" name="复制到公众号" icon={Copy} className="is-primary" onClick={() => runPublish(publish.copy)} />
-          {!compact ? <>
-            <RailButton label="推文预览" shortLabel="推文" icon={Eye} onClick={() => runPublish(publish.articlePreview)} />
-            <RailButton label="手机预览" shortLabel="扫码" icon={Smartphone} busy={publish.mobilePending}
-              onClick={() => runPublish(publish.mobilePreview)} />
-          </> : null}
+          <RailButton label="复制推文" shortLabel="复制" name="复制到公众号" hint="复制排版后的正文，再到公众号后台粘贴"
+            icon={Copy} className="is-primary" onClick={() => runPublish(publish.copy)} />
+          {!compact && PREVIEW_ACTIONS.map(({ key, ...action }) => (
+            <RailButton key={key} {...action} aria-haspopup="dialog" busy={key === 'mobilePreview' && publish.mobilePending}
+              onClick={() => runPublish(publish[key])} />
+          ))}
           <RailButton label={archive ? <ArchiveCount task={archive} /> : '更多'} name={archive ? '更多，正在打包图片' : '更多'}
             icon={archive ? Download : Ellipsis} aria-haspopup="menu" aria-controls={openTool === 'more' ? menuId : undefined}
             aria-expanded={compact ? Boolean(openTool) : openTool === 'more'}
@@ -142,13 +147,14 @@ export default function ComposerToolRail({
             onClick={() => runPublish(() => onToggleLayout(!layoutMode), true)}>
             <LayoutGrid size={16} aria-hidden="true" /><span>布局模式</span>
           </button> : null}
-          {(compact ? COMPACT_ACTIONS : MORE_ACTIONS).filter(({ key }) => key !== 'samples' || publish.samples).map(({ key, tool, label, icon: Icon, disabled }) => (
+          {(compact ? COMPACT_ACTIONS : MORE_ACTIONS).filter(({ key }) => key !== 'samples' || publish.samples).map(({ key, tool, label, icon: Icon, disabled, hint }) => (
             <button type="button" className="ctr-menu-item" role="menuitem" tabIndex={-1} key={tool || key}
+              aria-description={hint} aria-haspopup={key === 'articlePreview' || key === 'mobilePreview' ? 'dialog' : undefined}
               disabled={disabled || (key === 'mobilePreview' && publish.mobilePending)}
               onClick={() => tool ? setOpenTool(tool) : runPublish(key === 'download' && archive ? archive.cancel : publish[key], true)}>
               {key === 'download' && archive
                 ? <><X size={16} aria-hidden="true" /><span>取消打包 <ArchiveCount task={archive} /></span></>
-                : <><Icon size={16} aria-hidden="true" /><span>{label}</span></>}
+                : <><Icon size={16} aria-hidden="true" /><span>{label}{hint && <small aria-hidden="true">{hint}</small>}</span></>}
             </button>
           ))}
         </div> : null}

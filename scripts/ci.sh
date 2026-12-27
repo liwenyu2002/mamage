@@ -11,6 +11,7 @@ server_regressions=(
   apps/server/scripts/test_video_publications.js
   apps/server/scripts/test_news_auto_references.js
   apps/server/scripts/test_news_material_review.js
+  apps/server/scripts/test_news_publications.js
   apps/server/scripts/test_news_no_emoji.js
   apps/server/scripts/test_news_reference_provenance.js
   apps/server/scripts/test_news_sandbox.js
@@ -28,6 +29,7 @@ server_regressions=(
   apps/server/scripts/test_workspace_join.js
   apps/server/scripts/test_dao_contracts.js
   apps/server/scripts/test_ai_news_queue.js
+  apps/server/scripts/test_job_lock.js
   apps/server/scripts/test_project_read_scope.js
   apps/server/scripts/test_public_find_me_expiry.js
   apps/server/scripts/test_activity_assets.js

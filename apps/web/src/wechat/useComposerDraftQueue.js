@@ -4,10 +4,7 @@ import { flushSync } from 'react-dom';
 const QUIET_MS = 600;
 const MAX_WAIT_MS = 2400;
 
-export const RestoredLayoutDraft = React.createContext(false);
-
-export default function useComposerDraftQueue(key) {
-  const restoredLayout = React.useContext(RestoredLayoutDraft);
+export default function useComposerDraftQueue(key, restoredLayout = false) {
   const skipFirstWrite = React.useRef(restoredLayout);
   const pending = React.useRef(null);
   const timer = React.useRef(null);

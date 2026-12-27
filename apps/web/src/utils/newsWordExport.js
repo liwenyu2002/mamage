@@ -4,7 +4,7 @@ import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryOriginal
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
 import { jpegNeedsOrientation } from './jpegOrientation.js';
-import { parseNewsMarkdown } from './newsMarkdown.js';
+import { renderArticleMarkdown } from './newsArticle.js';
 // src/utils/newsWordExport.js
 // 「AI 创作矩阵」把渠道生成结果（title/subtitle/markdown）导出为 Word (.docx) 的独立工具模块。
 //
@@ -206,7 +206,9 @@ function readWordBlocks(root, numbering, inheritedLink, inCell = false) {
     if (tag === 'IMG') {
       flush(style, true);
       const figure = node.closest('figure');
-      const caption = figure?.querySelectorAll('img').length === 1 && figure.querySelector(':scope > figcaption');
+      // Older previews put both the image and its caption inside the link.
+      const caption = figure?.querySelectorAll('img').length === 1
+        && figure.querySelector(':scope > figcaption, :scope > a > figcaption');
       const src = node.getAttribute('src') || '';
       const photoId = /^PHOTO:(.+)$/i.exec(src)?.[1] ?? null;
       const address = photoAddress(src);
@@ -215,7 +217,7 @@ function readWordBlocks(root, numbering, inheritedLink, inCell = false) {
       // The article preview can replace the img alt with one gallery-wide value.
       const label = caption?.textContent;
       const alt = placementId && label ? label : node.getAttribute('alt') || '';
-      blocks.push({ type: 'image', alt, caption: figure ? label || '' : undefined,
+      blocks.push({ type: 'image', alt, href, caption: figure ? label || '' : undefined,
         photoId, url: photoId ? null : src || null });
       return;
     }
@@ -435,11 +437,12 @@ async function buildImageParagraphs(block, { photosMap, captions, onImageUnavail
     if (!images.has(src)) images.set(src, fetchDocxImage(src, Boolean(id)));
     const img = await images.get(src);
     const { width, height } = scaleToMaxWidth(img.width, img.height, maxWidth);
+    const image = new ImageRun({ type: img.type, data: img.data, transformation: { width, height },
+      ...(block.alt ? { altText: { name: '配图', description: block.alt } } : {}) });
     const imageParagraph = new Paragraph({
       alignment: AlignmentType.CENTER,
       spacing: { before: 120, after: 60 },
-      children: [new ImageRun({ type: img.type, data: img.data, transformation: { width, height },
-        ...(block.alt ? { altText: { name: '配图', description: block.alt } } : {}) })],
+      children: [block.href ? new ExternalHyperlink({ link: block.href, children: [image] }) : image],
     });
     const paragraphs = [imageParagraph];
     if (captionText) paragraphs.push(captionParagraph(captionText));
@@ -508,7 +511,7 @@ async function buildWordTable(block, options, width) {
  * @param {string} [params.markdown] 旧版调用方提交的正文 Markdown
  * @param {Record<string,string>} [params.photosMap] 图片 id → 可访问 URL，用于解析未被前端预先注入的 PHOTO:id 占位符
  * @param {Record<string,string>} [params.captions] 图片 id → 图说文案，缺省则用 markdown 里的 alt
- * @param {string} [params.photographerLine] 文末摄影师署名整行文案（右对齐）
+ * @param {string} [params.photographerLine] 按全稿配图自动汇总的供图行，缺图时省略。手写署名随正文保留。
  * @param {Function} [params.onImageUnavailable] 某张配图只能保留文字占位时调用
  * @returns {Promise<Blob>} 已交给浏览器下载的 Word 文档
  */
@@ -523,7 +526,7 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     assertCurrentSession(session);
     if (workspace !== tabWorkspaceHeaders(session)) throw new Error('工作空间已切换，请重新导出');
   };
-  const { blocks, numbering } = articleWordBlocks(typeof html === 'string' ? html : parseNewsMarkdown(markdown));
+  const { blocks, numbering } = articleWordBlocks(typeof html === 'string' ? html : renderArticleMarkdown(markdown));
   const originals = await loadOriginals(galleryIds(blocks, photosMap), session, checkScope);
   const children = [
     new Paragraph({
@@ -544,9 +547,17 @@ async function exportNewsDocx({ title, subtitle, html, markdown, photosMap = {},
     );
   }
 
-  children.push(...await buildWordChildren(blocks, { photosMap, captions, onImageUnavailable, originals, images: new Map(), checkScope }));
+  // The aggregate line cannot tell us which supplier belongs to a missing image.
+  let missingImage = false;
+  children.push(...await buildWordChildren(blocks, {
+    photosMap, captions, originals, images: new Map(), checkScope,
+    onImageUnavailable() {
+      missingImage = true;
+      onImageUnavailable?.();
+    },
+  }));
 
-  if (photographerLine) {
+  if (photographerLine && !missingImage) {
     children.push(
       new Paragraph({
         alignment: AlignmentType.RIGHT,

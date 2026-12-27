@@ -4,11 +4,11 @@ import { Button, Modal, Toast } from './ui';
 import PreviewBody from './ui/PreviewBody';
 import NewsLocalManuscript from './NewsLocalManuscript';
 import { CHANNELS, isSocialChannel, MEDIA_STUDIO_PLATFORMS } from './utils/mediaPlatforms';
-import { articleBodyMarkdown, renderDraftArticle } from './utils/newsArticle';
+import { renderDraftArticle } from './utils/newsArticle';
 import { sanitizeArticleBody } from './utils/newsMarkdown';
 import {
   manuscriptAvailability, manuscriptMaterialText, manuscriptTopics, normalizeManuscriptHandoff,
-  plainTextToManuscriptMarkdown, restoreManuscriptCaptions,
+  prepareTransfer,
 } from './utils/manuscriptHandoff';
 import { newsPlainText } from './utils/newsPlainText';
 import { parseRecordId } from './utils/recordId';
@@ -32,7 +32,7 @@ function wordTablePreview(markdown) {
   return { tables: fragments, text: newsPlainText(body.innerHTML) };
 }
 
-export function ImportManuscript({ selectedPhotos, userId, workspaceId, busy, hasDraft, material, onUse, onWrite, incoming, onDismiss, saveError, localTarget }) {
+export function ImportManuscript({ selectedPhotos, userId, workspaceId, busy, hasDraft, material, hasPublishedMaterial, onUse, onWrite, incoming, onDismiss, saveError, localTarget }) {
   const field = React.useRef(null);
   const read = React.useRef(0);
   const [file, setFile] = React.useState(null);
@@ -92,10 +92,12 @@ export function ImportManuscript({ selectedPhotos, userId, workspaceId, busy, ha
   };
   return <>
     <div className="news-intake">
-      {!hasDraft && <Button size="small" icon={<PenLine size={15} />} disabled={busy}
-        onClick={onWrite}>{material.trim() ? '直接编辑原文' : '直接写稿'}</Button>}
+      {!hasDraft && onWrite && <Button size="small" icon={<PenLine size={15} />} disabled={busy}
+        onClick={onWrite}>{material.trim() ? (hasPublishedMaterial ? '用材料起稿' : '直接编辑原文') : '直接写稿'}</Button>}
       <Button size="small" icon={<FileInput size={15} />} loading={loading} disabled={busy || !!draft}
-        onClick={() => field.current?.click()} title="支持 Word 文档、Markdown 和纯文本">导入文稿</Button>
+        onClick={() => field.current?.click()} aria-label="导入文稿" title="支持 Word 文档、Markdown 和纯文本">
+        <span>导入<span className="news-action-detail">文稿</span></span>
+      </Button>
       <input ref={field} hidden type="file" accept=".docx,.md,.txt" aria-label="选择本地文稿" onChange={choose} />
       {localTarget && !busy && !draft && !loading && <NewsLocalManuscript
         key={JSON.stringify([localTarget.userId, workspaceId, localTarget.channel])}
@@ -223,51 +225,9 @@ export function ManuscriptChoice({ draft, incoming, busy, hasDraft, material = '
 const videoDestination = MEDIA_STUDIO_PLATFORMS.find(item => item.editor === 'video');
 const destinationType = channel => channel.editor === 'video' ? 'video' : isSocialChannel(channel.key) ? 'social' : 'article';
 
-function prepareTransfer({ source, content, note, photos, open }) {
-  // The layout editor serializes its canvas lazily. Keep that work outside its typing path.
-  if (!open && content.read) return null;
-  const social = Boolean(note);
-  const title = (social ? note.title : content.title) || '';
-  if (!open && (title.trim() || note?.text.trim())) return null;
-  const text = social ? note.text : articleBodyMarkdown(content.markdownText, title);
-  const excerpt = social ? text : newsPlainText(text);
-  if (!open && excerpt.trim()) return null;
-  const hashtags = manuscriptTopics(note || content);
-
-  const name = CHANNELS.find(item => item.key === source)?.name || '当前';
-  const options = {
-    photos: social ? restoreManuscriptCaptions(note.photos, photos) : content.photos,
-    selectedPhotos: photos,
-    deliveryPhotoIds: social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
-    reportUnlinkedImages: !social && source !== 'wechat_article',
-  };
-  const gallery = normalizeManuscriptHandoff({ ...options, markdown: social ? '' : text });
-  const article = social ? normalizeManuscriptHandoff({
-    ...options, markdown: plainTextToManuscriptMarkdown(text), appendUnplaced: true,
-  }) : gallery;
-  function prepare(target, converted) {
-    if (!converted.ok) return { error: converted.message };
-    const photoReview = target === 'social' && (content.read?.().photoReview || converted.photoReview);
-    const draft = {
-      target, title, markdown: social && target === 'social' ? text : converted.markdown,
-      photos: converted.photos, name, unlinkedImages: target === 'social' ? converted.unlinkedImages : undefined,
-      text, plain: social, hashtags, ...(photoReview && { photoReview }),
-    };
-    const available = manuscriptAvailability(draft);
-    if (available.edit) return { draft };
-    // A conflict needs an explanation at the chosen destination. Only a
-    // genuinely empty handoff should remove an editor from the menu.
-    return available.photoReview ? { error: available.photoReview.message } : null;
-  }
-  return {
-    article: prepare('article', article),
-    social: prepare('social', gallery),
-    video: excerpt.trim() ? { draft: { title, text: excerpt, name } } : null,
-  };
-}
-
 export function TransferManuscript({ source, home, content, note, photos, onTransfer, disabled }) {
   const [open, setOpen] = React.useState(false);
+  const pages = source === 'xiaohongshu' && note?.xhsPages;
   const destinations = [...CHANNELS.filter(item => item.key !== home && item.key !== source), videoDestination];
   const prepared = React.useMemo(() => onTransfer && (!disabled || open)
     ? prepareTransfer({ source, content, note, photos, open })
@@ -280,7 +240,7 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
     if (option.error) { Toast.warning(option.error); return; }
     const draft = { ...option.draft };
     if (destination.editor === 'video') draft.takenAt = Date.now();
-    if (destination.key === 'wechat_article' && isSocialChannel(source)) {
+    if (destination.key === 'wechat_article' && isSocialChannel(source) && (!pages || pages[0]?.kind === 'photo')) {
       const first = draft.photos?.[0];
       const photoId = parseRecordId(first?.id);
       if (photoId) draft.socialCoverCandidate = { photoId, projectId: parseRecordId(first.projectId) };
@@ -288,10 +248,12 @@ export function TransferManuscript({ source, home, content, note, photos, onTran
     if (onTransfer(destination, draft)) setOpen(false);
   }
   return <>
-    <Button size="small" theme="borderless" className="news-tool-secondary" title="转到其他平台" aria-label="转到其他平台"
+    <Button size="small" theme="borderless" className="news-tool-secondary" aria-label="转到其他平台"
+      title={pages && !available.length ? '本机图片和图卡底图不随稿转出，请添加文字或图库原片' : '转到其他平台'}
       icon={<ArrowRightLeft size={16} />} disabled={disabled || !available.length} onClick={() => setOpen(true)}><span>转到其他平台</span></Button>
     {open && <Modal visible title="选一个编辑台" width={414} onCancel={() => setOpen(false)} footer={null}>
       <div className="news-transfer-list">
+        {pages && <p>图卡只转文字，本机图片和图卡底图不随稿转出。如需成品图，请下载图文包。</p>}
         {available.length ? <p>图文稿可带上文字和配图，视频文案可摘选正文。</p>
           : <p role="status">{content.read?.().message || '当前稿件没有可转出的内容'}</p>}
         {available.map(item => <Button key={item.key} disabled={disabled} onClick={() => transfer(item)}>

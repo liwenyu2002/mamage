@@ -10,7 +10,7 @@ const { fetchDiscoveryArticle } = require('../lib/activity_web_publication');
 const { createSourceBackoff } = require('../lib/activity_web_backoff');
 const { runBatch } = require('../lib/activity_web_worker');
 const webDao = require('../lib/queries/activity_web');
-const { targets, history } = webDao;
+const { targets, history, linkedSince } = webDao;
 
 const config = { organization: '海岚大学', projects: [1, 3, 4], dailyLimit: 2 };
 const scopesFor = value => configuredWebScopes({ ACTIVITY_WEB_ENABLED: '1',
@@ -19,6 +19,11 @@ const scopesFor = value => configuredWebScopes({ ACTIVITY_WEB_ENABLED: '1',
 test('web discovery requires opt-in, an explicit scope, a valid budget and its own key', async () => {
   assert.equal(configuredWebScopes({}).size, 0);
   assert.deepEqual(scopesFor(config).get('10:20'), config);
+  assert.deepEqual(scopesFor({ ...config, groupFaces: false }).get('10:20'), config);
+  assert.equal(scopesFor({ ...config, groupFaces: true }).get('10:20').groupFaces, true);
+  for (const groupFaces of [1, 'true', 'false', null]) {
+    assert.equal(scopesFor({ ...config, groupFaces }).size, 0);
+  }
   assert.equal(scopesFor({ ...config, projects: 'all' }).get('10:20').projects, null);
   for (const bad of [{ projects: [] }, { projects: undefined }, { projects: [1, 0] }, { dailyLimit: 0 }, { org: 1 }]) {
     assert.equal(scopesFor({ ...config, ...bad }).size, 0);
@@ -58,6 +63,7 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   t.mock.method(webDao, 'remaining', async () => 1);
   t.mock.method(webDao, 'refreshableCandidates', async () => []);
   t.mock.method(webDao, 'history', async () => ({ previous, confirmed: [] }));
+  t.mock.method(webDao, 'linkedSince', async () => []);
   t.mock.method(webDao, 'rejectedEditions', async (_db, job) => job.eventId === 1 ? rejected : []);
   t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
   t.mock.method(webDao, 'reserve', async () => {});
@@ -77,6 +83,217 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   };
 }
 
+test('revocation during reservation keeps the charge without searching or finishing', async t => {
+  const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization } });
+  webDao.reserve.mock.mockImplementation(async () => {
+    webDao.targets.mock.mockImplementation(async () => []);
+  });
+  const search = t.mock.fn(async () => []);
+  const stats = await poll.run({ provider: { search } });
+  assert.equal(webDao.reserve.mock.callCount(), 1);
+  assert.equal(search.mock.callCount(), 0);
+  assert.equal(webDao.finish.mock.callCount(), 0);
+  assert.deepEqual(stats, { searched: 0, added: 0, failed: 0 });
+});
+
+test('a report unlinked during reservation cannot supply a search term', async t => {
+  const now = Date.parse('2026-06-04');
+  const poll = offlinePoll(t, { now, lastSuccess: now - 24 * hour, event: { name, date, organization: config.organization } });
+  let confirmed = [{ title, plainText: body }];
+  webDao.history.mock.mockImplementation(async () => ({ previous: [], confirmed }));
+  webDao.reserve.mock.mockImplementation(async () => { confirmed = []; });
+  const search = t.mock.fn(async () => []);
+  await poll.run({ provider: { search } });
+  assert.equal(webDao.reserve.mock.callCount(), 1);
+  assert.equal(search.mock.callCount(), 0);
+  assert.equal(webDao.finish.mock.callCount(), 0);
+});
+
+test('an approval-only search stops when its triggering report is unlinked during reservation', async t => {
+  const now = Date.parse('2026-06-04');
+  const poll = offlinePoll(t, { now, lastSuccess: now - 24 * hour, event: { name, date, organization: config.organization } });
+  const approvedAt = now - hour;
+  Object.assign(poll.state, { approvalOnly: true, approvalAt: approvedAt });
+  const item = { assetId: 1, state: 'linked', approvedAt, publishedAt: '2026-06-04', plainText: latest };
+  webDao.history.mock.mockImplementation(async () => ({ previous: [{ ...item }], confirmed: [] }));
+  webDao.reserve.mock.mockImplementation(async () => { item.state = 'excluded'; });
+  const search = t.mock.fn(async () => []);
+  await poll.run({ provider: { search } });
+  assert.equal(webDao.reserve.mock.callCount(), 1);
+  assert.equal(search.mock.callCount(), 0);
+  assert.equal(webDao.finish.mock.callCount(), 0);
+});
+
+test('verification uses only reports still confirmed after publisher reads', async t => {
+  const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization } });
+  const retained = { title, plainText: latest, publishedAt: date };
+  const approved = { title: '新确认稿', plainText: lead, publishedAt: date };
+  let confirmed = [{ title, plainText: body }, retained];
+  webDao.history.mock.mockImplementation(history);
+  const reads = { candidates: 0, assets: 0, confirmed: 0 };
+  const db = { async query(sql, params) {
+    if (sql.includes('WITH numbered AS')) return [[]];
+    if (sql.includes('FROM activity_web_candidates w')) { reads.candidates++; return [[]]; }
+    if (sql.includes('AS assetId')) { reads.assets++; return [[]]; }
+    reads.confirmed++;
+    if (sql.includes('ROW_NUMBER()')) return [confirmed.map(row => ({ ...row, eventId: poll.state.eventId }))];
+    assert.deepEqual(params, [poll.state.eventId, poll.state.scope]);
+    assert.match(sql, /a\.event_id=\? AND e\.scope_key=\? AND a\.state='linked'/);
+    assert.match(sql, /c\.plain_text<>''/);
+    assert.match(sql, /ORDER BY a\.id DESC LIMIT 3/);
+    return [confirmed];
+  } };
+  const verify = t.mock.fn(async () => []);
+  const stats = await poll.run({
+    db, provider: { search: async () => Array.from({ length: 10 }, (_, i) => ({ url: url + i, title })), verify },
+    fetchArticle: async () => {
+      confirmed = [approved, retained];
+      return { blocks: [{ type: 'paragraph', text: lead }] };
+    },
+  });
+  assert.deepEqual(stats, { searched: 1, added: 0, failed: 0 });
+  assert.equal(verify.mock.callCount(), 1);
+  assert.deepEqual(verify.mock.calls[0].arguments[1], [approved, retained]);
+  assert.deepEqual(reads, { candidates: 1, assets: 1, confirmed: 2 });
+  assert.equal(webDao.linkedSince.mock.callCount(), 0, 'no verified candidate to compare');
+  assert.equal(webDao.history.mock.callCount(), 1, 'the first-round query uses no confirmed terms');
+});
+
+test('a report linked during verification suppresses a reprint and preserves weekly polling', async t => {
+  const now = Date.parse('2026-06-04T02:00:00Z');
+  const poll = offlinePoll(t, { now, lastSuccess: now - 7 * 24 * hour,
+    event: { name, date, organization: config.organization } });
+  webDao.history.mock.mockImplementation(history);
+  webDao.linkedSince.mock.mockImplementation(linkedSince);
+  const pending = { assetId: 7, state: 'pending', title, url: url + '/manual', historyId: 41 };
+  let linked = [];
+  const db = { async query(sql, params) {
+    if (sql.includes('WITH numbered AS') || sql.includes('FROM activity_web_candidates w')) return [[]];
+    if (sql.includes('ROW_NUMBER()')) return [[]];
+    if (sql.includes('AS assetId')) {
+      assert.deepEqual(params, [poll.state.eventId, poll.state.eventId, poll.state.scope]);
+      assert.match(sql, /MAX\(id\) FROM activity_history WHERE event_id=\?/);
+      return [[pending]];
+    }
+    assert.deepEqual(params, [poll.state.eventId, pending.historyId, poll.state.scope]);
+    assert.match(sql, /h\.id>\? AND h\.action='linked' AND a\.state='linked'/);
+    assert.match(sql, /ORDER BY h\.id DESC LIMIT 60/);
+    return [linked];
+  } };
+  const stats = await poll.run({
+    db, provider: { search: async () => [{ url, title }], verify: async () => {
+      linked = [{ ...pending, state: 'linked', plainText: body }];
+      return [{ index: 0, sameEvent: true, evidence: lead }];
+    } },
+    fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text: body }], publishedAt: '2026-06-04' }),
+  });
+  assert.deepEqual(stats, { searched: 1, added: 0, failed: 0 });
+  assert.equal(webDao.history.mock.callCount(), 1);
+  assert.equal(webDao.linkedSince.mock.callCount(), 1);
+  assert.equal(poll.state.lastNovelAt, 0);
+  assert.ok(poll.state.nextRun - now >= 150 * hour);
+});
+
+test('a concurrent confirmation keeps only a reprint with independent album matches, without a boost', async t => {
+  const now = Date.parse('2026-06-04T02:00:00Z');
+  const photos = [1, 2, 3, 4].map(id => ({ id, day: date, thumbUrl: 'fixture-' + id }));
+  const poll = offlinePoll(t, { now, photos, lastSuccess: now - 7 * 24 * hour,
+    event: { name, date, organization: config.organization } });
+  const links = [url, url + '/same', url + '/mirror', url + '/gallery'];
+  const { byId } = require('../lib/activity_web_context').albumContext(photos);
+  const linked = [];
+  webDao.linkedSince.mock.mockImplementation(async () => linked);
+  const stats = await poll.run({
+    provider: {
+      search: async () => links.map(url => ({ url, title })),
+      verify: async () => links.map((_, index) => ({ index, sameEvent: true, evidence: lead })),
+    },
+    fetchArticle: async row => {
+      if (row.url === url) linked.push({ title, url, plainText: body,
+        imageUrls: [links[1] + '.jpg'], photoRefs: [byId.get(1).ref, byId.get(2).ref] });
+      return { blocks: [{ type: 'paragraph', text: body }, { type: 'image', url: row.url + '.jpg' }],
+        publishedAt: '2026-06-04' };
+    },
+    comparePhotos: async () => new Map(links.map(link => [link, link === links[2] ? [1, 2] : [3, 4]])),
+  });
+  assert.deepEqual(stats, { searched: 1, added: 1, failed: 0 });
+  assert.equal(webDao.linkedSince.mock.callCount(), 1);
+  assert.equal(poll.previous[0].url, links[3]);
+  assert.equal(poll.previous[0].novel, false);
+  assert.equal(poll.previous[0].photoEvidence.textCopy, true);
+  assert.equal(poll.state.lastNovelAt, 0);
+});
+
+test('revocation during confirmed report refresh prevents verification and finish', async t => {
+  const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization } });
+  const confirmed = [{ title, plainText: latest, publishedAt: date }];
+  webDao.history.mock.mockImplementation(async () => ({ previous: [], confirmed }));
+  const verify = t.mock.fn(async () => []);
+  const db = { async query(sql) {
+    if (sql.includes('WITH numbered AS')) return [[]];
+    assert.match(sql, /a\.state='linked'/);
+    webDao.targets.mock.mockImplementation(async () => []);
+    return [confirmed];
+  } };
+  const stats = await poll.run({
+    db, provider: { search: async () => [{ url, title }], verify },
+    fetchArticle: async () => ({ blocks: [{ type: 'paragraph', text: lead }] }),
+  });
+  assert.deepEqual(stats, { searched: 1, added: 0, failed: 0 });
+  assert.equal(verify.mock.callCount(), 0);
+  assert.equal(webDao.finish.mock.callCount(), 0);
+});
+
+for (const [stage, allowedReads, refill] of [
+  ['during search', 0, false],
+  ['after the first pair of pages', 2, false],
+  ['before URL-only refill', 4, true],
+  ['before image comparison', 4, false],
+]) {
+  test('album access revoked ' + stage + ' stops new work and keeps the reservation', async t => {
+    const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization },
+      photos: [{ id: 1, day: date, thumbUrl: 'fixture' }] });
+    const denied = t.mock.fn(async () => []);
+    const revoke = () => webDao.targets.mock.mockImplementation(denied);
+    let reads = 0, comparisons = 0, verifies = 0;
+    const stats = await poll.run({
+      provider: {
+        search: async () => {
+          if (!allowedReads) revoke();
+          return Array.from({ length: 8 }, (_, i) => ({ url: url + '/' + i, title: refill ? '' : title }));
+        },
+        verify: async () => { verifies++; return []; },
+      },
+      fetchArticle: async row => {
+        if (++reads === allowedReads) revoke();
+        if (refill && reads === 1) throw Error('NO_VERIFIED_ARTICLE');
+        return { title, blocks: [{ type: 'paragraph', text: body }, { type: 'image', url: row.url + '.jpg' }] };
+      },
+      comparePhotos: async () => { comparisons++; return new Map(); },
+    });
+    assert.deepEqual({ reads, comparisons, verifies }, { reads: allowedReads, comparisons: 0, verifies: 0 });
+    assert.equal(denied.mock.callCount(), 1, 'concurrent readers share the check and stop on denial');
+    assert.deepEqual(stats, { searched: 1, added: 0, failed: 0 });
+    assert.equal(webDao.reserve.mock.callCount(), 1);
+    assert.equal(webDao.finish.mock.callCount(), 0);
+  });
+}
+
+test('cached image refresh rechecks album access after loading pending pages', async t => {
+  const now = Date.parse('2026-06-04');
+  const poll = offlinePoll(t, { now, lastSuccess: now - 24 * hour, event: { name, date, organization: config.organization },
+    photos: [{ id: 1, day: date, thumbUrl: 'fixture' }] });
+  webDao.refreshableCandidates.mock.mockImplementation(async () => {
+    webDao.targets.mock.mockImplementation(async () => []);
+    return [{ url, plainText: body, blocks: [{ type: 'image', url: url + '.jpg' }] }];
+  });
+  const comparePhotos = t.mock.fn(async () => new Map());
+  const stats = await poll.run({ comparePhotos });
+  assert.equal(comparePhotos.mock.callCount(), 0);
+  assert.equal(webDao.reserve.mock.callCount(), 0);
+  assert.deepEqual(stats, { searched: 0, added: 0, failed: 0 });
+});
+
 test('URL-only discovery skips list pages and verifies publisher titles within one search', async t => {
   const poll = offlinePoll(t, { now: Date.parse('2026-06-04'),
     event: { name: '深海科技交流日', date, organization: config.organization } });
@@ -95,6 +312,7 @@ test('URL-only discovery skips list pages and verifies publisher titles within o
   assert.deepEqual(await poll.run({ provider, fetchArticle }), { searched: 1, added: 0, failed: 0 });
   assert.deepEqual(titles, ['原文1', '原文2', '原文3', '原文4']);
   assert.equal(queries, 1);
+  assert.equal(webDao.history.mock.callCount(), 1, 'no confirmed text to recheck');
 });
 
 test('reprints compete using their own photo matches within one bounded discovery round', async t => {
@@ -263,7 +481,7 @@ test('a previously cached same-gallery rewrite disappears from review and remain
   assert.equal((await webDao.recommendations(db, ctx, { eventId }, { exclusions })).length, 1);
 });
 
-test('a charged interruption survives a restart and new photos until the 12h floor', async () => {
+function pollDatabase() {
   const { DatabaseSync } = require('node:sqlite');
   const sqlite = new DatabaseSync(':memory:');
   sqlite.function('GREATEST', (a, b) => Math.max(a, b));
@@ -315,6 +533,63 @@ test('a charged interruption survives a restart and new photos until the 12h flo
       return [statement.all(...args)];
     },
   };
+  return { db, sqlite };
+}
+
+test('a queued album made private during an earlier search leaves quota for the next album', async t => {
+  const { db, sqlite } = pollDatabase();
+  t.after(() => sqlite.close());
+  sqlite.exec(`
+    INSERT INTO projects VALUES (2,'海洋考察交流日','2026-06-03','','2026-06-01',10,20,NULL),
+      (3,'深海科技交流日','2026-06-03','','2026-06-01',10,20,NULL);
+    INSERT INTO photos(id,project_id) VALUES (2,2),(3,3);
+  `);
+  const scopes = new Map([['10:20', { organization: config.organization, dailyLimit: 2 }]]);
+  const queries = [];
+  const result = await runBatch({ db, scopes, clock: () => Date.parse('2026-06-04T01:00:00Z'),
+    provider: { search: async query => {
+      queries.push(query);
+      if (queries.length === 1) sqlite.exec('UPDATE projects SET restricted_to_user_id=7 WHERE id=2');
+      return [];
+    } },
+  });
+  assert.deepEqual(result, { searched: 2, added: 0, failed: 0 });
+  assert.match(queries[0], /深海科技交流日/);
+  assert.match(queries[1], /潮汐大讲堂/);
+  const polls = sqlite.prepare('SELECT project_id,quota_used FROM activity_web_polls ORDER BY project_id').all();
+  assert.deepEqual(polls.map(row => [row.project_id, row.quota_used]), [[1, 1], [3, 1]]);
+});
+
+test('losing album access while reading the publisher prevents a subsequent verification request', async t => {
+  const { db, sqlite } = pollDatabase();
+  t.after(() => sqlite.close());
+  t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
+  const scopes = new Map([['10:20', { organization: config.organization, dailyLimit: 2 }]]);
+  const first = Date.parse('2026-06-04T01:00:00Z');
+  let verified = 0;
+  const run = now => runBatch({ db, scopes, clock: () => now,
+    provider: {
+      search: async () => [{ url, title }],
+      verify: async () => { verified++; return []; },
+    },
+    fetchArticle: async () => {
+      if (now === first) sqlite.exec('UPDATE projects SET restricted_to_user_id=7 WHERE id=1');
+      return { blocks: [{ type: 'paragraph', text: body }] };
+    },
+  });
+  assert.deepEqual(await run(first), { searched: 1, added: 0, failed: 0 });
+  assert.equal(verified, 0);
+  const poll = sqlite.prepare('SELECT * FROM activity_web_polls').get();
+  assert.equal(poll.quota_used, 1);
+  assert.equal(poll.last_success, 0);
+  sqlite.exec('UPDATE projects SET restricted_to_user_id=NULL WHERE id=1');
+  assert.equal((await run(first + 12 * hour - 1)).searched, 0);
+  assert.equal((await run(first + 12 * hour)).searched, 1);
+  assert.equal(verified, 1);
+});
+
+test('a charged interruption survives a restart and new photos until the 12h floor', async () => {
+  const { db, sqlite } = pollDatabase();
   const settings = { organization: config.organization, dailyLimit: 5 };
   const scopes = new Map([['10:20', settings]]);
   const now = Date.parse('2026-06-04T01:00:00Z');
@@ -1013,6 +1288,46 @@ test('history retains the suffix of a shared 3000-character lead and keeps the s
       assert.ok(stored.every(row => row.day === '2026-06-01'));
       const [[poll]] = await db.query('SELECT last_novel FROM activity_web_polls');
       assert.equal(poll.last_novel, 0);
+    } finally { db.release(); }
+  }));
+
+test('three unusable editorial wakeups cannot starve the next album or spend search budget', activityDbTest,
+  () => sandbox(async pool => {
+    const db = await pool.getConnection();
+    const first = Date.parse('2026-06-04T01:00:00Z');
+    let now = first;
+    const projects = [1, 2, 3, 4];
+    const scopes = scopesFor({ ...config, projects, dailyLimit: 10 });
+    const run = () => runBatch({ db, scopes, clock: () => now, provider: { search: async () => [] } });
+    try {
+      await seed(db);
+      await db.query(`UPDATE projects SET unit_id=20,restricted_to_user_id=NULL WHERE id IN (1,2,3,4);
+        UPDATE photos SET activity_media_version=0;
+        INSERT INTO activity_events(id,scope_key,name,event_date,created_by) VALUES ?;
+        INSERT INTO activity_albums(event_id,project_id,section_id) VALUES ?`, [
+        projects.map(id => [100 + id, '10:20', name, date, 7]), projects.map(id => [100 + id, id, null]),
+      ]);
+      assert.equal((await run()).searched, 3);
+      assert.equal((await run()).searched, 1);
+      const later = first + 48 * hour;
+      await db.query(`UPDATE activity_web_polls SET last_visual_photo=last_photo,last_visual_at=?,
+          next_run=?+IF(project_id=1,3600000,0);
+        INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state,published_at) VALUES ?;
+        INSERT INTO activity_history(event_id,actor_id,asset_id,action,created_at) VALUES ?;
+        INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES(81,?,?)`, [
+        first, later,
+        projects.map(id => [80 + id, 100 + id, '其他', title, url + id, String(id), 'linked', '2026-06-04']),
+        projects.map(id => [100 + id, 7, 80 + id, 'linked', '2026-06-04 10:00:00']),
+        JSON.stringify([{ type: 'paragraph', text: body }]), body,
+      ]);
+      now += 13 * hour;
+      assert.equal((await run()).searched, 0);
+      now += 5 * 60_000;
+      assert.equal((await run()).searched, 1);
+      const [polls] = await db.query('SELECT last_success,quota_used,next_run FROM activity_web_polls ORDER BY project_id');
+      assert.equal(polls[0].last_success, now);
+      assert.equal(polls[0].quota_used, 2);
+      for (const other of polls.slice(1)) assert.deepEqual(other, { last_success: first, quota_used: 1, next_run: later });
     } finally { db.release(); }
   }));
 

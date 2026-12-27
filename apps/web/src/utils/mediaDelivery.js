@@ -3,7 +3,8 @@ import { getMediaKind } from '../../../server/lib/editor_shared/mediaKind.mjs';
 import { assertCurrentSession, getToken, sessionHeaders, subscribeSessionChange, tabWorkspaceHeaders } from '../services/sessionToken.js';
 import { downloadBlob } from './downloadBlob.js';
 import { readImageFile } from './imageFile.js';
-import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryDeliveryVariant, galleryOriginalId, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
+import { normalizeXhsPages, xhsPhotoIds } from './xhsPages.mjs';
+import { ORIGINAL_FETCH, PHOTO_SOURCE_BATCH, galleryDeliveryUrl, galleryDeliveryVariant, galleryOriginalId, isGalleryImageAddress, photoAddress, requestOriginalBatch } from './galleryOriginals.js';
 import { parseRecordId } from './recordId.js';
 import { workspaceHeaders } from './workspaceHeaders.mjs';
 
@@ -117,7 +118,8 @@ function createZipBlob(files, encoder) {
   return new Blob([...parts, ...directory, end.buffer], { type: 'application/zip' });
 }
 
-export async function downloadMediaDelivery({ title, body, photos, platform, workspaceId, signal, onProgress, onLargePack }) {
+export async function downloadMediaDelivery({ title, body, photos, platform, workspaceId, signal, onProgress, onLargePack,
+  xhsPages, userId }) {
   if (signal?.aborted) throw abortReason(signal);
   if (typeof platform !== 'string' || !/^[a-z0-9][a-z0-9_-]{0,39}$/.test(platform)) {
     throw new Error('请选择有效交付平台');
@@ -129,17 +131,43 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
   if (textBytes > MAX_TEXT_BYTES) {
     throw new Error('标题和正文合计超过 512 KiB');
   }
-  if (!Array.isArray(photos) || photos.length > MAX_PHOTOS) throw new Error('最多可打包 30 张图库照片');
-  const ids = Array.from(photos, (photo, index) => {
+  let pages, localBytes = 0;
+  if (platform === 'xiaohongshu' && xhsPages !== undefined) {
+    pages = normalizeXhsPages(xhsPages);
+    if (!pages?.length) throw new Error('笔记页面无效，请核对后再打包');
+    for (const [index, page] of pages.entries()) {
+      if (page.kind !== 'local') continue;
+      if (page.size > MAX_IMAGE_BYTES) throw new Error(`第 ${index + 1} 页本地图片超过 16 MiB`);
+      localBytes += page.size;
+      if (localBytes > MAX_MEDIA_BYTES) throw mediaLimit();
+    }
+  }
+  // The 30-page cap applies to finished pages. A collage can use three inputs.
+  if (!Array.isArray(photos) || photos.length > (pages ? MAX_PHOTOS * 3 : MAX_PHOTOS)) {
+    throw new Error(pages ? '笔记素材无效，请核对后再打包' : '最多可打包 30 张图库照片');
+  }
+  let ids = Array.from(photos, (photo, index) => {
     const id = parseRecordId(photo?.id) ?? parseRecordId(photo?.photoId ?? photo?.photo_id);
     if (!id || photo.uploadPlaceholder || getMediaKind(photo) !== 'image') throw new Error(`第 ${index + 1} 张素材不是图库照片`);
     return id;
   });
+  let placements = photos;
+  if (pages) {
+    const byId = new Map(ids.map((id, i) => [id, photos[i]]));
+    ids = xhsPhotoIds(pages);
+    photos = ids.map(id => {
+      if (!byId.has(id)) throw new Error('笔记缺少图库照片，请重新选图');
+      return byId.get(id);
+    });
+    // Only standalone photographs carry manuscript captions. Card backgrounds
+    // are inputs, never additional placements or caption lines.
+    placements = pages.map(page => page.kind === 'photo' ? byId.get(page.photoId) : null);
+  }
   const textFiles = [['标题.txt', title], ['正文.txt', body]];
   if (platform === 'xiaohongshu' || platform === 'weibo') {
     const captions = [];
-    for (const [index, photo] of photos.entries()) {
-      const caption = typeof photo.manuscriptCaption === 'string' ? photo.manuscriptCaption.trim() : '';
+    for (const [index, photo] of placements.entries()) {
+      const caption = typeof photo?.manuscriptCaption === 'string' ? photo.manuscriptCaption.trim() : '';
       if (!caption) continue;
       const line = `${imageEntryStem(index)}：${caption}`;
       const separatorBytes = captions.length ? 2 : 0;
@@ -151,7 +179,8 @@ export async function downloadMediaDelivery({ title, body, photos, platform, wor
     }
     if (captions.length) textFiles.push(['图题.txt', captions.join('\n\n')]);
   }
-  return saveArchive({ ids, photos, textFiles, title, platform, nameFor: imageEntryStem, encoder, workspaceId, signal, onProgress, onLargePack });
+  return saveArchive({ ids, photos, pages, localBytes, userId, textFiles, title, platform, nameFor: imageEntryStem,
+    encoder, workspaceId, signal, onProgress, onLargePack });
 }
 
 function layoutSource(photo, index) {
@@ -163,6 +192,10 @@ function layoutSource(photo, index) {
   const id = galleryOriginalId(source, photo.photoId);
   if (id) return id;
   const address = photoAddress(source);
+  // Match WeChat copy: a temporary gallery URL cannot stand in for a fresh permission check.
+  if (isGalleryImageAddress(address) && address.searchParams.has('ma')) {
+    throw new Error(`第 ${index + 1} 张配图无法核对图库编号，请重新选图后再下载`);
+  }
   // Layouts can also contain embedded crops and imported illustrations.
   // Do not carry account headers, credentials or referrers to their hosts.
   if (address && (address.origin === window.location.origin || address.protocol === 'https:')) {
@@ -191,10 +224,43 @@ function archiveName(title, platform) {
 
 const mediaLimit = () => Object.assign(new Error('图片合计超过 96 MiB，请减少照片后重试'), { code: 'DELIVERY_MEDIA_LIMIT' });
 
+async function xhsPageEntry(page, photos, index, total, scope, signal, check) {
+  let blob;
+  if (page.kind === 'card') {
+    const { renderXhsPage } = await import('./xhsExport.js');
+    check();
+    blob = await renderXhsPage(page, photos, index, total, signal, check);
+    if (blob.type !== 'image/png' || !blob.size || blob.size > MAX_IMAGE_BYTES) throw new Error('设计图无效或超过 16 MiB');
+  } else {
+    const { readXhsLocalImage } = await import('./xhsLocalImages.js');
+    check();
+    blob = await readXhsLocalImage(page, scope);
+    if (!blob || blob.size !== page.size || blob.type !== page.mime) throw new Error('本地图片缺失或已变更，请重新添加');
+  }
+  check();
+  // Keep the original Blob in the ZIP. Reading CRC chunks must not create
+  // a second full-size copy of a local poster or encoded canvas.
+  const reader = blob.stream().getReader();
+  let crc = 0xffffffff;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      check();
+      if (done) break;
+      crc = updateCrc32(crc, value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const format = blob.type === 'image/jpeg' ? 'jpg' : blob.type.slice(6);
+  return { blob, format, crc: (crc ^ 0xffffffff) >>> 0 };
+}
+
 async function saveArchive(options) {
   const { ids, photos, textFiles, platform, title, onLargePack, signal } = options;
   const imageOnly = !textFiles.length;
-  const canStream = onLargePack && ids.length && ids.length <= 1000 && ids.every(Number.isSafeInteger) &&
+  const canStream = !options.pages && onLargePack && ids.length && ids.length <= 1000 && ids.every(Number.isSafeInteger) &&
     (imageOnly || platform === 'xiaohongshu' || platform === 'weibo');
   try {
     return await saveLocalArchive(options, canStream);
@@ -214,12 +280,19 @@ async function saveArchive(options) {
   }
 }
 
-async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameFor, encoder, workspaceId, signal, onProgress }, canStream) {
+async function saveLocalArchive({ ids, photos, pages, localBytes = 0, userId, textFiles, title, platform, nameFor,
+  encoder, workspaceId, signal, onProgress }, canStream) {
   const unitId = workspaceId == null || workspaceId === 'legacy' ? null : parseRecordId(workspaceId);
   if (workspaceId != null && workspaceId !== 'legacy' && !unitId) throw new Error('工作空间无效');
   const token = getToken();
   const workspace = tabWorkspaceHeaders(token);
   if (!token) throw new Error('请先登录后再下载');
+  if (pages && workspace && workspace['x-mamage-unit-id'] !== workspaceHeaders(unitId)['x-mamage-unit-id']) {
+    throw new Error('工作空间已切换，请重新打包');
+  }
+  if (pages?.some(page => page.kind === 'local') && (!Number.isSafeInteger(userId) || userId < 1 || workspaceId === undefined)) {
+    throw new Error('请确认当前账号与工作空间后再打包本地图片');
+  }
   if (delivering) throw new Error('已有图文包正在打包');
   if (awaitingArchiveRelease) {
     throw Object.assign(new Error('上一个图文包刚交给浏览器，请几秒后重试'), { code: 'DELIVERY_DOWNLOAD_PENDING' });
@@ -251,8 +324,9 @@ async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameF
     if (signal?.aborted) abort();
     check();
     const headers = sessionHeaders(token, { ...workspaceHeaders(unitId), 'Content-Type': 'application/json' });
-    let done = 0, mediaBytes = 0;
-    onProgress?.({ done, total: ids.length });
+    const total = pages ? pages.length : ids.length;
+    let done = 0, mediaBytes = localBytes;
+    onProgress?.({ done, total });
     const sources = await loadPhotoSources(ids, photos, headers, controller.signal, check, canStream);
     // One authorization per photo ID, one byte stream per distinct rendition.
     const selections = new Map();
@@ -278,10 +352,10 @@ async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameF
             crc = updateCrc32(crc, chunk);
           },
         });
-        for (let i = 0; i < count; i++) {
+        for (let i = 0; !pages && i < count; i++) {
           check();
           done++;
-          onProgress?.({ done, total: ids.length });
+          onProgress?.({ done, total });
         }
         return [url, { blob, format, crc: (crc ^ 0xffffffff) >>> 0 }];
       } catch (error) {
@@ -303,9 +377,30 @@ async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameF
       files.push({ name, blob: new Blob([bytes]), crc });
     }
     const byUrl = new Map(images);
-    for (const [index, url] of sources.entries()) {
-      const { blob, format, crc } = byUrl.get(url);
-      files.push({ name: `${nameFor(index)}.${format}`, blob, crc });
+    const byId = pages && new Map(ids.map((id, i) => [id, byUrl.get(sources[i])]));
+    for (let index = 0; index < total; index++) {
+      const page = pages?.[index];
+      let entry;
+      if (!page) entry = byUrl.get(sources[index]);
+      else if (page.kind === 'photo') entry = byId.get(page.photoId);
+      else {
+        try {
+          check();
+          entry = await xhsPageEntry(page, byId, index, total, { userId, workspaceId: unitId }, controller.signal, check);
+          // Local sizes are reserved before fetching. Encoded pages and source
+          // photos share that same memory budget, even for card-only inputs.
+          if (page.kind === 'card') mediaBytes += entry.blob.size;
+          if (mediaBytes > MAX_MEDIA_BYTES) throw mediaLimit();
+        } catch (error) {
+          check();
+          throw new Error(`第 ${index + 1} 页打包失败：${error.message}`, { cause: error });
+        }
+      }
+      files.push({ name: `${nameFor(index)}.${entry.format}`, blob: entry.blob, crc: entry.crc });
+      if (pages) {
+        check();
+        onProgress?.({ done: ++done, total });
+      }
     }
     check();
     const archive = createZipBlob(files, encoder);
@@ -318,7 +413,7 @@ async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameF
       releaseArchive();
       throw error;
     }
-    return ids.length;
+    return total;
   } catch (error) {
     assertCurrentSession(token);
     if (controller.signal.aborted) throw cancellation;

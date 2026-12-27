@@ -8,20 +8,26 @@ import 'prosemirror-view/style/prosemirror.css';
 import './NewsArticleEditor.css';
 import { TextArea, Toast } from './ui';
 import { readVisualViewport } from './ui/visualViewport';
-import { editorDocument, editorMarkdown, editorSelection, setEditorBlockStyle, editorPhotoGroups,
+import { editorDocument, editorMarkdown, editorSelection, setEditorBlockStyle,
   changeEditorImageGroup, moveEditorPhoto, newEditorGalleryId, newsEditorSchema as schema } from './utils/newsEditorModel';
 import { editorPhotoDropPlacement } from './utils/newsEditorPhotoDrag';
 import { NEWS_EDIT_LIMIT } from './utils/newsWriterState';
 import { MAX_WECHAT_GROUP_PHOTOS, draftGalleryColumns } from './utils/newsImageGroups';
 import { beginDrag, registerDropZone } from './wechat/pointerDrag';
-import { NewsPhotoPicker } from './newsDialogs';
-import NewsBlockControls from './NewsBlockControls';
+import { NewsPhotoMaterials, NewsPhotoPicker } from './newsDialogs';
+import NewsBlockControls, { articleBlocksInfo } from './NewsBlockControls';
+import NewsArticleTools from './NewsArticleTools';
+import deferredDialog from './ui/deferredDialog';
+import { articleToolTransaction, decorateBriefTable } from './utils/newsArticleTools';
 import NewsSourcePhoto from './NewsSourcePhoto';
 import { findNewsFactLocation } from './utils/newsFactLocation';
-import { withGalleryPhotoId } from './utils/galleryOriginals.js';
-import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences } from './utils/newsPhotoSelection';
+import { galleryRenditionKey, photoAddress, withGalleryPhotoId } from './utils/galleryOriginals.js';
+import { articleImageSources } from './utils/newsArticle';
+import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences, newsPhotoId } from './utils/newsPhotoSelection';
 
 const MemoizedBlockControls = React.memo(NewsBlockControls);
+const BriefTableEditor = deferredDialog(
+  () => import(/* webpackChunkName: "brief-table-editor" */ './BriefTableEditor'), '编辑进展表');
 
 // The writer owns undo/redo. Keep just the selections for its local edits, using
 // the same Markdown strings, never retaining ProseMirror documents or DOM nodes.
@@ -97,26 +103,36 @@ function currentBlockTarget(target, doc, compatibleDocs) {
   if (!compatibleDocs.has(target.doc)) return null;
   const index = target.index ?? target.doc.resolve(target.pos).index();
   // Text edits can move positions, but within a compatible snapshot the block order is unchanged.
-  let pos = 0;
-  for (let i = 0; i < index; i++) pos += doc.child(i).nodeSize;
-  return { ...target, pos, doc };
+  return { ...target, pos: doc.resolve(0).posAtIndex(index), doc };
 }
 
-function hasEmptyBody(doc) {
-  let hasParagraph = false, hasText = false;
-  doc.forEach(node => {
-    if (node.type.name === 'paragraph') {
-      hasParagraph = true;
-      if (node.textContent.trim()) hasText = true;
-    }
-  });
-  return hasParagraph && !hasText;
+function photoSourceKey(href) {
+  const rendition = galleryRenditionKey(href);
+  if (rendition) return rendition;
+  const url = photoAddress(href);
+  if (!url) return null;
+  // Older drafts also append placement IDs to unsigned URLs. Keep crop fragments.
+  url.hash = url.hash.replace(/[#&]mamage-photo=\d+$/, '');
+  return url.href.replace(/\(/g, '%28').replace(/\)/g, '%29');
+}
+
+function photoUsedElsewhere(sources, photo) {
+  // Only PHOTO: placeholders identify an image by ID alone. Crops can share an ID.
+  const urls = [photo.url, photo.fullUrl, photo.thumbUrl, photo.thumbSrc, photo.thumb, photo.src];
+  const candidates = new Set(urls.map(photoSourceKey).filter(Boolean));
+  return sources.some(href => href?.startsWith('PHOTO:')
+    ? newsPhotoId(href.slice(6)) === newsPhotoId(photo.id) : candidates.has(photoSourceKey(href)));
+}
+
+function insertBlock(state, pos, content = schema.nodes.paragraph.create()) {
+  const tr = state.tr.insert(pos, content);
+  return tr.setSelection(TextSelection.create(tr.doc, pos + 1)).setMeta('newsEditBoundary', true).scrollIntoView();
 }
 
 const plugins = callbacks => [keymap({
-  'Mod-z': () => { callbacks.current.onUndo?.(); return true; },
-  'Mod-Shift-z': () => { callbacks.current.onRedo?.(); return true; },
-  'Mod-y': () => { callbacks.current.onRedo?.(); return true; },
+  'Mod-z': () => callbacks.current.history(false),
+  'Mod-Shift-z': () => callbacks.current.history(true),
+  'Mod-y': () => callbacks.current.history(true),
   'Mod-Alt-0': setEditorBlockStyle('paragraph'),
   'Mod-Alt-1': setEditorBlockStyle('h1'),
   'Mod-Alt-2': setEditorBlockStyle('h2'),
@@ -127,12 +143,11 @@ const plugins = callbacks => [keymap({
   },
   Enter: (state, dispatch) => {
     if (state.selection.$from.parent.type.name !== 'photo') return splitBlockAs(() => ({ type: schema.nodes.paragraph }))(state, transaction => dispatch?.(transaction.setMeta('newsEditBoundary', true)));
-    const pos = state.selection.$from.after(), transaction = state.tr.insert(pos, schema.nodes.paragraph.create());
-    if (dispatch) dispatch(transaction.setSelection(TextSelection.create(transaction.doc, pos + 1)).setMeta('newsEditBoundary', true).scrollIntoView());
+    if (dispatch) dispatch(insertBlock(state, state.selection.$from.after()));
     return true;
   },
 }), keymap(baseKeymap)];
-export default function NewsArticleEditor({ markdown, photos, workspaceId, onChange, title, onChangeTitle, onPhotosAdded, onSelectionChange, highlight, onUndo, onRedo, locateRequest }) {
+export default function NewsArticleEditor({ platform, focusBody, markdown, photos, workspaceId, onChange, title, onChangeTitle, onPhotosAdded, onSelectionChange, highlight, onUndo, onRedo, locateRequest }) {
   const altFor = React.useMemo(() => indexArticleDescriptions(photos), [photos]);
   const displayFor = React.useMemo(() => {
     const gallerySource = indexArticleGallerySources(photos);
@@ -141,19 +156,24 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
   const host = React.useRef(null), view = React.useRef(null), emitted = React.useRef(markdown);
   const selectionEdits = React.useRef({ past: [], future: [] }), resumeSelection = React.useRef(false);
   const callbacks = React.useRef(null);
-  callbacks.current = { onChange, onSelectionChange,
-    onUndo: () => { selectionEdits.current.redoRequested = false; onUndo?.(); },
-    onRedo: () => { selectionEdits.current.redoRequested = true; onRedo?.(); },
+  callbacks.current = { platform, highlight, onChange,
+    select: selection => onSelectionChange?.(selection),
+    history(redo) {
+      selectionEdits.current.redoRequested = redo;
+      (redo ? onRedo : onUndo)?.();
+      return true;
+    },
   };
-  const editSession = React.useRef(`manual-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const [editSession] = React.useState(() => `manual-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const typing = React.useRef({ group: 0, caret: null });
-  const captureRef = React.useRef(null), pointerDown = React.useRef(false);
-  const highlighted = React.useRef(highlight); highlighted.current = highlight;
+  const pointerDown = React.useRef(false);
   const captionEditing = React.useRef(null);
   const titleInput = React.useRef(null), locatedSelection = React.useRef(null), handledLocation = React.useRef(null);
   const emptyBodyHint = React.useId();
   const [locateMessage, setLocateMessage] = React.useState('');
   const resolvePhotoId = React.useMemo(() => indexArticlePhotoReferences(photos), [photos]);
+  const [table, setTable] = React.useState(null);
+  const tableResume = React.useRef(null);
   const [sourcePhoto, setSourcePhoto] = React.useState(null);
   const captionToResume = React.useRef(null);
   const [editorDoc, setEditorDoc] = React.useState(null);
@@ -172,50 +192,60 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
   const editorHost = React.useMemo(() => <div ref={host} />, []);
   const lastCapture = React.useRef(null);
   const [picking, setPicking] = React.useState(null), [insertError, setInsertError] = React.useState('');
-  const [missingTitle, setMissingTitle] = React.useState(false);
-  const updateMeta = doc => {
-    const nodes = []; doc.forEach(node => nodes.push(node));
-    setMissingTitle(!nodes.some(node => node.type.name === 'heading' && node.attrs.depth === 1));
-  };
-  captureRef.current = (event, explicit = false) => {
+  const activeReplacement = React.useRef(null);
+  const materials = React.useContext(NewsPhotoMaterials);
+  React.useLayoutEffect(() => {
+    if (!picking?.node) return;
+    if (picking.workspaceId !== workspaceId || picking.doc !== editorDoc || resolvePhotoId(picking.href) !== picking.id) {
+      setPicking(null);
+      setInsertError('正文或小组已变化，请重新选择要更换的图片');
+      return;
+    }
+    // Permission checks can finish after cancellation or a change of workspace.
+    activeReplacement.current = picking;
+    return () => { activeReplacement.current = null; };
+  }, [picking, workspaceId, editorDoc, resolvePhotoId]);
+  const capture = (event, explicit = false) => {
     const editor = view.current;
     if (!editor || editor.composing || (!explicit && (pointerDown.current || !editor.hasFocus()))) return;
-    if (!explicit && (editor.state.selection.empty || locatedSelection.current?.eq(editor.state.selection))) return;
     const { doc, selection: range } = editor.state;
+    if (!explicit && (range.empty || locatedSelection.current?.eq(range))) return;
     if (!explicit && lastCapture.current?.doc === doc && lastCapture.current.range.eq(range)) return;
     const selection = editorSelection(doc, range);
     if (!selection.ranges.length) return;
     lastCapture.current = { doc, range };
     if (selection.markdown !== emitted.current) { emitted.current = selection.markdown; callbacks.current.onChange(selection.markdown, { record: false }); }
-    const rect = editor.coordsAtPos(editor.state.selection.to), first = editor.coordsAtPos(editor.state.selection.from);
-    callbacks.current.onSelectionChange?.({ ...selection, explicit, editorRange: { from: editor.state.selection.from, to: editor.state.selection.to }, anchor: {
+    const { from, to } = range;
+    const rect = editor.coordsAtPos(to), first = editor.coordsAtPos(from);
+    callbacks.current.select({ ...selection, explicit, editorRange: { from, to }, anchor: {
       x: event?.clientX ?? rect.left, top: Math.min(first.top, rect.top), bottom: Math.max(first.bottom, rect.bottom),
     }, nonce: Date.now() });
   };
   React.useLayoutEffect(() => {
+    const finishPointer = event => {
+      pointerDown.current = false;
+      setTimeout(() => capture(event), 0);
+    };
     const editor = new EditorView(host.current, {
       state: EditorState.create({ schema, doc: editorDocument(markdown, altFor, displayFor), plugins: plugins(callbacks) }),
       attributes: { class: 'news-edit-document', 'aria-label': '内容稿正文', spellcheck: 'false' },
       decorations: state => {
-        const decorations = []; let paragraph = 0, index = 0, titleFound = false;
-        const emptyBody = hasEmptyBody(state.doc);
-        const groups = editorPhotoGroups(state.doc), cells = new Map();
-        groups.forEach((group, groupIndex) => {
-          const columns = Math.min(group.columns, group.items.length);
-          group.items.forEach((item, i) => cells.set(item.pos, { columns, start: i === 0, id: group.id }));
-          if (!group.id || group.items.length < 2) return;
-          decorations.push(Decoration.widget(group.items[0].pos, () => {
+        const decorations = []; let paragraph = 0;
+        const { groups, cells, titleIndex, titleOnly, emptyParagraph } = articleBlocksInfo(state.doc);
+        groups.forEach(({ id, items }) => {
+          if (!id || items.length < 2) return;
+          const { pos, index } = items[0];
+          decorations.push(Decoration.widget(pos, () => {
             const header = document.createElement('div'); header.className = 'news-edit-gallery-header'; header.contentEditable = 'false';
-            const name = `${group.items.length} 图组`;
+            const name = `${items.length} 图组`;
             header.setAttribute('role', 'group'); header.setAttribute('aria-label', name);
             const label = document.createElement('span'); label.textContent = name; header.append(label);
-            const next = groups[groupIndex + 1], last = group.items.at(-1);
-            if (next && next.items[0].pos === last.pos + last.node.nodeSize && group.items.length + next.items.length <= MAX_WECHAT_GROUP_PHOTOS) {
+            if (cells.get(index).canMerge) {
               const element = document.createElement('button'); element.type = 'button'; element.textContent = '合并下一组';
               element.addEventListener('pointerdown', event => event.preventDefault());
               element.addEventListener('click', () => {
                 const current = view.current; if (!current || current.state.doc !== state.doc) return;
-                const transaction = changeEditorImageGroup(current.state, group.items[0].pos, 'mergeNext');
+                const transaction = changeEditorImageGroup(current.state, pos, 'mergeNext');
                 if (transaction) current.dispatch(transaction);
               });
               header.append(element);
@@ -223,18 +253,26 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
             return header;
           }, { side: -1, stopEvent: () => true, ignoreSelection: true }));
         });
-        state.doc.forEach((node, pos) => {
-          const label = node.type.name === 'heading' ? node.attrs.depth === 1 && !titleFound ? '稿件标题' : ['', '一级标题', '二级标题', '三级标题'][node.attrs.depth] || '小标题' : node.type.name === 'photo' ? '图片说明' : `正文段落 ${++paragraph}`;
-          if (node.type.name === 'heading' && node.attrs.depth === 1) titleFound = true;
-          decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-news-index': String(index++), ...(node.type.name !== 'photo' ? {
-            role: 'textbox', 'aria-label': label, 'aria-multiline': 'true',
-            ...((node.type.name === 'paragraph' && paragraph === 1 && emptyBody)
-              || (node.type === schema.nodes.heading && state.doc.childCount === 1) ? { 'aria-describedby': emptyBodyHint } : {}),
-          } : { 'data-caption-empty': node.textContent.trim() ? 'false' : 'true', 'data-caption-editing': captionEditing.current === pos ? 'true' : 'false',
-            'data-gallery-id': cells.get(pos)?.id || '', 'data-gallery-columns': String(cells.get(pos)?.columns || 1),
-            style: `grid-column: span ${6 / (cells.get(pos)?.columns || 1)};` }) }));
+        state.doc.forEach((node, pos, index) => {
+          if (callbacks.current.platform === 'report_brief') decorateBriefTable(decorations, state, node, pos, setTable);
+          const cell = cells.get(index);
+          const attrs = { 'data-news-index': String(index) };
+          if (cell) {
+            attrs['data-caption-empty'] = String(!node.textContent.trim());
+            attrs['data-caption-editing'] = String(captionEditing.current === pos);
+            attrs['data-gallery-id'] = cell.id || '';
+            attrs['data-gallery-columns'] = String(cell.columns);
+            attrs.style = `grid-column: span ${6 / cell.columns};`;
+          } else {
+            attrs.role = 'textbox';
+            attrs['aria-multiline'] = 'true';
+            attrs['aria-label'] = index === titleIndex ? '稿件标题' : node.type === schema.nodes.heading
+              ? ['', '一级标题', '二级标题', '三级标题'][node.attrs.depth] || '小标题' : `正文段落 ${++paragraph}`;
+            if (titleOnly || index === emptyParagraph) attrs['aria-describedby'] = emptyBodyHint;
+          }
+          decorations.push(Decoration.node(pos, pos + node.nodeSize, attrs));
         });
-        const snapshot = highlighted.current, range = snapshot?.editorRange;
+        const snapshot = callbacks.current.highlight, range = snapshot?.editorRange;
         if (range && Number.isInteger(range.from) && Number.isInteger(range.to) && range.from < range.to
           && range.from >= 0 && range.to <= state.doc.content.size && snapshot.markdown === editorMarkdown(state.doc).markdown) {
           state.doc.forEach((node, pos) => {
@@ -250,9 +288,10 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
         const origin = editor.state.selection.$from;
         const replacement = !editor.composing && transaction.getMeta('composition') == null
           && transaction.steps.some(step => Number.isInteger(step.from) && step.to - step.from > 1);
-        const boundary = transaction.getMeta('newsEditBoundary') || replacement;
+        const photoReplacement = transaction.getMeta('newsPhotoReplacement');
+        const boundary = photoReplacement || transaction.getMeta('newsEditBoundary') || replacement;
         if (boundary || (typing.current.caret !== null && typing.current.caret !== origin.pos)) typing.current.group++;
-        const group = boundary ? null : `${editSession.current}:${origin.depth ? origin.before() : 0}:${typing.current.group}`;
+        const group = boundary ? null : `${editSession}:${origin.depth ? origin.before() : 0}:${typing.current.group}`;
         const previousState = editor.state, previousDoc = previousState.doc, previousCaption = captionEditing.current;
         const nextState = editor.state.apply(transaction);
         if (transaction.docChanged || !locatedSelection.current?.eq(nextState.selection)) locatedSelection.current = null;
@@ -278,7 +317,8 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
           rememberSelection(selectionEdits.current, selectionSnapshot(previousState, emitted.current, previousCaption),
             selectionSnapshot(nextState, nextMarkdown, captionEditing.current), group, now);
           emitted.current = nextMarkdown;
-          callbacks.current.onChange(nextMarkdown, { group, now }); callbacks.current.onSelectionChange?.(null); updateMeta(nextState.doc);
+          callbacks.current.onChange(nextMarkdown, { group, now, ...(photoReplacement ? { photoReplacement } : {}) });
+          callbacks.current.select(null);
         }
       },
       handleTextInput: (editor, from, to, text) => {
@@ -314,15 +354,15 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
           resumeSelection.current = false;
           locatedSelection.current = null;
           lastCapture.current = null;
-          callbacks.current.onSelectionChange?.(null);
+          callbacks.current.select(null);
           const image = event.target instanceof Element && event.target.closest('.news-edit-photo > img');
           if (image && event.button === 0 && event.pointerType !== 'touch') {
             const index = Number(image.parentElement.dataset.newsIndex);
             const doc = editor.state.doc;
-            const group = editorPhotoGroups(doc).find(group => group.items.some(item => item.index === index));
-            if (group) {
+            const cell = articleBlocksInfo(doc).cells.get(index);
+            if (cell) {
               event.preventDefault();
-              beginDrag(event, { kind: 'news-photo', data: { doc, index, grouped: group.items.length > 1 },
+              beginDrag(event, { kind: 'news-photo', data: { doc, index, grouped: cell.grouped },
                 ghostLabel: '移动照片' });
               return true;
             }
@@ -330,36 +370,47 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
           pointerDown.current = true;
           return false;
         },
-        pointerup: (_, event) => { pointerDown.current = false; setTimeout(() => captureRef.current(event), 0); return false; },
+        pointerup: (_, event) => { finishPointer(event); return false; },
         keyup: (editor, event) => {
           if (event.key === 'Escape') {
             clearTimeout(timer);
             if (lastCapture.current) lastCapture.current.dismissed = true;
-            callbacks.current.onSelectionChange?.(null);
+            callbacks.current.select(null);
           } else if (/^(Arrow|Home|End|Shift)/.test(event.key)) {
+            if (editor.composing || event.isComposing) return false;
+            // Keyup may precede selectionchange. Read the native range before
+            // painting a highlight can restore the previous ProseMirror selection.
+            editor.domObserver.flush();
             if (lastCapture.current?.dismissed) lastCapture.current = null;
             if (editor.state.selection.empty) {
               lastCapture.current = null;
-              callbacks.current.onSelectionChange?.(null);
-            } else captureRef.current();
+              callbacks.current.select(null);
+            } else capture();
           }
           return false;
         },
         compositionstart: () => {
           clearTimeout(timer);
-          callbacks.current.onSelectionChange?.(null);
+          callbacks.current.select(null);
           return false;
         },
         beforeinput: (_, event) => {
           if (['historyUndo', 'historyRedo'].includes(event.inputType)) {
-            event.preventDefault(); callbacks.current[event.inputType === 'historyUndo' ? 'onUndo' : 'onRedo']?.(); return true;
+            event.preventDefault(); return callbacks.current.history(event.inputType === 'historyRedo');
           }
           return false;
         },
         drop: (_, event) => { event.preventDefault(); return true; },
       },
     });
-    view.current = editor; setEditorDoc(editor.state.doc); updateMeta(editor.state.doc);
+    view.current = editor; setEditorDoc(editor.state.doc);
+    if (focusBody?.current) {
+      focusBody.current = false;
+      if (document.activeElement === document.body) {
+        editor.dispatch(editor.state.tr.setSelection(TextSelection.atEnd(editor.state.doc)).scrollIntoView());
+        editor.focus();
+      }
+    }
     // A rewrapped block can move its neighbors even when the paper stays at its minimum height.
     let heights;
     const blockSizes = new ResizeObserver(entries => {
@@ -414,18 +465,18 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       }
       timer = setTimeout(() => {
         // Ignore a delayed selection event after typing has already replaced it.
-        if (!window.getSelection()?.isCollapsed && !editor.state.selection.empty) captureRef.current();
+        if (!window.getSelection()?.isCollapsed && !editor.state.selection.empty) capture();
       }, 120);
     };
-    const finishPointer = event => { if (pointerDown.current) { pointerDown.current = false; setTimeout(() => captureRef.current(event), 0); } };
+    const outsidePointerUp = event => { if (pointerDown.current) finishPointer(event); };
     let timer;
     document.addEventListener('selectionchange', onSelection);
-    document.addEventListener('pointerup', finishPointer);
+    document.addEventListener('pointerup', outsidePointerUp);
     return () => {
       clearTimeout(timer);
       blockSizes.disconnect(); observeBlocks.current = null;
       unregisterDrop(); dropIndicator.remove();
-      document.removeEventListener('selectionchange', onSelection); document.removeEventListener('pointerup', finishPointer);
+      document.removeEventListener('selectionchange', onSelection); document.removeEventListener('pointerup', outsidePointerUp);
       view.current = null; editor.destroy();
     };
     // 初始化只跑一次；外部 markdown 变化由下一个 effect 同步进编辑器
@@ -442,10 +493,9 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     captionEditing.current = saved ? saved.caption : emptyCaption && editor.hasFocus() ? selection.$head.before() : null;
     resumeSelection.current = !!saved && !editor.hasFocus() && (!emptyCaption || saved.caption !== null);
     locatedSelection.current = selection.empty ? null : selection;
-    editor.updateState(EditorState.create({ schema, doc, selection, plugins: plugins(callbacks) }));
+    editor.updateState(EditorState.create({ doc, selection, plugins: editor.state.plugins }));
     resetBlockLayout(doc);
     setEditorDoc(doc);
-    updateMeta(view.current.state.doc);
   }, [markdown, altFor, displayFor, resetBlockLayout]);
   React.useLayoutEffect(() => {
     const editor = view.current;
@@ -465,8 +515,14 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       setEditorDoc(editor.state.doc);
     }
   }, [altFor, displayFor, resetBlockLayout]);
-  React.useLayoutEffect(() => { view.current?.setProps({}); }, [highlight]);
-  const locateIssue = locateRequest?.issue, locateNonce = locateRequest?.nonce;
+  React.useLayoutEffect(() => { view.current?.setProps({}); }, [highlight, platform]);
+  const { issue: locateIssue, nonce: locateNonce } = locateRequest || {};
+  const locateText = React.useCallback((state, { from, to }) => {
+    const selection = TextSelection.create(state.doc, from, to);
+    locatedSelection.current = selection;
+    if (selection.$from.parent.type === schema.nodes.photo) captionEditing.current = selection.$from.before();
+    return state.tr.setSelection(selection).setMeta('addToHistory', false);
+  }, []);
   React.useLayoutEffect(() => {
     const editor = view.current;
     if (!locateIssue) {
@@ -482,7 +538,7 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       return;
     }
     setLocateMessage('');
-    callbacks.current.onSelectionChange?.(null);
+    callbacks.current.select(null);
     const { target, from, to } = location;
     if (target === 'title') {
       field.focus({ preventScroll: true });
@@ -490,12 +546,10 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
       field.scrollIntoView({ block: 'nearest' });
       return;
     }
-    const selection = TextSelection.create(editorDoc, from, to);
-    locatedSelection.current = selection;
-    if (selection.$from.parent.type === schema.nodes.photo) captionEditing.current = selection.$from.before();
+    const transaction = locateText(editor.state, location);
     editor.focus();
-    editor.dispatch(editor.state.tr.setSelection(selection).setMeta('addToHistory', false).scrollIntoView());
-  }, [editorDoc, locateIssue, locateNonce]);
+    editor.dispatch(transaction.scrollIntoView());
+  }, [editorDoc, locateIssue, locateNonce, locateText]);
 
   const focusCaption = React.useCallback(target => {
     const editor = view.current;
@@ -517,15 +571,14 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
         caption.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
       }
     };
-    const frame = requestAnimationFrame(revealCaption);
-    editor.dom.addEventListener('load', revealCaption, true);
-    window.addEventListener('resize', revealCaption);
-    window.visualViewport?.addEventListener('resize', revealCaption);
+    const frame = requestAnimationFrame(revealCaption), controller = new AbortController();
+    const { signal } = controller;
+    editor.dom.addEventListener('load', revealCaption, { capture: true, signal });
+    window.addEventListener('resize', revealCaption, { signal });
+    window.visualViewport?.addEventListener('resize', revealCaption, { signal });
     return () => {
       cancelAnimationFrame(frame);
-      editor.dom.removeEventListener('load', revealCaption, true);
-      window.removeEventListener('resize', revealCaption);
-      window.visualViewport?.removeEventListener('resize', revealCaption);
+      controller.abort();
     };
   }, [picking]);
   React.useLayoutEffect(() => {
@@ -534,79 +587,171 @@ export default function NewsArticleEditor({ markdown, photos, workspaceId, onCha
     captionToResume.current = null;
     if (target.workspaceId === workspaceId && resolvePhotoId(target.href) === target.id) focusCaption(target);
   }, [sourcePhoto, workspaceId, resolvePhotoId, focusCaption]);
-  const insert = (pos, content = schema.nodes.paragraph.create()) => {
-    const editor = view.current, transaction = editor.state.tr.insert(pos, content);
-    editor.dispatch(transaction.setSelection(TextSelection.create(transaction.doc, pos + 1)).setMeta('newsEditBoundary', true).scrollIntoView());
+  const insert = (pos, content) => {
+    const editor = view.current;
+    editor.dispatch(insertBlock(editor.state, pos, content));
     editor.focus();
   };
   blockActionRef.current = (action, snapshot, value) => {
     const editor = view.current;
     const target = editor && snapshot?.doc && currentBlockTarget(snapshot, editor.state.doc, compatibleDocs.current);
     if (!target) return;
-    callbacks.current.onSelectionChange?.(null); setInsertError('');
+    callbacks.current.select(null); setInsertError('');
     if (action === 'menu') { openedBlockMenu.current = true; return; }
-    if (action === 'insert') { insert(target.pos); return; }
-    const node = editor.state.doc.nodeAt(target.pos); if (!node?.isBlock) return;
-    if (action === 'source') {
-      const id = node.type.name === 'photo' && resolvePhotoId(node.attrs.href);
-      if (id) setSourcePhoto({ id, href: node.attrs.href, caption: node.textContent, pos: target.pos, workspaceId, doc: editor.state.doc,
-        trigger: host.current?.closest('.news-article-editor')?.querySelector(`[data-news-block-handle="${target.index}"]`) });
+    const { pos, doc, index, trigger } = target;
+    if (action === 'insert' || action === 'insertBefore') { insert(pos); return; }
+    const node = doc.nodeAt(pos); if (!node?.isBlock) return;
+    const end = pos + node.nodeSize;
+    if (action === 'insertAfter') { insert(end); return; }
+    if (action === 'photo') { setPicking({ pos: end, doc }); return; }
+    if (action === 'source' || action === 'replacePhoto') {
+      if (node.type !== schema.nodes.photo || (target.photoHref && target.photoHref !== node.attrs.href)) return;
+      const id = resolvePhotoId(node.attrs.href);
+      const photoTarget = { id, href: node.attrs.href, node, pos, workspaceId, doc, trigger };
+      if (action === 'replacePhoto') setPicking(photoTarget);
+      else if (id) setSourcePhoto(photoTarget);
       return;
     }
-    if (action === 'insertBefore' || action === 'insertAfter') { insert(target.pos + (action === 'insertAfter' ? node.nodeSize : 0)); return; }
-    if (action === 'photo') { setPicking({ pos: target.pos + node.nodeSize, doc: editor.state.doc }); return; }
     if (['splitBefore', 'splitAfter', 'mergeNext'].includes(action)) {
-      const transaction = changeEditorImageGroup(editor.state, target.pos, action);
+      const transaction = changeEditorImageGroup(editor.state, pos, action);
       if (transaction) editor.dispatch(transaction); return;
     }
     if (action === 'addCaption') { focusCaption(target); return; }
-    if (action === 'removeCaption' && node.type.name === 'photo') {
-      editor.dispatch(editor.state.tr.delete(target.pos + 1, target.pos + node.nodeSize - 1)
-        .setMeta('removeCaption', true).setMeta('newsEditBoundary', true)); return;
+    const { tr, selection } = editor.state;
+    if (action === 'removeCaption' && node.type === schema.nodes.photo) {
+      editor.dispatch(tr.delete(pos + 1, end - 1).setMeta('removeCaption', true).setMeta('newsEditBoundary', true));
+      return;
     }
-    const inside = editor.state.selection.from >= target.pos + 1 && editor.state.selection.to <= target.pos + node.nodeSize - 1;
-    if (action === 'format' && node.type.name !== 'photo') {
-      const type = value === 'paragraph' ? schema.nodes.paragraph : schema.nodes.heading;
-      const attrs = value === 'paragraph' ? { original: null } : { original: null, depth: Number(value.slice(1)) };
-      const transaction = editor.state.tr.setNodeMarkup(target.pos, type, attrs);
-      if (!inside) transaction.setSelection(TextSelection.near(transaction.doc.resolve(target.pos + 1)));
-      editor.dispatch(transaction.setMeta('newsEditBoundary', true).scrollIntoView()); editor.focus();
+    const inside = selection.from > pos && selection.to < end;
+    const placeCaret = at => tr.setSelection(TextSelection.near(tr.doc.resolve(at)));
+    if (action === 'format' && node.type !== schema.nodes.photo) {
+      if (value === 'paragraph') tr.setNodeMarkup(pos, schema.nodes.paragraph);
+      else tr.setNodeMarkup(pos, schema.nodes.heading, { depth: Number(value.slice(1)) });
+      if (!inside) placeCaret(pos + 1);
     } else if (action === 'ai') {
-      if (!inside) editor.dispatch(editor.state.tr.setSelection(TextSelection.near(editor.state.doc.resolve(target.pos + 1))));
-      editor.focus(); captureRef.current(null, true);
+      if (!inside) editor.dispatch(placeCaret(pos + 1));
+      editor.focus(); capture(null, true);
+      return;
     } else if (action === 'delete') {
-      const transaction = editor.state.tr.delete(target.pos, target.pos + node.nodeSize);
-      editor.dispatch(transaction.setSelection(TextSelection.near(transaction.doc.resolve(Math.min(target.pos, transaction.doc.content.size))))
-        .setMeta('newsEditBoundary', true).scrollIntoView()); editor.focus();
+      tr.delete(pos, end);
+      placeCaret(Math.min(pos, tr.doc.content.size));
     } else if (action === 'move') {
-      const nodes = []; editor.state.doc.forEach(block => nodes.push(block));
-      const destination = target.index + value;
+      const nodes = doc.children.slice(), destination = index + value;
       if (destination < 0 || destination >= nodes.length) return;
-      [nodes[target.index], nodes[destination]] = [nodes[destination], nodes[target.index]];
-      const transaction = editor.state.tr.replaceWith(0, editor.state.doc.content.size, nodes);
-      const pos = nodes.slice(0, destination).reduce((sum, block) => sum + block.nodeSize, 0) + 1;
-      editor.dispatch(transaction.setSelection(TextSelection.near(transaction.doc.resolve(pos))).setMeta('newsEditBoundary', true).scrollIntoView()); editor.focus();
+      [nodes[index], nodes[destination]] = [nodes[destination], nodes[index]];
+      tr.replaceWith(0, doc.content.size, nodes);
+      placeCaret(tr.doc.resolve(0).posAtIndex(destination) + 1);
+    } else return;
+    editor.dispatch(tr.setMeta('newsEditBoundary', true).scrollIntoView());
+    editor.focus();
+  };
+  const closePicker = () => {
+    activeReplacement.current = null;
+    setPicking(null);
+    if (picking.trigger?.isConnected) picking.trigger.focus({ preventScroll: true });
+  };
+  const confirmReplacement = photos => {
+    const active = activeReplacement.current, editor = view.current;
+    if (!editor || active !== picking) return;
+    const { doc, pos, node, id: previousId } = picking;
+    if (editor.state.doc !== doc || doc.nodeAt(pos) !== node || node.type !== schema.nodes.photo) {
+      closePicker();
+      setInsertError('正文已变化，请重新选择要更换的图片');
+      return;
+    }
+    const photo = photos?.length === 1 ? photos[0] : null;
+    const url = photo?.url || photo?.thumbUrl;
+    if (!newsPhotoId(photo?.id) || !/^(https?:\/\/|\/[^/])/.test(url) || !photoAddress(url)) {
+      Toast.info('所选照片不可用，请重新选图');
+      return;
+    }
+    const otherSources = articleImageSources(editorMarkdown(doc, { omitPos: pos }).markdown);
+    // Markdown serialization can drop a definition shared by several images.
+    if (otherSources.length + 1 < articleImageSources(emitted.current).length) {
+      closePicker();
+      setInsertError('换图会使其他配图失效，请先将引用式图片改为直接链接');
+      return;
+    }
+    if (photoUsedElsewhere(otherSources, photo)) {
+      Toast.info('正文其他位置已使用这张照片，请另选一张');
+      return;
+    }
+    const href = withGalleryPhotoId(url, photo.id);
+    closePicker();
+    if (href === node.attrs.href) return;
+    editor.dispatch(editor.state.tr.setNodeMarkup(pos, null, {
+      ...node.attrs, original: null, href, displaySrc: null, altText: photo.altText ?? null,
+    }).setMeta('newsPhotoReplacement', { previousId, previousHref: node.attrs.href, photo }));
+  };
+  const runArticleTool = (doc, action) => {
+    const editor = view.current;
+    if (!editor || doc !== editor.state.doc) return '正文已变化，请重新打开核对。';
+    if (editor.composing) return '请先完成当前文字输入。';
+    if (action.appendPhoto) {
+      setInsertError('');
+      callbacks.current.select(null);
+      setPicking({ pos: doc.content.size, doc });
+      return;
+    }
+    const transaction = action.locate ? locateText(editor.state, action.locate) : articleToolTransaction(editor.state, action);
+    if (!transaction) return '无法在这里安全插入，请检查前文的 Markdown 格式。';
+    setLocateMessage('');
+    callbacks.current.select(null);
+    if (action.markdown) {
+      tableResume.current = { target: action.target, doc: transaction.doc };
+      editor.dispatch(transaction);
+    } else {
+      editor.dispatch(transaction.scrollIntoView());
+      editor.focus();
     }
   };
-  const titleOnly = editorDoc?.childCount === 1 && editorDoc.firstChild.type === schema.nodes.heading;
+  // NativeDialog restores its trigger on close. Return focus after that cleanup,
+  // before the next keystroke, without stealing focus on a later frame.
+  React.useLayoutEffect(() => {
+    const resume = tableResume.current, editor = view.current;
+    if (table || !resume) return;
+    tableResume.current = null;
+    if (resume.doc !== editor?.state.doc) return;
+    const button = resume.target && editor.nodeDOM(resume.target.from - 1)?.querySelector('.news-brief-preview button');
+    if (button) button.focus();
+    else {
+      editor.focus();
+      editor.dispatch(editor.state.tr.scrollIntoView());
+    }
+  }, [table]);
+  const { titleIndex, titleOnly, emptyParagraph } = editorDoc ? articleBlocksInfo(editorDoc) : {};
   return <div className="news-article-editor" aria-label="编辑稿件">
-    {missingTitle ? <div className="news-edit-title-field" data-title={title || ''}>
-      <TextArea ref={titleInput} className="news-edit-title" aria-label="稿件标题" value={title || ''} rows={1} onChange={onChangeTitle} />
+    {editorDoc && (platform === 'press_release' || platform === 'report_brief') &&
+      <NewsArticleTools key={platform} platform={platform} doc={editorDoc} onAction={runArticleTool} onTable={setTable} />}
+    {platform === 'report_brief' && table && <BriefTableEditor target={table.target} onClose={() => setTable(null)}
+      onApply={action => {
+        const error = runArticleTool(table.doc, action);
+        if (!error) setTable(null);
+        return error;
+      }} />}
+    {titleIndex === -1 ? <div className="news-edit-title-field" data-title={title || ''}>
+      <TextArea ref={titleInput} className="news-edit-title" aria-label="稿件标题" placeholder="输入稿件标题"
+        value={title || ''} rows={1} onChange={onChangeTitle} />
     </div> : null}
     <div role="status">{locateMessage && <p>{locateMessage}</p>}</div>
     {titleOnly ? <p id={emptyBodyHint}>在标题末尾按回车，再输入或粘贴正文。</p>
-      : editorDoc && hasEmptyBody(editorDoc) && <p id={emptyBodyHint}>在正文段落输入或粘贴文字。</p>}
+      : emptyParagraph >= 0 && <p id={emptyBodyHint}>在正文段落输入或粘贴文字。</p>}
     <MemoizedBlockControls editorRef={view} revision={blockRevision} resolvePhotoId={resolvePhotoId} onAction={onBlockAction}>{editorHost}</MemoizedBlockControls>
     {insertError ? <p role="alert" className="news-input-error">{insertError}</p> : null}
     {sourcePhoto && sourcePhoto.doc === editorDoc && sourcePhoto.workspaceId === workspaceId && resolvePhotoId(sourcePhoto.href) === sourcePhoto.id &&
-      <NewsSourcePhoto id={sourcePhoto.id} workspaceId={workspaceId} label="核对配图原图" caption={sourcePhoto.caption} onEditCaption={() => {
+      <NewsSourcePhoto id={sourcePhoto.id} workspaceId={workspaceId} label="核对配图原图" caption={sourcePhoto.node.textContent} onReplace={() => {
+        setSourcePhoto(null);
+        setPicking(sourcePhoto);
+      }} onEditCaption={() => {
         captionToResume.current = sourcePhoto;
         setSourcePhoto(null);
       }} onClose={() => {
         setSourcePhoto(null);
         if (sourcePhoto.trigger?.isConnected) sourcePhoto.trigger.focus({preventScroll:true});
       }} />}
-    {picking ? <NewsPhotoPicker workspaceId={workspaceId} photos={[]} onClose={() => setPicking(null)} onConfirm={photos => {
+    {picking ? <NewsPhotoPicker workspaceId={workspaceId} photos={[]} single={!!picking.node} onClose={closePicker}
+      materialPhotos={picking.node && picking.id ? materials?.filter(item => newsPhotoId(item.id) !== picking.id) : materials}
+      onConfirm={picking.node ? confirmReplacement : photos => {
       const editor = view.current;
       if (picking.doc !== editor.state.doc) { setInsertError('正文已变化，请重新选择插入位置'); setPicking(null); return; }
       const confirmedSource = indexArticleGallerySources(photos);

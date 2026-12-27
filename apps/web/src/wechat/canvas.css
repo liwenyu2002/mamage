@@ -333,6 +333,43 @@ body.cve-box-selecting * {
     justify-content: center;
     max-width: 100%;
   }
+  /* A standalone image has room for its own controls. Keep the next image
+     clickable, including just after an album grid splits into single photos. */
+  .cve-block--selected:has(> .cve-toolbar--inline) {
+    margin-block: 12px;
+    scroll-margin-block: 12px 20px;
+    outline-offset: 0;
+    border-radius: 12px;
+  }
+  .cve-toolbar--inline {
+    position: relative;
+    left: auto;
+    transform: none;
+    width: 100%;
+    max-width: 100%;
+    margin-bottom: 8px;
+    padding: 3px;
+    border-radius: 12px;
+    box-shadow: none;
+    background: #222226;
+    pointer-events: auto;
+  }
+  .cve-toolbar--inline .cve-photo-actions {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    width: 100%;
+  }
+  .cve-toolbar--inline .cve-toolbar-btn {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 4px 6px;
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .cve-toolbar--inline .cve-photo-actions button[aria-expanded=true] { background: #44444a; }
+  .cve-toolbar--inline .cve-photo-actions button:nth-child(-n+2) { font-size: 17px; }
+  .cve-toolbar--inline .cve-toolbar-label { color: #d6d6db; }
+  .cve-toolbar--inline .cve-toolbar-sep { flex-basis: 100%; margin: 0; height: 0; }
 }
 
 /* 第二行上下文区与第一行之间一条细分隔 */

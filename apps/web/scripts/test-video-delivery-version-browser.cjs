@@ -24,6 +24,8 @@ async function bundle(dir) {
     import React from 'react';
     import { createRoot } from 'react-dom/client';
     import Editor from ${JSON.stringify(editor)};
+    import { getNavigation } from ${JSON.stringify(path.resolve(__dirname, '../src/utils/navigation.js'))};
+    window.fixtureNav = getNavigation();
     function IncomingPublication({ userId, workspaceId, projectId, platform, onAppend }) {
       return <button onClick={() => onAppend({
         text: '手动选中的稿件段落', sourceTitle: '现场报道', sourceVersion: '修订 3',
@@ -32,7 +34,9 @@ async function bundle(dir) {
     const source = new URLSearchParams(location.search).has('publication-title')
       ? { incoming: { name: '新闻稿', title: '来稿标题', text: '可单独选用的来稿段落。' } }
       : { IncomingPublication };
-    createRoot(document.getElementById('app')).render(<Editor userId={7} workspaceId={11} {...source} />);
+    const root = createRoot(document.getElementById('app'));
+    window.openEditor = workspaceId => root.render(<Editor userId={7} workspaceId={workspaceId} {...source} />);
+    window.openEditor(11);
   `);
   const compiler = webpack({
     mode: 'development', devtool: false, entry, output: { path: dir, filename: 'fixture.js', chunkFilename: 'chunk-[id].js' },
@@ -233,13 +237,36 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
     await secondButton('取消').click();
     await secondButton('保留标签页副本并关闭').click();
     await second.goto(origin + '/?unreadable=1');
+    assert.ok(await second.evaluate(() => window.fixtureNav.navigate('/function/video')));
     await secondButton('发布文案').click();
     await secondPanel.getByText('本机草稿暂不可读，已有文案不会被覆盖。', { exact: true }).waitFor();
     assert.equal(await secondBody.inputValue(), '容量不足时写的文字');
     await secondBody.fill('读取失败时继续编辑的文字');
+    const prompts = [];
+    second.on('dialog', dialog => {
+      prompts.push(dialog.type());
+      return dialog.dismiss();
+    });
+    const beforeUnloadBlocked = () => second.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })));
+    const leave = () => second.evaluate(() => window.fixtureNav.navigate('/function/news'));
+    assert.ok(await beforeUnloadBlocked());
+    await second.goBack();
+    await second.waitForURL(origin + '/function/video');
+    assert.deepEqual(prompts, ['confirm']);
+    assert.equal(await secondBody.inputValue(), '读取失败时继续编辑的文字');
+    await secondButton('取消').click();
+    await secondButton('继续编辑').waitFor();
+    assert.equal(await leave(), false);
+    assert.deepEqual(prompts, ['confirm'], '已有关闭确认时不再弹出离开确认');
+    await secondButton('继续编辑').click();
+    assert.equal(await leave(), false);
+    assert.deepEqual(prompts, ['confirm', 'confirm']);
     await second.evaluate(() => { window.blockPublicationReads = false; });
     await secondButton('重试保存').click();
     await secondPanel.getByText('视频号文案未保存到本机。', { exact: true }).waitFor({ state: 'hidden' });
+    assert.equal(await beforeUnloadBlocked(), false);
+    assert.ok(await leave());
+    assert.deepEqual(prompts, ['confirm', 'confirm'], '重试保存成功后允许离开');
     await secondButton('取消').click();
     await second.goto(origin);
     await secondButton('发布文案').click();
@@ -251,6 +278,209 @@ test('edits distinguish delivery versions, preserve old copies and MP4s, and all
 });
 
 
+test('导出保存中撤销字幕，成片保留提交版，工程按回执版本自动补存', { timeout: 20000 }, async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(6000);
+  const writes = [], exports = [];
+  const hold = Promise.withResolvers();
+  await page.addInitScript(key => {
+    localStorage.setItem(key, JSON.stringify({
+      serverProjectId: '42', cloudVersion: 1, cloudSynced: true, name: '撤销字幕',
+      clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 5 }],
+    }));
+  }, draftKey);
+  await page.route('**/*', async route => {
+    const request = route.request();
+    const { origin: host, pathname } = new URL(request.url());
+    if (host !== origin) return route.abort();
+    if (pathname === '/') return route.fulfill({ contentType: 'text/html',
+      body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/fixture.js"></script>' });
+    if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(pathname)) {
+      return route.fulfill({ path: path.join(dir, path.basename(pathname)), contentType: 'text/javascript' });
+    }
+    if (pathname === '/api/video-projects') return route.fulfill({ json: { projects: [] } });
+    if (pathname === '/api/video-projects/42') {
+      if (request.method() === 'PUT') {
+        writes.push(request.postDataJSON());
+        if (writes.length === 1) await hold.promise;
+      }
+      return route.fulfill({ json: { project: { id: '42', version: writes.length + 1 } } });
+    }
+    if (pathname === '/api/video-projects/42/render') {
+      exports.push(request.postDataJSON());
+      return route.fulfill({ json: { job: { id: '19', projectId: '42', status: 'completed', progress: 100,
+        options: { projectVersion: 2 }, outputUrl: '/cut-v2.mp4' } } });
+    }
+    return route.abort();
+  });
+  await page.goto(origin);
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.getByPlaceholder(/添加字幕/).fill('临时字幕');
+  const saving = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/video-projects/42'));
+  await button('＋ 字幕').click();
+  await button('FFmpeg 导出').click();
+  await saving;
+  await page.getByTitle('撤销', { exact: true }).click();
+  await page.waitForFunction(key => JSON.parse(localStorage.getItem(key)).captions?.length === 0, draftKey);
+  assert.equal(await page.evaluate(key => JSON.parse(localStorage.getItem(key)).cloudSynced, draftKey), false,
+    '旧版仍在写入，撤销结果不能在刷新时误认为已同步');
+  assert.equal(await page.locator('.ve-save-status.is-saved').count(), 0);
+  hold.resolve();
+  await page.getByText('当前剪辑 v3', { exact: true }).waitFor();
+  await page.getByText('导出自剪辑 v2 · 旧版成片', { exact: true }).waitFor();
+  assert.deepEqual(writes.map(item => item.expectedVersion), [1, 2]);
+  assert.deepEqual(writes.map(item => item.project.captions.map(cue => cue.text)), [['临时字幕'], []]);
+  assert.deepEqual(exports.map(item => item.expectedVersion), [2]);
+  const { videoCutFingerprint } = await import('../src/utils/videoDeliveryVersion.mjs');
+  assert.equal(exports[0].publicationCutFingerprint, videoCutFingerprint(writes[0].project));
+  const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+  assert.equal(saved.cloudSynced, true);
+  assert.equal(saved.cloudVersion, 3);
+  assert.deepEqual(saved.captions, []);
+});
+
+test('已受理的导出按工作空间接续，历史预览不替换轮询、取消或随片文案', { timeout: 30000 }, async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(5000);
+  const activeKey = 'mamage_video_renders_v1:["7","11","42"]:active';
+  const activeId = () => page.evaluate(key => localStorage.getItem(key), activeKey);
+  const errors = [], submitted = [], reads = [], history = [], canceled = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(key => {
+    for (const workspace of [11, 12]) {
+      localStorage.setItem(key.replace(/11$/, workspace), JSON.stringify({
+        serverProjectId: '42', cloudVersion: 2, cloudSynced: true, name: '工程 ' + workspace,
+        clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+      }));
+    }
+  }, draftKey);
+  const old = { id: '88', projectId: '42', projectVersion: 1, status: 'completed', progress: 100,
+    outputUrl: '/88.mp4', options: { publicationCount: 1 } };
+  const checking = Promise.withResolvers(), release = Promise.withResolvers();
+  let job;
+  await page.route('**/*', async route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const pathName = url.pathname;
+    const unit = req.headers()['x-mamage-unit-id'];
+    const reply = json => route.fulfill({ json });
+    if (url.origin !== origin) { errors.push(url.origin); return route.abort(); }
+    if (pathName === '/') return route.fulfill({ contentType: 'text/html',
+      body: '<!doctype html><meta charset="utf-8"><div id="app"></div><script src="/fixture.js"></script>' });
+    if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(pathName)) {
+      return route.fulfill({ path: path.join(dir, path.basename(pathName)), contentType: 'text/javascript' });
+    }
+    if (pathName === '/api/video-projects') return reply({ projects: [] });
+    if (pathName === '/api/video-projects/42' && req.method() === 'GET') {
+      history.push([unit, url.search]);
+      return reply({ project: { id: '42', version: 2 }, renderHistory: { jobs: [old], nextBeforeId: null } });
+    }
+    if (pathName === '/api/video-projects/42/render') {
+      submitted.push(req.postDataJSON());
+      job = { id: String(90 + submitted.length), projectId: '42', status: 'queued',
+        options: { projectVersion: 2, publicationCount: 1, submission: { cut: submitted.at(-1).publicationCutFingerprint } } };
+      return reply({ job });
+    }
+    if (pathName === '/api/video-projects/renders/88/publications') {
+      return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+    }
+    if (pathName === '/api/video-projects/renders/91') {
+      reads.push(unit);
+      checking.resolve();
+      await release.promise;
+      return reply({ job });
+    }
+    if (pathName === '/api/video-projects/renders/91/publications') {
+      return reply({ items: [{ platform: 'wechat', revision: 1, draft: { body: '随片保留的原稿', topics: '' } }] });
+    }
+    if (pathName === '/api/video-projects/renders/92') return reply({ job });
+    if (pathName === '/api/video-projects/renders/92/cancel') {
+      canceled.push(unit);
+      return reply({ job: { ...job, status: 'canceled' } });
+    }
+    if (pathName === '/api/video-projects/renders/93') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
+    if (pathName === '/api/video-projects/renders/94') return reply({ job: { ...old, id: '94', projectId: '43' } });
+    if (pathName === '/api/video-projects/renders/95') return reply({ job: old });
+    errors.push(req.method() + ' ' + pathName);
+    return route.abort();
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const start = button('FFmpeg 导出'), cancel = button('取消导出'), back = button('返回当前导出');
+  const preview = async () => {
+    if (!await button('查看 v1 导出').isVisible()) await page.getByText('历史导出', { exact: true }).click();
+    await button('查看 v1 导出').click();
+    await page.locator('a[href="/88.mp4"]').waitFor();
+  };
+  await page.goto(origin);
+  await start.click();
+  await cancel.waitFor();
+  assert.equal(await activeId(), '91');
+  await page.evaluate(() => window.openEditor(12));
+  await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '工程 12');
+  await page.getByText('历史导出', { exact: true }).waitFor();
+  assert.equal(await start.isEnabled(), true);
+  assert.deepEqual(reads, []);
+  await page.evaluate(() => window.openEditor(11));
+  await checking.promise;
+  assert.equal(await start.isDisabled(), true);
+  assert.equal(await cancel.count(), 0);
+  job = { ...job, status: 'running', progress: 35 };
+  release.resolve();
+  await cancel.waitFor();
+  await page.reload();
+  await cancel.waitFor();
+  await preview();
+  await page.getByText(/当前导出 35%/).waitFor();
+  assert.equal(await cancel.isVisible(), true);
+  assert.equal(await start.isDisabled(), true);
+  await start.evaluate(node => node.click());
+  await back.click();
+  assert.equal(await page.getByRole('link', { name: '下载 MP4' }).count(), 0);
+  await preview();
+  job = { ...job, status: 'completed', progress: 100, outputUrl: '/91.mp4' };
+  await page.getByText(/当前导出 100%/).waitFor();
+  assert.equal(await activeId(), null);
+  assert.equal(await page.locator('a[href="/88.mp4"]').isVisible(), true);
+  assert.equal(submitted.length, 1);
+  assert.ok(reads.length >= 3 && reads.every(unit => unit === '11'));
+  assert.deepEqual(history, ['11', '12', '11', '11'].map(unit => [unit, '?includeRenderHistory=1']));
+  await back.click();
+  await page.locator('a[href="/91.mp4"]').waitFor();
+  await button('随片文案').click();
+  await page.getByText('随片保留的原稿').waitFor();
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await start.click();
+  await cancel.waitFor();
+  await preview();
+  await button('查看 v2 导出').waitFor();
+  await button('随片文案').click();
+  await page.getByText('当前无法访问此工程的导出历史。').waitFor();
+  assert.equal(await activeId(), '92');
+  assert.equal(await start.isDisabled(), true);
+  await button('重试读取历史').click();
+  await page.locator('a[href="/88.mp4"]').waitFor();
+  await cancel.click();
+  await cancel.waitFor({ state: 'hidden' });
+  assert.deepEqual(canceled, ['11']);
+  assert.equal(await activeId(), null);
+  assert.equal(await start.isEnabled(), true);
+  assert.notEqual(submitted[0].clientRequestId, submitted[1].clientRequestId);
+  for (const id of ['93', '94', '95']) {
+    await page.evaluate(([key, id]) => localStorage.setItem(key, id), [activeKey, id]);
+    await page.reload();
+    await page.waitForFunction(key => localStorage.getItem(key) === null, activeKey);
+    assert.equal(await page.getByRole('link', { name: '下载 MP4' }).count(), 0);
+    assert.equal(await start.isEnabled(), true);
+  }
+  assert.equal(submitted.length, 2);
+  assert.deepEqual(errors, []);
+});
+
 test('云端导出历史按当前工程恢复，支持分页、撤权和迟到响应隔离', { timeout: 30000 }, async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
@@ -259,18 +489,29 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   page.setDefaultTimeout(4500);
   const errors = [], requests = [], unexpected = [];
   page.on('pageerror', error => errors.push(error.message));
-  const project = (id, version = 9) => ({ id, name: '工程 ' + id, version, project: {
-    clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
-  } });
+  const { videoCutFingerprint } = await import('../src/utils/videoDeliveryVersion.mjs');
+  const timeline = {
+    aspectRatio: '16:9', audioClips: [],
+    captions: [{ id: 'a1', at: 2, end: 4, text: '第二组发言' }, { id: 'a2', at: 4, end: 6, text: '未采用的字幕' }],
+    sources: [{ id: 'a', productionPhotoId: '21', name: '大会采访', duration: 6 }],
+    clips: [{ id: 'opening', sourceId: 'a', inPoint: 0, outPoint: 6,
+      transcriptCue: { start: 0, end: 2, text: '三十明', correctedText: '十三名' } }],
+  };
+  const reviewedCut = { version: 9, fingerprint: videoCutFingerprint(timeline) };
+  const quote = { kind: 'quote', source: '大会采访', original: '三十明', text: '十三名',
+    start: 0, end: 2, sourceStart: 0, sourceEnd: 2 };
+  const caption = { kind: 'caption', start: 2, end: 4, text: '第一组发言' };
+  const oldCut = { version: 4, fingerprint: videoCutFingerprint({ ...timeline, captions: [caption] }) };
+  const project = (id, version = 9) => ({ id, name: '工程 ' + id, version, project: timeline });
   const cachedKey = 'mamage_video_renders_v1:' + JSON.stringify(['7', '11', '42']);
-  await context.addInitScript(({ draftKey, cachedKey }) => {
+  await context.addInitScript(({ draftKey, cachedKey, timeline }) => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async value => { window.copied = value; } } });
     if (!localStorage.getItem(draftKey)) localStorage.setItem(draftKey, JSON.stringify({
       serverProjectId: '42', cloudVersion: 9, cloudSynced: true, name: '工程 42',
-      clips: [{ id: 'opening', kind: 'blank', inPoint: 0, outPoint: 2 }],
+      ...timeline,
     }));
     localStorage.setItem(cachedKey, JSON.stringify([{ id: '700', version: 7, fingerprint: 'local-only' }]));
-  }, { draftKey, cachedKey });
+  }, { draftKey, cachedKey, timeline });
   let finishPage;
   let pageStarted;
   const pendingPage = new Promise(resolve => { pageStarted = resolve; });
@@ -278,7 +519,11 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   let textBehavior = 'retry';
   const renderedCopies = [];
   const job = (id, projectId, projectVersion) => ({
-    id, projectId, projectVersion, options: { projectVersion: 9, ...(id === '124' && { publicationCount: 2 }) },
+    id, projectId, projectVersion, options: { projectVersion: 9,
+      ...(id === '124' && { publicationCount: 3, submission: { cut: reviewedCut.fingerprint } }),
+      ...(id === '43' && { publicationCount: 1, submission: { cut: oldCut.fingerprint } }),
+      ...(id === '125' && { publicationCount: 0 }) },
+    finishedAt: id === '125' ? '2026-07-12T08:30:00Z' : '2026-07-11T08:00:00Z',
     status: 'completed', progress: 100, outputUrl: '/fixture-render-' + id + '.mp4',
   });
   await context.route('**/*', async route => {
@@ -292,13 +537,20 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
     }
     if (request.method() !== 'GET') { unexpected.push(request.method() + ' ' + url.pathname); return route.abort(); }
     if (url.pathname === '/api/video-projects') return route.fulfill({ json: { projects: [project('42'), project('43')] } });
+    if (url.pathname === '/api/video-projects/renders/43/publications') {
+      return route.fulfill({ json: { items: [{ platform: 'xiaohongshu', revision: 3,
+        draft: { body: '第一组发言', topics: '', reviewedCut: oldCut, references: [caption] } }] } });
+    }
     if (url.pathname === '/api/video-projects/renders/124/publications') {
       renderedCopies.push(request.headers()['x-mamage-unit-id']);
       if (textBehavior === 'denied') return route.fulfill({ status: 403, json: { error: 'forbidden' } });
       if (textBehavior === 'retry') return route.fulfill({ json: { items: [] } });
       return route.fulfill({ json: { items: [
-        { platform: 'douyin', draft: { title: '抖音发布标题', body: '投票现场', topics: '#代表大会 #校园' } },
-        { platform: 'wechat', draft: { title: '代表们在闭幕会上发言', body: '发言回顾', topics: '校园' } },
+        { platform: 'douyin', revision: 2, draft: { title: '抖音发布标题', body: '投票现场', topics: '#代表大会 #校园',
+          reviewedCut, references: [quote, { ...caption, text: '第二组发言' }] } },
+        { platform: 'xiaohongshu', revision: 3, draft: { body: '第一组发言', topics: '', reviewedCut, references: [caption] } },
+        { platform: 'wechat', revision: 1, draft: { title: '代表们在闭幕会上发言', body: '三十名代表发言', topics: '校园',
+          reviewedCut, references: [{ ...quote, text: '三十名' }] } },
       ] } });
     }
     const id = /^\/api\/video-projects\/(42|43)$/.exec(url.pathname)?.[1];
@@ -311,7 +563,7 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
     const reply = (jobs, nextBeforeId) => route.fulfill({ json: { project: current, renderHistory: { jobs, nextBeforeId } } });
     if (id === '43') return reply([job('43', '43', 4)], null);
     if (cursorBehavior === 'empty') return reply([], null);
-    if (!cursor) return reply([job('124', '42', 9), job('123', '42', null), job('122', '43', 8)], '123');
+    if (!cursor) return reply([job('125', '42', 9), job('124', '42', 9), job('123', '42', null), job('122', '43', 8)], '123');
     if (cursorBehavior === 'paused') {
       await new Promise(resolve => { finishPage = resolve; pageStarted(); });
       return reply([job('120', '42', 2)], null).catch(() => {});
@@ -325,12 +577,28 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   const download = page.getByRole('link', { name: '下载 MP4' });
   const projects = page.getByLabel('载入云端工程');
   await page.goto(origin);
+  const desktop = page.viewportSize();
+  await page.setViewportSize({ width: 320, height: 720 });
+  const actions = page.locator('.ve-delivery-actions button');
+  await actions.first().waitFor();
+  assert.deepEqual(await actions.allTextContents(), ['立即保存', '发布文案', 'FFmpeg 导出']);
+  const boxes = await actions.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().toJSON()));
+  assert.ok(boxes.every(box => box.top === boxes[0].top && box.left >= 0 && box.right <= 320 && box.height >= 44));
+  await page.setViewportSize(desktop);
   await history.click();
-  await button('查看 v9 导出').click();
+  const sameCut = button('查看 v9 导出');
+  const withCopy = sameCut.filter({ hasText: '随片文案 3 份' });
+  assert.equal(await sameCut.count(), 2);
+  for (const [entry, date] of [[withCopy, '2026-07-11T08:00:00Z'], [sameCut.filter({ hasText: '随片文案 0 份' }), '2026-07-12T08:30:00Z']]) {
+    const time = await page.evaluate(value => new Date(value).toLocaleString('zh-CN'), date);
+    assert.ok((await entry.innerText()).includes(time));
+  }
+  await withCopy.press('Enter');
   await page.getByText('导出自剪辑 v9 · 画面与当前剪辑一致').waitFor();
   assert.equal(await download.getAttribute('href'), '/fixture-render-124.mp4');
   const copies = button('随片文案');
   const copyDialog = page.getByRole('dialog', { name: '导出时的文案 · 剪辑 v9' });
+  assert.ok(await copies.evaluate(node => node === document.activeElement));
   assert.deepEqual(renderedCopies, []);
   await copies.click();
   await copyDialog.getByText('暂时无法读取这次导出的文案。').waitFor();
@@ -338,11 +606,33 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   textBehavior = 'success';
   await button('重试').click();
   await copyDialog.getByText('代表们在闭幕会上发言').waitFor();
+  const handoff = async () => {
+    const outgoing = page.waitForEvent('download');
+    await button('下载随片交接单').click();
+    const sheet = await outgoing;
+    return fs.readFileSync(await sheet.path(), 'utf8');
+  };
+  await copyDialog.getByText('文案待复核 · 字幕已改，请核对引语').waitFor();
+  await copyDialog.getByText('取用时「三十名」 · 导出时校订「十三名」').waitFor();
+  const pending = await handoff();
+  assert.match(pending, /文案待复核 · 字幕已改，请核对引语/);
+  assert.match(pending, /三十名代表发言/);
+  assert.match(pending, /校对稿 · 三十名\n本次校订 · 十三名/);
   await button('复制标题').click();
   await page.waitForFunction(() => window.copied === '代表们在闭幕会上发言');
   await copyDialog.getByRole('button', { name: '抖音', exact: true }).click();
+  assert.equal(await copyDialog.getByText(/文案待复核/).count(), 0);
+  const reviewed = await handoff();
+  assert.match(reviewed, /已核对本版文案/);
+  assert.doesNotMatch(reviewed, /本次校订|三十名/);
   await button('复制文案').click();
   await page.waitForFunction(() => window.copied === '投票现场\n\n#代表大会 #校园');
+  await copyDialog.getByRole('button', { name: '小红书', exact: true }).click();
+  await copyDialog.getByText('文案待复核 · 手动字幕已改，请核对正文').waitFor();
+  const manual = await handoff();
+  assert.match(manual, /文案待复核 · 手动字幕已改，请核对正文/);
+  assert.match(manual, /预览字幕\n第一组发言\n本次校订 · 第二组发言/);
+  assert.doesNotMatch(manual, /核对引语|已核对本版|未采用的字幕|十三名/);
   await page.keyboard.press('Escape');
   await copyDialog.waitFor({ state: 'hidden' });
   assert.deepEqual(renderedCopies, ['11', '11']);
@@ -351,6 +641,7 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   await button('查看版本未知的导出').click();
   await page.getByText('导出版本未知', { exact: true }).waitFor();
   assert.equal(await download.getAttribute('href'), '/fixture-render-123.mp4');
+  assert.ok(await download.evaluate(node => node === document.activeElement));
   assert.equal(await copies.count(), 0);
   await Promise.all([
     page.waitForResponse(response => new URL(response.url()).searchParams.get('renderBeforeId') === '123'),
@@ -373,14 +664,23 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
   if (!(await button('查看 v4 导出').isVisible())) await history.click();
   await button('查看 v4 导出').click();
   assert.equal(await download.getAttribute('href'), '/fixture-render-43.mp4');
+  await copies.click();
+  const oldDialog = page.getByRole('dialog', { name: '导出时的文案 · 剪辑 v4' });
+  await oldDialog.getByText('随片历史记录 · 未比对导出时的字幕').waitFor();
+  const historical = await handoff();
+  assert.match(historical, /随片历史记录/);
+  assert.match(historical, /第一组发言/);
+  assert.doesNotMatch(historical, /已核对本版|文案待复核|第二组发言|本次校订/);
+  await page.keyboard.press('Escape');
+  await oldDialog.waitFor({ state: 'hidden' });
   assert.equal(await button('查看 v2 导出').count(), 0);
   assert.equal(await button('查看 v7 导出').count(), 0);
 
   await projects.selectOption('42');
   await page.waitForFunction(() => document.querySelector('[aria-label="工程名称"]').value === '工程 42');
   await history.waitFor();
-  if (!(await button('查看 v9 导出').isVisible())) await history.click();
-  await button('查看 v9 导出').click();
+  if (!(await withCopy.isVisible())) await history.click();
+  await withCopy.click();
   textBehavior = 'denied';
   await copies.click();
   await page.getByText('当前无法访问此工程的导出历史。').waitFor();

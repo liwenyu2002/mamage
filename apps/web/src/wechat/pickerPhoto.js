@@ -1,5 +1,7 @@
 import { resolveAssetUrl } from '../services/request';
 import { getMediaKind, getPhotoId } from '../utils/photoMedia';
+import { withGalleryPhotoId } from '../utils/galleryOriginals';
+import { replaceRawPhotoSrc } from './docModel';
 
 export function pickerPhoto(raw, album) {
   if (!raw || getMediaKind(raw) === 'video') return null;
@@ -23,4 +25,10 @@ export function photoCardSource(item) {
 
 export function photoCardContent(item) {
   return { ...photoCardSource(item), caption: item.description ?? item.caption ?? '' };
+}
+
+// Imported HTML has no separate photoId field. Retain the picker's verified
+// placement so both clipboard and mobile preview can renew its URL.
+export function replacePickedRawPhoto(html, index, source) {
+  return replaceRawPhotoSrc(html, index, withGalleryPhotoId(source.src, source.photoId), source);
 }

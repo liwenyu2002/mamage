@@ -4,6 +4,7 @@ const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
 const { compare, best, reduceImage, limitPhotoReads } = require('./activity_article_photos');
 const { readThumbnail } = require('./read_thumbnail');
 const { articleBody } = require('./activity_web_policy');
+const { excludedLabel, excludedByCaption } = require('./activity_illustration_filter');
 const { hash } = require('./wechat_monitor_content');
 
 const MAX_IMAGES = 32;
@@ -12,21 +13,16 @@ const TOP = 5;
 const MIN_CORRELATION = .58;
 const CACHE_LIMIT = 6200;
 const CACHE_TTL = 5 * 60 * 1000;
-const ARCHIVAL = /资料图|资料照片|历史图|往[年届期]|去年|历届|示意图|配图与.*无关|仅供参考|(?:file|stock)[ _-]photo|previous (?:year|edition)/i;
-const DECORATION = /(?:^|[\s/_.-])(?:favicons?|icons?|logos?|avatars?|qr[-_]?code|qr|emoji|sprite|banner|header|footer|divider|separator|share|button|spacer|pixel|placeholder)\d*(?:$|[\s/_.@-])|二维码|图标|头像|校徽|分[隔割]线|装饰图|扫码关注/i;
 
 function illustrations(blocks) {
   const urls = new Set();
   for (const [i, block] of blocks.entries()) {
     if (block?.text && !articleBody(block.text)) break;
     if (block?.type !== 'image' || typeof block.url !== 'string' || !block.url || urls.has(block.url)) continue;
-    const next = blocks[i + 1];
-    const caption = next?.type === 'caption' ? next.text : '';
-    const label = [block.alt, block.caption, block.text, caption].join(' ');
-    if (ARCHIVAL.test(label) || DECORATION.test(label)) continue;
+    if (excludedByCaption(block, blocks[i + 1])) continue;
     try {
       const path = decodeURIComponent(block.url.split(/[?#]/, 1)[0]);
-      if (!DECORATION.test(path) && !ARCHIVAL.test(path)) urls.add(block.url);
+      if (!excludedLabel(path)) urls.add(block.url);
     } catch { /* Ignore a malformed asset without changing its storage key. */ }
   }
   const all = [...urls];

@@ -46,6 +46,10 @@ async function resolveWorkspace(req, db = pool) {
   );
   const [userRows] = await db.query('SELECT active_unit_id, view_organization_photos FROM users WHERE id = ? AND organization_id = ? LIMIT 1', [userId, orgId]);
   if (!userRows.length) throw new WorkspaceAccessError('USER_NOT_FOUND', 401);
+  // The account preference can differ from this request's explicitly scoped
+  // workspace or its fallback after a membership change. Retain it for the
+  // conditional write on POST /workspaces/active.
+  req.accountActiveUnitId = positiveId(userRows[0].active_unit_id);
   const ownOnly = Number(userRows[0].view_organization_photos) !== 1;
   if (!units.length) {
     req.workspace = { enabled: false, userId, orgId, userRole, unitId: null, role: null, collegeAdmin: false,
@@ -65,7 +69,7 @@ async function resolveWorkspace(req, db = pool) {
   const rawHeader = req.get('x-mamage-unit-id');
   const explicitLegacy = rawHeader === 'legacy';
   const requestedId = rawHeader === undefined || rawHeader === null
-    ? positiveId(userRows[0].active_unit_id)
+    ? req.accountActiveUnitId
     : positiveId(rawHeader);
   if (rawHeader && !explicitLegacy && !requestedId) {
     throw new WorkspaceAccessError('INVALID_UNIT', 400);

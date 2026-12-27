@@ -73,6 +73,61 @@ async function bundle() {
   return { html, files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
+async function verifyPublishingTools(page, compact) {
+  const rail = page.getByRole('complementary', { name: '排版工具栏' });
+  const copy = rail.getByRole('button', { name: '复制到公众号', exact: true });
+  assert.match(await copy.getAttribute('aria-description'), /正文.*公众号后台粘贴/);
+  const box = await copy.boundingBox();
+  assert.ok(box.width >= 44 && box.height >= 44, JSON.stringify(box));
+  const hasContrast = () => copy.evaluate(button => {
+    const { color, backgroundColor } = getComputedStyle(button);
+    const luminance = rgb => rgb.match(/\d+/g).slice(0, 3).reduce((sum, channel, i) => {
+      const c = channel / 255;
+      return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    const a = luminance(color), b = luminance(backgroundColor);
+    return backgroundColor.startsWith('rgb(') && backgroundColor !== getComputedStyle(button.previousElementSibling).backgroundColor
+      && (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 4.5;
+  });
+  assert.ok(await hasContrast(), '复制按钮应与普通操作区分，文字对比度至少为 4.5:1');
+  if (!compact) {
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 521, height: viewport.height });
+    for (const label of ['复制推文', '本页预览', '扫码预览']) {
+      const text = rail.getByText(label, { exact: true });
+      await text.waitFor();
+      assert.ok(await text.evaluate(el => el.offsetWidth <= el.parentElement.clientWidth), label);
+    }
+    await rail.evaluate(el => el.dataset.glassTheme = 'dark');
+    await copy.hover();
+    assert.ok(await hasContrast(), '深色模式下悬停复制按钮仍需保持文字对比度');
+    await rail.evaluate(el => delete el.dataset.glassTheme);
+    await page.setViewportSize(viewport);
+  }
+  if (compact) await copy.tap();
+  else await copy.click();
+  await page.waitForFunction(() => window.copied?.includes('已经核实的稿件'));
+  assert.equal(await page.getByRole('dialog').count(), 0);
+
+  for (const [name, hint] of [['推文预览', /本页.*文章效果.*复制效果/], ['手机预览', /二维码.*链接.*20 分钟/]]) {
+    if (compact) await rail.getByRole('button', { name: '更多', exact: true }).tap();
+    const action = rail.getByRole(compact ? 'menuitem' : 'button', { name, exact: true });
+    assert.match(await action.getAttribute('aria-description'), hint);
+    if (compact) {
+      await action.getByText(hint).waitFor();
+      await action.tap();
+    } else {
+      assert.match(await action.getAttribute('title'), hint);
+      await action.click();
+    }
+    const dialog = page.getByRole('dialog', { name, exact: true });
+    if (name === '推文预览') await dialog.getByText('复制效果', { exact: true }).waitFor();
+    else await dialog.getByText(origin + '/wechat-preview/fixture', { exact: true }).waitFor();
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+  }
+}
+
 async function verify(browser, app, width) {
   const page = await browser.newPage({ viewport: { width, height: 650 }, isMobile: width === 320,
     hasTouch: width === 320, reducedMotion: 'reduce' });
@@ -98,6 +153,7 @@ async function verify(browser, app, width) {
       if (route.request().isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
       if (url.pathname === '/fixture/revoked-cover.jpg') return coverResponse.then(() => route.fulfill({ status: 403 }));
       if (url.pathname === '/fixture/corrupt-cover.jpg') return route.fulfill({ contentType: 'image/jpeg', body: 'invalid JPEG' });
+      if (url.pathname === '/api/wechat-preview') return route.fulfill({ json: { path: '/wechat-preview/fixture' } });
       const asset = app.files.get(url.pathname);
       if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript',
         body: asset.source || asset.code });
@@ -167,9 +223,8 @@ async function verify(browser, app, width) {
       title: '可复制稿件', digest: '长'.repeat(121),
       doc: [{ uid: 'copy', kind: 'para', html: '已经核实的稿件。' }],
     }, 'advisory'));
-    await page.getByRole('button', { name: '复制到公众号', exact: true }).click();
-    await page.waitForFunction(() => window.copied?.includes('已经核实的稿件'));
-    assert.equal(await page.getByRole('dialog').count(), 0);
+    await page.waitForFunction(() => document.getElementById('wxc-title-input')?.value === '可复制稿件');
+    await verifyPublishingTools(page, width === 320);
     await entry.click();
     await dialog.getByText('摘要 121 字，超过编辑器建议的 120 字').waitFor();
     await dialog.getByRole('button', { name: '定位到摘要', exact: true }).click();

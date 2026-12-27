@@ -1,6 +1,7 @@
 import React from 'react';
 import { Button, Toast } from './ui';
 import { ExcerptDialog } from './NewsExcerpt';
+import PublishedReference from './PublishedReference';
 import VideoActivityExcerpt from './VideoActivityExcerpt';
 
 function sourceLabel({ name, originName, edition }) {
@@ -14,7 +15,8 @@ function version(source) {
   return [label, source.savedAt ? '本机保存' : '转入', new Date(timestamp).toLocaleString('zh-CN', { hour12: false })].join(' · ');
 }
 
-export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, publicationTitle, onAdoptTitle, onAppend }) {
+export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, loadingActivityAlbum,
+  publicationTitle, currentPublication, onAdoptTitle, onAppend }) {
   const [dialog, setDialog] = React.useState(null);
   const [loading, setLoading] = React.useState(false);
   const mounted = React.useRef(false);
@@ -61,7 +63,15 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
       options: [{ ...incoming, body: incoming.text }], index: 0,
     })}>从来稿选段</Button>}
     <Button size="small" theme="borderless" loading={loading} onClick={open}>从本机稿件选段</Button>
-    {userId && workspaceId !== undefined && <VideoActivityExcerpt activityIntent={activityIntent} onAppend={onAppend} />}
+    {userId && workspaceId !== undefined && <>
+      <VideoActivityExcerpt activityIntent={activityIntent} onAppend={onAppend} />
+      <PublishedReference receive userId={userId} workspaceId={workspaceId} disabled={loading || loadingActivityAlbum}
+        current={currentPublication} appendLabel="追加到文案"
+        onAppend={source => onAppend({
+          text: source.body, sourceTitle: source.title, sourceUrl: source.url,
+          sourceVersion: ['已发稿', source.platformName || source.platform, source.publishedOn].filter(Boolean).join(' · '),
+        })} />
+    </>}
     {current && <ExcerptDialog key={`${dialog.index}:${dialog.revision || 0}`} label="选段写视频文案"
       original={{ ...current, label: sourceLabel(current) }}
       replaceLabel="追加到文案" onClose={() => setDialog(null)} onUse={append}>

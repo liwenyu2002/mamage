@@ -21,7 +21,7 @@ async function assertReachable(option) {
   }), true, 'The last expiry option is within the visible viewport and receives input');
 }
 
-test('移动顶栏和中转站避开安全区，捏合放大后仍能选择分享期限', { timeout: 35000 }, async t => {
+async function mobileFixture(t, permissions = []) {
   assert.ok(process.env.NAV_DIST, 'Point NAV_DIST to a standalone fixture build');
   const { browser, base, close } = await openOfflineWeb(chromium, process.env.NAV_DIST);
   t.after(close);
@@ -36,7 +36,7 @@ test('移动顶栏和中转站避开安全区，捏合放大后仍能选择分�
     if (url.origin !== base || request.method() !== 'GET') return route.abort();
     const fixtures = {
       '/api/users/me': { id: 7, name: '本地试验员', organization_id: 1, activeUnitId: 1,
-        permissions: ['projects.view', 'photos.view'] },
+        permissions: ['projects.view', 'photos.view', ...permissions] },
       '/api/workspaces': { enabled: true, activeUnitId: 1, units: [{ id: 1, name: '试验小组', role: 'manager' }] },
       '/api/album-desktop': { albums: [], groups: [], sharedAlbums: [], sharedFolders: [],
         preferences: { pins: [], colors: {} }, scope: { userId: 7, organizationId: 1, unitId: 1 } },
@@ -47,6 +47,50 @@ test('移动顶栏和中转站避开安全区，捏合放大后仍能选择分�
   page.setDefaultTimeout(7000);
   const cdp = await context.newCDPSession(page);
   await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets });
+  return { page, base, cdp };
+}
+
+test('工作台窄屏中转站在明暗主题下均清晰，触控操作和预览避开安全区', async t => {
+  const { page, base } = await mobileFixture(t, ['ai.generate']);
+  const station = page.locator('.media-studio-station-slot .station-trigger');
+  const inside = box => box.x >= insets.left && box.x + box.width <= width - insets.right &&
+    box.y >= insets.top && box.y + box.height <= height - insets.bottom;
+  for (const dark of [false, true]) {
+    if (dark) await page.evaluate(() => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark: true })));
+    await page.goto(base + '/function/brief');
+    await station.waitFor();
+    assert.ok(inside(await station.boundingBox()));
+    assert.equal(await page.locator('html').getAttribute('data-glass-theme'), dark ? 'dark' : 'light');
+    const contrast = await station.evaluate(button => {
+      // Check the CSS colours used both for fallback and to paint the tinted glass.
+      const sample = button.cloneNode(false);
+      sample.removeAttribute('data-glass-ready');
+      sample.style.position = 'absolute';
+      button.after(sample);
+      const { color, backgroundColor } = getComputedStyle(sample);
+      sample.remove();
+      if (![color, backgroundColor].every(value => value.startsWith('rgb('))) return 0;
+      const luminance = rgb => rgb.match(/\d+/g).map(n => n / 255)
+        .map(n => n <= .04045 ? n / 12.92 : ((n + .055) / 1.055) ** 2.4)
+        .reduce((sum, n, i) => sum + n * [.2126, .7152, .0722][i], 0);
+      const [a, b] = [color, backgroundColor].map(luminance).sort((x, y) => x - y);
+      return (b + .05) / (a + .05);
+    });
+    assert.ok(contrast >= 4.5, `station contrast ${contrast}`);
+    await station.tap();
+    const actions = page.locator('.station-fan[data-open="true"]');
+    const preview = actions.getByRole('button', { name: '预览' });
+    await preview.waitFor();
+    const boxes = await actions.getByRole('button').evaluateAll(nodes => nodes.map(n => n.getBoundingClientRect().toJSON()));
+    assert.equal(boxes.length, 6);
+    assert.ok(boxes.every(inside));
+    await preview.tap();
+    assert.ok(inside(await page.locator('.station-panel').boundingBox()));
+  }
+});
+
+test('移动顶栏和中转站避开安全区，捏合放大后仍能选择分享期限', { timeout: 35000 }, async t => {
+  const { page, base, cdp } = await mobileFixture(t);
   await page.goto(base);
   const launcher = page.getByRole('button', { name: '中转站菜单', exact: true });
   await launcher.waitFor();

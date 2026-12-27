@@ -52,9 +52,71 @@ async function verifyFocusedSave({ base, newContext }) {
   } finally { await context.close(); }
 }
 
+async function verifyPendingOpens({ base, newContext }) {
+  const context = await newContext({ viewport: { width: 390, height: 844 } });
+  try {
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.addInitScript(({ key, file }) => {
+      localStorage.setItem(key, JSON.stringify([file]));
+      localStorage.setItem('mamage.aiNewsWriter.draft.v2:900003:900003:article:pending', JSON.stringify({
+        batchId: 71, channelContent: { wechat_article: { title: '待核验的采访稿', markdownText: '校运会采访' } },
+      }));
+    }, { key: backupsKey, file: old });
+    await page.goto(base + '/?channel=wechat&entry=library');
+    const archive = page.getByTitle('打开「原有推文」', { exact: true });
+    const draft = page.getByTitle('打开「待核验的采访稿」', { exact: true });
+    await archive.waitFor();
+    await page.evaluate(file => {
+      const fetchFixture = window.fetch;
+      window.pendingOpens = {};
+      window.fetch = (url, options) => {
+        const path = new URL(url, location.origin).pathname;
+        if (path === '/api/wechat-monitor/overview') return Promise.resolve(Response.json({ accounts: [], jobs: [] }));
+        const kind = path === '/api/wechat-compositions/' + file.id ? 'archive'
+          : path === '/api/ai/news/batches/71' ? 'draft' : null;
+        if (!kind) return fetchFixture(url, options);
+        // 故意让取消后的请求也能返回，检查旧结果不会切稿。
+        return new Promise(resolve => {
+          window.pendingOpens[kind] = () => resolve(Response.json(kind === 'archive' ? file : {
+            batchId: 71, recovery: { selectedPhotoIds: [] }, jobs: [{ channelKey: 'wechat_article', jobId: 72, status: 'succeeded' }],
+          }));
+        });
+      };
+    }, old);
+    const release = async kind => {
+      await page.evaluate(kind => { window.pendingOpens[kind](); delete window.pendingOpens[kind]; }, kind);
+      await afterLayout(page);
+      assert.equal(await page.evaluate(() => localStorage.getItem('mamage.wechat.workflow.v1:900003:900003:active-article')), null);
+    };
+    const tab = name => page.getByRole('tab', { name, exact: true });
+    for (const [card, kind] of [[archive, 'archive'], [draft, 'draft']]) {
+      await card.click();
+      await tab('推文观察').click();
+      await release(kind);
+      assert.equal(await tab('推文观察').getAttribute('aria-selected'), 'true');
+      await tab('内容创作').click();
+      await card.waitFor();
+      assert.ok(await card.isEnabled());
+    }
+    // 存档和草稿交替打开，两个旧响应都不能抢在最后一次选择之前切稿。
+    await archive.click();
+    await draft.click();
+    await release('archive');
+    assert.ok(await archive.isEnabled());
+    await archive.click();
+    await release('draft');
+    await release('archive');
+    assert.equal(await page.locator('#wxc-title-input').inputValue(), old.title);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+}
+
 async function main() {
   const { base, newContext, close } = await openOfflineWorkbench('wechat-entry-browser');
   try {
+    await verifyPendingOpens({ base, newContext });
     await verifyFocusedSave({ base, newContext });
     for (const width of [1440, 390]) {
       const context = await newContext({ viewport: { width, height: 960 } }), page = await context.newPage(), errors = [];

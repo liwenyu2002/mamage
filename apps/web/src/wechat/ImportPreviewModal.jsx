@@ -30,7 +30,7 @@ function rectsIntersect(a, b) {
   return a.left < b.left + b.width && a.left + a.width > b.left && a.top < b.top + b.height && a.top + a.height > b.top;
 }
 
-function ImportPreviewModal({ visible, result, canvasHasContent, onCancel, onImport }) {
+function ImportPreviewModal({ visible, result, canvasHasContent, onClose, onCancel = onClose, onImport }) {
   const [localBlocks, setLocalBlocks] = useState([]);
   const [selected, setSelected] = useState(() => new Set());
   const [editingIndex, setEditingIndex] = useState(null);

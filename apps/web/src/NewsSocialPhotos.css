@@ -1,0 +1,59 @@
+/* Keep the top action clear of the paging arrows on short landscape screens. */
+.news-note-pages figure:has(> .news-note-original) { min-height: 128px; }
+.news-note-pages figure > button.news-note-original {
+  inset: 6px 8px auto auto;
+  width: auto;
+  height: 36px;
+  padding-inline: 12px;
+  white-space: nowrap;
+}
+
+.news-note-grid-actions { display: flex; margin-inline-start: auto; }
+.news-note-grid-actions > button { min-height: 36px; white-space: nowrap; }
+
+.news-note-editor[data-platform="xiaohongshu"] .news-note-images[data-empty="true"] {
+  flex-basis: 100%;
+  padding: 0;
+  border: none;
+}
+.news-note-add {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.news-note-images[data-empty="true"] .news-note-add {
+  max-width: 420px;
+  margin-bottom: 0;
+}
+.news-note-add > button {
+  min-width: 0;
+  min-height: 38px;
+  padding: 5px 3px;
+  font-size: 13px;
+  color: var(--app-text);
+  border-radius: 10px;
+  background: var(--glass-control-fill);
+  border: 1px solid var(--glass-line);
+  white-space: nowrap;
+}
+.news-note-add > button:hover { background: var(--glass-active); }
+.news-note-add > input[hidden] { display: none; }
+.news-note-cover-label strong { margin-inline-end: auto; }
+.news-note-cover-label .news-note-edit-card { padding-inline: 12px; border: 1px solid var(--glass-control-line); }
+.news-note-cover-label .news-note-remove { margin-inline-start: 0; min-width: 36px; }
+.news-note-pages figure[data-page] { aspect-ratio: 3/4; max-height: 55dvh; margin-inline: auto; }
+.news-note-pages figure[data-page] .xhs-page-preview { grid-area: 1 / 1; }
+@container (max-width: 343px) {
+  .news-note-add { gap: 4px; }
+  .news-note-add > button { font-size: 12px; }
+  .news-note-add > button .mamage-button-icon { display: none; }
+}
+@media (pointer: coarse), (max-width: 768px) {
+  .news-note-add > button { min-height: 44px; }
+  .news-note-images .news-note-pages figure[data-page] { max-height: 40dvh; aspect-ratio: 3/4; }
+}
+@container (max-width: 230px) {
+  .news-note-images[data-empty="true"] > .news-note-label > strong { font-size: 12px; }
+  .news-note-grid-actions > button { padding-inline: 6px; }
+}

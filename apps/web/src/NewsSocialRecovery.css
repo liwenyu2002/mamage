@@ -1,0 +1,22 @@
+.news-note-missing { overflow-wrap: anywhere; }
+.news-note-missing p {
+  margin: 8px 0; padding: 10px 12px; font-size: 13px; line-height: 1.65;
+  background: var(--glass-control-fill); border: 1px solid var(--glass-control-muted); border-radius: 12px;
+}
+.news-note-missing ol {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+  margin: 8px 0; padding: 0; list-style: none;
+}
+.news-note-missing li {
+  position: relative; display: grid; place-items: center; aspect-ratio: 1; overflow: hidden;
+  background: var(--glass-control-fill); border-radius: 8px; font-size: 12px;
+}
+.news-note-missing li img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
+.news-note-missing li span {
+  position: absolute; left: 3px; top: 3px; padding: 2px 6px; border-radius: 10px;
+  color: white; background: #13161ad9; font-size: 11px;
+}
+.news-note-missing > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.news-note-missing button { min-height: 40px; }
+.news-note-missing button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 2px; }
+.news-note-cover-confirm { display: block; margin: auto; max-width: 100%; max-height: 36dvh; object-fit: contain; }

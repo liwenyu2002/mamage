@@ -1,0 +1,112 @@
+.published-reference {
+  --pr-muted: color-mix(in srgb, var(--glass-ink) 32%, var(--glass-control-muted));
+}
+.published-reference .mamage-modal-content {
+  color: var(--glass-ink);
+  background: var(--glass-readable-fill);
+}
+.published-reference .pr-content { font-size: 14px; line-height: 1.65; outline: none; overflow-wrap: anywhere; }
+.published-reference :is(.pr-search, .pr-form) {
+  display: grid; align-items: end; gap: 10px;
+}
+.published-reference .pr-search { grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto; align-items: center; }
+.published-reference .pr-destinations {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px;
+}
+.published-reference .pr-destinations button {
+  flex: 1 1 22%; min-height: 42px; border: 1px solid color-mix(in srgb, var(--glass-ink) 16%, transparent);
+  white-space: nowrap;
+}
+.published-reference .pr-destinations button:hover { background: var(--glass-control-hover); }
+.published-reference .pr-content h3 { margin: 20px 0 0; font-size: 15px; }
+.published-reference .pr-form small.pr-meta { margin-top: -6px; justify-content: flex-end; font-size: 12px; }
+.published-reference .pr-search > button { height: 40px; min-width: 40px; }
+.published-reference .pr-form { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.published-reference .pr-form > label { display: grid; gap: 5px; font-size: 13px; font-weight: 600; min-width: 0; }
+.published-reference .pr-paste-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; }
+.published-reference .pr-paste-row label { display: flex; align-items: center; gap: 8px; font-size: 13px; font-weight: 600; }
+.published-reference .pr-form .pr-paste-row select { width: auto; }
+.published-reference :is(.pr-paste-row,.pr-selection) button[aria-expanded="true"] svg { transform: rotate(90deg); }
+.published-reference .pr-content p { margin: 0; }
+.published-reference .pr-form p, .published-reference .pr-wide { grid-column: 1 / -1; }
+.published-reference :is(.pr-form, .pr-search) :is(input,textarea,select) {
+  box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; padding: 8px 11px; min-height: 40px;
+  color: inherit; background: var(--glass-control-fill); border: 1px solid var(--glass-line);
+  border-radius: 12px; font: inherit; font-size: 14px; font-weight: 400; resize: vertical;
+}
+.published-reference :is(input,textarea)::placeholder { color: var(--pr-muted); }
+.published-reference :is(input,textarea,select,button,a):focus-visible {
+  outline: 2px solid var(--glass-focus); outline-offset: -2px;
+}
+.published-reference :is(.pr-sources,.pr-footer,.pr-selection,.pr-pagination,.pr-meta) {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+}
+.published-reference .pr-sources { margin-block: 12px; }
+.published-reference .pr-pagination { justify-content: center; margin-top: 12px; }
+.published-reference .pr-sources button { white-space: nowrap; }
+.published-reference .pr-footer { width: 100%; justify-content: flex-end; }
+.published-reference .pr-footer > :first-child { margin-inline-end: auto; }
+.published-reference .pr-footer [role="alert"] {
+  flex: 1 0 100%; min-width: 0; font-size: 13px; margin: 0; overflow-wrap: anywhere;
+  max-height: 5em; overflow-y: auto;
+}
+.published-reference .pr-meta,
+.published-reference .pr-selection,
+.published-reference .pr-form p { color: var(--pr-muted); font-size: 13px; }
+.published-reference .pr-meta a {
+  display: inline-flex; gap: 3px; align-items: center; color: var(--glass-ink); margin-inline-start: auto;
+}
+.published-reference .pr-content .pr-meta { text-wrap: pretty; }
+.published-reference .pr-list { margin: 0; padding: 0; list-style: none; }
+.published-reference .pr-list li { border-top: 1px solid var(--glass-line); }
+.published-reference .pr-list button {
+  display: flex; width: 100%; padding: 12px 6px; justify-content: space-between; gap: 10px; align-items: center;
+  font: inherit; text-align: start; color: inherit; background: none; cursor: pointer; border: 0; border-radius: 12px;
+}
+.published-reference .pr-list svg { flex: none; }
+.published-reference .pr-description { display: grid; min-width: 0; gap: 2px; overflow-wrap: anywhere; }
+.published-reference .pr-description strong { font-size: 17px; line-height: 1.5; }
+.published-reference .pr-list strong { font-size: 15px; }
+.published-reference .pr-summary {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; color: var(--pr-muted);
+}
+.published-reference .pr-empty {
+  display: grid; align-content: center; justify-items: center; gap: 5px; min-height: 94px;
+  text-align: center; border-top: 1px solid var(--glass-line);
+}
+.published-reference .pr-empty span { font-size: 13px; color: var(--pr-muted); }
+.published-reference .pr-selection { min-height: 36px; margin-top: 8px; }
+.published-reference .pr-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; margin-inline-start: auto; }
+.published-reference :is(.pr-sources,.pr-actions) .mamage-button-content { gap: 6px; }
+.published-reference .pr-body, .published-reference .pr-confirm {
+  white-space: pre-wrap; line-height: 1.8; margin-top: 8px;
+}
+.published-reference .pr-confirm { border-top: 1px solid var(--glass-line); padding-top: 12px; }
+.published-reference .pr-body label {
+  display: flex; gap: 10px; padding: 10px 8px; border-radius: 12px; cursor: pointer;
+}
+.published-reference .pr-body input { width: 17px; height: 17px; flex: none; margin: 4px 0 0; }
+.published-reference .pr-body label:has(:checked) {
+  background: color-mix(in srgb, var(--glass-ink) 9%, transparent);
+}
+.published-reference .pr-list button:hover,
+.published-reference .pr-body label:hover { background: var(--glass-control-hover); }
+@media (max-width: 600px) {
+  .published-reference :is(.pr-form, .pr-search) :is(input,textarea,select) { font-size: 16px; }
+  .published-reference .pr-search { gap: 6px; }
+  .published-reference .pr-search select { max-width: 106px; padding-inline: 5px; font-size: 14px; }
+  .published-reference .pr-search input { padding-inline: 8px; }
+  .published-reference :is(.pr-sources,.pr-footer) button { min-height: 42px; font-size: 13px; padding-inline: 10px; }
+  .published-reference :is(.pr-paste-row,.pr-actions) button { min-height: 42px; padding-inline: 5px; }
+  .published-reference .pr-footer button svg { display: none; }
+  .published-reference .pr-form { gap: 8px; grid-template-columns: minmax(0, 1fr) minmax(145px, 1.2fr); }
+  .published-reference .pr-form input[type="date"] { padding-inline: 5px; }
+  .published-reference .pr-destinations button { flex-basis: 45%; font-size: 13px; padding-inline: 8px; }
+  .published-reference .pr-content textarea { max-height: 30dvh; }
+}
+@media (max-width: 365px) {
+  .published-reference .pr-footer button, .published-reference .pr-sources button { padding-inline: 7px; font-size: 12px; }
+  .published-reference .pr-search { grid-template-columns: minmax(0, 1fr) auto; }
+  .published-reference .pr-search select { grid-column: 1 / -1; max-width: 100%; }
+  .published-reference .pr-form { grid-template-columns: minmax(0, 1fr); }
+}

@@ -663,9 +663,17 @@ test('editor exports mixed album footage and recovers playback and separate plat
     assert.equal(await text.inputValue(), '这是会场');
     await publication.getByText('文案出处（2）', { exact: true }).click();
     await publication.getByText('这是会尝', { exact: true }).waitFor();
+    await publication.getByText('校对稿：这是会场', { exact: true }).waitFor();
     await publication.getByText(/成片 00:01\.000–00:01\.750.*原片《采访原片》 00:00\.500–00:02\.000/).waitFor();
     await publication.getByRole('button', { name: '复制出处', exact: true }).click();
-    assert.match(await page.evaluate(() => window.videoFixtureClipboard), /原片《采访原片》 00:00\.500–00:02\.000\n这是会尝/);
+    assert.equal(await page.evaluate(() => window.videoFixtureClipboard), [
+      '成片 00:00.000–00:01.000 · 片段标题',
+      '采访原片',
+      '',
+      '成片 00:01.000–00:01.750 · 已选原话 · 原片《采访原片》 00:00.500–00:02.000',
+      '原转录 · 这是会尝',
+      '校对稿 · 这是会场',
+    ].join('\n'));
     await publication.getByText('从成片补充', { exact: true }).click();
     const additional = publication.locator('li').filter({ hasText: '保留的旧字幕' });
     await additional.getByRole('button', { name: '加入正文', exact: true }).click();

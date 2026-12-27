@@ -22,13 +22,13 @@ const { hash, invalid } = require('../lib/wechat_monitor_content');
 const { createRelatedAlbums } = require('../lib/activity_related_albums');
 const { configuredFeeds } = require('../lib/activity_intel_config');
 const { configuredReports } = require('../lib/activity_reports');
-const { configuredWebScopes } = require('../lib/activity_web_config');
+const { configuredReviewScopes } = require('../lib/activity_web_config');
 
 function createRouter(dependencies = {}) {
   const db = dependencies.pool || pool;
   const feeds = dependencies.intelFeeds || configuredFeeds();
   const reports = dependencies.reports || configuredReports();
-  const webScopes = dependencies.webScopes || configuredWebScopes();
+  const webScopes = dependencies.webScopes || configuredReviewScopes();
   const capture = dependencies.captureArchiveImages || captureArchiveImages;
   const resolveActivityWorkspace = dependencies.resolveWorkspace || resolveWorkspace;
   const readMatchingUser = dependencies.currentMediaUser || currentMediaUser;

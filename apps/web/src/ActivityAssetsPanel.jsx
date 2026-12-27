@@ -48,7 +48,8 @@ function reportRowKey(item) {
 }
 
 function reportOrigin(item, previewSource) {
-  if (item.fromWeb) return 'DeepSeek 检索';
+  if (item.fromWeb && item.fromDirectory) return '公开目录';
+  if (item.fromWeb) return item.fromSubscription ? '情报引擎' : 'DeepSeek 检索';
   if (item.reportKey) return '受信来源';
   if (previewSource) return previewSource;
   if (item.intelId != null) return '情报引擎';
@@ -120,7 +121,7 @@ function ExistingEvents({ associated, busy, onSelect, initialQuery }) {
   </>;
 }
 
-function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, mode, onModeChange, formActions, onSubmit, onCancel }) {
+function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, mode, onModeChange, formActions, onSubmit, onConfirmAlbum, onCancel }) {
   const suggestion = album.events.length ? null : album.suggestedEvent;
   const [name, setName] = React.useState(suggestion?.name?.trim() || albumTitle);
   const [date, setDate] = React.useState(suggestion?.date || albumDate);
@@ -131,16 +132,22 @@ function AddEvent({ album, albumTitle, albumDate, initialQuery, busy, mode, onMo
   const monitor = Array.isArray(album.monitorHints) ? album.monitorHints : [];
   const intel = Array.isArray(album.intelHints) ? album.intelHints : [];
   const hints = album.canEdit && !album.events.length ? uniqueReports([...monitor, ...intel]) : [];
+  const hasWeb = hints.some(item => item.fromWeb);
+  const canConfirm = item => album.canEdit === true && sectionId == null && item.fromWeb === true && item.reportKey &&
+    (item.state == null || item.state === 'pending');
   return <>
     <div className="activity-row">
       <strong>{album.events.length ? '添加场次' : '本册还没有关联场次'}</strong>
       {album.events.length > 0 && <Button size="small" theme="borderless" disabled={busy} onClick={onCancel}>返回资料</Button>}
     </div>
     <p className="activity-muted">{albumTitle} · 同一场次下的相册共用报道和核对结果。</p>
-    {hints.length > 0 && <details className="activity-hints">
-      <summary>{monitor.length ? '推荐报道' : '情报引擎推荐'} · {hints.length} 条</summary>
-      <p className="activity-muted">请先选对场次，再逐条核对。关联场次不会自动确认报道。</p>
+    {hints.length > 0 && <details className="activity-hints" open={hasWeb}>
+      <summary>{hasWeb ? '待核对报道' : monitor.length ? '推荐报道' : '情报引擎推荐'} · {hints.length} 条</summary>
+      <p className="activity-muted">{hasWeb && hints.some(canConfirm)
+        ? <>「确认关联本册」会按相册名「{albumTitle}」新建场次，关联整册并仅确认所选报道。也可在下方关联已有场次，再逐条核对。</>
+        : <>{hasWeb ? '请先关联场次' : '请先选对场次'}，再逐条核对。关联场次不会自动确认报道。</>}</p>
       {hints.map(item => <Report key={reportRowKey(item)} item={item}
+        busy={busy} onConfirmAlbum={canConfirm(item) ? onConfirmAlbum : undefined}
         previewSource={monitor.includes(item) ? '公众号观察库' : '情报引擎'} />)}
     </details>}
     <GlassTabs className="activity-tabs" aria-label="添加场次方式" value={mode}
@@ -229,7 +236,7 @@ function ManualReport({ busy, formActions, onSubmit, onCancel }) {
   </>;
 }
 
-function Report({ item, previewSource, canEdit, busy, onReview, relatedAlbums }) {
+function Report({ item, previewSource, canEdit, busy, onReview, onConfirmAlbum, relatedAlbums }) {
   const link = reportLink(item.url, item.channel);
   const note = link && isXiaohongshuHost(link.hostname);
   const search = note && xiaohongshuTitleSearch(item.title);
@@ -250,6 +257,10 @@ function Report({ item, previewSource, canEdit, busy, onReview, relatedAlbums })
     {item.summary && <p className="activity-summary">{item.summary}</p>}
     {item.reason && <p className="activity-muted">推荐依据 · {item.reason}</p>}
     {item.stale && <p className="activity-note">原文已更新，写稿使用确认时的版本。</p>}
+    {onConfirmAlbum && <div className="activity-actions">
+      <Button size="small" type="primary" icon={<Check />} onDemand disabled={busy}
+        onClick={() => onConfirmAlbum(item)}>确认关联本册</Button>
+    </div>}
     {canEdit && <div className="activity-actions">
       {review === 'pending' ? <>
         <Button size="small" theme="borderless" disabled={busy} onClick={() => onReview(item, 'excluded')}>排除</Button>
@@ -390,6 +401,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
 
   async function save(operation, message, nextTab = null) {
     if (pending.current) return;
+    const confirmingAlbum = adding && nextTab === 'linked';
     const controller = new AbortController();
     pending.current = controller;
     setBusy(true);
@@ -397,7 +409,7 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     try {
       const result = await operation(controller.signal);
       if (controller.signal.aborted) return;
-      if (adding) setSelectedId(result.id);
+      if (adding) setSelectedId(confirmingAlbum ? result.eventId : result.id);
       else if (screen === 'remove') {
         setSelectedId(null);
         setRelinkName(current.name);
@@ -411,8 +423,8 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     } catch (error) {
       if (controller.signal.aborted) return;
       setNotice({ error: true, message: error.message || '操作失败，请重试' });
-      // Re-read a concurrent review before sending another previousState.
-      if (screen === 'reports' && !adding) refresh();
+      // Re-read concurrent reviews and expired album candidates before retrying.
+      if ((screen === 'reports' && !adding) || (confirmingAlbum && error.status === 409)) refresh();
     } finally {
       pending.current = null;
       setBusy(false);
@@ -489,6 +501,9 @@ export default function ActivityAssetsPanel({ projectId, albumTitle, albumDate, 
     if (adding) return <AddEvent album={album} albumTitle={albumTitle} albumDate={albumDate}
       mode={addMode} onModeChange={setAddMode} formActions={formActions}
       busy={busy} initialQuery={relinkName} onCancel={() => navigate('reports')}
+      onConfirmAlbum={item => save(signal => activityRequest(`/albums/${projectId}/articles`, {
+        method: 'POST', body: { reportKey: item.reportKey }, signal,
+      }), '已新建场次并确认报道', 'linked')}
       onSubmit={body => save(signal => activityRequest(`/albums/${projectId}/events`, { method: 'POST', body, signal }),
         body.eventId ? '已关联场次' : '已新建并关联场次')} />;
     if (!current) return <p className="activity-empty">本册还没有关联场次</p>;

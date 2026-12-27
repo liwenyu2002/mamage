@@ -70,6 +70,17 @@ function verify({ results, material }, text, photos = []) {
   ]);
 }
 
+test('纯文本保留单行中文脚注和普通参考链接，不带出共享图片及其跳转地址', async () => {
+  const markdown = [
+    '接力赛结束[^1]，详见[成绩公告][公告]。',
+    '![交棒][现场]',
+    '[![裁判复核][现场]][大图]',
+    '[^1]: 成绩复核后公布。\n[现场]: /api/image/71.png?ma=fixture\n[大图]: /api/image/71.png?original=1\n[公告]: https://campus.invalid/results',
+  ].join('\n\n');
+  const text = await page.evaluate(source => fixture.newsPlainText(source), markdown);
+  assert.equal(text, '接力赛结束[^1]，详见成绩公告 (https://campus.invalid/results)。\n\n[^1]: 成绩复核后公布。');
+});
+
 test('新闻稿和公众号的单个 Markdown 表格保留行、空列和格内换行', async () => {
   const markdown = '| 时间 | 地点 | 安排 |\n| :--- | --- | ---: |\n| 上午 | | 甲<br>乙 |\n| 下午 | B区 | [查看](/ref) |';
   for (const source of await convert({ markdown })) {

@@ -231,7 +231,8 @@ jobs:
         working-directory: apps/server
       - name: Install the video renderer, subtitle fonts and photo matcher
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk fonts-liberation python3-opencv
-      - run: node --test apps/server/scripts/test_video_render.js
+      - name: Check video rendering, original assets and exported subtitles
+        run: node --test apps/server/scripts/test_video_render.js apps/server/scripts/test_video_editor_asset_sources.js apps/server/scripts/test_video_production_logic.js
         env:
           MAMAGE_REQUIRE_LIBASS_TEST: '1'
       - run: node --test scripts/verify-workspace-db.test.cjs

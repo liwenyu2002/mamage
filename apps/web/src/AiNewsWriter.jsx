@@ -1,12 +1,20 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getPhotoId } from './utils/photoMedia';
 import useNewsStationDrop from './useNewsStationDrop';
+import useNewsContent from './useNewsContent';
+import useNewsEditHistory from './useNewsEditHistory';
 import { extractFaceNames, toNameList } from './utils/photoPeople';
 import React from 'react';
 import useMaxWidth from './useMaxWidth';
-import { navigate } from './utils/navigation';
+import { getNavigation, navigate } from './utils/navigation';
 import { Layout, Input, TextArea, Modal, SegmentedControl, DatePicker, Button, Tag, Toast } from './ui';
-import NewsChannelSettings from './NewsChannelSettings';
+import NewsChannelSettings, { NewsOutputChannels } from './NewsChannelSettings';
+import NewsGenerationActions from './NewsGenerationActions';
+import NewsSocialEditor from './NewsSocialEditor';
+import NewsRelatedDrafts from './NewsRelatedDrafts';
+import PublishedReference from './PublishedReference';
+import PublicationClips from './PublicationClips';
+import { addPublicationClip, dropPublicationClip, formatPublicationExcerpts, publicationManuscript } from './utils/publicationClips';
 import NewsAlbumSuggestions from './NewsAlbumSuggestions';
 import ActivitySourceReview, { ActivityReferences, isActivitySourceUnavailable } from './ActivitySourceReview';
 import { appendActivityMaterial, detachActivitySource, editSourceMaterial } from './utils/newsSourceLinks';
@@ -16,26 +24,25 @@ import { CHANNELS, checkNewsFacts,
 import useNewsBatchProgress from './useNewsBatchProgress';
 import { recheckDraftPhotos } from './services/wechatRecoveryPhotosService';
 import { getToken } from './services/sessionToken';
-import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, stepNewsEdit, isNewsBatchDone,
+import { newsDraftKey, importLegacyNewsDraft, formatNewsDate, recordNewsEdit, isNewsBatchDone,
 restoreNewsForm, canSubmitNewsMaterial, withoutAlbumDefaults, newsMaterialReviewInput, splitNewsDraft,
-newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
-import { indexArticlePhotoReferences, mergeNewsPhotos, NEWS_PHOTO_LIMIT, withArticleDescriptions } from './utils/newsPhotoSelection';
+keepNewsEdition, newsGenerationBase, newsGenerationConflicts, withoutActivityReviews } from './utils/newsWriterState';
+import { articlePhotoSet, indexArticlePhotoReferences, mergeNewsPhotos, NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
 import { getMediaKind } from './services/transferStore';
 import { wechatImportKey } from './utils/wechatDraftState';
 import { copyText } from './utils/clipboard';
 import './newsWriter.css';
 import { IconClose, IconPlus, IconSparkleAI, IconDownload, IconTrash, IconChevronRight, IconEditStroked } from './ui/icons';
-import { Newspaper } from 'lucide-react';
+import { Images, MessageCircle, Newspaper, Table2 } from 'lucide-react';
 import { articleTitle, articleBodyMarkdown, articleImageSources, resolveNewsPhotos, newsPhotoSupplyLine, withoutImageCaptions, withoutImageGroupMarkers } from './utils/newsArticle';
 import PreviewBody from './ui/PreviewBody';
-import { countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml, renderNewsPreviewBody } from './utils/newsArticlePreview';
+import { cloneArticlePreview, countVisibleChars, normalizeDraftMarkdown, renderNewsPreviewHtml, renderNewsPreviewBody } from './utils/newsArticlePreview';
 import { isSocialChannel } from './utils/mediaPlatforms';
 import { NOTE_MODES, assignmentFor, changeNoteMode, channelSettings, resolveAssignment } from './utils/newsAssignment';
 import { socialNote, editSocialNote, restoreSocialDeliveryText, socialDeliveryText, weiboTextWithTitle } from './utils/socialNote';
 import { newsPlainText } from './utils/newsPlainText';
-import { manuscriptSourceCheck, manuscriptTopics, normalizeManuscriptHandoff } from './utils/manuscriptHandoff';
+import { manuscriptSourceCheck, manuscriptTopics, normalizeManuscriptHandoff, plainTextToManuscriptMarkdown, retainArticlePhotos, retainSiblingPhotos } from './utils/manuscriptHandoff';
 import { ImportManuscript, materialText } from './NewsIntake';
-import NewsSocialEditor from './NewsSocialEditor';
 import NewsDocumentToolbar from './NewsDocumentToolbar';
 import useNewsCapabilities from './useNewsCapabilities';
 import useNewsDraftStorage from './useNewsDraftStorage';
@@ -46,7 +53,7 @@ import NewsFactReview from './NewsFactReview';
 import NewsPreviewDownload from './NewsPreviewDownload';
 import NewsMaterialReview from './NewsMaterialReview';
 import useDeferredComponent from './ui/useDeferredComponent';
-import NewsDraftChat from './NewsDraftChat';
+import './NewsDesk.css';
 import WechatContentTemplatePicker from './WechatContentTemplatePicker';
 import WechatReferencePicker from './WechatReferencePicker';
 import { referenceFindings } from './utils/wechatReferences';
@@ -55,7 +62,31 @@ import { CancelArchive } from './useMediaArchive';
 import { useNewsImageDownload } from './wechat/useNewsImageDownload';
 
 
+const loadDraftChat = () => import(/* webpackChunkName: "news-draft-chat" */ './NewsDraftChat');
+
+function NewsDraftChat(props) {
+  // A restored suggestion needs to resume even if the user hasn't selected
+  // any text yet. Otherwise there is no UI or polling until a selection.
+  const [resume] = React.useState(() => {
+    try { return Boolean(props.storageKey && localStorage.getItem(props.storageKey)); }
+    catch { return true; }
+  });
+  const { Component, failed, retry } = useDeferredComponent(loadDraftChat, resume || Boolean(props.selection));
+  if (Component) return <Component {...props} />;
+  return failed ? <Button size="small" onClick={retry}>重试加载改稿助手</Button> : null;
+}
+
 const loadArticleEditor = () => import(/* webpackChunkName: "news-article-editor" */ './NewsArticleEditor');
+// A restored document can transfer to either social platform immediately.
+// Only a new standalone news article or brief needs the opening form.
+const loadOpening = () => import(/* webpackChunkName: "news-opening" */ './NewsOpening');
+
+function NewsOpening(props) {
+  const { Component, loading, failed, retry } = useDeferredComponent(loadOpening);
+  if (Component) return <Component {...props} />;
+  if (failed) return <div role="alert">起稿区加载失败。<Button size="small" onClick={retry}>重试</Button></div>;
+  return loading ? <p role="status">正在打开编辑器…</p> : null;
+}
 
 function NewsArticleEditor({ materialPhotos, ...props }) {
   const { Component, loading, failed, retry } = useDeferredComponent(loadArticleEditor);
@@ -110,6 +141,9 @@ function emptyChannelContent() {
   return { title: '', subtitle: '', markdownText: '', generatedHtml: '', extra: {}, photos: [], factCheck: null, references: null };
 }
 const EMPTY_CHANNEL_CONTENT = emptyChannelContent();
+// The first handwritten edit can undo to a blank post. Keep its publication
+// order explicit so a restored version never picks up reference photos.
+const EMPTY_SOCIAL_POST = { ...EMPTY_CHANNEL_CONTENT, manual: true, extra: { plainBody: true, deliveryPhotoIds: [] } };
 
 function resultContent({ result, cleaned, jobId, title }) {
   return {
@@ -162,20 +196,22 @@ function AiNewsWriter(props) {
     draftStorageKey={storageKey} legacyStorageKey={standalone ? legacyKey : null} />;
 }
 
-const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, onRestoreConflict, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
+const NewsWriter = ({ requestedDraft, activityIntent, incoming, onDismiss, onTransfer, initialChannelKey = null, currentUser, workspaceId, headerActions, onOpenComposer, onArticleChange, restoredArticle, onRestoreConflict, initialDraft, onBusyChange, draftStorageKey: DRAFT_STORAGE_KEY, legacyStorageKey, onDraftSaved, snapshotHandle }) => {
   const scopeHeaders = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
   const preferredChannelKey = CHANNELS.some((item) => item.key === initialChannelKey) ? initialChannelKey : null;
   const preferredChannel = CHANNELS.find((item) => item.key === preferredChannelKey) || null;
   const isWechat = preferredChannelKey === 'wechat_article';
+  const standalone = preferredChannel?.editor === 'writer';
   const skipNextAutoSaveRef = React.useRef(false);
-  const { snapshot: draftSnapshotRef, readDraft, publish, storeDraft, savedRecord, failure: saveError, flush, canRestoreDraft } =
+  const { snapshot: draftSnapshotRef, readDraft, publish, storeDraft, savedRecord, failure: saveError, flush, canRestoreDraft, persisted } =
     useNewsDraftStorage(DRAFT_STORAGE_KEY, onDraftSaved, snapshotHandle);
   const [hasLegacyDraft, setHasLegacyDraft] = React.useState(false);
   const [draftReady, setDraftReady] = React.useState(false);
 
   // state
   // 不要默认预填已选照片，用户从中转站或手动选择后再加入
-  const [selectedPhotos, setSelectedPhotos] = React.useState([]);
+  const { selectedPhotos, setSelectedPhotos, channelContent, pendingResults, processedJobIds, setResults,
+    updateChannelContent } = useNewsContent(EMPTY_CHANNEL_CONTENT);
   const [overrides, setOverrides] = React.useState({});
   const [sourceFailure, setSourceFailure] = React.useState(null);
   const [photoRecovery, setPhotoRecovery] = React.useState(null);
@@ -190,41 +226,46 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const [photoPickerOpen, setPhotoPickerOpen] = React.useState(false);
   const [activityLookup, setActivityLookup] = React.useState(() => activityIntent ? { intent: activityIntent } : null);
   const [retainedActivityMaterial, setRetainedActivityMaterial] = React.useState(false);
-  const [sourceOpen, setSourceOpen] = React.useState(false);
+  // Opening controls write into the normal draft. After reload the full
+  // document resumes, without reviving a separate copy of the input fields.
+  const [editingOpening, setEditingOpening] = React.useState(false);
+  const [draftEpoch, setDraftEpoch] = React.useState(0);
+  const focusBody = React.useRef(false);
+  const [sourceOpen, setSourceOpen] = React.useState(null);
   const [inputError, setInputError] = React.useState('');
   const [formValues, setFormValues] = React.useState(() => newFormValues(preferredChannelKey));
   const [referenceArticle, setReferenceArticle] = React.useState('');
+  const [publicationClips, setPublicationClips] = React.useState([]);
   const [interviewText, setInterviewText] = React.useState('');
 
   // 矩阵生成：渠道多选 + 批次状态 + 逐渠道内容（原单份 title/subtitle/markdownText/generatedHtml
   // 拆成 keyed map，key 为 channel_key；下方所有引用点同步改为读写 channelContent[activeChannelKey]）
   const [selectedChannels, setSelectedChannels] = React.useState(() => [preferredChannelKey || 'press_release']);
-  const [results, setResults] = React.useState({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
-  const { channelContent, pendingResults, processedJobIds } = results;
   const [activeChannelKey, setActiveChannelKey] = React.useState(preferredChannelKey);
-
-  const updateChannelContent = React.useCallback((channelKey, patch, options) => {
-    if (!channelKey) return;
-    setResults((prev) => {
-      const base = prev.channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
-      const next = typeof patch === 'function' ? patch(base) : { ...base, ...patch };
-      if (next === base) return prev;
-      return { ...prev, channelContent: { ...prev.channelContent,
-        [channelKey]: options?.restore ? next : recordNewsEdit(base, next, options) } };
-    });
-  }, []);
+  // Unconfirmed input belongs to this draft, not the undo stack or the delivery copy.
+  const [topicDrafts, setTopicDrafts] = React.useState({});
+  const topicField = React.useRef(null);
+  const pendingTopic = topicDrafts[activeChannelKey] || '';
+  const isBrief = activeChannelKey === 'report_brief';
 
   const activeContent = channelContent[activeChannelKey] || EMPTY_CHANNEL_CONTENT;
   const capabilities = useNewsCapabilities(scopeHeaders, selectedChannels);
   const isSocial = isSocialChannel(activeChannelKey);
-  const note = React.useMemo(() => isSocial ? socialNote(activeContent, activeChannelKey, selectedPhotos) : null,
-    [isSocial, activeContent, activeChannelKey, selectedPhotos]);
+  // A blank post has no publication photos. Reference photos only enter a
+  // handwritten post via the photo picker or an explicit transfer.
+  const note = React.useMemo(() => isSocial ? socialNote(activeContent, activeChannelKey,
+    standalone && activeContent === EMPTY_CHANNEL_CONTENT ? [] : selectedPhotos) : null,
+    [isSocial, standalone, activeContent, activeChannelKey, selectedPhotos]);
   const [locateRequest, setLocateRequest] = React.useState(null);
-  // A completed draft remains available even when it is no longer a requested output.
-  const resultChannels = CHANNELS.filter(({ key }) => channelContent[key] || pendingResults[key]);
+  // An unconfirmed topic can be the only edit when another channel finishes first.
+  const resultChannels = CHANNELS.filter(({ key }) => channelContent[key] || pendingResults[key] || topicDrafts[key]?.trim());
+  const currentChannel = CHANNELS.find(channel => channel.key === activeChannelKey);
+  const waitingChannel = resultChannels.find(channel => pendingResults[channel.key]);
+  const pendingBar = React.useRef(null);
   const hasOtherResult = resultChannels.some(({ key }) => key !== activeChannelKey);
   const manuscriptHeading = React.useMemo(() => articleTitle(activeContent.markdownText), [activeContent.markdownText]);
-  const hasManuscript = Boolean(activeContent.manual || activeContent.title || activeContent.markdownText || activeContent.history?.length || activeContent.redoHistory?.length);
+  const hasManuscript = Boolean(activeContent.manual || activeContent.title || activeContent.markdownText || activeContent.generatedHtml ||
+    activeContent.history?.length || activeContent.redoHistory?.length || activeContent.extra?.xhsPages?.length);
   const inlineDocImages = React.useMemo(() => articleImageSources(activeContent.markdownText).length,
     [activeContent.markdownText]);
   const setActiveMarkdownText = React.useCallback((v, options) => {
@@ -236,7 +277,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const [participantChips, setParticipantChips] = React.useState([]);
   const [participantDraft, setParticipantDraft] = React.useState('');
   const snapshotFor = React.useCallback(content => ({ title: content.title || '', markdown: content.markdownText || '',
-    photos: withArticleDescriptions(selectedPhotos, content.photos || []), formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null },
+    photos: articlePhotoSet(selectedPhotos, content.photos), formValues: { ...formValues, eventDate: formatNewsDate(formValues.eventDate) || null },
     interviewText, participantChips, extra: content.extra || {},
     references: Array.isArray(content.references) ? content.references : null,
     referenceStatus: content.referenceStatus || null, sourceJobId: content.sourceJobId || null }),
@@ -252,6 +293,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const [collapsedWarnings, setCollapsedWarnings] = React.useState({});
 
   const applyResults = (jobs, generationBase) => {
+    setEditingOpening(false);
     const completed = jobs.map(({ channelKey, result, jobId }) => {
       const photos = (result.photos || []).map(photo => {
         const source = selectedPhotos.find(item => String(item.id) === String(photo.id)) || {};
@@ -270,7 +312,9 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       for (const { channelKey, ...pending } of completed) {
         if (processed.has(pending.jobId)) continue;
         const base = channelContent[channelKey] || EMPTY_CHANNEL_CONTENT;
-        if (newsGenerationConflicts(base, generationBase[channelKey], pending.jobId)) pendingResults[channelKey] = pending;
+        if (newsGenerationConflicts(base, generationBase[channelKey], pending.jobId)) pendingResults[channelKey] = {
+          ...pending, keepOriginal: generationBase[channelKey]?.keepOriginal,
+        };
         else channelContent[channelKey] = recordNewsEdit(base, resultContent(pending));
         processed.add(pending.jobId);
       }
@@ -300,7 +344,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const { isGenerating, isSubmitting, generate, retryChannel } = useNewsDispatch({
     draftKey: DRAFT_STORAGE_KEY, headers: scopeHeaders, progress, snapshot: draftSnapshotRef, storeDraft, flush,
     onStart: () => setSourceFailure(null),
-    onNewBatch: () => setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] })),
+    onNewBatch: () => setResults(previous => ({ ...previous, processedJobIds: [] })),
     onError: handleSubmissionError,
   });
   const handleRetryChannel = key => retryChannel(key, formValues.activitySources);
@@ -350,12 +394,18 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       { replacingPhotos: selectedPhotos });
     setActiveChannelKey('wechat_article');setSelectedChannels(['wechat_article']);
     setSelectedPhotos(article.photos || []);
-    if (article.formValues) setFormValues((previous) => ({ ...previous, ...restoreNewsForm(article.formValues) }));
-    setInterviewText(article.interviewText || '');setParticipantChips(article.participantChips || []);
-    restoreBatchTracking({});
+    // A layout writeback edits this manuscript. Its live sources and undecided generation still belong to it.
+    if (!restoredArticle.writeback) {
+      setFormValues({ ...newFormValues('wechat_article'), ...restoreNewsForm(article.formValues || {}) });
+      setPublicationClips([]);
+      setReferenceArticle('');
+      setInterviewText(article.interviewText || '');setParticipantChips(article.participantChips || []);
+      restoreBatchTracking({});
+      setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
+    }
     setDocumentView('editor');
-    setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
-  }, [draftReady, restoredArticle, isGenerating, canRestoreDraft, onRestoreConflict, restoreBatchTracking, updateChannelContent, selectedPhotos]);
+  }, [draftReady, restoredArticle, isGenerating, canRestoreDraft, onRestoreConflict, restoreBatchTracking,
+    updateChannelContent, selectedPhotos, setSelectedPhotos, setResults]);
   const isMobile = useMaxWidth(768);
   const previewContentRef = React.useRef(null);
 
@@ -382,11 +432,13 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     setSourceFailure(null);
     setFormValues(newFormValues(preferredChannelKey));
     setReferenceArticle('');
+    setPublicationClips([]);
     setInterviewText('');
     setSelectedChannels([preferredChannelKey || 'press_release']);
     restoreBatchTracking({});
     setHasLegacyDraft(false);
     setResults({ channelContent: {}, pendingResults: {}, processedJobIds: [] });
+    setTopicDrafts({});
     setActiveChannelKey(preferredChannelKey);
     setAdvancedPrompt('');
     setShowAdvancedEditor(false);
@@ -395,12 +447,16 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     setCollapsedWarnings({});
     setInputError('');
     setSourceOpen(false);
+    setEditingOpening(false);
+    // Discard local rows, removed items and native input history only after a successful clear.
+    setDraftEpoch(previous => previous + 1);
+    setDocumentView('editor');
     Toast.success('已清空本页缓存');
-  }, [legacyStorageKey, storeDraft, preferredChannelKey, isGenerating, restoreBatchTracking, draftSnapshotRef]);
+  }, [legacyStorageKey, storeDraft, preferredChannelKey, isGenerating, restoreBatchTracking, draftSnapshotRef, setResults, setSelectedPhotos]);
 
   const removePhoto = React.useCallback((photoId) => {
     setSelectedPhotos((prev) => (prev || []).filter((p) => String(p.id) !== String(photoId)));
-  }, []);
+  }, [setSelectedPhotos]);
 
   // Restore draft on mount so page switching won't reset inputs.
   React.useLayoutEffect(() => {
@@ -443,15 +499,29 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       }
 
       if (typeof draft.referenceArticle === 'string') setReferenceArticle(draft.referenceArticle);
+      if (Array.isArray(draft.publicationClips)) setPublicationClips(draft.publicationClips.filter(clip =>
+        ['material', 'style'].includes(clip?.kind) && typeof clip.text === 'string' && clip.text.trim() &&
+        typeof clip.title === 'string' && typeof clip.platformName === 'string'));
       if (typeof draft.interviewText === 'string') setInterviewText(draft.interviewText);
+      const topics = Object.fromEntries(Object.entries(draft.topicDrafts || {})
+        .filter(([key, value]) => isSocialChannel(key) && typeof value === 'string' && value.trim()));
+      setTopicDrafts(topics);
       if (typeof draft.advancedPrompt === 'string') setAdvancedPrompt(draft.advancedPrompt);
 
       const content = draft.channelContent && typeof draft.channelContent === 'object' ? draft.channelContent : {};
       setResults({ channelContent: content, pendingResults: draft.pendingResults || {},
         processedJobIds: Array.isArray(draft.processedJobIds) ? draft.processedJobIds : [] });
-      const keys = Object.keys(content);
+      const keys = Object.keys({ ...content, ...topics });
       if ((incoming || activityIntent) && preferredChannelKey) setActiveChannelKey(preferredChannelKey);
-      else if (keys.length) setActiveChannelKey(keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : preferredChannelKey || keys[0]);
+      else {
+        const requested = requestedDraft?.key === DRAFT_STORAGE_KEY && requestedDraft.channel;
+        const valid = requested && keys.includes(requested) && CHANNELS.some(ch => ch.key === requested);
+        if (valid) setActiveChannelKey(requested);
+        else {
+          if (requested) Toast.info('这份同批稿件已变动，已打开本机保存的版本');
+          if (keys.length) setActiveChannelKey(keys.includes(draft.activeChannelKey) ? draft.activeChannelKey : keys.includes(preferredChannelKey) ? preferredChannelKey : keys[0]);
+        }
+      }
 
       if (Array.isArray(draft.selectedPhotos)) {
         setSelectedPhotos(draft.selectedPhotos);
@@ -478,6 +548,18 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Two visits can edit different tabs of the same stored batch. Remember the
+  // original visit too, without writing the draft or tracking individual edits.
+  const multipleTabs = resultChannels.length > 1;
+  React.useLayoutEffect(() => {
+    if (!standalone || !draftReady || !DRAFT_STORAGE_KEY || (!multipleTabs && !requestedDraft) ||
+        requestedDraft?.channel === activeChannelKey) return;
+    const nav = getNavigation();
+    const current = nav.getSnapshot().entry.views?.studioDraft;
+    if (current !== requestedDraft || (current && current.key !== DRAFT_STORAGE_KEY)) return;
+    nav.setView('studioDraft', activeChannelKey ? { key: DRAFT_STORAGE_KEY, channel: activeChannelKey } : null);
+  }, [standalone, draftReady, DRAFT_STORAGE_KEY, multipleTabs, requestedDraft, activeChannelKey]);
+
   // Publish the latest committed edit before another editor can mount.
   React.useLayoutEffect(() => {
     if (!draftReady) return undefined;
@@ -491,12 +573,14 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
         eventDate: formatNewsDate(formValues?.eventDate) || null
       },
       referenceArticle,
+      ...(publicationClips.length && { publicationClips }),
       interviewText,
       selectedPhotos,
       ...(photoRecovery && { photoRecovery }),
       channelSettings: overrides,
       selectedChannels,
       channelContent,
+      ...(Object.values(topicDrafts).some(Boolean) && { topicDrafts }),
       activeChannelKey,
       advancedPrompt,
       participantChips,
@@ -509,12 +593,14 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   }, [
   formValues,
   referenceArticle,
+  publicationClips,
   interviewText,
   selectedPhotos,
   photoRecovery,
   overrides,
   selectedChannels,
   channelContent,
+  topicDrafts,
   activeChannelKey,
   advancedPrompt,
   participantChips,
@@ -604,7 +690,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
       setSourceOpen(false);
       Toast.success('已采用生成结果');
     } else Toast.info('已保留你的修改，生成结果已丢弃');
-  }, []);
+  }, [setResults]);
 
   const previousProcessedJobs = React.useRef(processedJobIds);
   React.useEffect(() => {
@@ -615,12 +701,13 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   const reportedParticipants = [...new Set([...toNameList(formValues.participants), ...participantChips])].join('、');
   const materialLength = String(formValues.sourceMaterial || '').length;
   const materialInput = newsMaterialReviewInput({ ...formValues, participants: reportedParticipants }, selectedPhotos, interviewText);
+  const materialReady = canSubmitNewsMaterial(formValues.writingMode, materialInput);
   const activityPhotoIds = [...new Set([...(note?.photos || []), ...selectedPhotos].filter(photo => photo && !photo.uploadPlaceholder && getMediaKind(photo) === 'image')
     .map(getPhotoId).filter(Boolean))].slice(0, NEWS_PHOTO_LIMIT);
   const activityPhotoKey = activityPhotoIds.join(',');
   React.useLayoutEffect(() => {
     setResults(withoutActivityReviews);
-  }, [formValues.sourceMaterial, activityPhotoKey]);
+  }, [formValues.sourceMaterial, activityPhotoKey, setResults]);
 
   function handleSubmissionError({ error, retry, sources }) {
     if (isActivitySourceUnavailable(error)) {
@@ -648,14 +735,21 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     Toast.error(message);
   }
 
-  const handleGenerate = () => {
-    if (isGenerating) return;
+  const handleGenerate = (channels = selectedChannels) => {
+    if (isGenerating || (revalidating && batchStatus !== 'unavailable')) return;
+    // Source validation is scoped to one batch. Keep that batch until the
+    // editor has reviewed each of its candidate versions.
+    if (waitingChannel) {
+      setActiveChannelKey(waitingChannel.key);
+      requestAnimationFrame(() => pendingBar.current?.focus());
+      return;
+    }
     if (capabilities.refreshing || capabilities.message) return;
     if (!selectedChannels.length) {
       Toast.warning('请至少选择一个生成渠道');
       return;
     }
-    if (!canSubmitNewsMaterial(formValues.writingMode, materialInput)) {
+    if (!materialReady) {
       setInputError(formValues.writingMode === 'rewrite' ? '请先粘贴需要润色的稿件'
         : isWechat ? '请添加活动照片或补充活动信息' : '再补几句活动情况，或添加活动照片');
       setSourceOpen(true);
@@ -674,18 +768,25 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     }
     setInputError('');
     const { targetWordsEdited: _localChoice, ...facts } = formValues;
+    const settings = channelSettings(selectedChannels, formValues, overrides);
+    const singleOverride = channels.length === 1 && channels[0] !== selectedChannels[0]
+      ? resolveAssignment(channels[0], overrides[channels[0]]) : null;
     const payload = {
       form: { ...facts, eventDate: formatNewsDate(formValues.eventDate), participants: reportedParticipants,
         confirmedParticipantNames: participantChips },
       referenceArticle: combinedReference,
       interviewText: interviewText || '',
-      channels: selectedChannels,
-      channelSettings: channelSettings(selectedChannels, formValues, overrides),
+      channels,
+      channelSettings: Object.fromEntries(channels.map(key => [key, settings[key]])),
       selectedPhotos: materialInput.selectedPhotos,
       writingRequirements: advancedPrompt
     };
-    const generationBase = Object.fromEntries(selectedChannels.map(channelKey =>
-      [channelKey, newsGenerationBase(channelContent[channelKey])]));
+    if (singleOverride) {
+      const { noteMode, usage, tone, targetWords } = singleOverride;
+      Object.assign(payload.form, { noteMode, usage, tone, targetWords });
+    }
+    const generationBase = Object.fromEntries(channels.map(key =>
+      [key, protectEdition(key) ? { keepOriginal: true } : newsGenerationBase(channelContent[key])]));
     generate(payload, generationBase);
   };
 
@@ -699,7 +800,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   };
 
   const { markdownText, generatedHtml, photos: articlePhotos } = activeContent;
-  const editorPhotos = React.useMemo(() => withArticleDescriptions(selectedPhotos, articlePhotos || []), [selectedPhotos, articlePhotos]);
+  const editorPhotos = React.useMemo(() => articlePhotoSet(selectedPhotos, articlePhotos), [selectedPhotos, articlePhotos]);
   const previewBody = React.useMemo(() => documentView === 'preview' && !isSocial
     ? renderNewsPreviewBody(markdownText, generatedHtml, selectedPhotos, articlePhotos) : null,
   [documentView, isSocial, markdownText, generatedHtml, selectedPhotos, articlePhotos]);
@@ -817,21 +918,17 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     setPhotoPickerOpen(false);
   };
 
-  const stepActiveEdit = direction => {
-    const entry = (direction === 'undo' ? activeContent.history : activeContent.redoHistory)?.[0];
-    if (!entry) return;
-    const now = Date.now();
-    updateChannelContent(activeChannelKey, base => stepNewsEdit(base, direction, now, selectedPhotos), { restore: true });
-    if (Array.isArray(entry.restorePhotos)) acceptPhotos(entry.restorePhotos);
-    setEditSelection(null);
-  };
+  const { step: stepActiveEdit, checking: checkingHistory } = useNewsEditHistory({
+    channel: activeChannelKey, content: activeContent, selectedPhotos, workspaceId, disabled: isGenerating,
+    updateChannelContent, setEditSelection,
+  });
 
   const station = useNewsStationDrop({
     workspaceId, selectedPhotos, disabled: isGenerating || photoPickerOpen,
     onAccept: photos => { acceptPhotos(photos); setSourceOpen(true); },
   });
 
-  const acceptManuscript = (draft, mode, { fromIncoming = draft === incoming } = {}) => {
+  const acceptManuscript = (draft, mode, { fromIncoming = draft === incoming, keepTopicDraft = false } = {}) => {
     if (isGenerating || !draftReady) return false;
     const incomingPhotos = mergeNewsPhotos([], draft.photos || []);
     const replacing = mode === 'edit' && fromIncoming;
@@ -871,19 +968,27 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     } else {
       const key = (replacing && preferredChannelKey) || activeChannelKey || preferredChannelKey || selectedChannels[0] || 'press_release';
       const social = isSocialChannel(key);
-      const current = social && localTextOnly ? socialNote(channelContent[key] || EMPTY_CHANNEL_CONTENT, key, selectedPhotos) : null;
+      const current = social && localTextOnly ? note : null;
       const restored = current && restoreSocialDeliveryText(current, key, draft.deliveryBody);
       const title = restored?.title ?? (draft.title || (!draft.plain ? articleTitle(draft.markdown) : '') || '');
-      const pictures = replacing || incomingPhotos.length ? incomingPhotos : current?.photos ?? selectedPhotos;
+      const pictures = replacing || incomingPhotos.length ? incomingPhotos : (social ? note?.photos || [] : selectedPhotos);
+      const deliveryPhotoIds = current?.deliveryPhotoIds ?? (social && replacing ? pictures.map(getPhotoId) : undefined);
       const replaceOptions = replacing || incomingPhotos.length ? { replacingPhotos: selectedPhotos } : undefined;
       const hashtags = restored?.hashtags ?? manuscriptTopics(draft);
+      // Editing imported text alone must not flatten a carousel into its source photos.
+      const xhsPages = key === 'xiaohongshu' && !replaceOptions && activeContent.extra?.xhsPages;
       const initial = { ...emptyChannelContent(), manual: true, title, markdownText: draft.markdown,
-        photos: pictures, extra: { ...(hashtags && { hashtags }), ...(current && { deliveryPhotoIds: pictures.map(photo => photo.id) }) } };
+        photos: pictures, extra: { ...(hashtags && { hashtags }), ...(deliveryPhotoIds && { deliveryPhotoIds }),
+          ...(xhsPages && { xhsPages }) } };
       let imported = initial;
-      if (social) {
+      if (restored) {
+        // A re-import of our own delivery isn't a new manuscript. History
+        // entries can share the original, even across a reload and undo.
+        imported = current.hashtags === restored.hashtags ? activeContent
+          : editSocialNote(activeContent, current, { hashtags: restored.hashtags });
+      } else if (social) {
         const note = socialNote(initial, key, pictures);
-        if (restored) note.text = restored.text;
-        else if (draft.plain) note.text = key === 'weibo' ? weiboTextWithTitle(draft.markdown, title) : draft.markdown;
+        if (draft.plain) note.text = key === 'weibo' ? weiboTextWithTitle(draft.markdown, title) : draft.markdown;
         // Keep the text actually brought into this editor. Future changes to the
         // source article must not silently change a selection in an existing note.
         if (note.text?.trim() && (replacing || draft.name)) {
@@ -892,13 +997,21 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
         imported = editSocialNote(initial, note, {});
       }
       const edited = recordNewsEdit(channelContent[key] || EMPTY_CHANNEL_CONTENT, imported, replaceOptions);
-      if (!saveImport({ activeChannelKey: key, channelContent: { ...channelContent, [key]: edited } })) return false;
-      updateChannelContent(key, () => edited, { restore: true });
+      const nextChannels = replacing ? retainSiblingPhotos(channelContent, key, selectedPhotos) : { ...channelContent };
+      nextChannels[key] = edited;
+      const remainingTopics = { ...topicDrafts };
+      // “直接编辑” fills an empty post. Only “替换本稿” discards its pending topic.
+      if (hasManuscript && !keepTopicDraft) delete remainingTopics[key];
+      if (!saveImport({ activeChannelKey: key, channelContent: nextChannels, topicDrafts: remainingTopics })) return false;
+      setTopicDrafts(remainingTopics);
+      setEditingOpening(false);
+      setResults(previous => ({ ...previous, channelContent: nextChannels }));
       setActiveChannelKey(key);
       setDocumentView('editor'); setEditHighlight(null); setEditSelection(null); setLocateRequest(null);
       setSourceOpen(false);
       requestAnimationFrame(() => {
         const editor = document.querySelector('.news-document-main [role="tabpanel"]');
+        if (editor?.contains(document.activeElement)) return;
         editor?.scrollIntoView({ block: 'nearest' });
         if (!draft.markdown) editor?.querySelector('input,textarea,[contenteditable="true"]')?.focus({ preventScroll: true });
       });
@@ -931,6 +1044,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
         selectedPhotos: article.photos, deliveryPhotoIds: [] });
       if (!converted.ok) { Toast.warning(converted.message); return; }
       sendToPlatform(CHANNELS.find(item => item.key === 'wechat_article'), {
+        ...(publicationClips.length && { publicationClips, referenceArticle }),
         ...article, markdown: converted.markdown, photos: converted.photos, name: '公众号', asDocument: true });
       return;
     }
@@ -942,18 +1056,23 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     } catch (error) {Toast.error('暂时无法打开排版，请稍后重试');}
   };
 
+  const draftPhotos = note?.photos.filter(photo => !selectedPhotos.some(source => String(source.id) === String(photo.id))) || [];
   const photoAttachments = <div className="news-photo-attachment">
     <div className="news-attachment-heading">
-      <span>活动照片 <span className="news-attachment-count">{selectedPhotos.length} 张</span></span>
+      <span>{isBrief ? '工作配图' : isSocial ? '参考图片' : '活动照片'} <span className="news-attachment-count">{selectedPhotos.length} 张</span></span>
       {selectedPhotos.length ? <Button size="small" theme="borderless" icon={<IconPlus />} onClick={() => setPhotoPickerOpen(true)}>调整照片</Button> : null}
     </div>
+    {draftPhotos.length > 0 && selectedPhotos.length + draftPhotos.length <= NEWS_PHOTO_LIMIT &&
+      <Button size="small" disabled={isGenerating || station.checking} onClick={() => acceptPhotos(mergeNewsPhotos(selectedPhotos, draftPhotos))}>
+        取用本稿 {draftPhotos.length} 张配图
+      </Button>}
     {selectedPhotos.length ? <div className="news-photo-strip">
       {selectedPhotos.map((photo, index) => <figure key={photo.id} title={photo.description || `配图 ${index + 1}`}>
         <img src={photo.thumbUrl || photo.url} alt={photo.description || `配图 ${index + 1}`} loading="lazy" decoding="async" />
         <button type="button" onClick={() => removePhoto(photo.id)} aria-label={`移除配图 ${index + 1}`} title="移除配图"><IconClose /></button>
       </figure>)}
     </div> : <button type="button" className="news-photo-empty" onClick={() => setPhotoPickerOpen(true)}>
-      <IconPlus /><span>添加活动照片</span>
+      <IconPlus /><span>{isBrief ? '添加工作配图' : isSocial ? '添加参考图片' : '添加活动照片'}</span>
     </button>}
     {!isWechat && highlightSuggestion ? <details className="news-photo-clues">
       <summary>查看照片分析 <span>待确认</span></summary>
@@ -976,6 +1095,42 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
   </div>;
   const canUseActivities = workspaceId !== undefined && Array.isArray(currentUser?.permissions)
     && currentUser.permissions.includes('ai.generate');
+  // An existing edition, including one previously generated, remains available
+  // for comparison when adapting a published source to a second platform.
+  const protectEdition = key => keepNewsEdition(channelContent[key], { standalone, published: publicationClips.length > 0 });
+  const changeClip = (source, kind) => {
+    if (!draftReady || isGenerating || revalidating || !canUseActivities) return '当前稿件暂时无法修改，请稍后再试';
+    const draft = { publicationClips, sourceMaterial: formValues.sourceMaterial, referenceArticle };
+    const next = kind ? addPublicationClip(draft, source, kind) : dropPublicationClip(draft, source);
+    if (kind === 'style') {
+      const collected = referenceFindings(Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []);
+      if ([next.referenceArticle, collected].filter(Boolean).join('\n\n').length > MATERIAL_LIMIT) {
+        return '所选范文和已有写法参考超过 20000 字，请减少选段';
+      }
+    }
+    const form = next.sourceMaterial === draft.sourceMaterial ? formValues : editSourceMaterial(formValues, next.sourceMaterial);
+    // Clearing the draft deliberately leaves no saved snapshot until the next edit.
+    const snapshot = draftSnapshotRef.current || { selectedChannels, activeChannelKey, channelContent, selectedPhotos };
+    const updated = withoutActivityReviews({ ...snapshot, formValues: { ...snapshot.formValues, ...form,
+      eventDate: formatNewsDate(form.eventDate) || null }, referenceArticle: next.referenceArticle,
+      publicationClips: next.publicationClips, savedAt: Date.now() });
+    try {
+      if (storeDraft(updated) === false) return '稿件已在其他页面更新，请核对后重试';
+    } catch { return '本机未能保存，当前稿件未改动，请检查存储空间'; }
+    draftSnapshotRef.current = updated;
+    skipNextAutoSaveRef.current = true;
+    setPublicationClips(next.publicationClips);
+    setFormValues(form);
+    setReferenceArticle(next.referenceArticle);
+    setInputError('');
+    if (kind) {
+      setSourceOpen(true);
+      if (isMobile) requestAnimationFrame(() => {
+        document.querySelector('.news-writer .news-published-clips details:last-child')?.scrollIntoView({ block: 'nearest' });
+      });
+      Toast.success(kind === 'style' ? '已加入文风范文，请用本次活动的材料写稿' : '已加入写作材料');
+    } else if (next.kept) Toast.info('已移除出处，手工改过或重复的文字已保留');
+  };
   const appendActivity = (suffix, sources, photos = []) => {
     if (!draftReady || isGenerating || !canUseActivities) return false;
     const next = appendActivityMaterial(formValues, suffix, sources);
@@ -998,16 +1153,247 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     });
     Toast.success(additions.length ? `已追加材料和 ${additions.length} 张照片` : next.sourceMaterial === formValues.sourceMaterial ? '这段摘录已在写作材料中' : '已追加到写作材料');
   };
+  const opening = standalone && draftReady && preferredChannelKey === activeChannelKey &&
+    !hasOtherResult && !availableResult && (!hasManuscript || (editingOpening && activeContent.manual));
+  const openDocument = opening ? isSocial : hasManuscript || (isSocial && hasOtherResult);
+  const compactSources = opening && isSocial;
+  const hasMaterials = Boolean(selectedPhotos.length || formValues.sourceMaterial || formValues.eventName || interviewText);
+  const materialsShown = compactSources
+    ? (sourceOpen ?? (hasMaterials || (!isMobile && !capabilities.generationDisabled)))
+    : !hasManuscript || opening || !!sourceOpen;
+  const preserveDraft = selectedChannels.some(protectEdition);
+  const cannotGenerate = isGenerating || (revalidating && batchStatus !== 'unavailable') ||
+    station.checking || capabilities.refreshing || !!capabilities.message || !selectedChannels.length;
+  const preferWriting = opening && (!materialReady || preserveDraft || cannotGenerate);
+  const hasPublishedMaterial = publicationClips.some(clip => clip.kind === 'material');
+  const showPublicationStart = opening && !isSocial && !hasManuscript && hasPublishedMaterial &&
+    Boolean(formValues.sourceMaterial?.trim());
+  const TitleIcon = ({ press_release: Newspaper, report_brief: Table2, weibo: MessageCircle, xiaohongshu: Images })[activeChannelKey] || IconSparkleAI;
+  const changeOpening = (patch, group) => {
+    setEditingOpening(true);
+    updateChannelContent(activeChannelKey, { ...patch, manual: true }, { group: group && 'start:' + group });
+  };
+  const finishOpening = () => {
+    focusBody.current = !isBrief;
+    if (!hasManuscript) changeOpening({});
+    setEditingOpening(false);
+    setSourceOpen(publicationClips.length > 0 && !isMobile);
+    setDocumentView('editor');
+  };
+  const writeFromMaterial = () => {
+    const text = formValues.sourceMaterial || '';
+    const copy = activeChannelKey !== 'weibo' && publicationManuscript(text, publicationClips);
+    const body = copy ? copy.body : text;
+    const markdown = isSocial ? body : copy ? plainTextToManuscriptMarkdown(body)
+      : formatPublicationExcerpts(body, publicationClips, plainTextToManuscriptMarkdown);
+    return acceptManuscript({ markdown, plain: isSocial, title: copy?.title }, 'edit',
+      { keepTopicDraft: Boolean(text.trim()) });
+  };
+  const intake = <ImportManuscript userId={currentUser?.id} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
+      busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
+      hasPublishedMaterial={hasPublishedMaterial}
+      localTarget={canUseActivities && onTransfer && activeChannelKey && !revalidating && {
+        userId: currentUser.id, channel: activeChannelKey, limit: MATERIAL_LIMIT,
+        body: note?.text ?? activeContent.markdownText ?? '',
+        onApply: (text, destination) => {
+          const snapshot = draftSnapshotRef.current || { selectedChannels, activeChannelKey, channelContent,
+            selectedPhotos, pendingResults, formValues };
+          const base = hasManuscript ? activeContent : { ...activeContent, manual: true };
+          const needsPhotoOrder = note && (!base.extra?.plainBody || !Array.isArray(base.extra.deliveryPhotoIds));
+          const edited = destination === 'body' && recordNewsEdit(base,
+            needsPhotoOrder ? editSocialNote(base, note, { text })
+              : { ...base, markdownText: text, generatedHtml: '', factCheck: null });
+          const next = withoutActivityReviews({ ...snapshot, savedAt: Date.now(), ...(edited
+            ? { channelContent: { ...channelContent, [activeChannelKey]: edited } }
+            : { formValues: { ...snapshot.formValues, sourceMaterial: text } }) });
+          try { if (storeDraft(next) === false) return false; } catch { return false; }
+          draftSnapshotRef.current = next;
+          skipNextAutoSaveRef.current = true;
+          setInputError('');
+          if (!edited) {
+            setFormValues(previous => ({ ...previous, sourceMaterial: text }));
+            setSourceOpen(true);
+            requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
+            return;
+          }
+          setEditingOpening(false);
+          updateChannelContent(activeChannelKey, () => edited, { restore: true });
+          setDocumentView('editor'); setEditHighlight(null); setEditSelection(null); setLocateRequest(null);
+          setSourceOpen(false);
+        },
+      }}
+      saveError={saveError} onUse={acceptManuscript}
+      onWrite={showPublicationStart || (opening && !formValues.sourceMaterial?.trim()) ? null : writeFromMaterial}
+      incoming={incoming} onDismiss={onDismiss} />;
   const shortSupplement = isWechat && formValues.writingMode !== 'rewrite';
 
+  const documentPane = <div key={draftEpoch} className="news-result-pane" onKeyDown={(event) => {
+    // Events from a React portal still bubble here. Let dialogs own their undo.
+    if (!event.currentTarget.contains(event.target)) return;
+    if ((opening && !isSocial) || event.defaultPrevented || !(event.ctrlKey || event.metaKey)) return;
+    if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    const key = event.key.toLowerCase();
+    if (key !== 'z' && key !== 'y') return;
+    if (event.target.closest('.news-context-chat')) return;
+    // Only manuscript fields share article history. Keep native undo for pending topics, searches and other UI text.
+    if (event.target.matches('input, textarea') &&
+        !event.target.matches('.news-note-title, .news-note-body textarea, .news-edit-title-field textarea, .news-source-editor textarea')) return;
+    event.preventDefault();
+    if (!isGenerating) stepActiveEdit(key === 'y' || event.shiftKey ? 'redo' : 'undo');
+  }}>
+    <section className="news-result-surface" aria-label="稿件">
+      {hasOtherResult && <div className="news-draft-tabs" role="group" aria-label="稿件渠道">
+        <span>同批稿件{preferredChannel ? ' · 保存在「' + preferredChannel.label + '」' : ''}</span>
+        {resultChannels.map(ch => <Button key={ch.key} size="small" type={ch.key === activeChannelKey ? 'primary' : 'tertiary'}
+          aria-pressed={ch.key === activeChannelKey} onClick={() => setActiveChannelKey(ch.key)}>
+          {ch.name}
+          {pendingResults[ch.key] && <small>待采用</small>}
+          {hasFactIssues(channelContent[ch.key]) && <span className="has-issue" title="存在待核对信息" />}
+        </Button>)}
+      </div>}
+      {availableResult ? <div className="news-pending-result" role="status" ref={pendingBar} tabIndex={-1}>
+        <span>{availableResult.keepOriginal ? '已保留手稿。可对照生成稿后再决定是否替换。' : 'AI 生成结果待采用：你在生成期间修改过草稿，结果未自动覆盖。'}</span>
+        <Button size="small" onClick={() => setComparison({
+          result: availableResult, channel: activeChannelKey, headers: scopeHeaders, userId: currentUser?.id,
+        })}>查看生成稿</Button>
+        <Button size="small" type="primary" onClick={() => decidePendingResult(activeChannelKey, true)}>采用生成结果</Button>
+        <Button size="small" theme="borderless" onClick={() => decidePendingResult(activeChannelKey, false)}>保留我的修改</Button>
+      </div> : null}
+      {opening && !isSocial && <NewsOpening brief={preferredChannelKey === 'report_brief'} primary={preferWriting}
+        content={activeContent} onEdit={changeOpening} onContinue={finishOpening} hasSource={!!formValues.sourceMaterial?.trim()}
+        onUsePublication={showPublicationStart ? writeFromMaterial : undefined} materialLength={materialLength}
+        disabled={isGenerating || !draftReady} />}
+      {openDocument && <NewsDocumentToolbar content={activeContent} note={note} photos={editorPhotos} userId={currentUser?.id}
+        onPendingTopic={isSocial && pendingTopic.trim() ? () => {
+          setDocumentView('editor');
+          requestAnimationFrame(() => topicField.current?.focus());
+        } : null}
+        channel={activeChannelKey} home={preferredChannelKey} workspaceId={workspaceId} view={documentView}
+        onView={setDocumentView} chars={visibleChars} busy={isGenerating || checkingHistory} onStep={stepActiveEdit}
+        showCaptionControl={!!(inlineDocImages || selectedPhotos.length || activeContent.photos?.length)}
+        onClearCaptions={captionlessMarkdown !== activeContent.markdownText ? clearImageCaptions : null}
+        onCopyTitle={handleCopyXhsTitle} onCopyBody={handleCopyBodyWithHashtags}
+        imageArchive={downloadingImages} onTransfer={sendToPlatform} onWord={handleExportWord} onCompose={openComposer}
+        checking={isCheckingFacts} onCheck={showInsights ? null : handleCheckFacts} />}
+
+      <div className={`news-document-layout${showInsights ? ' has-insights' : ''}${selectedReference ? ' has-reference' : ''}`}>
+      <div className="news-document-main">
+      {openDocument || hasOtherResult ?
+          <>
+          {activeContent.markdownText && !capabilities.refreshing && !capabilities.generationDisabled && !isSocial ? <NewsDraftChat
+              key={`${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat`} article={articleSnapshot} disabled={isGenerating} selection={editSelection}
+              onHighlightChange={setEditHighlight}
+              storageKey={DRAFT_STORAGE_KEY ? `${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat` : null} headers={scopeHeaders}
+              onApply={(proposal) => updateChannelContent(activeChannelKey, (base) => {
+                if (base.markdownText !== proposal.base.markdown || (base.title || '') !== proposal.base.title) return base;
+                return { ...base, title: proposal.title, markdownText: proposal.markdown, generatedHtml: '', factCheck: null };
+              })} /> : null}
+          {openDocument ? <>
+          <NewsFactReview onLocate={issue => { setDocumentView('editor'); setLocateRequest({ issue }); }}
+            check={activeContent.factCheck} collapsed={collapsedWarnings[activeChannelKey]}
+            onCollapse={value => setCollapsedWarnings(prev => ({ ...prev, [activeChannelKey]: value }))} />
+
+            {isSocial ? <NewsSocialEditor key={activeChannelKey} materialPhotos={selectedPhotos} userId={currentUser?.id}
+              topicField={topicField} topic={pendingTopic}
+              setTopic={value => setTopicDrafts(previous => ({ ...previous, [activeChannelKey]: value }))}
+              assignment={resolveAssignment(activeChannelKey, activeChannelKey === selectedChannels[0] ? formValues : overrides[activeChannelKey])}
+              original={activeContent.original} material={formValues.sourceMaterial} platform={activeChannelKey} view={documentView}
+              workspaceId={workspaceId} note={note} locateRequest={locateRequest}
+              getDraftSnapshot={() => draftSnapshotRef.current ?? (draftReady && { channelContent, pendingResults })}
+              onChange={(changes, group) => {
+                if (opening) setEditingOpening(true);
+                updateChannelContent(activeChannelKey, base => editSocialNote(base, note, changes), {
+                  initialContent: EMPTY_SOCIAL_POST,
+                  group: group && `${activeChannelKey}:${group}`,
+                });
+              }} />
+              : documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
+                <NewsArticleEditor platform={activeChannelKey} key={activeChannelKey} focusBody={focusBody} materialPhotos={selectedPhotos} locateRequest={locateRequest} markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
+                onUndo={() => {if (!isGenerating) stepActiveEdit('undo');}} onRedo={() => {if (!isGenerating) stepActiveEdit('redo');}}
+                onSelectionChange={setEditSelection} highlight={editHighlight}
+                onPhotosAdded={photos => {
+                  updateChannelContent(activeChannelKey, content => retainArticlePhotos(content, photos), { restore: true });
+                  setSelectedPhotos(previous => {
+                    const map = new Map(previous.map(photo => [String(photo.id), photo]));
+                    photos.forEach(photo => map.set(String(photo.id), photo));
+                    return [...map.values()].slice(0, NEWS_PHOTO_LIMIT);
+                  });
+                }}
+                title={activeContent.title} onChangeTitle={(value) => updateChannelContent(activeChannelKey, { title: value, factCheck: null }, { group: `title:${activeChannelKey}` })} />
+                <NewsSourceEditor>
+                <TextArea aria-label="稿件正文" value={activeContent.markdownText} onChange={(value) => setActiveMarkdownText(value, { group: `source:${activeChannelKey}` })} rows={isMobile ? 8 : 12} />
+                <div className="news-editor-footer">
+                  <span>Markdown</span>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: isMobile ? 'flex-end' : 'flex-start' }}>
+                    <Button size="small" theme="borderless" onClick={copyMarkdown}>复制 Markdown</Button>
+                    <Button size="small" theme="borderless" onClick={copyHtml}>复制 HTML</Button>
+                  </div>
+                </div>
+                </NewsSourceEditor>
+              </div> : <div className="news-paper-stage" role="tabpanel" aria-label="稿件预览">
+                <article className="news-article-preview" ref={previewContentRef}>
+                  {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
+                  {finalPreviewHtml ?
+                  <PreviewBody value={previewBody} render={cloneArticlePreview} /> :
+
+                  <div style={{ color: '#999' }}>暂无内容</div>
+                  }
+                </article>
+                <div className="news-paper-footer"><span>{visibleChars} 字</span>
+                  {activeChannelKey === 'wechat_article' && (downloadingImages
+                    ? <CancelArchive task={downloadingImages} />
+                    : <Button size="small" theme="borderless" icon={<IconDownload />} onClick={handleSaveActiveImages}>图片包</Button>)}
+                  <NewsPreviewDownload articleRef={previewContentRef} headers={scopeHeaders} title={activeContent.title}
+                    html={finalPreviewHtml} disabled={!finalPreviewHtml} />
+                </div>
+              </div>}
+          </> : null}
+        </> : null}
+      </div>
+      {showInsights ? <NewsInsights notes={reviewNotes} references={Array.isArray(activeContent.references) ? activeContent.references : null}
+        supplementLabel={preferredChannelKey === 'wechat_article' ? '补充详细信息' : '补充现场情况'}
+        referenceStatus={activeContent.referenceStatus}
+        isGenerating={isGenerating} isCheckingFacts={isCheckingFacts} onCheckFacts={handleCheckFacts}
+        selectedId={selectedReference?.id} onReference={setSelectedReference} onSupplement={() => {
+          setSourceOpen(true);
+          requestAnimationFrame(() => {
+            const input = document.getElementById('news-source-material');
+            input?.scrollIntoView({ block: 'center', behavior: 'smooth' });input?.focus({ preventScroll: true });
+          });
+        }} /> : null}
+      {hasManuscript && selectedReference ? <NewsReferencePanel reference={selectedReference} workspaceId={workspaceId}
+        onClose={() => setSelectedReference(null)} /> : null}
+      </div>
+
+    </section>
+  </div>;
+
   return (
-    <Layout className={`news-writer${selectedReference ? ' has-reference' : ''}`} data-stage={hasManuscript || hasOtherResult ? 'document' : 'materials'}>
+    <Layout className={`news-writer${selectedReference ? ' has-reference' : ''}`} data-platform={preferredChannelKey || undefined}
+      data-stage={opening ? 'opening' : hasManuscript || hasOtherResult ? 'document' : 'materials'}>
       <Header className="news-page-header">
         <div className="news-page-heading">
-          <h2><IconSparkleAI />{preferredChannelKey === 'wechat_article' ? '公众号内容稿' : preferredChannel ? preferredChannel.name : 'AI 写稿'}</h2>
-          <div className="news-page-actions">{headerActions}
+          <h2><TitleIcon aria-hidden />{isWechat ? '公众号内容稿' : currentChannel?.name || preferredChannel?.name || 'AI 写稿'}</h2>
+          {standalone && !saveError && (persisted !== null || !isMobile) && <span className="studio-save-state">
+            {persisted === null ? '自动保存到本机' : persisted ? '已存到本机' : '正在保存…'}</span>}
+          <div className="news-page-actions">{headerActions}{standalone && intake}
+          {canUseActivities && <PublishedReference key={activeChannelKey} userId={currentUser.id} receive={standalone}
+            workspaceId={workspaceId} disabled={!draftReady || isGenerating || revalidating}
+            current={hasManuscript && (activeContent.markdownText?.trim() || note?.xhsPages?.some(page => page.title || page.body))
+              ? { channel: activeChannelKey, content: activeContent, note } : null}
+            onMaterial={source => changeClip(source, 'material')} onStyle={source => changeClip(source, 'style')}
+            onBrowseReports={initialQuery => setActivityLookup({ initialQuery, startWithReports: true })} />}
+          {standalone && onTransfer && <NewsRelatedDrafts userId={currentUser?.id} workspaceId={workspaceId}
+            channel={preferredChannelKey} disabled={!draftReady || isSubmitting} iconOnly={isMobile}
+            onOpen={(sourceKey, channel) => {
+              const destination = CHANNELS.find(ch => ch.key === sourceKey && ch.editor === 'writer');
+              if (!destination) return false;
+              const key = newsDraftKey(currentUser?.id, workspaceId, sourceKey);
+              return navigate(destination.path, { initialViews: { studioDraft: { key, channel } } });
+            }} />}
           <Button theme="borderless" size="small" icon={<IconTrash />} title="清空草稿" aria-label="清空草稿" onClick={() => Modal.confirm({
-              title: '清空当前草稿？', content: '将清空本机保存的写作材料与稿件，已生成的后台任务不会被删除。',
+              title: resultChannels.length > 1 ? '清空这组稿件？' : '清空当前草稿？',
+              content: `将清空本机保存的写作材料${resultChannels.length ? '及' + resultChannels.map(ch => '「' + ch.name + '」').join('、') + '稿件' : ''}${waitingChannel ? '，包括待采用的生成稿' : ''}。后台任务仍保留。`,
               okText: '清空草稿', onOk: clearAllDraft
             })} disabled={isGenerating} />
           </div>
@@ -1017,12 +1403,23 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
         onReconnect={reconnect} />}
         {!isGenerating && trackingError && <div className="news-reconnect" role="alert">
           <span>{trackingError}</span><Button size="small" onClick={reconnect}>重新连接</Button>
+          {waitingChannel && batchStatus === 'unavailable' && <Button size="small" theme="borderless"
+            onClick={() => Modal.confirm({
+              title: '放弃无法读取的待选稿？',
+              content: '将放弃' + resultChannels.filter(ch => pendingResults[ch.key]).map(ch => '「' + ch.name + '」').join('、')
+                + '的待选版本。你正在编辑的稿件和写作材料都会保留。',
+              okText: '确认放弃', cancelText: '取消',
+              onOk: () => {
+                setResults(previous => ({ ...previous, pendingResults: {}, processedJobIds: [] }));
+                restoreBatchTracking({});
+              },
+            })}>放弃待选稿</Button>}
         </div>}
-        {hasManuscript && !sourceOpen && sourceFailure && <div className="news-reconnect" role="alert">
+        {hasManuscript && !materialsShown && sourceFailure && <div className="news-reconnect" role="alert">
           <span>部分材料已不可用，已保留原稿。</span>
           <Button size="small" onClick={() => setSourceOpen(true)}>检查材料</Button>
         </div>}
-        {hasManuscript && !sourceOpen && !isGenerating ? Object.entries(channelJobs).filter(([, job]) => job.status === 'failed' && !(sourceFailure && job.errorCode === 'ACTIVITY_SOURCE_UNAVAILABLE')).map(([key, job]) =>
+        {hasManuscript && !materialsShown && !isGenerating ? Object.entries(channelJobs).filter(([, job]) => job.status === 'failed' && !(sourceFailure && job.errorCode === 'ACTIVITY_SOURCE_UNAVAILABLE')).map(([key, job]) =>
         <div className="news-reconnect" role="alert" key={key}>
             <span>{CHANNELS.find((channel) => channel.key === key)?.name}生成失败，原稿已保留{job.error ? `：${String(job.error).slice(0, 140)}` : ''}</span>
             {canRetryNewsJob(job) && <Button size="small" disabled={revalidating} onClick={() => handleRetryChannel(key)}>重试</Button>}
@@ -1083,91 +1480,89 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
           }} onClose={() => { recoveryPhotoPicker.current = false; setPhotoPickerOpen(false); }} /> : null}
           {canUseActivities && draftReady && activityLookup && !isGenerating &&
             <ActivityLookup intent={activityLookup.intent}
+              initialQuery={activityLookup.initialQuery} startWithReports={activityLookup.startWithReports}
               photoIds={activityPhotoIds} headers={scopeHeaders}
               attachedPhotoIds={new Set(selectedPhotos.map(getPhotoId).filter(Boolean))}
               attachedPhotoCount={selectedPhotos.length} draftMaterial={formValues.sourceMaterial || ''}
               materialLength={materialLength} materialLimit={MATERIAL_LIMIT}
               onAppend={appendActivity} onClose={() => setActivityLookup(null)} />}
-          <div className="news-workspace" data-source-open={!hasManuscript || sourceOpen}>
-            <div className="news-source-pane" {...station.dropProps}>
+          <div className="news-workspace" data-source-open={materialsShown}>
+            {opening && documentPane}
+            <div key="source" className="news-source-pane" {...station.dropProps}
+              data-reference-summary={Boolean(!opening && hasManuscript && publicationClips.length &&
+                !selectedPhotos.length && !inlineDocImages && !formValues.eventName && !materialsShown && !station.checking) || undefined}>
+              {publicationClips.length > 0 && <PublicationClips items={publicationClips} disabled={isGenerating || revalidating}
+                material={formValues.sourceMaterial || ''} styleText={referenceArticle}
+                onRemove={clip => changeClip(clip)} />}
               {station.checking && <p className="news-ai-status" role="status">正在核对中转站照片…</p>}
-              {hasManuscript ? <div className="news-source-summary">
-                <div><strong>写作材料</strong><span>已选素材 {selectedPhotos.length} 张{!isSocial ? ` · 正文 ${inlineDocImages} 张图` : ''}{formValues.eventName ? ` · ${formValues.eventName}` : ''}</span></div>
-                <Button theme="borderless" size="small" icon={<IconEditStroked />} aria-expanded={sourceOpen}
-                onClick={() => setSourceOpen((value) => !value)}>{sourceOpen ? '收起材料' : '补充材料 / 重新生成'}</Button>
+              {compactSources ? <div className="news-source-summary news-social-sources">
+                <strong>写作素材{selectedPhotos.length ? ` · ${selectedPhotos.length} 张参考图` : ''}</strong>
+                {!materialsShown && capabilities.generationDisabled &&
+                  <span className="news-source-offline">自动写稿暂不可用</span>}
+                <Button theme="borderless" size="small" aria-expanded={materialsShown}
+                  onClick={() => setSourceOpen(!materialsShown)}>{materialsShown ? '收起材料' : '展开素材与生成'}</Button>
+              </div> : hasManuscript && !opening ? <div className="news-source-summary">
+                <div>{!publicationClips.length && <strong>写作材料</strong>}<span>{[
+                    (!publicationClips.length || selectedPhotos.length > 0) && `已选素材 ${selectedPhotos.length} 张`,
+                    !isSocial && (!publicationClips.length || inlineDocImages > 0) && `正文 ${inlineDocImages} 张图`,
+                    formValues.eventName,
+                  ].filter(Boolean).join(' · ')}</span></div>
+                <Button theme="borderless" size="small" icon={<IconEditStroked />} aria-expanded={!!sourceOpen}
+                  aria-label={sourceOpen ? '收起材料' : '补充材料 / 重新生成'} onClick={() => setSourceOpen(value => !value)}>
+                  {sourceOpen ? '收起材料' : <span>补充材料<span className="news-generation-label"> / 重新生成</span></span>}
+                </Button>
               </div> : null}
-              <section className="news-material-surface" aria-label="写作材料" hidden={hasManuscript && !sourceOpen}>
+              <section className="news-material-surface" aria-label="写作材料" hidden={!materialsShown}>
                 <div className="news-intake-heading">
                   <div>
-                    <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : isWechat || isSocialChannel(preferredChannelKey) ? '写作材料' : '本次活动'}</h3>
-                    <div className="news-material-subtitle">{preferredChannel?.name || '新闻稿'} · 建议 {formValues.targetWords} 字</div>
+                    <h3>{formValues.writingMode === 'rewrite' ? '润色已有稿件' : standalone ? '写作素材' : '写作材料'}
+                      {standalone && <span className="news-material-optional">可选</span>}
+                    </h3>
+                    <div className="news-material-subtitle">{!standalone ? `${preferredChannel?.name || '新闻稿'} · 建议 ${formValues.targetWords} 字`
+                      : isBrief ? '可粘贴会议记录或周报，已填的事项无需重复录入' : isSocial ? '参考图仅供写稿，发布配图在编辑区选择' : '可从报道中摘录，或补充采访记录'}</div>
                   </div>
-                  <ImportManuscript userId={currentUser?.id} workspaceId={workspaceId} selectedPhotos={selectedPhotos}
-                    busy={isGenerating || !draftReady} hasDraft={hasManuscript} material={formValues.sourceMaterial || ''}
-                    localTarget={canUseActivities && onTransfer && activeChannelKey && !revalidating && {
-                      userId: currentUser.id, channel: activeChannelKey, limit: MATERIAL_LIMIT,
-                      body: note?.text ?? activeContent.markdownText ?? '',
-                      onApply: (text, destination) => {
-                        const snapshot = draftSnapshotRef.current || { selectedChannels, activeChannelKey, channelContent,
-                          selectedPhotos, pendingResults, formValues };
-                        const base = hasManuscript ? activeContent : { ...activeContent, manual: true };
-                        const needsPhotoOrder = note && (!base.extra?.plainBody || !Array.isArray(base.extra.deliveryPhotoIds));
-                        const edited = destination === 'body' && recordNewsEdit(base,
-                          needsPhotoOrder ? editSocialNote(base, note, { text })
-                            : { ...base, markdownText: text, generatedHtml: '', factCheck: null });
-                        const next = withoutActivityReviews({ ...snapshot, savedAt: Date.now(), ...(edited
-                          ? { channelContent: { ...channelContent, [activeChannelKey]: edited } }
-                          : { formValues: { ...snapshot.formValues, sourceMaterial: text } }) });
-                        try { if (storeDraft(next) === false) return false; } catch { return false; }
-                        draftSnapshotRef.current = next;
-                        skipNextAutoSaveRef.current = true;
-                        setInputError('');
-                        if (!edited) {
-                          setFormValues(previous => ({ ...previous, sourceMaterial: text }));
-                          requestAnimationFrame(() => document.getElementById('news-source-material')?.focus());
-                          return;
-                        }
-                        updateChannelContent(activeChannelKey, () => edited, { restore: true });
-                        setDocumentView('editor'); setEditHighlight(null); setEditSelection(null); setLocateRequest(null);
-                        setSourceOpen(false);
-                      },
-                    }}
-                    saveError={saveError} onUse={acceptManuscript} onWrite={() => acceptManuscript({ markdown: formValues.sourceMaterial || '', plain: isSocial }, 'edit')}
-                    incoming={incoming} onDismiss={onDismiss} />
+                  {!standalone && intake}
                 </div>
                 {preferredChannelKey === 'xiaohongshu' && <div className="news-delivery-mode">
                   <SegmentedControl label="笔记写法" value={formValues.noteMode || ''} options={NOTE_MODES}
                     onChange={mode => setFormValues(form => ({ ...form, ...changeNoteMode(form, mode) }))} />
                 </div>}
-                {photoAttachments}
-                {!isWechat && <NewsAlbumSuggestions photos={selectedPhotos} form={formValues} setForm={setFormValues} />}
+                {(isWechat || isSocial) && photoAttachments}
+                {isSocial && <NewsAlbumSuggestions photos={selectedPhotos} form={formValues} setForm={setFormValues} />}
                 {sourceFailure && <ActivitySourceReview {...sourceFailure} onEdit={() => document.getElementById('news-source-material')?.focus()}
                   onChoosePhotos={() => setPhotoPickerOpen(true)}
                   onChooseReplacement={canUseActivities ? () => setActivityLookup({}) : undefined} />}
                 <div className="activity-lookup-label">
                   <label className="news-material-label" htmlFor="news-source-material">
-                    {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span className="news-material-optional">可选</span></> : isSocialChannel(preferredChannelKey) ? '内容要点' : '现场情况'}
+                    {formValues.writingMode === 'rewrite' ? '稿件原文' : isWechat ? <>详细信息补充 <span aria-hidden="true" className="news-material-optional">可选</span></> : isBrief ? '补充原始材料' : isSocial ? '内容要点' : standalone ? '采访记录' : '现场情况'}
                   </label>
                   {canUseActivities && <Button size="small" icon={<Newspaper />} aria-haspopup="dialog"
                     disabled={isGenerating || !draftReady} onClick={() => setActivityLookup({})}>取用活动资料</Button>}
                 </div>
+                {standalone && !formValues.sourceMaterial?.trim() && (activeContent.markdownText?.trim() || activeContent.title?.trim()) &&
+                  <Button size="small" disabled={isGenerating} onClick={() => acceptManuscript(
+                    note ? { title: note.title, text: note.body, plain: true }
+                      : { title: activeContent.title, markdown: activeContent.markdownText }, 'material')}>
+                    {opening && isBrief ? '从进展表取材' : '用当前稿件作素材'}
+                  </Button>}
                 <TextArea id="news-source-material" className={`news-material-input${shortSupplement ? ' news-material-input--supplement' : ''}`}
-                aria-label={isWechat ? '详细信息补充' : '写作材料'} value={formValues.sourceMaterial || ''}
+                value={formValues.sourceMaterial || ''}
                 aria-invalid={Boolean(inputError)} aria-describedby={inputError ? 'news-input-error' : undefined}
                 onChange={value => {
                   const next = editSourceMaterial(formValues, value);
                   setFormValues(next);
+                  if (!value.trim() && publicationClips.length) setPublicationClips(items => items.filter(clip => clip.kind !== 'material'));
                   setRetainedActivityMaterial(false);
                   if (sourceFailure?.sources?.length && !next.activitySources) setSourceFailure(null);
                   setInputError('');
                 }}
                 rows={shortSupplement ? 3 : 5} placeholder={formValues.writingMode === 'rewrite' ?
-                '粘贴需要润色的新闻稿原文……' :
-                preferredChannelKey === 'xiaohongshu' ? NOTE_MODES.find(item => item.value === (formValues.noteMode || ''))?.hint :
-                preferredChannelKey === 'weibo' ? '写下最重要的消息、时间和参与方式，也可以直接粘贴原稿。' :
-                preferredChannelKey === 'report_brief' ? '写下工作进展、可核实的成果和下一步安排。' :
+                '粘贴需要润色的原文……' :
+                activeChannelKey === 'xiaohongshu' ? NOTE_MODES.find(item => item.value === (formValues.noteMode || ''))?.hint :
+                activeChannelKey === 'weibo' ? '写下最重要的消息、时间和参与方式，也可以直接粘贴原稿。' :
+                isBrief ? '粘贴会议纪要、周报或上一期简报。' :
                 isWechat ? '例如：活动时间、地点、参与人员或现场经过' :
-                '例如：今天在报告厅举行学生实践交流，几组同学分享了项目，老师现场点评。重点写学生的实践收获。'} />
+                '粘贴采访原话、议程或已核实的事实。已有导语可直接取用。'} />
                 <ActivityReferences sources={formValues.activitySources} disabled={isGenerating}
                   onDetach={source => {
                     const { form: next, keptUncertain } = detachActivitySource(formValues, source);
@@ -1186,16 +1581,23 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                       onChange={(items) => setFormValues((previous) => ({ ...previous, monitorReferences: items }))} />
                     {templatePicker}
                 </div>}
+                {!isWechat && !isSocial && <>
+                  {photoAttachments}
+                  <NewsAlbumSuggestions photos={selectedPhotos} form={formValues} setForm={setFormValues} />
+                </>}
                 {inputError ? <p className="news-input-error" id="news-input-error" role="alert">{inputError}</p> : null}
                 {capabilities.message && <div role="status" className="news-ai-status">
                   <span>{capabilities.message} · 可直接写稿或导入文稿</span>
                   <Button size="small" theme="borderless" onClick={capabilities.refresh} disabled={capabilities.refreshing}>重试</Button>
                 </div>}
-                <div className="news-primary-submit">
-                  <Button className="news-generate-button" type="primary" icon={<IconSparkleAI />} onClick={handleGenerate} disabled={isGenerating || station.checking || capabilities.refreshing || !!capabilities.message || !selectedChannels.length}>
-                    {isSubmitting ? '正在提交' : isGenerating ? '后台生成中' : hasManuscript ? '重新生成' : formValues.writingMode === 'rewrite' ? '润色稿件' : '生成初稿'}
-                  </Button>
-                </div>
+                <NewsOutputChannels channels={selectedChannels} setChannels={setSelectedChannels}
+                  overrides={overrides} setOverrides={setOverrides} unavailable={capabilities.unavailable} />
+                <NewsGenerationActions selected={selectedChannels} current={currentChannel} matrix={standalone && (hasOtherResult || !!batchId)}
+                  waiting={waitingChannel} reviewing={revalidating || !!trackingError}
+                  submitting={isSubmitting} generating={isGenerating} disabled={cannotGenerate} preserve={preserveDraft} secondary={preferWriting}
+                  hasManuscript={hasManuscript} rewrite={formValues.writingMode === 'rewrite'} onGenerate={handleGenerate}
+                  onInclude={standalone && !capabilities.unavailable(activeChannelKey) &&
+                    (key => setSelectedChannels(list => list.includes(key) ? list : [...list, key]))} />
                 <details className="news-more-options">
                   <summary><IconChevronRight />更多设置<span>{formValues.eventName || '活动信息、文风与篇幅'}</span></summary>
                   {preferredChannelKey === 'wechat_article' ? <label className="news-content-template-credit"><input type="checkbox" checked={formValues.reviewCredits !== false}
@@ -1247,7 +1649,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                             size="small"
                             type="light"
                             onClick={() => setParticipantChips((prev) => prev.filter((n) => n !== name))}>
-                            
+
                           {name} ×
                         </Tag>
                           )}
@@ -1262,7 +1664,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                               setParticipantChips((prev) => prev.includes(n) ? prev : [...prev, n]);
                               setParticipantDraft('');
                             }} />
-                          
+
                     </div>
                   </div>
 
@@ -1282,8 +1684,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                 </details>
 
                 <NewsChannelSettings fixed={preferredChannelKey} channels={selectedChannels} setChannels={setSelectedChannels}
-                  form={formValues} setForm={setFormValues} overrides={overrides} setOverrides={setOverrides}
-                  unavailable={capabilities.unavailable}>
+                  form={formValues} setForm={setFormValues} overrides={overrides} setOverrides={setOverrides}>
                   <Button size="small" onClick={() => setShowAdvancedEditor(true)}>写作要求{advancedPrompt ? ' · 已设置' : ''}</Button>
                   <div className="news-settings-field">
                     <label htmlFor="news-interview">已有采访资料</label>
@@ -1292,7 +1693,10 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                   </div>
                   <div className="news-settings-field">
                     <label htmlFor="news-style-reference">文风范文 · 可选</label>
-                    <TextArea id="news-style-reference" value={referenceArticle} onChange={setReferenceArticle}
+                    <TextArea id="news-style-reference" value={referenceArticle} onChange={value => {
+                      setReferenceArticle(value);
+                      if (!value.trim() && publicationClips.length) setPublicationClips(items => items.filter(clip => clip.kind !== 'style'));
+                    }}
                       rows={3} placeholder="仅参考表达方式，不引用范文里的活动事实" />
                     <div className="news-field-count" data-over-limit={referenceArticle.length > MATERIAL_LIMIT}>{referenceArticle.length} / {MATERIAL_LIMIT}</div>
                   </div>
@@ -1318,7 +1722,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                             borderRadius: 8,
                             background: 'rgba(0,0,0,0.03)'
                           }}>
-                          
+
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                                 <span style={{ fontSize: 13, fontWeight: 600 }}>{ch.name}</span>
@@ -1331,7 +1735,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                                   color: isDone ? '#fff' : isFailed ? '#b91c1c' : '#444',
                                   fontWeight: 700
                                 }}>
-                                
+
                                   {label}
                                 </span>
                               </div>
@@ -1359,7 +1763,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                 setShowAdvancedEditor(false);
               }}
               okText="保存要求">
-              
+
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                 <TextArea value={advancedPrompt} onChange={setAdvancedPrompt} rows={isMobile ? 6 : 10}
                 placeholder="本篇的报道角度、语气、需要保留或避免的表达" />
@@ -1369,118 +1773,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
 
             {comparisonOpen && <NewsResultComparison current={activeContent} generated={comparisonDraft} channel={activeChannelKey}
               selectedPhotos={selectedPhotos} onClose={() => setComparison(null)} />}
-            <div className="news-result-pane" onKeyDown={(event) => {
-              if (event.defaultPrevented || event.nativeEvent.isComposing || event.target.closest('.news-context-chat') || !(event.ctrlKey || event.metaKey)) return;
-              const key = event.key.toLowerCase();
-              if (key !== 'z' && key !== 'y') return;
-              event.preventDefault();
-              if (!isGenerating) stepActiveEdit(key === 'y' || event.shiftKey ? 'redo' : 'undo');
-            }}>
-              <section className="news-result-surface" aria-label="稿件">
-                {availableResult ? <div className="news-pending-result" role="status">
-                  <span>AI 生成结果待采用：你在生成期间修改过草稿，结果未自动覆盖。</span>
-                  <Button size="small" onClick={() => setComparison({
-                    result: availableResult, channel: activeChannelKey, headers: scopeHeaders, userId: currentUser?.id,
-                  })}>查看生成稿</Button>
-                  <Button size="small" type="primary" onClick={() => decidePendingResult(activeChannelKey, true)}>采用生成结果</Button>
-                  <Button size="small" theme="borderless" onClick={() => decidePendingResult(activeChannelKey, false)}>保留我的修改</Button>
-                </div> : null}
-                {hasManuscript && <NewsDocumentToolbar content={activeContent} note={note} photos={editorPhotos}
-                  channel={activeChannelKey} home={preferredChannelKey} workspaceId={workspaceId} view={documentView}
-                  onView={setDocumentView} chars={visibleChars} busy={isGenerating} onStep={stepActiveEdit}
-                  showCaptionControl={!!(inlineDocImages || selectedPhotos.length || activeContent.photos?.length)}
-                  onClearCaptions={captionlessMarkdown !== activeContent.markdownText ? clearImageCaptions : null}
-                  onCopyTitle={handleCopyXhsTitle} onCopyBody={handleCopyBodyWithHashtags}
-                  imageArchive={downloadingImages} onTransfer={sendToPlatform} onWord={handleExportWord} onCompose={openComposer}
-                  checking={isCheckingFacts} onCheck={showInsights ? null : handleCheckFacts} />}
-
-                <div className={`news-document-layout${showInsights ? ' has-insights' : ''}${selectedReference ? ' has-reference' : ''}`}>
-                <div className="news-document-main">
-                {hasManuscript || hasOtherResult ?
-                    <>
-                    {activeContent.markdownText && !capabilities.generationDisabled && ['wechat_article', 'press_release', 'report_brief'].includes(activeChannelKey) ? <NewsDraftChat
-                        key={`${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat`} article={articleSnapshot} disabled={isGenerating} selection={editSelection}
-                        onHighlightChange={setEditHighlight}
-                        storageKey={DRAFT_STORAGE_KEY ? `${DRAFT_STORAGE_KEY}:${activeChannelKey}:chat` : null} headers={scopeHeaders}
-                        onApply={(proposal) => updateChannelContent(activeChannelKey, (base) => {
-                          if (base.markdownText !== proposal.base.markdown || (base.title || '') !== proposal.base.title) return base;
-                          return { ...base, title: proposal.title, markdownText: proposal.markdown, generatedHtml: '', factCheck: null };
-                        })} /> : null}
-                    {hasOtherResult && <div className="news-draft-tabs" role="group" aria-label="稿件渠道">
-                      {resultChannels.map(ch => <Button key={ch.key} size="small" type={ch.key === activeChannelKey ? 'primary' : 'tertiary'}
-                        aria-pressed={ch.key === activeChannelKey} onClick={() => setActiveChannelKey(ch.key)}>
-                        {ch.name}
-                        {hasFactIssues(channelContent[ch.key]) && <span className="has-issue" title="存在待核对信息" />}
-                      </Button>)}
-                    </div>}
-
-                    {hasManuscript ? <>
-                    <NewsFactReview onLocate={issue => { setDocumentView('editor'); setLocateRequest({ issue }); }}
-                      check={activeContent.factCheck} collapsed={collapsedWarnings[activeChannelKey]}
-                      onCollapse={value => setCollapsedWarnings(prev => ({ ...prev, [activeChannelKey]: value }))} />
-
-                      {isSocial ? <NewsSocialEditor key={activeChannelKey} materialPhotos={selectedPhotos}
-                        original={activeContent.original} material={formValues.sourceMaterial} platform={activeChannelKey} view={documentView}
-                        workspaceId={workspaceId} note={note} locateRequest={locateRequest}
-                        onChange={(changes, group) => updateChannelContent(activeChannelKey, base => editSocialNote(base, note, changes),
-                          group ? { group: `${activeChannelKey}:${group}` } : undefined)} />
-                        : documentView === 'editor' ? <div className="news-markdown-editor" role="tabpanel" aria-label="编辑稿件">
-                          <NewsArticleEditor key={activeChannelKey} materialPhotos={selectedPhotos} locateRequest={locateRequest} markdown={activeContent.markdownText} onChange={setActiveMarkdownText} photos={editorPhotos} workspaceId={workspaceId}
-                          onUndo={() => {if (!isGenerating) stepActiveEdit('undo');}} onRedo={() => {if (!isGenerating) stepActiveEdit('redo');}}
-                          onSelectionChange={setEditSelection} highlight={editHighlight}
-                          onPhotosAdded={(photos) => setSelectedPhotos((previous) => {
-                            const map = new Map(previous.map((photo) => [String(photo.id), photo]));
-                            photos.forEach((photo) => map.set(String(photo.id), photo));return [...map.values()].slice(0, 30);
-                          })}
-                          title={activeContent.title} onChangeTitle={(value) => updateChannelContent(activeChannelKey, { title: value, generatedHtml: '', factCheck: null }, { group: `title:${activeChannelKey}` })} />
-                          <NewsSourceEditor>
-                          <TextArea aria-label="稿件正文" value={activeContent.markdownText} onChange={(value) => setActiveMarkdownText(value, { group: `source:${activeChannelKey}` })} rows={isMobile ? 8 : 12} />
-                          <div className="news-editor-footer">
-                            <span>Markdown</span>
-                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: isMobile ? 'flex-end' : 'flex-start' }}>
-                              <Button size="small" theme="borderless" onClick={copyMarkdown}>复制 Markdown</Button>
-                              <Button size="small" theme="borderless" onClick={copyHtml}>复制 HTML</Button>
-                            </div>
-                          </div>
-                          </NewsSourceEditor>
-                        </div> : <div className="news-paper-stage" role="tabpanel" aria-label="稿件预览">
-                          <article className="news-article-preview" ref={previewContentRef}>
-                            {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
-                            {finalPreviewHtml ?
-                            <PreviewBody value={previewBody} /> :
-
-                            <div style={{ color: '#999' }}>暂无内容</div>
-                            }
-                          </article>
-                          <div className="news-paper-footer"><span>{visibleChars} 字</span>
-                            {activeChannelKey === 'wechat_article' && (downloadingImages
-                              ? <CancelArchive task={downloadingImages} />
-                              : <Button size="small" theme="borderless" icon={<IconDownload />} onClick={handleSaveActiveImages}>图片包</Button>)}
-                            <NewsPreviewDownload articleRef={previewContentRef} headers={scopeHeaders} title={activeContent.title}
-                              html={finalPreviewHtml} disabled={!finalPreviewHtml} />
-                          </div>
-                        </div>}
-                    </> : null}
-                  </> : null}
-                </div>
-                {showInsights ? <NewsInsights notes={reviewNotes} references={Array.isArray(activeContent.references) ? activeContent.references : null}
-                  supplementLabel={preferredChannelKey === 'wechat_article' ? '补充详细信息' : '补充现场情况'}
-                  referenceStatus={activeContent.referenceStatus}
-                  isGenerating={isGenerating} isCheckingFacts={isCheckingFacts} onCheckFacts={handleCheckFacts}
-                  selectedId={selectedReference?.id} onReference={setSelectedReference} onSupplement={() => {
-                    setSourceOpen(true);
-                    requestAnimationFrame(() => {
-                      const input = document.getElementById('news-source-material');
-                      input?.scrollIntoView({ block: 'center', behavior: 'smooth' });input?.focus({ preventScroll: true });
-                    });
-                  }} /> : null}
-                {hasManuscript && selectedReference ? <NewsReferencePanel reference={selectedReference} workspaceId={workspaceId}
-                  onClose={() => setSelectedReference(null)} /> : null}
-                </div>
-
-                {/* 编辑区底部的实验性功能按钮已移除 */}
-              </section>
-            </div>
+            {!opening && documentPane}
           </div>
         </div>
       </Content>

@@ -8,9 +8,10 @@ const { test } = require('node:test');
 const mysql = require('mysql2/promise');
 const { mysqlFixtureOptions } = require('../../../scripts/verify-workspace-db.cjs');
 const { assertSession } = require('../lib/iam_account_guard');
-const { mergeAccounts } = require('../lib/account_merge');
+const { mergeAccounts, preview } = require('../lib/account_merge');
 const { deleteUserNewsReceipts } = require('../lib/account_ownership');
 const news = require('../lib/queries/ai_news');
+const publications = require('../lib/queries/news_publications');
 const upload = require('../lib/queries/upload');
 
 const server = path.resolve(__dirname, '..');
@@ -32,7 +33,7 @@ async function setup(t) {
   return pool;
 }
 
-test('009–011 merge preserves history and replays under their proper owners', { timeout: 60000 }, async t => {
+test('009–011 and 017 merge preserves history and replays under their proper owners', { timeout: 60000 }, async t => {
   const db = await setup(t);
   await db.query(`INSERT INTO organizations(id,name) VALUES (1,'fixture'),(2,'historical fixture');
     INSERT INTO users(id,student_no,role,organization_id) VALUES (101,'fixture-a','admin',1),(102,'fixture-b','admin',1);
@@ -163,5 +164,61 @@ test('009–011 merge preserves history and replays under their proper owners', 
       uploadConn.release();
       retirementConn.release();
     }
+  });
+
+  const personal = userId => ({ orgId: 1, unitId: null, userId });
+  const team = userId => ({ orgId: 1, unitId: 17, userId });
+  const save = (scope, title, url = '') => publications.insertPublication(db, scope,
+    { platform: 'wechat_article', title, body: title + '正文', url });
+  await db.query(`INSERT INTO users (id,student_no,role,organization_id)
+    VALUES (106,'fixture-f','admin',1),(107,'fixture-g','admin',1),(108,'fixture-h','admin',1),
+           (109,'fixture-i','admin',1),(110,'fixture-j','admin',1),(111,'fixture-k','admin',1)`);
+
+  await t.test('017 moves personal snapshots and team authorship without granting removal of peer items', async () => {
+    const mine = await save(personal(106), '个人存稿');
+    const shared = await save(team(106), '小组存稿');
+    const peer = await save(team(108), '个人存稿');
+    const prior = await save(personal(107), '小组存稿');
+    const info = await preview(db, 106, 107);
+    assert.equal(info.blocked, null);
+    assert.equal(info.moving['news_publications.created_by'], 2);
+    assert.equal(info.targetExisting['news_publications.created_by'], 1);
+    const result = await mergeAccounts(db, 999, 106, 107);
+    assert.equal(result.moved['news_publications.created_by'], 2);
+    assert.equal(await publications.findPublication(db, personal(106), mine), null);
+    assert.equal((await publications.findPublication(db, personal(107), mine)).body, '个人存稿正文');
+    assert.equal((await publications.findPublication(db, personal(107), prior)).body, '小组存稿正文');
+    assert.equal((await publications.findPublication(db, team(107), shared)).created_by, 107);
+    assert.equal(await publications.deletePublication(db, team(106), shared), false);
+    assert.equal(await publications.deletePublication(db, team(107), peer), false);
+    assert.equal(await publications.deletePublication(db, team(107), shared), true);
+  });
+
+  const target = 111;
+  const old = await save(personal(target), '同一稿件', 'https://example.test/post');
+  for (const [source, kind, title, url] of [
+    [109, 'content', '同一稿件', 'https://example.test/other'],
+    [110, 'URL', '不同内容', 'https://EXAMPLE.test:443/post'],
+  ]) {
+    await t.test(`017 personal ${kind} conflict preserves both originals and team ownership`, async () => {
+      const incoming = await save(personal(source), title, url);
+      const shared = await save(team(source), '组稿' + source);
+      const code = 'NEWS_PUBLICATION_MERGE_CONFLICT';
+      assert.equal((await preview(db, source, target)).blockedCode, code);
+      await assert.rejects(mergeAccounts(db, 999, source, target), { code, status: 409 });
+      assert.equal((await publications.findPublication(db, personal(source), incoming)).url, url);
+      assert.equal((await publications.findPublication(db, personal(target), old)).title, '同一稿件');
+      assert.equal((await publications.findPublication(db, team(target), shared)).created_by, source);
+      assert.equal(await publications.deletePublication(db, team(target), shared), false);
+    });
+  }
+
+  await t.test('017 historical organization authorship cannot transfer to another organization', async () => {
+    const historical = { ...team(108), orgId: 2 };
+    const id = await save(historical, '原组织稿件');
+    const code = 'NEWS_PUBLICATION_SCOPE_CONFLICT';
+    assert.equal((await preview(db, 108, target)).blockedCode, code);
+    await assert.rejects(mergeAccounts(db, 999, 108, target), { code, status: 409 });
+    assert.equal((await publications.findPublication(db, historical, id)).created_by, 108);
   });
 });

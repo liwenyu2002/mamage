@@ -14,6 +14,15 @@
 .news-comparison-version h4 { margin: 12px 0 6px; }
 .news-comparison-version ol,
 .news-comparison-version ul { margin: 0; padding-inline-start: 24px; }
+.news-comparison-version ol:has(.news-comparison-card) {
+  max-height: 36vh;
+  overflow: auto;
+}
+.news-comparison-card {
+  margin: 4px 0 8px;
+  white-space: pre-wrap;
+  line-height: 1.6;
+}
 .news-comparison-body {
   max-height: 45vh;
   overflow: auto;

@@ -214,8 +214,31 @@ export function extractPlaceholders(text) {
   return [...new Set(keys.filter(Boolean))];
 }
 
+const blockPlaceholders = new WeakMap();
+
+function scanPlaceholders(text) {
+  // 原来的全文匹配允许跨块换行。下一块前还有一个换行，40 字上限最多留下 39 字。
+  const pending = text.slice(-41).match(/\{\{[^{}]{0,39}$/)?.[0] || '';
+  return { keys: extractPlaceholders(text), pending };
+}
+
 export function draftPlaceholders({ doc, title, digest }) {
-  return extractPlaceholders([title, digest, ...doc.flatMap(block => [block.html, block.content, block.caption])].join('\n'));
+  const header = scanPlaceholders([title, digest].join('\n'));
+  const keys = new Set(header.keys);
+  let prefix = header.pending;
+  doc.forEach(block => {
+    const html = String(block.html ?? ''), content = String(block.content ?? ''), caption = String(block.caption ?? '');
+    let cached = blockPlaceholders.get(block);
+    // 同一块可能被原地编辑，上一块也可能留下未闭合的占位符。
+    if (!cached || cached.html !== html || cached.content !== content || cached.caption !== caption || cached.prefix !== prefix) {
+      const text = [html, content, caption].join('\n');
+      cached = { html, content, caption, prefix, ...scanPlaceholders(prefix ? prefix + '\n' + text : text) };
+      if (typeof block === 'object') blockPlaceholders.set(block, cached);
+    }
+    for (const key of cached.keys) keys.add(key);
+    prefix = cached.pending;
+  });
+  return [...keys];
 }
 
 export function fillTemplateDraft(draft, started, response, limits) {

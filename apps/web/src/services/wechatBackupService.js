@@ -1,10 +1,10 @@
-import sha256 from 'hash.js/lib/hash/sha/256.js';
 import { createClientRequestId } from '../utils/clientRequestId';
 import { parseRecordId } from '../utils/recordId';
 import { compositionName } from '../utils/wechatDraftState';
 import { readErrorBody } from './httpError.mjs';
 import { assertCurrentSession, getToken, sessionHeaders, tabWorkspaceHeaders } from './sessionToken';
-import { saveComposition } from './wechatCompositionService';
+import { getComposition, saveComposition } from './wechatCompositionService';
+import { THEME_PRESETS } from '../wechat/themes';
 
 const unavailable = () => new Error('本机无法保存备份请求编号，请检查浏览器存储后重试。');
 
@@ -49,9 +49,31 @@ function canonicalJson(payload) {
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
 }
 
+export function layoutBackupFields(layout) {
+  const sourceDocument = { ...layout.sourceDocument };
+  delete sourceDocument.workspaceLayoutRevision;
+  const themeKey = layout.themeKey || 'minimal';
+  return {
+    title: layout.title || '', digest: layout.digest || '', doc: layout.doc || [],
+    blockConfig: layout.blockConfig ?? THEME_PRESETS[themeKey] ?? THEME_PRESETS.minimal, themeKey,
+    meta: Object.fromEntries(Object.entries(layout.meta || {}).filter(([, value]) => value)),
+    sourceDocument: Object.keys(sourceDocument).length ? sourceDocument : null,
+  };
+}
+
+export async function verifyWechatLayout(id, headers, layout) {
+  const stored = await getComposition(id, headers);
+  if (canonicalJson(layoutBackupFields(stored)) !== canonicalJson(layoutBackupFields(layout))) {
+    throw Error('备份与当前排版稿有差异，替换仍未进行');
+  }
+}
+
 async function fingerprint(json) {
   const bytes = new TextEncoder().encode(json);
-  if (!globalThis.crypto?.subtle) return sha256().update(bytes).digest('hex');
+  if (!globalThis.crypto?.subtle) {
+    const { default: sha256 } = await import(/* webpackChunkName: "wechat-backup-compat" */ 'hash.js/lib/hash/sha/256.js');
+    return sha256().update(bytes).digest('hex');
+  }
   const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 }

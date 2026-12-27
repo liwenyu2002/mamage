@@ -27,6 +27,34 @@ async function bundle() {
   };
 }
 
+async function checkDraftContrast(page, cards) {
+  // The standalone workspace fixture skips the app's theme entry point.
+  await page.addStyleTag({ path: path.join(root, 'src/ui/darkTheme.css') });
+  for (const theme of ['dark', 'light']) {
+    const readings = await cards.evaluateAll((buttons, theme) => {
+      Object.assign(document.documentElement.dataset, { theme, glassTheme: theme });
+      const luminance = rgb => rgb.match(/\d+/g).reduce((sum, channel, i) => {
+        const c = channel / 255;
+        return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      }, 0);
+      return buttons.map(button => {
+        const bg = luminance(getComputedStyle(button.closest('.wxc-manager-card')).backgroundColor);
+        const contrast = part => {
+          const node = button.querySelector('.wxc-manager-card-' + part);
+          if (!node.innerText.trim() || !node.checkVisibility({ visibilityProperty: true })) throw Error('Missing card ' + part);
+          const fg = luminance(getComputedStyle(node).color);
+          return (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+        };
+        return { name: button.title, status: contrast('meta'), time: contrast('time') };
+      });
+    }, theme);
+    assert.equal(readings.length, 2);
+    for (const { name, status, time } of readings) {
+      assert.ok(status > time && time >= 4.5, `${theme} ${name} 状态 ${status.toFixed(2)}，时间 ${time.toFixed(2)}`);
+    }
+  }
+}
+
 async function main() {
   const { html, files } = await bundle();
   const image = await sharp({ create: { width: 30, height: 24, channels: 3, background: '#88a090' } }).jpeg().toBuffer();
@@ -58,6 +86,10 @@ async function main() {
     const markdown = ['原第一段。', '原第二段。', ...photos.map((photo, i) => `![现场图 ${i}](${photo.url})`), ...tail].join('\n\n');
     const doc = (title, markdownText, selectedPhotos = []) => ({ selectedPhotos, selectedChannels: ['wechat_article'],
       activeChannelKey: 'wechat_article', channelContent: { wechat_article: { title, markdownText } } });
+    const short = '另一篇推文';
+    const shortLayout = { title: short, doc: [{ kind: 'para', uid: 'short-body', html: '短稿独立正文。' }],
+      sourceDocument: { title: short, markdown: '短稿独立正文。' } };
+    const jobStatuses = { pending: '等待生成', running: '生成中', failed: '生成失败' };
     await page.addInitScript(({ state, records }) => {
       if (!sessionStorage.getItem('workspace-persistence-seeded')) {
         for (const [key, value] of records) localStorage.setItem(key, JSON.stringify(value));
@@ -71,10 +103,26 @@ async function main() {
       };
     }, { state: articleKey(state), records: [
       [state + ':active-article', 'long'], [articleKey(content), doc(title, markdown, photos)],
-      [articleKey(content, 'short'), doc('另一篇推文', '短稿独立正文。')],
+      [articleKey(content, 'short'), doc(short, '短稿独立正文。')],
+      [articleKey(layout, 'short') + ':previous', shortLayout],
+      [articleKey(layout, 'short') + ':history', shortLayout],
+      [articleKey(layout.replace(':900003:ai', ':900004:ai'), 'short'), shortLayout],
+      [articleKey(layout.replace('900003:', '900004:'), 'short'), shortLayout],
+      [articleKey(layout, 'other'), shortLayout],
+      [content + ':before-recovery', doc('恢复前副本', '短稿独立正文。')],
+      [layout, { ...shortLayout, sourceDocument: { ...shortLayout.sourceDocument, title: '恢复前副本' } }],
+      [articleKey(content, 'handoff'), { ...doc('交接稿', '短稿独立正文。'), savedAt: Date.now() }],
+      [articleKey(state, 'handoff'), { pendingLayout: true, styled: { ...shortLayout,
+        sourceDocument: { ...shortLayout.sourceDocument, title: '交接稿', workspaceLayoutRevision: 'accepted' } } }],
+      ...Object.keys(jobStatuses).flatMap((batchStatus, i) => [
+        [articleKey(content, batchStatus), { ...doc(batchStatus, '短稿独立正文。'), batchId: 200 + i, batchStatus }],
+        [articleKey(layout, batchStatus), { ...shortLayout, sourceDocument: { ...shortLayout.sourceDocument, title: batchStatus } }],
+      ]),
     ] });
     await page.goto(origin + '/?channel=wechat');
     const button = name => page.getByRole('button', { name, exact: true });
+    const card = name => page.getByTitle(`打开「${name}」`, { exact: true });
+    const expectStatus = (name, status) => card(name).getByText(status, { exact: true }).waitFor();
     const steps = page.getByRole('navigation', { name: '公众号制作进度' });
     const monitor = page.getByRole('tab', { name: '推文观察', exact: true });
     const writing = page.getByRole('tab', { name: '内容创作', exact: true });
@@ -113,13 +161,24 @@ async function main() {
     await page.waitForFunction(({ key }) => JSON.parse(localStorage.getItem(key))?.doc[0].html.includes('排版第一段最终版'), { key: articleKey(layout) });
     assert.deepEqual(await page.evaluate(() => window.workflowWrites), [], 'typing in a dirty layout does not rewrite the workflow snapshot');
     const mountedParagraph = await canvas.first().elementHandle();
+    const region = page.locator('.wxc-canvas-region');
+    const selection = page.locator('.cve-multibar-count');
+    await region.press('ControlOrMeta+a');
+    await selection.waitFor();
+    assert.ok(await region.evaluate(node => document.activeElement === node));
     await monitor.click();
     await page.getByRole('heading', { name: '推文观察', exact: true }).waitFor();
+    await monitor.press('Delete');
+    await monitor.press('Backspace');
+    assert.equal(await selection.count(), 1, '观察页删除键不应清空隐藏画布的选区');
     await page.goBack();
     await findText(0, '排版第一段最终版。');
     assert.equal(await mountedParagraph.evaluate((node, selector) => node === document.querySelector(selector), canvasParagraph), true);
+    await page.locator('.cve-multibar').getByRole('button', { name: '取消', exact: true }).click();
 
     await openContent();
+    await steps.getByRole('button', { name: /内容草稿/ }).press('ControlOrMeta+a');
+    assert.equal(await selection.count(), 0, '内容稿全选不应选中隐藏的排版块');
     await openSource();
     const edited = markdown.replace('原第一段。', '内容第一段。').replace('原第二段。', '内容第二段。')
       .replace('尾段完整保留。', '内容稿尾段新改动。');
@@ -151,17 +210,48 @@ async function main() {
     assert.equal(await page.locator('.cve-block img[src*="/__news-qa/images/"]').count(), 6);
 
     await openContent();
+    await button('回到草稿库').click();
+    await expectStatus(title, '有排版稿');
+    await expectStatus(short, '内容稿');
+    await expectStatus('恢复前副本', '内容稿');
+    await expectStatus('交接稿', '有排版稿');
+    for (const [name, status] of Object.entries(jobStatuses)) await expectStatus(name, status);
+    // Another tab has flushed the same handoff revision with an older source document.
+    await page.evaluate(({ tracked, key, saved }) => {
+      const get = Storage.prototype.getItem;
+      window.longDraftReads = 0;
+      window.finishReadCount = () => { Storage.prototype.getItem = get; return window.longDraftReads; };
+      Storage.prototype.getItem = function (key) {
+        if (tracked.includes(key)) window.longDraftReads++;
+        return get.call(this, key);
+      };
+      const newValue = JSON.stringify(saved);
+      localStorage.setItem(key, newValue);
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }));
+    }, { tracked: [content, state, layout].map(base => articleKey(base)), key: articleKey(layout, 'handoff'),
+      saved: { ...shortLayout, sourceDocument: { title: '交接稿', markdown: '上一版正文。', workspaceLayoutRevision: 'accepted' } } });
+    await expectStatus('交接稿', '排版待更新');
+    assert.equal(await page.evaluate(() => window.finishReadCount()), 0, '跨页更新单篇排版不应重新读取长稿');
+    await checkDraftContrast(page, card(title).or(card('交接稿')));
+    await card(title).click();
     await openSource();
     const final = (await source.inputValue()) + '\n\n离开前最后录入。';
     await source.fill(final);
     await button('回到草稿库').click();
-    await page.getByTitle('打开「另一篇推文」', { exact: true }).click();
+    await expectStatus(title, '排版待更新');
+    await card(short).click();
     await page.getByRole('textbox', { name: '稿件标题' }).waitFor();
     await openSource();
     assert.equal(await source.inputValue(), '短稿独立正文。');
+    await button('恢复上一份排版草稿').click();
+    await button('确认恢复').click();
+    await findText(0, '短稿独立正文。');
     await button('回到草稿库').click();
+    await expectStatus(short, '有排版稿');
     await page.reload();
-    await page.getByTitle(`打开「${title}」`, { exact: true }).click();
+    await expectStatus(short, '有排版稿');
+    await expectStatus(title, '排版待更新');
+    await card(title).click();
     await openSource();
     assert.equal(await source.inputValue(), final);
     await openLayout();
@@ -197,6 +287,7 @@ async function main() {
     await openLayout();
     await findText(1, '焦点留在排版段落时刷新。');
     assert.deepEqual(errors, []);
+    console.log('通过：稿件库区分内容稿、当前排版、待更新排版及生成状态，恢复后刷新并隔离账号、空间与历史副本');
     console.log('通过：观察页切换保留排版编辑器与后台 AI 排版任务');
     console.log('通过：长稿与六张配图、两段冲突、即时刷新、草稿库切稿、离开页重返、工作流写入去重');
   } finally { await browser.close(); }

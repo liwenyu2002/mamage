@@ -735,16 +735,23 @@ test('a failed batch ends polling even when the initiating reader disconnected',
   assert.equal(calls, 1);
 });
 
+const python = process.env.IMAGE_SIMILARITY_PYTHON_PATH || process.env.PYTHON_PATH || 'python3';
 function hasOpenCV() {
   try {
-    execFileSync(process.env.IMAGE_SIMILARITY_PYTHON_PATH || process.env.PYTHON_PATH || 'python3',
-      ['-c', 'import cv2, numpy'], { stdio: 'ignore' });
+    execFileSync(python, ['-c', 'import cv2, numpy'], { stdio: 'ignore' });
     return true;
   } catch { return false; }
 }
+const skipOpenCV = !hasOpenCV() && 'requires opencv-python-headless';
+
+test('scene and montage candidates preserve distinct group runners-up and do not alter the main ranking', {
+  skip: skipOpenCV,
+}, () => {
+  execFileSync(python, ['-B', path.join(__dirname, 'test_activity_photo_match.py')]);
+});
 
 test('real visual match against compressed crop in the bound section only', {
-  skip: !hasOpenCV() && 'requires opencv-python-headless',
+  skip: skipOpenCV,
 }, async () => {
   const marks = Array.from({ length: 120 }, (_, i) =>
     `<circle cx="${i * 353 % 500}" cy="${i * 197 % 360}" r="${3 + i % 13}" fill="hsl(${i * 49 % 360},60%,${i % 70 + 15}%)"/>`);
@@ -759,7 +766,7 @@ test('real visual match against compressed crop in the bound section only', {
 });
 
 test('a recurring gallery corner stamp can differ, a changed subject or one-off graphic cannot', {
-  skip: !hasOpenCV() && 'requires opencv-python-headless',
+  skip: skipOpenCV,
 }, async t => {
   const gallery = [], thumbs = new Map();
   const render = async (seed, stamp, change = false) => {

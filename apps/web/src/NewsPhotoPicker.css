@@ -63,8 +63,14 @@
 .news-picker-grip { inset-inline: 4px auto; padding: 3px; }
 .news-picker-selection-controls { display: grid; grid-template-columns: repeat(4, 1fr); }
 .news-picker-selection-controls button { min-height: 28px; }
-.news-picker-selection-controls button:hover { background: var(--glass-control-hover, #dadada); }
-.news-picker-selection-controls button[aria-disabled="true"] { opacity: .38; cursor: default; }
+.news-picker-selection-controls button:not(:disabled, [aria-disabled="true"]):hover { background: var(--glass-control-hover, #dadada); }
+.news-picker-selection-controls button:is(:disabled, [aria-disabled="true"]) { opacity: .38; cursor: default; }
+.news-picker-selection-controls .news-picker-move-first {
+  grid-column: 1 / -1;
+  border-top: 1px solid var(--glass-line, #8884);
+  border-radius: 0 0 8px 8px;
+  font: 500 12px/1.4 system-ui, sans-serif;
+}
 .news-picker-selection-controls svg { width: 16px; height: 16px; }
 .news-picker-thumb-placeholder {
   display: grid;
@@ -110,4 +116,8 @@
 @media (pointer: coarse) {
   .news-picker-selection > li { flex-basis: 136px; }
   .news-picker-selection-controls button { min-height: 34px; }
+}
+@media (pointer: coarse) and (max-width: 344px) {
+  /* Use part of the 16px dialog gutters to fit two cards without shrinking touch targets. */
+  .news-picker-selection { margin-inline: -12px; }
 }

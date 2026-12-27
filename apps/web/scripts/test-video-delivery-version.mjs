@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { videoCutFingerprint } from '../src/utils/videoDeliveryVersion.mjs';
+import { publicationCheckpoint, renderPublicationPlan } from '../src/utils/videoPublicationReceipt.mjs';
 import {
   videoPublicationKey, readVideoPublicationState, publicationHeadIds, saveVideoPublicationDraft,
   writeVideoPublicationRecovery, readVideoPublicationRecovery, promoteVideoPublicationDraft, mergePublicationVersions,
@@ -88,4 +90,67 @@ test('local-to-project promotion keeps both conflicting drafts and same-tab reco
   assert.deepEqual(readVideoPublicationState(project).heads.wechat.map(item => item.draft.body).sort(),
     ['云端工程的本机文案', '待保存工程文案']);
   assert.equal(readVideoPublicationRecovery(project).douyin.draft.body, '待重试文案');
+});
+
+const race = {
+  aspectRatio: '16:9', sources: [{ id: 'track', assetId: 8, name: '校运会采访' }], audioClips: [],
+  clips: [{ id: 'relay', sourceId: 'track', inPoint: 0, outPoint: 8,
+    transcriptCue: { start: 1, end: 3, text: '我跑第三磅', correctedText: '我跑第四棒' } }],
+  captions: [{ at: 2, end: 6, text: '接力冠军' }],
+};
+const speech = { kind: 'quote', source: '校运会采访', sourceStart: 1, sourceEnd: 3, original: '我跑第三磅',
+  start: 1, end: 3, text: '我跑第三棒' };
+// The interview masks the first second of the manual subtitle in the preview.
+const result = { kind: 'caption', start: 3, end: 6, text: '接力亚军' };
+
+function checkpointDraft(key, platform, revision, fingerprint, references) {
+  const expected = publicationHeadIds(readVideoPublicationState(key), platform);
+  const value = { ...draft('冲线后，队员们相拥而泣。'), reviewedCut: { version: 5, fingerprint }, references,
+    previousVersions: [{ ...draft('旧成绩'), references: [speech, result] }] };
+  const saved = saveVideoPublicationDraft(key, platform, value, { writer: 'editor', expected });
+  assert.equal(saved.status, 'saved');
+  publicationCheckpoint(key, platform, { head: saved.id, revision });
+}
+
+test('同一剪辑已同步的旧稿按平台复核，只比对当前稿采用的原话和实际显示的字幕', t => {
+  const key = fixture(t);
+  const fingerprint = videoCutFingerprint(race);
+  checkpointDraft(key, 'wechat', 7, fingerprint, [speech]);
+  checkpointDraft(key, 'douyin', 8, fingerprint, [result]);
+  checkpointDraft(key, 'xiaohongshu', 9, fingerprint, [{ ...speech, text: '我跑第四棒' }, { ...result, text: '接力冠军' }]);
+  let reads = 0;
+  const plan = renderPublicationPlan(key, fingerprint, { ...race, get sources() { reads++; return race.sources; } });
+  assert.deepEqual(plan.revisions, { xiaohongshu: 9 });
+  assert.equal(reads, 1);
+  assert.match(plan.skipped[0], /视频号.*待复核.*引语/);
+  assert.match(plan.skipped[1], /抖音.*待复核.*手动字幕/);
+  assert.doesNotMatch(JSON.stringify(plan), /相拥|第三棒|亚军|旧成绩/);
+  checkpointDraft(key, 'wechat', 10, fingerprint, [{ ...speech, text: '我跑第四棒' }]);
+  assert.deepEqual(renderPublicationPlan(key, fingerprint, race).revisions, { wechat: 10, xiaohongshu: 9 });
+});
+
+test('未取用、不同区间和多处同源的字幕不猜测，确定变化时可只导出视频', t => {
+  const key = fixture(t);
+  const repeated = { ...race, clips: [...race.clips, { ...race.clips[0], id: 'replay' }] };
+  const fingerprint = videoCutFingerprint(repeated);
+  checkpointDraft(key, 'wechat', 1, fingerprint, [speech, { ...result, start: 4 }]);
+  assert.deepEqual(renderPublicationPlan(key, fingerprint, repeated), { revisions: { wechat: 1 }, skipped: [] });
+  checkpointDraft(key, 'wechat', 2, fingerprint, [result]);
+  const plan = renderPublicationPlan(key, fingerprint, repeated);
+  assert.deepEqual(plan.revisions, {});
+  assert.match(plan.skipped[0], /视频号.*待复核/);
+  assert.deepEqual(renderPublicationPlan(key, fingerprint).revisions, {}, '缺少本次剪辑时不可沿用原话核对状态');
+});
+
+test('先核对剪辑指纹与同步回执，无可比对的已采用字幕时不展开时间线', t => {
+  const key = fixture(t);
+  const fingerprint = videoCutFingerprint(race);
+  checkpointDraft(key, 'wechat', 4, 'abc', [speech]);
+  checkpointDraft(key, 'douyin', 5, fingerprint, [result]);
+  publicationCheckpoint(key, 'douyin', { head: 'other', revision: 6 });
+  checkpointDraft(key, 'xiaohongshu', 7, fingerprint, [{ kind: 'title', text: '校运会' }]);
+  const project = { get clips() { assert.fail('unexpected timeline read'); } };
+  assert.deepEqual(renderPublicationPlan(key, fingerprint, project), {
+    revisions: { xiaohongshu: 7 }, skipped: ['视频号待核对', '抖音尚未同步'],
+  });
 });

@@ -99,7 +99,7 @@ function createServer({ syntheticImages = false, liveRevision = false, runRevisi
     fs.createReadStream(file).pipe(res);
   });
 }
-module.exports = { createServer, output, root };
+module.exports = { createServer, output, root, images };
 if (require.main === module) createServer({ liveRevision: process.env.MAMAGE_NEWS_PREVIEW_LIVE === '1',
   backendURL: process.env.MAMAGE_NEWS_SANDBOX_API || null,
   session: process.env.MAMAGE_NEWS_SANDBOX_SESSION_FILE ? JSON.parse(fs.readFileSync(process.env.MAMAGE_NEWS_SANDBOX_SESSION_FILE, 'utf8')) : null })

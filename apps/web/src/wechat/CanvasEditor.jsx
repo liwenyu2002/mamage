@@ -8,6 +8,7 @@ import React from 'react';
 import DOMPurify from '../utils/articlePurifier';
 import PreviewBody from '../ui/PreviewBody';
 import { Modal } from '../ui';
+import useMaxWidth from '../useMaxWidth';
 import { applyBlock, escapeHtml, BUILTIN_BLOCKS_BY_ID, DEFAULT_BLOCK_IDS, paragraphTypography, WECHAT_THEMES, sectionParts } from './themes.js';
 import {
   makeUid, sanitizeParaHtml, sanitizeRawHtml, rawBlockPreview,
@@ -545,8 +546,38 @@ function toolbarRowGuard(e) {
   e.stopPropagation();
 }
 
+// Splitting recreates the image elements. If the preceding photos haven't
+// regained their intrinsic size, scrolling now would land several photos off.
+async function focusSplitPhoto(canvas, uid, group) {
+  const card = canvas?.querySelector('.cve-block--selected');
+  if (card?.dataset.cveUid !== uid) return;
+  const actions = card.querySelector('.cve-photo-actions');
+  if (!actions) return;
+  actions.focus({ preventScroll: true });
+  const pending = [];
+  for (let item = card; item && group.has(item.dataset.cveUid); item = item.previousElementSibling) {
+    const img = item.querySelector('.cve-image-click-target');
+    if (img?.decode && !img.complete && img.loading !== 'lazy') pending.push(img.decode());
+  }
+  if (pending.length) {
+    // Never let a slow asset pull the editor back after the user has moved on.
+    let timer;
+    await Promise.race([Promise.allSettled(pending), new Promise(resolve => {timer = setTimeout(resolve, 200);})]);
+    clearTimeout(timer);
+  }
+  if (document.activeElement === actions) actions.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+}
+
+function revealExpandedPhoto(card) {
+  const { top, bottom, height } = card.getBoundingClientRect();
+  const viewTop = window.visualViewport?.offsetTop || 0;
+  const available = window.visualViewport?.height || window.innerHeight;
+  if (top <= viewTop || bottom <= viewTop + available - 12) return;
+  card.scrollIntoView({ block: height + 32 > available ? 'start' : 'nearest', inline: 'nearest' });
+}
+
 function BlockToolbar({
-  block, index, total, styleBlock, flip, anchorTop, getHostEl, activeRawImgIndex, activeRawImgKind,
+  block, index, total, styleBlock, flip, anchorTop, onToolbarLayout, getHostEl, activeRawImgIndex, activeRawImgKind,
   onMoveUp, onMoveDown, onDuplicate, onDelete, onChangeStyle, onChangeAccent, onInsertParaAfter,
   onSplitRaw, onImgStyle, onDescription, onRawImgStyle, onImgReplace, onImgEdit, onManageImages, onSpacing, onImageColumns,
   onSplitGallery
@@ -561,6 +592,10 @@ function BlockToolbar({
   const canChangeAccent = block.kind === 'styled' && styleBlock && styleBlock.accentEditable === true;
   const isTextBlock = block.kind === 'para' || block.kind === 'raw';
   const isImageCard = block.kind === 'styled' && block.type === 'imageCard';
+  const narrow = useMaxWidth(768);
+  const inlinePhoto = narrow && isImageCard && !block.galleryId && !(block.galleryColumns > 1);
+  const [photoOptions, setPhotoOptions] = React.useState(false);
+  const expanded = !inlinePhoto || photoOptions;
   const imgStyle = block.imgStyle || {};
   const rawPhotos = React.useMemo(() => block.kind === 'raw' ? listRawPhotos(block.html || '') : [], [block.kind, block.html]);
   const selectedPhoto = rawPhotos[activeRawImgIndex];
@@ -576,18 +611,28 @@ function BlockToolbar({
   const toolbarRef = React.useRef(null);
   const [groupAnchor, setGroupAnchor] = React.useState(null);
   React.useLayoutEffect(() => {
+    if (inlinePhoto && photoOptions) revealExpandedPhoto(toolbarRef.current.parentElement);
+  }, [inlinePhoto, photoOptions]);
+  React.useLayoutEffect(() => {
+    if (inlinePhoto) return undefined;
     const toolbar = toolbarRef.current;
-    const group = toolbar?.closest('.cve-image-group');
-    if (!group) {setGroupAnchor(null);return undefined;}
+    const group = toolbar.closest('.cve-image-group');
     const update = () => {
+      // Splitting a group can keep the selected UID but move the block and
+      // wrap the toolbar onto more lines, without a selectionchange event.
+      onToolbarLayout();
+      if (!group) {setGroupAnchor(null);return;}
       const bounds = group.getBoundingClientRect(),cell = toolbar.parentElement.getBoundingClientRect();
-      setGroupAnchor({ left: bounds.left + bounds.width / 2 - cell.left, maxWidth: bounds.width });
+      const left = bounds.left + bounds.width / 2 - cell.left;
+      setGroupAnchor(prev => prev?.left === left && prev.maxWidth === bounds.width ? prev : { left, maxWidth: bounds.width });
     };
     update();
+    if (typeof ResizeObserver === 'undefined') return undefined;
     const observer = new ResizeObserver(update);
-    observer.observe(group);
+    observer.observe(toolbar);
+    if (group) observer.observe(group);
     return () => observer.disconnect();
-  }, [block.galleryColumns]);
+  }, [block.galleryColumns, index, inlinePhoto, onToolbarLayout]);
 
   const runText = (cmd, value) => {
     execTextCommand(getHostEl(), cmd, value);
@@ -600,12 +645,21 @@ function BlockToolbar({
   ['marginTop', '上边距'], ['marginBottom', '下边距'],
   ['marginLeft', '左边距'], ['marginRight', '右边距']];
 
+  const moveActions = <>
+    <button type="button" className="cve-toolbar-btn" disabled={index === 0} onClick={onMoveUp} title="上移" aria-label="上移">↑</button>
+    <button type="button" className="cve-toolbar-btn" disabled={index === total - 1} onClick={onMoveDown} title="下移" aria-label="下移">↓</button>
+  </>;
+  const photoActions = isImageCard && <>
+    <button type="button" className="cve-toolbar-btn" onClick={() => onImgEdit(null)} title="裁切/旋转/滤镜">编辑</button>
+    <button type="button" className="cve-toolbar-btn" onClick={() => onImgReplace(null)} title="从中转站/相册换图">换图</button>
+  </>;
 
   return (
     <div
-      className={`cve-toolbar${anchored ? ' cve-toolbar--anchored' : ''} ${flip ? 'cve-toolbar--below' : 'cve-toolbar--above'}`}
+      className={inlinePhoto ? 'cve-toolbar cve-toolbar--inline' :
+        `cve-toolbar${anchored ? ' cve-toolbar--anchored' : ''} ${flip ? 'cve-toolbar--below' : 'cve-toolbar--above'}`}
       ref={toolbarRef}
-      style={{ ...(anchored ? { top: `${anchorTop}px` } : {}), ...groupAnchor }}
+      style={inlinePhoto ? undefined : { ...(anchored ? { top: `${anchorTop}px` } : {}), ...groupAnchor }}
       onClick={(e) => e.stopPropagation()}>
       
           {description !== null && <Modal visible title="图片替代文本" width={440}
@@ -620,10 +674,15 @@ function BlockToolbar({
               <textarea rows={3} value={description.text} onChange={event => setDescription({...description, text:event.target.value})} autoFocus />
             </label>
           </Modal>}
-      <div className="cve-toolbar-row">
-        <button type="button" className="cve-toolbar-btn" disabled={index === 0} onClick={onMoveUp} title="上移" aria-label="上移">↑</button>
-        <button type="button" className="cve-toolbar-btn" disabled={index === total - 1} onClick={onMoveDown} title="下移" aria-label="下移">↓</button>
-        <button type="button" className="cve-toolbar-btn" onClick={onDuplicate} title="复制" aria-label="复制">复制</button>
+      {inlinePhoto && <div className="cve-toolbar-row cve-photo-actions" role="group" aria-label="图片操作" tabIndex={-1}>
+        {moveActions}
+        {photoActions}
+        <button type="button" className="cve-toolbar-btn" aria-expanded={photoOptions}
+          onClick={() => setPhotoOptions(value => !value)}>{photoOptions ? '收起' : '更多'}</button>
+      </div>}
+      {expanded && <div className="cve-toolbar-row">
+        {!inlinePhoto && moveActions}
+        <button type="button" className="cve-toolbar-btn" onClick={onDuplicate}>{inlinePhoto ? '复制此图' : '复制'}</button>
         <button type="button" className="cve-toolbar-btn" onClick={onDelete} title="删除" aria-label="删除">删除</button>
         {canChangeStyle &&
         <button type="button" className="cve-toolbar-btn" onClick={onChangeStyle} title="替换样式" aria-label="替换样式">替换样式</button>
@@ -662,7 +721,7 @@ function BlockToolbar({
           </div>
         }
         <button type="button" className="cve-toolbar-btn" onClick={onInsertParaAfter} title="后插段落" aria-label="后插段落">+段</button>
-      </div>
+      </div>}
 
       {isTextBlock && !showRawImg &&
       <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={toolbarRowGuard}>
@@ -742,18 +801,18 @@ function BlockToolbar({
         </div>
       }
 
-      {isImageCard &&
+      {isImageCard && expanded &&
       <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={event => event.stopPropagation()}>
           <span className="cve-toolbar-label">组图</span>
           <div role="group" aria-label="组图列数">
             {[1, 2, 3].map((columns) => <button key={columns} type="button" className={`cve-toolbar-btn${(block.galleryColumns || 1) === columns ? ' is-on' : ''}`}
           aria-pressed={(block.galleryColumns || 1) === columns} onClick={() => onImageColumns(columns)}>{columns === 1 ? '单列' : columns === 2 ? '双列' : '三列'}</button>)}
           </div>
-          {block.galleryId ? <button type="button" className="cve-toolbar-btn" onClick={onSplitGallery}
+          {block.galleryId ? <button type="button" className="cve-toolbar-btn" onClick={() => onSplitGallery(narrow)}
         title="把这一组拆成相互独立的单图">拆分组图</button> : null}
         </div>
       }
-      {isImageCard &&
+      {isImageCard && expanded &&
       <div className="cve-toolbar-row cve-toolbar-row--ctx" onPointerDown={event => event.stopPropagation()}>
           <span className="cve-toolbar-label">宽</span>
           {IMG_WIDTH_CHOICES.map((w) =>
@@ -770,8 +829,7 @@ function BlockToolbar({
           <span className="cve-toolbar-sep" />
           {editDescription}
 
-          <button type="button" className="cve-toolbar-btn" onClick={() => onImgEdit(null)} title="裁切/旋转/滤镜">编辑</button>
-          <button type="button" className="cve-toolbar-btn" onClick={() => onImgReplace(null)} title="从中转站/相册换图">换图</button>
+          {!inlinePhoto && photoActions}
         </div>
       }
 
@@ -801,7 +859,7 @@ function BlockToolbar({
 // ---------------------------------------------------------------------------
 function BlockWrapper({
   block, index, total, selected, multi, showBadge, layoutMode, styleBlock, accent, bodyStyle,
-  activeRawImgIndex, activeRawImgKind, themePalette, part, toolbarAnchor, actionsRef,
+  activeRawImgIndex, activeRawImgKind, themePalette, part, toolbarAnchor, onToolbarLayout, actionsRef,
 }) {
   const { uid } = block;
   const onSelect = () => actionsRef.current.onSelect(uid);
@@ -824,15 +882,13 @@ function BlockWrapper({
   const onDescription = (altText, rawIndex) => actionsRef.current.updateBlock(uid, rawIndex == null
     ? { altText } : { html: describeRawPhoto(block.html, rawIndex, altText) });
   const onImageColumns = columns => actionsRef.current.setImageColumns(block, columns);
-  const onSplitGallery = () => actionsRef.current.splitImageGallery(uid);
+  const onSplitGallery = narrow => actionsRef.current.splitImageGallery(uid, narrow);
   const onRawImgStyle = (imgIndex, styleObj) => actionsRef.current.setRawImgStyle(uid, imgIndex, styleObj);
   const onImgReplace = imgIndex => actionsRef.current.onRequestImagePick(uid, imgIndex ?? undefined);
   const onImgEdit = imgIndex => actionsRef.current.onRequestImageEdit(uid, imgIndex ?? undefined);
   const onManageImages = () => actionsRef.current.onManageImages(uid);
   const onSpacing = spacing => actionsRef.current.setSpacing(uid, spacing);
-  // 浮动锚点存在时垂直跟随光标（flip 由锚点视口位置定）；否则回退默认：首块钉块下方防裁,其余块上方
-  const anchored = toolbarAnchor != null;
-  const flip = anchored ? toolbarAnchor.flip : index === 0;
+  const flip = toolbarAnchor?.flip ?? (index === 0);
   const bodyRef = React.useRef(null); // 文字样式命令的选区作用域校验用（execCommand 宿主）
   const spacingStyle = React.useMemo(() => spacingToStyleObject(block.spacing), [block.spacing]); // 块级行距/边距
 
@@ -909,7 +965,8 @@ function BlockWrapper({
         total={total}
         styleBlock={styleBlock}
         flip={flip}
-        anchorTop={anchored ? toolbarAnchor.top : null}
+        anchorTop={toolbarAnchor?.top ?? null}
+        onToolbarLayout={onToolbarLayout}
         getHostEl={() => bodyRef.current}
         activeRawImgIndex={activeRawImgIndex}
         activeRawImgKind={activeRawImgKind}
@@ -1122,11 +1179,12 @@ function CanvasEditor({
         }
       }
     }
-    if (anchorViewTop == null) {setToolbarAnchor(null);return;}
-    // Keep the block toolbar inside the canvas, clear of the document's undo controls.
+    // Review jumps focus the block without a caret. On narrow screens the
+    // wrapped toolbar can otherwise cover Copy even on the second block.
     const toolbarHeight = blockEl.querySelector('.cve-toolbar')?.getBoundingClientRect().height || 100;
-    const flip = anchorViewTop - toolbarHeight - 8 < Math.max(80, canvas.getBoundingClientRect().top + 8);
-    setToolbarAnchor({ top: anchorViewTop - blockRect.top, flip });
+    const flip = (anchorViewTop ?? blockRect.top) - toolbarHeight - 8 < Math.max(80, canvas.getBoundingClientRect().top + 8);
+    const top = anchorViewTop == null ? null : anchorViewTop - blockRect.top;
+    setToolbarAnchor(previous => previous?.top === top && previous.flip === flip ? previous : { top, flip });
   }, [selectedUid, activeRawImg]);
 
   // 选区落在某个 raw 块内时,缓存其 uid+Range（点样式库前的最后一次光标位置）
@@ -1153,7 +1211,6 @@ function CanvasEditor({
         recomputeToolbarAnchor();
       });
     };
-    recomputeToolbarAnchor();
     document.addEventListener('selectionchange', schedule);
     return () => {
       document.removeEventListener('selectionchange', schedule);
@@ -1556,12 +1613,15 @@ function CanvasEditor({
   // 输入场景一律放行原生行为——input/textarea/原地编辑 contenteditable 里 ⌘A 是选文字、退格是删字；
   // 任一弹窗（图片选择器/导入预览等）打开时也不接管，防止焦点在弹窗空白处时误删画布块。
   // 删除走 onChange 进历史栈，⌘Z 可撤销。
-  React.useEffect(() => {
+  React.useLayoutEffect(() => {
     const onKeyDown = (e) => {
       const t = e.target;
       if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
-      if (e.defaultPrevented || isComposingKey(e) || hasOpenModal()) return;
       const key = String(e.key || '').toLowerCase();
+      if (key !== 'a' && key !== 'delete' && key !== 'backspace') return;
+      // 切到内容稿或推文观察时，画布仍挂载在 hidden 容器里。
+      const canvas = canvasRef.current;
+      if (!canvas || canvas.closest('[hidden]') || e.defaultPrevented || isComposingKey(e) || hasOpenModal()) return;
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && key === 'a') {
         if (!list.length) return;
         e.preventDefault();
@@ -1598,11 +1658,16 @@ function CanvasEditor({
         }
         onChange(setImageRunColumns(list, block.uid, columns));
       },
-      splitImageGallery(uid) {
+      splitImageGallery(uid, narrow) {
         const next = splitGallery(list, uid);
         if (next === list) return;
         onChange(next);
-        onNotify?.('success', '已拆分为独立图片');
+        if (narrow) {
+          requestAnimationFrame(() => {
+            const group = new Set(next.filter((item, index) => item !== list[index]).map(item => item.uid));
+            void focusSplitPhoto(canvasRef.current, uid, group);
+          });
+        } else onNotify?.('success', '已拆分为独立图片');
       },
     };
   });
@@ -1668,6 +1733,7 @@ function CanvasEditor({
                 activeRawImgKind={activeRawImg && activeRawImg.uid === block.uid ? activeRawImg.kind : null}
                 themePalette={themePalette}
                 toolbarAnchor={block.uid === selectedUid ? toolbarAnchor : null}
+                onToolbarLayout={block.uid === selectedUid ? recomputeToolbarAnchor : null}
                 actionsRef={blockActionsRef} />);
 
 

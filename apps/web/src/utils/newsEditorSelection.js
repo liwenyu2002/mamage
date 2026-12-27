@@ -1,5 +1,22 @@
 import { articleBlocks } from './newsArticle';
 
+// An image grid is a single insertion target. Its tallest cell may be in
+// any column, so keep the bottom of all preceding blocks as we walk the doc.
+export function editorInsertionGaps(blocks, end) {
+  const gaps = [];
+  let bottom = -Infinity;
+  blocks.forEach((block, index) => {
+    if (block.style !== 'photo' || block.groupStart) {
+      const top = block.groupTop ?? block.top;
+      const previous = index ? bottom : top - 24;
+      gaps.push({ index, pos: block.pos, top: (previous + top) / 2, height: Math.max(4, Math.min(24, top - previous)) });
+    }
+    bottom = Math.max(bottom, block.bottom);
+  });
+  if (blocks.length) gaps.push({ index: blocks.length, pos: end, top: bottom + 12, height: 20 });
+  return gaps;
+}
+
 // DOM offsets are translated back to fresh Markdown tokens, never stale block IDs.
 export function sourceRanges(markdown, start, end) {
   let offset = 0;

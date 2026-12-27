@@ -116,6 +116,44 @@ test('caption edits and explicit removals survive a social cover change and retu
   assert.deepEqual(imageCards(second).map(p => [p.photoId, p.caption]), [[1, ''], [2, '甲 & 乙 [对话]']]);
 });
 
+test('选段保留缩进、全角空行和相邻段间距，跨搜索按原序取用', () => {
+  const { excerptRows, selectedExcerpt } = load('src/utils/newsExcerpt.js');
+  const body = '　　报名通知\r\n　\r\n内部备注\r\n \t\r\n\r\n　　报名通知\n\n';
+  const rows = excerptRows(body);
+  assert.deepEqual(rows.map(row => row.text), ['　　报名通知', '内部备注', '　　报名通知']);
+  const select = (...indices) => selectedExcerpt(body, rows, new Set(indices));
+  assert.equal(select(0), '　　报名通知');
+  assert.equal(select(2, 0), '　　报名通知\n\n　　报名通知');
+  assert.equal(select(2, 1), '内部备注\r\n \t\r\n\r\n　　报名通知');
+  assert.equal(select(2, 0, 1), body);
+  assert.equal(select(), '');
+});
+
+test('追加保留已有空行，按后端 UTF-16 长度计算分隔符和表情', () => {
+  const { appendExcerpt } = load('src/utils/newsExcerpt.js');
+  for (const tail of ['\n\n', '\n\n\n', '\r\n　\r\n', '\n \t\n']) {
+    assert.equal(appendExcerpt('原稿' + tail, '　更新'), '原稿' + tail + '　更新');
+  }
+  assert.equal(appendExcerpt('', '　开头'), '　开头');
+  assert.equal(appendExcerpt('原稿\n', '更新'), '原稿\n\n更新');
+  const body = '甲'.repeat(19997) + '\n\n';
+  assert.equal(appendExcerpt(body, '乙').length, 20000);
+  assert.equal(appendExcerpt(body, '🎓').length, 20001);
+});
+
+test('微博转小红书再转回时，相邻行内话题不重复追加到文末', () => {
+  const { socialNote } = load('src/utils/socialNote.js');
+  const text = '#迎新##校园#开始';
+  const hashtags = ['校园', '迎新', '报名'];
+  let source = { text, hashtags };
+  for (const platform of ['weibo', 'xiaohongshu', 'weibo']) {
+    source = socialNote({ markdownText: source.text,
+      extra: { plainBody: true, hashtags: manuscriptTopics(source) } }, platform);
+    assert.deepEqual(source.inlineHashtags, ['校园', '迎新']);
+    assert.equal(source.body, text + (platform === 'weibo' ? '\n\n#报名#' : '\n\n#报名'));
+  }
+});
+
 test('handoff topics keep the supplied order, with an explicit empty list overriding legacy metadata', () => {
   const legacy = { extra: { hashtags: ['旧话题'] } };
   assert.deepEqual(manuscriptTopics(legacy), ['旧话题']);
@@ -334,6 +372,60 @@ test('社交稿重新选图只补同编号同原片的作者图题，保留主�
   assert.deepEqual(restoreManuscriptCaptions([current], [photo(7, { caption: '图库默认图题' })]), [current]);
 });
 
+test('社交稿重选调序只换图库签名，转稿仍用新授权地址和手写图题', t => {
+  const previous = global.window;
+  global.window = { location: { origin: 'http://localhost' } };
+  t.after(() => { if (previous === undefined) delete global.window; else global.window = previous; });
+  const { restoreManuscriptCaptions } = load('src/utils/manuscriptHandoff.js');
+  const signed = (id, version) => photo(id, { url: '/api/image/' + id + '?v=2&ma=' + version });
+  const old = normalizeManuscriptHandoff({ markdown: '![交流](PHOTO:7)\n\n![合影](PHOTO:9)',
+    photos: [signed(7, 'old'), signed(9, 'old')].map(p => ({ ...p, photographerName: '旧署名' })) });
+  const ordered = [9, 7].map(id => signed(id, 'current'));
+  const checked = restoreManuscriptCaptions(ordered, old.photos);
+  const sent = normalizeManuscriptHandoff({ photos: checked, deliveryPhotoIds: [9, 7], appendUnplaced: true });
+  assert.deepEqual(imageCards(sent).map(p => [p.photoId, p.caption]), [[9, '合影'], [7, '交流']]);
+  assert.deepEqual(sent.photos.map(p => p.url), ordered.map(p => p.url));
+  assert.doesNotMatch(JSON.stringify(sent), /ma=old|旧署名/);
+  for (const url of ['/api/image/9?v=3&ma=current', '/api/image/9?v=2&ma=current&original=1',
+    '/api/image/9?v=2&ma=current#mamage-photo=8', '/outside?v=2&ma=current']) {
+    assert.deepEqual(restoreManuscriptCaptions([photo(9, { url })], old.photos), [photo(9, { url })]);
+  }
+});
+
+test('旧稿只有手写图题时转回图文稿带入原文，主动清空的图题不回填', () => {
+  const result = normalizeManuscriptHandoff({ deliveryPhotoIds: [9, 7], appendUnplaced: true,
+    photos: [photo(7, { caption: '', manuscriptCaption: '旧图题' }), photo(9, { manuscriptCaption: '封面手写' })] });
+  assert.deepEqual(imageCards(result).map(p => [p.photoId, p.caption]), [[9, '封面手写'], [7, '']]);
+});
+
+test('满额素材外手动插入的照片随正文保存，同批接稿后仍能按正文顺序转出', () => {
+  const { retainArticlePhotos, retainSiblingPhotos } = load('src/utils/manuscriptHandoff.js');
+  const pool = Array.from({ length: 30 }, (_, i) => photo(i + 1));
+  const body = { markdownText: '![首图](/api/image/31.jpg)\n\n![旧稿手写](PHOTO:2)', photos: [] };
+  const added = retainArticlePhotos(body, [photo(31)]);
+  assert.deepEqual(added.photos.map(p => p.id), [31]);
+  const channels = { report_brief: added, press_release: { title: '正在替换' },
+    weibo: { markdownText: '快讯', photos: [photo(9)], extra: { deliveryPhotoIds: [3, 9] } },
+    xiaohongshu: { markdownText: '纯文字', photos: [], extra: { deliveryPhotoIds: [] } } };
+  const kept = retainSiblingPhotos(channels, 'press_release', pool);
+  assert.equal(kept.press_release, channels.press_release);
+  assert.deepEqual(kept.weibo.photos.map(p => p.id), [3, 9]);
+  assert.equal(kept.xiaohongshu, channels.xiaohongshu);
+  const reopened = JSON.parse(JSON.stringify(kept.report_brief));
+  const sent = normalizeManuscriptHandoff({ markdown: reopened.markdownText, photos: reopened.photos,
+    deliveryPhotoIds: [], reportUnlinkedImages: true });
+  assert.equal(sent.ok, true);
+  assert.equal(sent.unlinkedImages, undefined);
+  assert.deepEqual(sent.photos.map(p => [p.id, p.manuscriptCaption]), [[31, '首图'], [2, '旧稿手写']]);
+  assert.deepEqual(body.photos, []);
+  assert.deepEqual(added.photos.map(p => p.id), [31]);
+  const full = retainArticlePhotos({ ...body, photos: pool }, [photo(31)]);
+  assert.equal(full.photos.length, 30);
+  assert.deepEqual(full.photos.slice(0, 2).map(p => p.id), [31, 2]);
+  const unlinked = { markdownText: '![未关联](/other#mamage-photo=31)\n\n`![示例](PHOTO:31)`' };
+  assert.equal(retainArticlePhotos(unlinked, [photo(31)]), unlinked);
+});
+
 test('正文和候选池同号时以已核对的正文图为准，不能把候选地址替换为另一版本', () => {
   const input = { target: 'social', photos: [photo(1)], selectedPhotos: [photo(1, { url: '/other' })] };
   const own = normalizeManuscriptHandoff({ ...input, markdown: '![图](PHOTO:1)\n\n![图](/api/image/1.jpg)' });
@@ -346,4 +438,74 @@ test('正文和候选池同号时以已核对的正文图为准，不能把候�
   })] }).read();
   assert.equal(marked.photoReview.code, 'PHOTO_REPEATED');
   assert.equal(handoff(marked, 'social').ok, true);
+});
+
+test('小红书转稿只传独立原片，保留终稿图卡文字，隔离底图、本机文件和待确认话题', () => {
+  const { prepareTransfer } = load('src/utils/manuscriptHandoff.js');
+  const { socialNote } = load('src/utils/socialNote.js');
+  const xhsPages = [
+    { kind: 'card', id: 'card-cover', title: '校园', body: '活动预告\n现场体验', theme: 'paper', photoIds: [64, 13] },
+    { kind: 'local', id: 'never-send', name: '私有海报.jpg', mime: 'image/jpeg', size: 20 },
+    { kind: 'photo', photoId: 21 },
+    { kind: 'card', id: 'card-next', title: '安排', body: '九点集合\n/api/image/64\n![私密](PHOTO:64)', theme: 'ink', photoIds: [] },
+    { kind: 'photo', photoId: 13 },
+  ];
+  const photos = [photo(64), photo(13), photo(21), photo(45)];
+  const content = { title: '校园', markdownText: '活动预告', pendingTopic: '未提交',
+    extra: { xhsPages, plainBody: true, deliveryPhotoIds: [64, 13, 21], hashtags: ['体验'] } };
+  const source = 'xiaohongshu';
+  const note = socialNote(content, source, photos);
+  const data = { source, content, note, photos };
+  assert.equal(prepareTransfer({ ...data, open: false }), null);
+  const result = prepareTransfer({ ...data, open: true });
+  const text = '活动预告\n\n现场体验\n\n安排\n九点集合';
+  assert.equal(result.social.draft.markdown, text);
+  assert.deepEqual(result.social.draft.hashtags, ['体验']);
+  assert.deepEqual(result.video.draft, { name: '小红书笔记', title: '校园', text });
+  for (const { draft } of [result.social, result.article]) {
+    assert.deepEqual(draft.photos.map(p => p.id), [21, 13]);
+    assert.equal(draft.text, text);
+  }
+  assert.deepEqual(imageCards(result.article.draft).map(block => block.photoId), [21, 13]);
+  assert.doesNotMatch(JSON.stringify(result), /card-cover|card-next|never-send|私有|私密|未提交|image\/(64|45)|xhsPages/);
+});
+
+test('无正文图卡可直接转稿和从本机选段，只有本机图片时不生成文案', t => {
+  const { prepareTransfer } = load('src/utils/manuscriptHandoff.js');
+  const { socialNote } = load('src/utils/socialNote.js');
+  const { currentManuscriptSources, currentVideoSources } = load('src/utils/videoManuscripts.js');
+  const { newsDraftKey } = load('src/utils/newsWriterState.js');
+  const source = 'xiaohongshu';
+  const local = { kind: 'local', id: 'private-key', name: '内部名单.png', mime: 'image/png', size: 23 };
+  const card = { kind: 'card', id: 'hidden', theme: 'paper', title: '行程', body: '上车\nfile:///tmp/fixture.png', photoIds: [] };
+  const content = { title: '', markdownText: '', extra: { plainBody: true, hashtags: [], xhsPages: [local, card] } };
+  const previous = global.localStorage;
+  global.localStorage = { getItem: key => key === newsDraftKey(11, 12, source)
+    ? JSON.stringify({ channelContent: { [source]: content }, topicDrafts: { [source]: '待确认' } }) : null };
+  t.after(() => { if (previous === undefined) delete global.localStorage; else global.localStorage = previous; });
+  const transfer = () => prepareTransfer({ source, content, note: socialNote(content, source), open: true, photos: [photo(12)] });
+  const expected = '行程\n上车';
+  const result = transfer();
+  for (const target of ['article', 'social', 'video']) assert.equal(result[target].draft.text, expected);
+  assert.deepEqual(result.social.draft.photos, []);
+  assert.deepEqual(currentManuscriptSources(11, 12, 'weibo').map(row => row.body), [expected]);
+  assert.deepEqual(currentVideoSources(11, 12).map(row => row.body), [expected]);
+  assert.deepEqual(currentVideoSources(11, 13), []);
+  content.extra.xhsPages = [local];
+  assert.deepEqual(currentVideoSources(11, 12), []);
+  assert.deepEqual(transfer(), { article: null, social: null, video: null });
+});
+
+test('普通小红书转稿保留原始文字、链接与选图顺序，畸形图卡不回退到底图', () => {
+  const { prepareTransfer } = load('src/utils/manuscriptHandoff.js');
+  const { socialNote } = load('src/utils/socialNote.js');
+  const source = 'xiaohongshu';
+  const content = { title: '通知', markdownText: '详见 https://example.org', extra: { plainBody: true, deliveryPhotoIds: [9, 7] } };
+  const photos = [photo(7), photo(8), photo(9)];
+  const transfer = () => prepareTransfer({ source, content, note: socialNote(content, source, photos), photos, open: true });
+  const result = transfer();
+  assert.equal(result.video.draft.text, content.markdownText);
+  assert.deepEqual(result.article.draft.photos.map(item => item.id), [9, 7]);
+  content.extra.xhsPages = [{ kind: 'card', photoIds: [9, 7] }];
+  assert.deepEqual(transfer(), {});
 });

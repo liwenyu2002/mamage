@@ -1,0 +1,32 @@
+.mamage-button.news-related-trigger { flex: none; min-width: 34px; padding-inline: 8px; white-space: nowrap; }
+.news-related-trigger .mamage-button-content { gap: 5px; }
+.news-related-hint { margin: 0 0 10px; font-size: 13px; line-height: 1.65; }
+.news-related-list { list-style: none; padding: 0; margin: 0; }
+.news-related-list li + li { border-top: 1px solid var(--glass-line); }
+.news-related-list button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 8px;
+  border: 0;
+  border-radius: 12px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+.news-related-list button:hover { background: var(--glass-control-hover); }
+.news-related-list button:focus-visible { outline: 2px solid var(--glass-focus); outline-offset: -2px; }
+.news-related-info { display: flex; flex-wrap: wrap; gap: 4px 10px; min-width: 0; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.news-related-info strong { flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; font-size: 15px; }
+.news-related-info > span { color: var(--glass-control-muted); }
+.news-related-action { font-size: 13px; font-weight: 600; }
+@media (max-width: 480px) {
+  .news-related-trigger .mamage-button-content > span { display: none; }
+}
+@media (pointer: coarse) {
+  .mamage-button.news-related-trigger { min-height: 40px; min-width: 40px; }
+}

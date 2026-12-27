@@ -8,6 +8,10 @@ const asciiKey = { ...required, collation: 'ascii_bin' };
 const bigId = column('bigint unsigned', required);
 const intId = column('int unsigned');
 const hash = column('char(64)', asciiKey);
+const newsPublications017 = '20261227_017_news_publications.sql';
+const publicationScope = ['organization_id', 'unit_scope_id', 'personal_scope_id'];
+const publicationText = { ...required, collation: 'utf8mb4_unicode_ci' };
+const storedScope = expression => ({ ...column('int unsigned', { extra: 'STORED GENERATED' }), expression });
 
 const contracts = {
   '20261226_009_ai_news_receipts_and_scope.sql': [
@@ -51,6 +55,30 @@ const contracts = {
       asset_id: bigId, image_key: hash, content_hash: hash, bytes: column('mediumblob', required),
     }, key: ['asset_id', 'image_key'], archiveForeignKey: true },
   ],
+  [newsPublications017]: [
+    { table: 'news_publications', columns: {
+      id: column('bigint unsigned', { ...required, extra: 'auto_increment' }),
+      organization_id: column('int unsigned', required),
+      unit_id: intId,
+      created_by: column('int unsigned', required),
+      unit_scope_id: storedScope('coalesce(unit_id,0)'),
+      personal_scope_id: storedScope('case when unit_id is null then created_by else 0 end'),
+      platform: column('varchar(24)', asciiKey),
+      title: column('varchar(160)', publicationText),
+      body: column('mediumtext', publicationText),
+      url: column('varchar(2048)', { ...publicationText, defaultValue: '' }),
+      published_on: column('date'),
+      content_hash: column('binary(32)', required),
+      url_hash: column('binary(32)'),
+      created_at: column('timestamp', { ...required, defaultValue: 'CURRENT_TIMESTAMP', extra: 'DEFAULT_GENERATED' }),
+    }, key: ['id'], uniqueKeys: {
+      uq_news_publication_content: [...publicationScope, 'content_hash'],
+      uq_news_publication_url: [...publicationScope, 'url_hash'],
+    }, indexes: {
+      ix_news_publication_recent: [...publicationScope, 'id'],
+      ix_news_publication_platform: [...publicationScope, 'platform', 'id'],
+    } },
+  ],
 };
 
 async function assertArchiveForeignKey(conn, table, fail) {
@@ -74,7 +102,7 @@ async function assertMigrationSchema(conn, filename, { before = false } = {}) {
   const definitions = contracts[filename];
   if (!definitions) return;
   const fail = object => { throw Error(`Incompatible migration schema: ${object}`); };
-  for (const { table, legacy, columns, key, index = 'PRIMARY', archiveForeignKey } of definitions) {
+  for (const { table, legacy, columns, key, index = 'PRIMARY', uniqueKeys = {}, indexes = {}, archiveForeignKey } of definitions) {
     const [[actualTable]] = await conn.query(`
       SELECT TABLE_TYPE AS tableType, ENGINE AS engine FROM information_schema.TABLES
       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
@@ -86,12 +114,19 @@ async function assertMigrationSchema(conn, filename, { before = false } = {}) {
     if (before && filename === '20261226_009_ai_news_receipts_and_scope.sql') continue;
     const [actualColumns] = await conn.query(`
       SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS nullable,
-             COLUMN_DEFAULT AS defaultValue, COLLATION_NAME AS collation, EXTRA AS extra
+             COLUMN_DEFAULT AS defaultValue, COLLATION_NAME AS collation, EXTRA AS extra,
+             GENERATION_EXPRESSION AS expression
       FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
     `, [table]);
     for (const [name, expected] of Object.entries(columns)) {
-      const actual = actualColumns.find(c => c.name.toLowerCase() === name);
+      let actual = actualColumns.find(c => c.name.toLowerCase() === name);
       if (!actual && before && legacy) continue;
+      if (actual && expected.expression) {
+        // MySQL quotes identifiers and wraps CASE and its predicate in parentheses.
+        const expression = actual.expression?.toLowerCase().replace(/`/g, '').trim().replace(/\s+/g, ' ')
+          .replace(/\s*,\s*/g, ',').replace(/^\((.*)\)$/, '$1').replace('(unit_id is null)', 'unit_id is null');
+        actual = { ...actual, expression };
+      }
       if (!actual || Object.entries(expected).some(([field, value]) => value !== undefined && actual[field] !== value)) {
         fail(table + '.' + name);
       }
@@ -110,11 +145,15 @@ async function assertMigrationSchema(conn, filename, { before = false } = {}) {
         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?
         ORDER BY SEQ_IN_INDEX
       `, [table]);
-      const expected = keys.filter(k => k.indexName.toLowerCase() === index.toLowerCase());
-      if (expected.length !== key.length || expected.some((k, i) => Number(k.position) !== i + 1
-          || k.name?.toLowerCase() !== key[i] || Number(k.nonUnique) !== 0 || k.prefixLength !== null
-          || k.direction !== 'A' || k.type !== 'BTREE' || k.visible !== 'YES')) fail(table + '.' + index);
-      if (!legacy && keys.some(k => k.indexName !== 'PRIMARY' && Number(k.nonUnique) === 0)) {
+      for (const [name, parts] of Object.entries({ [index]: key, ...uniqueKeys, ...indexes })) {
+        const expected = keys.filter(k => k.indexName.toLowerCase() === name.toLowerCase());
+        const nonUnique = Object.hasOwn(indexes, name) ? 1 : 0;
+        if (expected.length !== parts.length || expected.some((k, i) => Number(k.position) !== i + 1
+            || k.name?.toLowerCase() !== parts[i] || Number(k.nonUnique) !== nonUnique || k.prefixLength !== null
+            || k.direction !== 'A' || k.type !== 'BTREE' || k.visible !== 'YES')) fail(table + '.' + name);
+      }
+      if (!legacy && keys.some(k => k.indexName !== 'PRIMARY' && Number(k.nonUnique) === 0
+          && !Object.hasOwn(uniqueKeys, k.indexName.toLowerCase()))) {
         fail(table + ' has an extra unique key');
       }
     }
@@ -122,4 +161,4 @@ async function assertMigrationSchema(conn, filename, { before = false } = {}) {
   }
 }
 
-module.exports = { assertMigrationSchema, schemaCheckedMigrations: Object.keys(contracts) };
+module.exports = { assertMigrationSchema, schemaCheckedMigrations: Object.keys(contracts), newsPublications017 };

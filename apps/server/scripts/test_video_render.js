@@ -129,6 +129,41 @@ test('cuts shorter than a frame do not shift later frames or a following transit
   assert.ok(video.at(-2) > 235 && video.at(-1) < 20, 'the last frame uses the final clip');
 });
 
+test('hard cuts around chained dissolves preserve single frames and MP4 timing through the tail', async t => {
+  const dir = workDir(t);
+  const assetRows = [solidAsset(dir, 'red', 'red'), solidAsset(dir, 'blue', 'blue')];
+  const singleBlue = { assetId: 'blue', inPoint: 0, outPoint: 0.08, speed: 2 };
+  const clips = [
+    { assetId: 'red', inPoint: 0, outPoint: 0.23 },
+    { assetId: 'blue', inPoint: 0, outPoint: 0.17 },
+    { assetId: 'red', inPoint: 0, outPoint: 0.64 },
+    { assetId: 'blue', inPoint: 0, outPoint: 0.64, transition: 'dissolve' },
+    { assetId: 'red', inPoint: 0, outPoint: 0.64, transition: 'dissolve' },
+    singleBlue, { assetId: 'red', inPoint: 0, outPoint: 0.2 }, singleBlue,
+  ];
+  const outputPath = path.join(dir, 'cuts-and-dissolves.mp4');
+  await renderProject({ project: { clips }, assetRows, outputPath, options });
+  const { streams, packets } = JSON.parse(execFileSync(ffprobe, [
+    '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=avg_frame_rate:packet=duration_time',
+    '-of', 'json', outputPath,
+  ], { encoding: 'utf8', timeout: 10000 }));
+  assert.equal(streams[0].avg_frame_rate, '25/1');
+  assert.equal(packets.length, 49);
+  assert.equal(Number(packets.at(-1).duration_time), 0.04);
+
+  // The two 8-frame dissolves meet at frame 26. The last two blue shots last one frame each.
+  const video = renderPixels(outputPath);
+  const frameBytes = 8 * 8 * 3;
+  assert.equal(video.length / frameBytes, 49);
+  for (const [frame, blue] of [[5, 0], [6, 255], [9, 255], [10, 0], [22, 128], [26, 255], [30, 128],
+    [41, 0], [42, 255], [43, 0], [47, 0], [48, 255]]) {
+    const rgb = video.subarray(frame * frameBytes, frame * frameBytes + 3);
+    const expected = [255 - blue, 0, blue];
+    assert.ok(rgb.every((value, i) => Math.abs(value - expected[i]) < 7),
+      `frame ${frame}: got ${Array.from(rgb)}, expected ${expected}`);
+  }
+});
+
 test('exported dissolve blends every pixel with the preview opacity after an off-grid cut', async t => {
   const dir = workDir(t);
   const assetRows = [solidAsset(dir, 'red', 'red'), solidAsset(dir, 'blue', 'blue')];

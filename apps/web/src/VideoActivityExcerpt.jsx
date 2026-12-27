@@ -1,5 +1,5 @@
 import React from 'react';
-import { Button, Toast } from './ui';
+import { Button } from './ui';
 import { ActivityLookup } from './activityDialogs';
 import { ExcerptDialog } from './NewsExcerpt';
 import { readVideoActivityAlbums, readVideoActivityReport, videoActivityReport } from './utils/videoActivitySources';
@@ -7,14 +7,21 @@ import { readVideoActivityAlbums, readVideoActivityReport, videoActivityReport }
 export default function VideoActivityExcerpt({ activityIntent, onAppend }) {
   const direct = videoActivityReport(activityIntent);
   const [lookup, setLookup] = React.useState(false);
-  const [selection, setSelection] = React.useState(null);
+  const [source, setSource] = React.useState(null);
   const [preview, setPreview] = React.useState(null);
   const [error, setError] = React.useState('');
   const pending = React.useRef(null);
   const append = React.useRef(onAppend);
   React.useLayoutEffect(() => { append.current = onAppend; }, [onAppend]);
   React.useLayoutEffect(() => () => pending.current?.abort(), []);
-  const source = selection?.options[selection.index];
+  const body = React.useMemo(() => {
+    if (!preview) return '';
+    // The archive stores paragraphs on single lines after the material header.
+    const text = preview.text.replace(/\r\n/g, '\n');
+    const header = /\n\n存档原文(?:（节选）)?\n/.exec(text);
+    const content = header ? text.slice(header.index + header[0].length) : text;
+    return content.split('\n').filter(line => line.trim() && line.trim() !== preview.url).join('\n\n');
+  }, [preview]);
 
   React.useEffect(() => {
     if (!source) return;
@@ -27,18 +34,10 @@ export default function VideoActivityExcerpt({ activityIntent, onAppend }) {
     return () => controller.abort();
   }, [source]);
 
-  function select(options, index = 0) {
-    pending.current?.abort();
-    pending.current = null;
-    setPreview(null);
-    setError('');
-    setSelection({ options, index });
-  }
-
   function close() {
     pending.current?.abort();
     pending.current = null;
-    setSelection(null);
+    setSource(null);
     setPreview(null);
     setError('');
   }
@@ -53,7 +52,7 @@ export default function VideoActivityExcerpt({ activityIntent, onAppend }) {
       if (controller.signal.aborted) return;
       const latest = await readVideoActivityReport(source, { signal: controller.signal, version: preview.version });
       if (controller.signal.aborted) return;
-      if (!latest.unchanged) {
+      if (latest.unchanged !== true) {
         setPreview(latest);
         setError('报道已更新，请按新版本重新选择段落。');
         return;
@@ -62,7 +61,10 @@ export default function VideoActivityExcerpt({ activityIntent, onAppend }) {
         eventId: source.eventId, assetId: source.assetId, version: preview.version,
         albums: source.projectId ? albums.filter(album => album.projectId === source.projectId) : albums,
       };
-      if (append.current({ text, sourceTitle: preview.title, sourceUrl: preview.url, activity }) !== false) close();
+      if (append.current({ text, sourceTitle: preview.title, sourceUrl: preview.url, activity }) !== false) {
+        close();
+        setLookup(false);
+      }
     } catch (failure) {
       if (!controller.signal.aborted) setError(failure.message || '报道或相册关系无法复核，请重试');
     } finally {
@@ -72,24 +74,12 @@ export default function VideoActivityExcerpt({ activityIntent, onAppend }) {
 
   return <>
     <Button size="small" theme="borderless" onClick={() => setLookup(true)}>从活动报道选段</Button>
-    {direct && <Button size="small" onClick={() => select([direct])}>从带来的报道选段</Button>}
-    {lookup && <ActivityLookup materialLimit={Number.POSITIVE_INFINITY} onClose={() => setLookup(false)}
-      onAppend={(_, sources) => {
-        const options = sources.flatMap(source => {
-          const report = videoActivityReport(source);
-          return report ? [{ ...report, label: source.url }] : [];
-        });
-        if (options.length) select(options);
-        else Toast.info('这项活动暂无可摘录的已确认报道');
-      }} />}
+    {direct && <Button size="small" onClick={() => setSource(direct)}>从带来的报道选段</Button>}
+    {lookup && <ActivityLookup onClose={() => setLookup(false)}
+      onPickReport={report => setSource(videoActivityReport(report))} />}
     {source && <ExcerptDialog key={`${source.eventId}:${source.assetId}:${preview?.version || ''}`}
-      label="选段写视频文案" original={{ label: '活动报道', title: preview?.title, body: preview?.text || '' }}
+      label="选段写视频文案" original={{ label: '活动报道', title: preview?.title, body }}
       replaceLabel="追加到文案" onClose={close} onUse={text => { void confirm(text); return false; }}>
-      {selection.options.length > 1 && <label>选择活动报道
-        <select aria-label="选择活动报道" value={selection.index} onChange={event => select(selection.options, Number(event.target.value))}>
-          {selection.options.map((option, index) => <option key={option.assetId} value={index}>{option.label || `报道 ${option.assetId}`}</option>)}
-        </select>
-      </label>}
       {error && <p role="alert">{error}</p>}
       {!preview && !error && <p role="status">正在加载已确认报道…</p>}
       {preview && <>

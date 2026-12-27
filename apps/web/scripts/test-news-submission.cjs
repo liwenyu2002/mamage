@@ -40,8 +40,16 @@ async function bundle() {
           return result?.batchId ?? null;
         };
         if (location.search === '?chat') {
-          createRoot(document.getElementById('root')).render(<NewsDraftChat article={article} selection={selection}
-            storageKey="${chatKey}" />);
+          function Draft() {
+            const [draft, setDraft] = React.useState(article);
+            return <>
+              <input aria-label="稿件标题" value={draft.title} onChange={e => setDraft({ ...draft, title: e.target.value })} />
+              <textarea aria-label="稿件正文" value={draft.markdown} onChange={e => setDraft({ ...draft, markdown: e.target.value })} />
+              <NewsDraftChat article={draft} selection={selection} storageKey="${chatKey}"
+                onApply={({ title, markdown }) => setDraft({ title, markdown })} />
+            </>;
+          }
+          createRoot(document.getElementById('root')).render(<Draft />);
         }
       ` : null,
     }],
@@ -311,6 +319,51 @@ test('paid news submissions keep a durable, scoped request ID', { timeout: 25000
     });
     await assert.rejects(page.evaluate(() => window.start()), /登录账号已切换/);
     assert.deepEqual(posts, []);
+  });
+
+  await t.test('a pending revision survives whitespace edits until the exact manuscript is restored', async t => {
+    const reply = Promise.withResolvers();
+    let plan;
+    const open = await fixture(t, async route => {
+      if (route.request().method() === 'POST') {
+        plan = route.request().postDataJSON().source;
+        plan.blocks[0].text = plan.blocks[0].text.replace('学生参观校园。', '学生走进校园。');
+        return route.fulfill({ status: 202, json: {} });
+      }
+      await reply.promise;
+      return route.fulfill({ json: { status: 'succeeded', result: { plan } } });
+    }, '?chat');
+    const page = await open();
+    const title = page.getByLabel('稿件标题'), body = page.getByLabel('稿件正文');
+    const resume = page.getByRole('button', { name: '查看修改建议' });
+    const apply = page.getByRole('button', { name: '采用修改' });
+    const saved = () => page.evaluate(key => JSON.parse(localStorage.getItem(key)).proposal?.markdown, chatKey);
+    await page.getByRole('button', { name: '润色', exact: true }).click();
+    await page.getByText('后台改稿中').waitFor();
+    await page.keyboard.press('Escape');
+    await title.fill('活动 ');
+    reply.resolve();
+    await resume.click();
+    assert.equal(await apply.isDisabled(), true, 'a trailing title space prevents adoption');
+    assert.equal(await title.inputValue(), '活动 ');
+    assert.equal(await body.inputValue(), article);
+    const revised = article.replace('学生参观校园。', '学生走进校园。') + '\n';
+    assert.equal(await saved(), revised);
+
+    await page.keyboard.press('Escape');
+    await title.fill('活动');
+    await body.fill(article + ' ');
+    await resume.click();
+    assert.equal(await apply.isDisabled(), true, 'a trailing body space also prevents adoption');
+    assert.equal(await body.inputValue(), article + ' ');
+    assert.equal(await saved(), revised);
+
+    await page.keyboard.press('Escape');
+    await body.fill(article);
+    await resume.click();
+    await apply.click();
+    assert.equal(await body.inputValue(), revised);
+    assert.equal(await saved(), undefined);
   });
 
   await t.test('long revision cannot POST with a full draft store and recovers a lost POST via its original ID', async t => {

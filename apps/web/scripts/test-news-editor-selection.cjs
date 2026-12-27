@@ -240,10 +240,12 @@ async function verifyInputHistory({ base, newContext }, mobile) {
       await page.keyboard.press('Shift+ArrowLeft');
       await page.keyboard.press('Shift+ArrowLeft');
       await afterLayout(page);
+      await assertRange(subtitle, 6, 4);
       await page.keyboard.insertText('践');
       await afterLayout(page);
       await page.keyboard.press('ArrowLeft');
       await afterLayout(page);
+      await assertRange(subtitle, 4);
       await composePinyin(page, 'shi', '实');
       await step();
       await assertRange(subtitle, 4);

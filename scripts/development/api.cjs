@@ -3,7 +3,7 @@ const http = require('node:http');
 const { serverRequire, init, socket, version, catalog } = require('./paths.cjs');
 const { localStorage } = require('./storage.cjs');
 const { indexFile } = require('./reports.cjs');
-const { installArticleSources } = require('./article-sources.cjs');
+const { installArticleSources, localWebReview } = require('./article-sources.cjs');
 
 init();
 const profile = version(process.env.MAMAGE_DEV_PROFILE);
@@ -38,7 +38,13 @@ intel.configuredFeeds = () => feeds;
 const storage = serverRequire('./lib/cos_storage');
 Object.assign(storage, localStorage(profile, storage));
 process.env.ACTIVITY_REPORTS_FILE = fs.existsSync(indexFile(profile)) ? indexFile(profile) : '';
-installArticleSources(profile, catalog(profile).article);
+process.env.ACTIVITY_WEB_ENABLED = '0';
+let review;
+try { review = localWebReview(profile); } catch {
+  console.error('[activity-web] 本地报道快照无效，已停用网页候选读取');
+}
+if (review) serverRequire('./lib/activity_web_config').configuredReviewScopes = () => review.scopes;
+installArticleSources(profile, catalog(profile).article, serverRequire, review?.pages);
 
 const { app, runtime } = serverRequire('./app');
 const server = http.createServer((req, res) => {

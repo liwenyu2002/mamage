@@ -12,6 +12,7 @@ import { Button, SegmentedControl } from '../../src/ui';
 import { newsDraftKey } from '../../src/utils/newsWriterState';
 import { THEME_PRESETS } from '../../src/wechat/themes';
 import GalleryStylePreview from './news-gallery-styles';
+import imageIds from './news-image-ids.json';
 
 const params = new URLSearchParams(location.search);
 const offlineUsability = params.get('fixture') === 'usability';
@@ -19,11 +20,11 @@ let userId = Number(params.get('user')) || 900003;
 let workspaceId = Number(params.get('workspace')) || 900003;
 const backendKey = `news-usability-fixture:${userId}:${workspaceId}`;
 const album = { id: 9101, projectName: '学生实践交流', eventDate: '2026-10-24', photoCount: 43, coverThumbUrl: '/__news-qa/images/1681.jpg' };
-const imageIds = [1681,1682,1683,1685,1686,1687,1688,1689,1691,1693,1695,1696];
 const photos = Array.from({ length: 43 }, (_, i) => ({ id: 9201 + i, projectId: album.id,
   url: `${i === 0 ? window.location.origin : ''}/__news-qa/images/${imageIds[i % imageIds.length]}.jpg?original=1${i === 0 ? '&label=%28A%26B%29' : ''}`,
   thumbUrl: `/__news-qa/images/${imageIds[i % imageIds.length]}.jpg`,
   description: '活动现场交流画面', photographerName: '校园资料组', faceNames: ['待确认候选'], type: i === 10 ? 'video' : 'normal' }));
+const sourcePhotos = [...photos, ...(window.__newsGalleryPhotos || [])];
 const nativeFetch = window.fetch.bind(window);
 let liveRevision = false;
 let liveBackend = false;
@@ -100,7 +101,7 @@ window.fetch = async (url, options = {}) => {
     if (new Headers(options.headers).get('X-Mamage-Unit-Id') !== String(workspaceId)) return json({}, 403);
     const { photoIds } = JSON.parse(options.body);
     const items = window.__denyMaterialSource ? [] : photoIds.flatMap(id => {
-      const photo = photos.find(item => item.id === id && item.type !== 'video');
+      const photo = sourcePhotos.find(item => item.id === id && item.type !== 'video');
       return photo ? [{ ...photo, projectTitle: album.projectName, eventDate: album.eventDate,
         url: photo.url + '&fresh=1', description: '编辑刚核实的活动现场画面', descriptionSource: 'editor',
         tags: ['活动'], tagsSource: 'ai' }] : [];
@@ -110,7 +111,7 @@ window.fetch = async (url, options = {}) => {
   const detail = /^\/api\/photos\/(\d+)$/.exec(pathname);
   if (detail) {
     if (new Headers(options.headers).get('X-Mamage-Unit-Id') !== String(workspaceId)) return json({}, 403);
-    const photo = photos.find(item => String(item.id) === detail[1]);
+    const photo = sourcePhotos.find(item => String(item.id) === detail[1]);
     if (!photo || window.__denyMaterialSource) return json({}, 404);
     return json({ ...photo, url: photo.url + '&fresh=1', description: '编辑刚核实的活动现场画面', descriptionSource: 'editor',
       tags: ['活动'], tagsSource: 'ai' });

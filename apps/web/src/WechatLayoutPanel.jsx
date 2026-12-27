@@ -8,26 +8,30 @@ import { Button, Modal, TextArea, SegmentedControl } from './ui';
 import { IconSparkleAI, IconChevronLeft } from './ui/icons';
 import { request } from './services/request';
 import { pollEditorJob } from './services/editorJobPolling';
-import { THEME_PRESETS, WECHAT_THEMES, BUILTIN_BLOCKS_BY_ID, applyBlock } from './wechat/themes';
+import { THEME_PRESETS, WECHAT_THEMES, BUILTIN_BLOCKS_BY_ID, applyBlock, paragraphTypography } from './wechat/themes';
 import { normalizeLayoutLibrary, templateLayout, captureStyleSource, buildStyleTrial, mergeContentIntoLayout, layoutArtwork, materializeLayout } from './utils/wechatWorkflow';
 import { docToPreview, docToPlainText } from './wechat/docModel';
 import { escapeHtml } from './utils/escapeHtml';
 import { imageRuns } from './wechat/imageGroups';
 import { wechatSampleReference } from './wechat/sampleReferences';
 
-function sampleHeading(source) {
+function templateExcerpt(source) {
   const block = source.doc.find(item => (item.type === 'h2' || item.type === 'h3') && item.content?.trim());
   const text = (block ? docToPlainText([block]) : source.title || '').replace(/\s+/gu, ' ').trim();
-  const chars = Array.from(text || '活动纪实');
-  return chars.length > 16 ? chars.slice(0, 15).join('') + '…' : text || '活动纪实';
+  const paragraph = source.doc.find(item => item.kind === 'para' && item.html?.trim());
+  return { title: text && text.length <= 32 ? text : '小标题示例',
+    body: paragraph ? docToPlainText([paragraph]).slice(0, 80) : '' };
 }
 
-const HeadingSample = React.memo(function HeadingSample({ heading, title, accent }) {
+const TemplateSample = React.memo(function TemplateSample({ heading, excerpt, style }) {
   // Treat draft text as literal text, even when it contains markup or theme slots.
-  const content = escapeHtml(title).replace(/\{/g, '&#123;');
-  const sample = heading && DOMPurify.sanitize(applyBlock(heading, { content, accent }),
+  const content = escapeHtml(excerpt.title).replace(/\{/g, '&#123;');
+  const sample = heading && DOMPurify.sanitize(applyBlock(heading, { content, accent: style?.accent || THEME_PRESETS.minimal.accent }),
     { FORBID_TAGS: ['button', 'input', 'a', 'img', 'video', 'audio'], RETURN_DOM_FRAGMENT: true });
-  return <PreviewBody aria-hidden="true" className="wechat-template-sample" value={sample} />;
+  return <div aria-hidden="true" className="wechat-template-sample">
+    <PreviewBody value={sample} />
+    {excerpt.body && <p style={{ ...paragraphTypography(style?.body || style), marginBottom: 0 }}>{excerpt.body}</p>}
+  </div>;
 });
 
 const readReceipt = key => key ? JSON.parse(localStorage.getItem(key) || 'null') : null;
@@ -74,15 +78,14 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
   }, [active, trial, accent, previewAccent]);
   const base = React.useMemo(() => {
     if (!active || !existing?.sourceDocument?.markdown) return null;
-    try { return existing.sourceDocument.markdown === confirmed.article.markdown
-      ? { ...existing, title: confirmed.source.title } : mergeContentIntoLayout(confirmed, existing); }
+    try { return mergeContentIntoLayout(confirmed, existing); }
     catch (failure) {
       if (failure.code !== 'PHOTO_EDIT_CONFLICT') return { failure };
       return { ...mergeContentIntoLayout(confirmed, existing, true), photoConflict: true };
     }
   }, [active, confirmed, existing]);
   const source = React.useMemo(() => base?.doc ? captureStyleSource(base.doc, base.title) : confirmed.source, [base, confirmed]);
-  const example = React.useMemo(() => sampleHeading(source), [source]);
+  const example = React.useMemo(() => templateExcerpt(source), [source]);
   React.useEffect(() => { setTrial(null); }, [active, confirmed]);
   React.useEffect(() => {
     if (!observed.loading) return undefined;
@@ -94,7 +97,7 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
       if (base?.failure) throw base.failure;
       const layout = base ? buildStyleTrial(base, { source, plan, library })
         : materializeLayout(confirmed, plan, library);
-      if (kind === 'template') layout.sourceDocument = { ...layout.sourceDocument, layoutSample };
+      if (kind === 'template') layout.sourceDocument = { ...layout.sourceDocument, layoutSample, styleSelectionId: selectedId };
       setTrial({ layout: layoutArtwork(layout, assets || [], setId), kind, receipt });
       setAccent(plan.accent); setPreviewAccent(plan.accent); setCompare('trial'); setError('');
     } catch (failure) { setError(failure.message || '无法试排，原稿未改变'); }
@@ -267,6 +270,14 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
   });
   const showPresets = builtIn || (!observed.templates.length && (slowLibrary || !observed.loading));
   const preset = builtIn?.key || 'minimal';
+  const selectedId = selectedTemplate?.id ?? 'preset-' + preset;
+  const card = (id, name, headingId, style, detail) => (
+    <button type="button" key={id} aria-pressed={selectedId === id} onClick={() => setTemplate(id)}>
+      <span className="wechat-template-name">{name}{selectedId === id && <strong aria-hidden="true">✓ 已选</strong>}</span>
+      <TemplateSample heading={observed.library[headingId] || BUILTIN_BLOCKS_BY_ID[headingId]} excerpt={example} style={style} />
+      <small>{existing?.sourceDocument?.styleSelectionId === id && <strong>已用 · </strong>}{detail}</small>
+    </button>
+  );
   const brandAssets = observed.brandImageSets.find(set => set.id === brandSetId)?.assets || [];
   const assetChecked = asset => assetSelections[asset.id] ?? (brandChoice !== null || !savedAssets.length || savedAssets.some(item => item.id === asset.id));
   const selectedAssets = brandChoice === null && savedAssets.length
@@ -305,31 +316,18 @@ export default function WechatLayoutPanel({ headers, confirmed, current, existin
     <SegmentedControl label="排版方式" value={choice} options={[{ value: 'template', label: '已有模板' }, { value: 'ai', label: 'AI 排版' }]}
       onChange={setChoice} />
     <p className="wechat-layout-hint">{choice === 'template'
-      ? '先试排整篇，确认后再应用。'
+      ? '选中模板后，点「整篇试排」预览，确认后再应用。'
       : '按内容稿与下方风格描述让模型生成排版；失败不会覆盖现有排版稿。'}</p>
     {groups.length ? <div className="wechat-image-layout"><span>{groups.map(run => `${run.items.length} 图组`).join(' · ')}</span></div> : null}
     {choice === 'template' ? <>
       {observed.loading && slowLibrary ? <p role="status">正在读取观察库，可先试用内置样式</p> : observed.error ? <p role="status">{observed.error}，可使用内置样式</p>
         : null}
       <div className="wechat-layout-templates">
-      {observed.templates.map(item => {
-        const heading = observed.library[item.styleIds.h2] || BUILTIN_BLOCKS_BY_ID[item.styleIds.h2];
-        return <button type="button" key={item.id} aria-pressed={selectedTemplate?.id === item.id} onClick={() => setTemplate(item.id)}>
-          <span className="wechat-template-name">{item.name}</span>
-          <HeadingSample heading={heading} title={example} accent={item.base?.accent || THEME_PRESETS.minimal.accent} />
-          <small>{item.count > 1 ? `系列 · ${item.count} 篇 · ${item.sourceTitle}` : item.sourceAccount ? `${item.sourceAccount} · 推文观察库` : '推文观察库'}{item.imageGroup ? ' · 组图' : ''}</small>
-        </button>;
-      })}
-      {showPresets && WECHAT_THEMES.map(theme => {
-        const heading = BUILTIN_BLOCKS_BY_ID[THEME_PRESETS[theme.key].h2];
-        return <button type="button" key={theme.key} aria-pressed={!selectedTemplate && theme.key === preset}
-          onClick={() => setTemplate('preset-' + theme.key)}>
-          <span className="wechat-template-name">{theme.name}</span>
-          <HeadingSample heading={heading} title={example} accent={theme.accent} />
-          <small>内置样式</small>
-        </button>;
-      })}
-    </div>
+        {observed.templates.map(item => card(item.id, item.name, item.styleIds.h2, item.base, <>
+          {item.count > 1 ? `系列 · ${item.count} 篇 · ${item.sourceTitle}` : item.sourceAccount ? `${item.sourceAccount} · 推文观察库` : '推文观察库'}{item.imageGroup ? ' · 组图' : ''}
+        </>))}
+        {showPresets && WECHAT_THEMES.map(({ key, name }) => card('preset-' + key, name, THEME_PRESETS[key].h2, THEME_PRESETS[key], '内置样式'))}
+      </div>
       {layoutSample && <a href={layoutSample.sourceUrl} target="_blank" rel="noreferrer">查看样稿原文</a>}
     </> : <div className="wechat-layout-brief">
       <label htmlFor="wechat-style-brief">想要什么风格？</label>

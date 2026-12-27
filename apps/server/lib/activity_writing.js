@@ -2,7 +2,7 @@ const activities = require('./activity_assets');
 const dao = require('./queries/activity_writing');
 const { unitRoleAllows } = require('./access_policy');
 const { id, materialText } = require('./activity_values');
-const { hash, invalid } = require('./wechat_monitor_content');
+const { hash, invalid, parsed } = require('./wechat_monitor_content');
 const { recoverPinnedArchiveText } = require('./activity_article_archive');
 
 async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
@@ -52,17 +52,41 @@ async function forPhotos(db, ctx, photoIds, { requireAll = false } = {}) {
   };
 }
 
+// Older archives flattened image alt into the text index. Inspect only the
+// selected sources, in one batch. A single line longer than the 256-character
+// alt limit cannot have come from that projection.
+async function originalTexts(db, scope, eventId, rows) {
+  const ids = rows.filter(({ archiveText }) => archiveText?.trim() &&
+    (archiveText.length <= 256 || archiveText.includes('\n'))).map(row => row.assetId ?? row.id);
+  const [legacy] = ids.length ? await db.query(`SELECT a.id AS assetId,c.blocks AS altBlocks
+    FROM activity_assets a JOIN activity_events e ON e.id=a.event_id
+    JOIN activity_article_archives c ON c.asset_id=a.id
+    WHERE e.scope_key=? AND e.id=? AND a.state='linked' AND a.id IN (?)
+      AND JSON_CONTAINS_PATH(c.blocks,'one','$[*].alt')`, [scope, eventId, ids]) : [[]];
+  const byId = new Map(legacy.map(row => [Number(row.assetId), parsed(row.altBlocks, [])]));
+  return new Map(rows.map(row => {
+    const assetId = Number(row.assetId ?? row.id);
+    return [assetId, originalText(row, byId.get(assetId))];
+  }));
+}
+
 // Keep the checked archive and its limitations identical in the writer and the fact checker.
 async function archivedSources(db, ctx, eventId, assetIds) {
   const rows = await dao.confirmedTexts(db, ctx.scope, eventId, assetIds);
-  return new Map(rows.map(saved => [Number(saved.assetId), originalText(saved)]));
+  return originalTexts(db, ctx.scope, eventId, rows);
 }
 
-function originalText(saved) {
-  const archived = Boolean(saved.archiveText?.trim());
+function originalText(saved, blocks) {
+  let { archiveText } = saved;
+  // Keep independently edited text and the stored version digest intact.
+  if (Array.isArray(blocks) && blocks.some(block => block?.type === 'image' && block.alt) &&
+      blocks.map(block => block?.text || block?.alt).filter(Boolean).join('\n') === archiveText) {
+    archiveText = blocks.filter(block => block?.type !== 'image').map(block => block?.text).filter(Boolean).join('\n');
+  }
+  const archived = Boolean(archiveText?.trim());
   const recovery = !archived && !saved.revisionText?.trim() && saved.savedBlocks
     ? recoverPinnedArchiveText(saved) : null;
-  const original = archived ? saved.archiveText : recovery?.original || saved.revisionText;
+  const original = archived ? archiveText : recovery?.original || saved.revisionText;
   return { original, hasOriginal: Boolean(original?.trim()),
     partial: archived ? Boolean(saved.partial) : Boolean(recovery?.partial) };
 }
@@ -115,7 +139,8 @@ async function material(db, ctx, eventId, query = {}) {
   }
   const asset = await dao.confirmedMaterial(db, ctx.scope, event.id, assetId);
   if (!asset) throw reportMissing();
-  const { original, hasOriginal, partial } = originalText(asset);
+  const texts = await originalTexts(db, ctx.scope, event.id, [asset]);
+  const { original, hasOriginal, partial } = texts.get(assetId);
   let text = materialText(event, [asset]);
   if (hasOriginal) text += '\n\n' + (partial ? '存档原文（节选）' : '存档原文') + '\n' + original;
   return { text, title: asset.title, url: asset.url, hasOriginal, partial, stale: Boolean(asset.stale),

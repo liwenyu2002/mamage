@@ -98,6 +98,10 @@ test('related albums are compact, keyboard accessible and isolated by query and 
     return image.width === image.parentElement.clientWidth && image.height === image.parentElement.clientHeight;
   }));
   await page.keyboard.press('Tab');
+  const preview = region.getByRole('button', { name: '预览相册', pressed: false });
+  assert.ok(await preview.evaluate(button => button === document.activeElement));
+  await page.keyboard.press('Tab');
+  assert.ok(await toggle.evaluate(button => button === document.activeElement));
   await page.keyboard.press('Enter');
   await collapse.waitFor();
   assert.equal(await items.count(), 6);

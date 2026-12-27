@@ -71,7 +71,7 @@ async function main() {
       try {
         await page.goto(base + '/?channel=wechat');
         await page.getByText('真实 AI 后端 · 独立测试数据库 · 不写入生产数据', { exact: true }).waitFor();
-        const material = page.getByRole('textbox', { name: /^(写作材料|详细信息补充)$/ });
+        const material = page.locator('#news-source-material');
         await material.fill('青禾实验中学于10月25日在报告厅举行星河项目分享会。学生介绍校园观察记录和整理资料的过程，教师现场点评，师生讨论下一步如何改进记录方法。不要虚构人数、领导讲话或获奖成果。');
         await page.getByRole('button', { name: '选择参考文章', exact: true }).click();
         const references = page.getByRole('dialog').filter({ hasText: '选择参考文章' });

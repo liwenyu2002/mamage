@@ -1,5 +1,5 @@
 import React from 'react';
-import { ChevronDown, Clapperboard, FileText } from 'lucide-react';
+import { ChevronDown, Clapperboard, FileText, Images, MessageCircle, Newspaper, Table2, Rss } from 'lucide-react';
 import { GlassDropdownMenu, GlassDropdownMenuContent, GlassDropdownMenuTrigger } from './components/liquid-glass/glass-dropdown-menu';
 import {
   GlassMenuGroup,
@@ -12,12 +12,21 @@ import {
 import './MediaStudioNav.css';
 import { setMediaStudioStationSlot } from './mediaStudioStationSlot';
 import { getNavigation, navigate } from './utils/navigation';
+import { videoPublicationPlatforms } from './utils/videoPublicationPlatforms.mjs';
 
 const PRELOAD_DELAY = 180;
+const iconByChannel = { xiaohongshu: Images, weibo: MessageCircle, press_release: Newspaper,
+  report_brief: Table2, video_editor: Clapperboard };
 
 export default function MediaStudioNav({ platforms, active, monitorPath, onSelect, onPreload }) {
   const menuLabelId = React.useId();
-  const ActiveIcon = active.editor === 'video' ? Clapperboard : FileText;
+  const ActiveIcon = iconByChannel[active.key] || FileText;
+  const video = platforms.find(platform => platform.editor === 'video');
+  const openVideoCopy = platform => {
+    cancelPreload();
+    if (active.editor === 'video') getNavigation().setView('videoPublication', platform);
+    else if (navigate(video.path, { initialViews: { videoPublication: platform } })) onSelect(video);
+  };
   const intent = React.useRef(null);
   const cancelPreload = React.useCallback(platform => {
     if (!intent.current || (platform && intent.current.platform !== platform)) return;
@@ -38,7 +47,7 @@ export default function MediaStudioNav({ platforms, active, monitorPath, onSelec
   };
 
   const option = (platform) => {
-    const Icon = platform.editor === 'video' ? Clapperboard : FileText;
+    const Icon = iconByChannel[platform.key] || FileText;
     return (
       <GlassMenuRadioItem key={platform.key} label={platform.label} value={platform.key} closeOnSelect
         onPointerEnter={event => { if (event.pointerType !== 'touch') schedulePreload(platform); }}
@@ -58,6 +67,7 @@ export default function MediaStudioNav({ platforms, active, monitorPath, onSelec
         )}>
         <Icon aria-hidden="true" />
         {platform.label}
+        {platform.task && <small aria-hidden="true">{platform.task}</small>}
       </GlassMenuRadioItem>
     );
   };
@@ -76,16 +86,24 @@ export default function MediaStudioNav({ platforms, active, monitorPath, onSelec
           <span id={menuLabelId} hidden>切换编辑类型</span>
           <GlassMenuRadioGroup name="media-platform" value={active.key}>
             <GlassMenuGroup>
-              <GlassMenuLabel>文本内容</GlassMenuLabel>
+              <GlassMenuLabel>图文创作</GlassMenuLabel>
               {platforms.filter(platform => platform.editor !== 'video').map(option)}
               {monitorPath && <GlassMenuItem label="推文观察" onSelect={() => { navigate(monitorPath); }}>
-                <FileText aria-hidden="true" />推文观察
+                <Rss aria-hidden="true" />推文观察
               </GlassMenuItem>}
             </GlassMenuGroup>
             <GlassMenuSeparator />
-            <GlassMenuGroup aria-label="视频">
-              {platforms.filter(platform => platform.editor === 'video').map(option)}
-            </GlassMenuGroup>
+            {video && <GlassMenuGroup aria-label="视频">
+              <GlassMenuLabel>视频创作</GlassMenuLabel>
+              {option(video)}
+              {Object.entries(videoPublicationPlatforms).map(([key, name]) => {
+                const title = key === 'xiaohongshu' ? '小红书视频' : name;
+                return <GlassMenuItem key={key} label={title} onSelect={() => openVideoCopy(key)}>
+                  <Clapperboard aria-hidden="true" />{title}
+                  <small aria-hidden="true">{{ wechat: '报道与署名', douyin: '开场与互动', xiaohongshu: '封面与看点' }[key]}</small>
+                </GlassMenuItem>;
+              })}
+            </GlassMenuGroup>}
           </GlassMenuRadioGroup>
         </GlassDropdownMenuContent>
       </GlassDropdownMenu>

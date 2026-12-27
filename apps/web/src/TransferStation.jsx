@@ -174,9 +174,8 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
   const [dragOver, setDragOver] = React.useState(false);
   const [isDraggingPhoto, setIsDraggingPhoto] = React.useState(false);
   const isMobile = useMaxWidth(900);
-  const studioSlot = useMediaStudioStationSlot();
-  const inStudioNav = compactStudio && isMobile;
-  const studioAnchor = inStudioNav ? studioSlot : null;
+  const studioAnchor = useMediaStudioStationSlot();
+  const verticalPanel = isMobile || Boolean(studioAnchor);
   const supportsDraftDrag = enableDraftPhotoDrag && !isMobile && canDragStationPhotos();
   const canDragDraftPhotos = supportsDraftDrag && items.some(photo => getMediaKind(photo) === 'image' && normalizeNewsPhoto(photo));
   const shareExpiryOptions = React.useMemo(() => [
@@ -205,13 +204,13 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
 
   React.useLayoutEffect(() => {
     const panel = panelRef.current;
-    if (!open || !panel || isMobile) return undefined;
+    if (!open || !panel || verticalPanel) return undefined;
     const measure = () => setPanelHeight(panel.offsetHeight);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(panel);
     return () => observer.disconnect();
-  }, [open, view, isMobile, hideLauncher]);
+  }, [open, view, verticalPanel, hideLauncher]);
 
   const changeView = React.useCallback(next => {
     if (next === view) return;
@@ -606,8 +605,8 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
   const above = top - viewport.top - 22;
   const below = viewport.bottom - top - size - 22;
   const panelBelow = below > above;
-  const maxPanelHeight = isMobile ? Math.max(0, panelBelow ? below : above)
-    : Math.max(0, Math.min(480 * zoom, viewport.height * 0.7, viewport.height - 24));
+  const availableHeight = verticalPanel ? (panelBelow ? below : above) : viewport.height - 24;
+  const maxPanelHeight = Math.max(0, isMobile ? availableHeight : Math.min(480 * zoom, viewport.height * 0.7, availableHeight));
   const paintHeight = Math.min(panelHeight * zoom, maxPanelHeight);
   const panelTop = Math.min(
     Math.max(viewport.top + 12, top + (size - paintHeight) / 2),
@@ -616,23 +615,25 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
   const panelStyle = {
     '--station-visible-width': `${Math.max(0, (viewport.width - 24) / zoom)}px`,
     maxHeight: maxPanelHeight / zoom,
-    ...(isMobile
+    ...(verticalPanel
       ? (panelBelow ? { top: 'calc(100% + 10px)' } : { bottom: 'calc(100% + 10px)' })
       : { top: (panelTop - top) / zoom }),
   };
 
   const dropProps = { onDragOver: handleDragOver, onDragLeave: handleDragLeave, onDrop: handleDrop };
-  const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${inStudioNav ? ' is-studio-nav' : ''}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
+  const launcher = <div className={`station-launcher ${isMobile ? 'is-mobile' : 'is-desktop'}${studioAnchor ? ' is-studio-nav' : ''}${dragOver ? ' is-drag-over' : ''}${isDraggingPhoto ? ' is-dragging' : ''}`}
     data-transfer-station-root="1" data-dock-side={side} data-dock-auto={dock.automatic} style={dockStyle} {...dropProps}>
-    {canDragDraftPhotos && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
+    {canDragDraftPhotos && !studioAnchor && <span className="station-dock-grip" title="拖动中转站位置" aria-hidden="true" {...launcherProps}>
       <GripVertical size={16} />
     </span>}
     {isMobile ? <GlassButton ref={triggerRef} className="station-trigger" title="中转站" pull={false} tempo="quick"
+      material={studioAnchor ? 'tinted' : 'clear'}
       aria-label="中转站菜单" aria-controls={open ? panelId : undefined} aria-expanded={open}
       onClick={() => open ? hideMenu() : setOpen(true)} draggable={false} {...launcherProps}>
       {open ? <X aria-hidden="true" /> : <Archive aria-hidden="true" />}
       <span className="station-count">{count}</span>
     </GlassButton> : <GlassDropdownMenuTrigger ref={triggerRef} className="station-trigger" title="中转站"
+      data-glass-fill={studioAnchor ? '' : undefined}
       aria-label="中转站" aria-description={stationMediaSummary} draggable={canDragDraftPhotos}
       onDragStart={canDragDraftPhotos ? handleStationDragStart : undefined}
       {...(canDragDraftPhotos ? {
@@ -682,10 +683,12 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
     </section>}
   </div>;
 
+  // Only the launcher belongs to the navigation bar. Keep dialogs and downloads on the body.
+  const placedLauncher = studioAnchor ? ReactDOM.createPortal(launcher, studioAnchor) : launcher;
   if (isMobile) return ReactDOM.createPortal(<>
     {resumedTaskTray}{shareLinkDialog}
-    {!inStudioNav && <div className="station-shade" data-open={open} aria-hidden="true" />}
-    {inStudioNav ? studioAnchor && ReactDOM.createPortal(launcher, studioAnchor) : launcher}
+    {!compactStudio && !studioAnchor && <div className="station-shade" data-open={open} aria-hidden="true" />}
+    {(!compactStudio || studioAnchor) && placedLauncher}
   </>, document.body);
 
   return ReactDOM.createPortal(<>
@@ -695,11 +698,11 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
         if (next && view !== 'preview') setOpen(true);
         else if (!clearConfirmation.current && !albumCopyPending) hideMenu();
       }}>
-      {launcher}
+      {placedLauncher}
       <GlassDropdownMenuContent ref={menuRef} className="mamage-scrollable-glass-menu transfer-station-menu"
         aria-labelledby={menuLabelId}
         finalFocus={view === 'preview' ? 'none' : 'trigger'}
-        side={side === 'left' ? 'right' : 'left'} align="start" collisionPadding={8}
+        side={studioAnchor ? 'bottom' : side === 'left' ? 'right' : 'left'} align={studioAnchor ? 'end' : 'start'} collisionPadding={8}
         data-transfer-station-root="1" {...dropProps}
         onKeyDownCapture={event => {
           if (view !== 'expiry' || event.key !== 'Escape' || event.isComposing) return;

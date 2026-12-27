@@ -751,6 +751,29 @@ export function replaceRawImgSrc(html, imgIndex, newSrc) {
 // 文档序」同一口径，保证点击命中的下标与字符串替换的下标一致。
 // ---------------------------------------------------------------------------
 const BG_URL_RE = /background-image\s*:\s*[^;}"']*url\(\s*['"]?([^)'"]+)/i;
+export const COPY_IMAGE_SRC = /^(?:https?:\/\/|\/(?!\/)|data:image\/(?:png|jpeg|webp|gif);base64,)/i;
+export const BACKGROUND_IMAGE = /(?:^|;)\s*background-image\s*:\s*url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)\s*(?:!important\s*)?(?=;|$)/i;
+export const RAW_CROP_STYLE = /(?:^|;)\s*background-(?:size|position)\s*:/i;
+
+export function backgroundPhoto(node) {
+  const match = BACKGROUND_IMAGE.exec(node.getAttribute('style') || '');
+  const src = (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim();
+  return COPY_IMAGE_SRC.test(src) ? src : '';
+}
+
+// Only prune detached delivery copies. Editing and replacing raw photos use the original DOM indices.
+export function removeRawSizingImages(root) {
+  for (const image of root.querySelectorAll('img[style]')) {
+    const { opacity, visibility } = image.style;
+    if (visibility !== 'hidden' && !/^0(?:\.0+)?%?$/.test(opacity)) continue;
+    if (image.closest('svg,a[href],picture') ||
+        ['alt', 'title', 'aria-label', 'aria-labelledby', 'data-gallery-slot'].some(key => image.getAttribute(key)?.trim())) continue;
+    let owner = image.parentElement;
+    while (owner && owner !== root && !backgroundPhoto(owner)) owner = owner.parentElement;
+    if (owner && owner !== root && RAW_CROP_STYLE.test(owner.getAttribute('style'))) image.remove();
+  }
+}
+
 export function isRawPhotoEl(el) {
   if (!el || el.nodeType !== 1) return false;
   const tag = (el.tagName || '').toLowerCase();
@@ -783,9 +806,10 @@ function collectRawPhotoEls(root) {
   return Array.from(root.querySelectorAll('*')).filter(isRawPhotoEl);
 }
 /** 列出一段 raw html 里全部照片（文档序）：[{kind:'img'|'image'|'bg', url}]。仅浏览器环境（DOMParser）。 */
-export function listRawPhotos(html) {
+export function listRawPhotos(html, { forDelivery = false } = {}) {
   if (typeof DOMParser === 'undefined') return [];
   const doc = new DOMParser().parseFromString(String(html == null ? '' : html), 'text/html');
+  if (forDelivery) removeRawSizingImages(doc.body);
   return collectRawPhotoEls(doc.body).map(el => {
     const kind = rawPhotoKind(el);
     const description = el.getAttribute('aria-label') ?? (kind === 'img' ? el.getAttribute('alt') : null);
@@ -797,7 +821,7 @@ export function listLayoutPhotos(doc) {
   return doc.flatMap(block => {
     if (block.type === 'imageCard') return [{ url: isPlaceholderImage(block.src) ? '' : block.src,
       originalUrl: block.originalImageSrc, photoId: block.photoId }];
-    return block.html ? listRawPhotos(block.html).filter(photo => !isPlaceholderImage(photo.url)) : [];
+    return block.html ? listRawPhotos(block.html, { forDelivery: block.kind === 'raw' }).filter(photo => !isPlaceholderImage(photo.url)) : [];
   });
 }
 
@@ -838,6 +862,12 @@ export function replaceRawPhotoSrc(html, index, newUrl, replacement) {
   return editRawPhoto(html, index, el => {
     if (replacement && rawPhotoUrlOf(el) !== newUrl) setRawPhotoDescription(el, replacement.altText || '');
     setRawPhotoUrl(el, String(newUrl));
+    if (el.localName === 'img') {
+      for (const attr of ['srcset', 'data-src', 'data-srcset', 'data-original']) el.removeAttribute(attr);
+      if (el.parentElement?.localName === 'picture') {
+        for (const source of el.parentElement.querySelectorAll(':scope > source')) source.remove();
+      }
+    }
   });
 }
 
@@ -846,22 +876,93 @@ export function replaceRawPhotoSrc(html, index, newUrl, replacement) {
 // <p>/<div> 分段，据此逐段切；拿不到 html 就按纯文本换行切。沿用编辑器"粘贴降级为纯文本"的既有口径
 // （不把 Word 的杂色/字号带进来），只恢复分段——每段会各自成为一个 para 块（Notion 式一段一块）。
 export function splitPastedToParagraphs(html, text) {
-  const BLOCK_SEL = 'p, div, li, h1, h2, h3, h4, h5, h6, blockquote, tr, pre, section';
   if (typeof DOMParser !== 'undefined' && html && /<\w/.test(String(html))) {
     const doc = new DOMParser().parseFromString(String(html), 'text/html');
-    // 叶子块（不再包含更内层块元素的）作为分段单位，避免嵌套块重复计数
-    const leaves = Array.from(doc.body.querySelectorAll(BLOCK_SEL)).filter((b) => !b.querySelector(BLOCK_SEL));
-    let lines;
-    if (leaves.length > 0) {
-      lines = leaves.map((b) => String(b.textContent || '').replace(/\u00a0/g, ' ').trim());
-    } else {
-      // 无块级元素：把 <br> 当换行，再取纯文本按行切
-      const holder = doc.createElement('div');
-      holder.innerHTML = String(html).replace(/<br\s*\/?>/gi, '\n');
-      lines = String(holder.textContent || '').split(/\n/).map((s) => s.replace(/\u00a0/g, ' ').trim());
+    // 导语、署名可能直接写在段落的父节点中。只收集文本节点，遇到块边界再分段。
+    let out = [];
+    let line = '';
+    let fragmentEnded = false, nestedTable = false;
+    let onlyRow;
+    const flush = () => {
+      const value = line.replace(/\u00a0/g, ' ').trim();
+      if (value) out.push(escapeHtml(value));
+      line = '';
+    };
+    function visit(parent, inBlock, inTable) {
+      // Word 常把每格文字包在 p 中。只合并每格至多一段的行，复杂格保留分段。
+      const rowStart = out.length;
+      const buffer = out;
+      let cells = parent.tagName?.toLowerCase() === 'tr' ? [] : null;
+      for (const child of parent.childNodes) {
+        if (fragmentEnded) return;
+        // 在 DOM 中识别剪贴板选区，保留跨标签、跨单元格的父级结构。
+        if (child.nodeType === 8) {
+          const marker = child.nodeValue.trim().toLowerCase();
+          if (marker === 'startfragment') {
+            out = [];
+            onlyRow = undefined;
+            line = '';
+            nestedTable = false;
+          } else if (marker === 'endfragment') {
+            fragmentEnded = true;
+          }
+          continue;
+        }
+        if (child.nodeType === 3) {
+          // 行内 HTML 沿用纯文本换行，Word 段落内的源码折行不拆块。
+          if (inBlock) line += child.nodeValue;
+          else {
+            const parts = child.nodeValue.split(/\r\n?|\n/);
+            line += parts[0];
+            for (let i = 1; i < parts.length; i++) { flush(); line = parts[i]; }
+          }
+          continue;
+        }
+        if (child.nodeType !== 1) continue;
+        const tag = child.tagName.toLowerCase();
+        if (/^(head|title|script|style|template|noscript|iframe|object)$/.test(tag)) continue;
+        if (tag === 'img') {
+          line += child.getAttribute?.('alt') ?? child.attribs?.alt ?? '';
+          continue;
+        }
+        if (tag === 'br') { flush(); continue; }
+        if (tag === 'table' && inTable) nestedTable = true;
+        if (tag === 'td' || tag === 'th') {
+          const start = out.length;
+          visit(child, true, true);
+          flush();
+          if (out.length > start + 1) cells = null;
+          else cells?.push(out[start] || '');
+          continue;
+        }
+        const block = /^(p|div|li|h[1-6]|blockquote|tr|pre|section|article|header|footer|figure|figcaption|ul|ol)$/.test(tag);
+        if (block) flush();
+        visit(child, inBlock || block, inTable || tag === 'table');
+        if (block) flush();
+      }
+      if (cells?.length && buffer === out && !fragmentEnded && out.length > rowStart) {
+        if (!text && !rowStart && cells.length > 1) onlyRow = cells;
+        out.splice(rowStart, out.length - rowStart, cells.join(cells.includes('') ? '\t' : ' '));
+      }
     }
-    const out = lines.filter((l) => l.length > 0).map((l) => escapeHtml(l));
-    if (out.length) return out;
+    visit(doc.body, false, false);
+    flush();
+    // 只有一行且剪贴板无纯文本时，按真实单元格分块，避免单段插入空字符串。
+    if (onlyRow && out.length === 1 && !nestedTable) return onlyRow;
+    // 画布对单项走原生 insertText，替换本段选区；多项会追加到旧段落之后。
+    const host = typeof document !== 'undefined' && document.activeElement;
+    const selection = text && out.length > 1 && host && host.isContentEditable &&
+      host.matches('.cve-para') && document.execCommand && document.getSelection?.();
+    const replaceRange = selection?.rangeCount === 1 && !selection.isCollapsed &&
+      host.contains(selection.anchorNode) && host.contains(selection.focusNode);
+    // 只在文字与分隔位置一致时保留原始制表符，防止重新带入选区外署名或合并数字。
+    if (out.length) {
+      if (!text || (!nestedTable && !replaceRange)) return out;
+      const plain = escapeHtml(text);
+      const normalize = value => value.trim().replace(/\s+/g, ' ');
+      if (normalize(plain) !== normalize(out.join(' '))) return out;
+      if (replaceRange) return [plain];
+    }
   }
   return String(text || '')
     .split(/\r\n|\r|\n/)

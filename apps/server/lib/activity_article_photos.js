@@ -16,6 +16,9 @@ const { lanes, withComparisonSlot } = require('./activity_photo_batches');
 const { MAX_ILLUSTRATIONS, REPORT_IMAGE, checkReportImage, normalizeReportImages, prepareArticle } = require('./activity_report_images');
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+// Only a reader which examined a valid publisher asset may opt it out.
+// Missing responses, timeouts and decode failures still mean incomplete.
+const SKIP_ILLUSTRATION = Symbol('not a photograph');
 const BATCH = 128;
 const TIMEOUT = 45000;
 const READ_TIMEOUT = 15000;
@@ -126,11 +129,12 @@ async function reduceImage(bytes) {
   return data.toString('base64');
 }
 
-function compare(queries, gallery, signal) {
-  return withComparisonSlot(() => compareBatch(queries, gallery, signal), signal);
+function compare(queries, gallery, signal, { sceneCandidates = false, panelCandidates = false } = {}) {
+  const options = { ...(sceneCandidates && { sceneCandidates: true }), ...(panelCandidates && { panelCandidates: true }) };
+  return withComparisonSlot(() => compareBatch(queries, gallery, signal, options), signal);
 }
 
-function compareBatch(queries, gallery, signal) {
+function compareBatch(queries, gallery, signal, options) {
   const python = process.env.IMAGE_SIMILARITY_PYTHON_PATH || process.env.PYTHON_PATH || 'python3';
   const script = path.resolve(__dirname, '../scripts/activity_photo_match.py');
   return new Promise((resolve, reject) => {
@@ -141,7 +145,7 @@ function compareBatch(queries, gallery, signal) {
         try { resolve(JSON.parse(stdout)); } catch (error) { reject(error); }
       });
     child.stdin.on('error', reject);
-    child.stdin.end(JSON.stringify({ queries, gallery }));
+    child.stdin.end(JSON.stringify({ queries, gallery, ...options }));
   });
 }
 
@@ -169,7 +173,7 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
         return readImage ? readImage(scope, url, s) : deps.download(url, s);
       }, signal);
       signal.throwIfAborted();
-      if (bytes) images.set(key, await reduceImage(bytes));
+      if (bytes) images.set(key, bytes === SKIP_ILLUSTRATION ? bytes : await reduceImage(bytes));
     } catch (error) {
       if (error?.code === 'PHOTO_READ_BUSY') throw error;
       // Inaccessible images must not count as negative matches.
@@ -180,9 +184,11 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
   const positionKey = (sectionId, url, index) => JSON.stringify([sectionId, byteKey(url, index)]);
   const rows = articles.map(({ id, sectionId }, i) => {
     const s = sources[i];
-    const indexes = [];
+    const indexes = [], urls = [];
+    let skipped = 0;
     for (const url of s?.urls || []) {
       const data = images.get(byteKey(url, i));
+      if (data === SKIP_ILLUSTRATION) { skipped++; continue; }
       if (!data) continue;
       const key = positionKey(sectionId, url, i);
       if (!positions.has(key)) {
@@ -191,11 +197,12 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
         queries.push({ section: sectionId, group: i, data });
       }
       indexes.push(positions.get(key));
+      urls.push(url);
     }
-    const incomplete = s?.skipped || (photos.length > 0 && indexes.length < s?.urls.length);
+    const incomplete = s?.skipped || (photos.length > 0 && indexes.length + skipped < s?.urls.length);
     const state = !s || (incomplete && !indexes.length) ? 'unavailable' :
-      !s.urls.length ? 'empty' : incomplete ? 'partial' : 'ready';
-    return { id, state, indexes };
+      s.urls.length === skipped ? 'empty' : incomplete ? 'partial' : 'ready';
+    return { id, state, indexes, urls };
   });
   const candidates = queries.map(() => []);
   const missed = new Set(), readable = new Set();
@@ -210,9 +217,17 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
       const batch = await mapConcurrent(eligible.slice(i, i + BATCH), 4 / parallel, async photo => {
         try {
           if (!photo.thumbUrl) throw Error('NO_THUMB');
-          const bytes = await deps.readGallery(s => deps.readThumbnail(photo, s), signal);
-          signal.throwIfAborted();
-          return { id: photo.id, section: photo.sectionId, data: await reduceImage(bytes) };
+          const key = deps.reducedGallery && JSON.stringify([scope, photo.projectId, photo.id,
+            photo.sectionId, photo.thumbUrl, photo.photoVersion]);
+          let data = deps.reducedGallery?.get(key);
+          if (!data) {
+            const bytes = await deps.readGallery(s => deps.readThumbnail(photo, s), signal);
+            signal.throwIfAborted();
+            data = await reduceImage(bytes);
+            signal.throwIfAborted();
+            deps.reducedGallery?.set(key, data);
+          }
+          return { id: photo.id, section: photo.sectionId, data };
         } catch (error) {
           if (error?.code === 'PHOTO_READ_BUSY') throw error;
           missed.add(photo.sectionId);
@@ -231,13 +246,15 @@ async function match({ articles, photos, enrich, readImage, readArchived, scope 
   }
   signal.throwIfAborted();
   const hits = candidates.map(best);
+  // best has sorted each merged ranking. Keep optional evidence out of cached results.
+  deps.onCandidates?.(candidates, rows);
   return { matches: rows.map(({ id, state, indexes }, i) => {
     const section = articles[i].sectionId;
     if (['ready', 'partial'].includes(state) && missed.size && (section == null || missed.has(section))) {
       state = (section == null ? readable.size > 0 : readable.has(section)) ? 'partial' : 'unavailable';
     }
     const result = { id, state, photoIds: [...new Set(indexes.map(n => hits[n]).filter(Boolean))] };
-    if ((readImage || readArchived) && result.photoIds.length) {
+    if ((readImage || readArchived || deps.includeImageMatches) && result.photoIds.length) {
       result.imageMatches = {};
       for (const url of sources[i].urls) {
         const hit = hits[positions.get(positionKey(section, url, i))];
@@ -419,6 +436,7 @@ function createMatcher(overrides = {}) {
 }
 
 module.exports = {
+  SKIP_ILLUSTRATION,
   createMatcher, createArticlePhotoLookup, matchArticlePhotos: createMatcher(), illustrations, download, best, compare, reduceImage,
   normalizeReportImages, downloadReportImage, downloadIllustration, downloadImage, wechatImageUrl, isWechatImageSource,
   limitPhotoReads,

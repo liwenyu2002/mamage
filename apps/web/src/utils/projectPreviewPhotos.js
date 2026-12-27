@@ -41,3 +41,48 @@ export function findProjectPreviewIndex(items, { photoId, src }, resolveSource =
   return items.findIndex(item => [pickProjectPreviewSrc(item), item?.url, item?.originalSrc]
     .some(value => value && projectPreviewSourceKey(resolveSource(value)) === key));
 }
+
+export function normalizeProjectCards(projectResult, resolveSource) {
+  return projectResult.list.map((project) => {
+    const id = project?.id ?? project?.projectId ?? project?._id;
+    const title = project?.title ?? project?.projectName ?? project?.name ?? 'Untitled Project';
+    const subtitle = project?.subtitle ?? project?.tagline ?? project?.category ?? '';
+    const description = project?.description ?? project?.intro ?? '';
+    const date = project?.date ?? project?.shootDate ?? project?.updatedAt ?? project?.createdAt ?? '';
+    const startDate = project?.eventDate ?? project?.startDate ?? project?.date ?? project?.shootDate ?? null;
+    const createdAt = project?.createdAt ?? project?.created_at ?? project?.updatedAt ?? null;
+    const updatedAt = project?.updatedAt ?? project?.updated_at ?? project?.modifiedAt ?? project?.modified_at ?? null;
+    const baseImages = Array.isArray(project?.previewImages) ? project.previewImages
+      : Array.isArray(project?.images) ? project.images : [];
+    const normalizedImages = baseImages.map(pickProjectPreviewSrc).filter(Boolean).map(resolveSource);
+    const resolvedCover = [project?.coverThumbUrl, project?.coverUrl, project?.cover]
+      .map(pickProjectPreviewSrc).map(resolveSource).find(Boolean) || normalizedImages[0] || null;
+    const resolvedThumbnails = [...new Set(normalizedImages)].filter(src => src !== resolvedCover).slice(0, 6);
+    const count = project?.photoCount ?? (Array.isArray(project?.photoIds) ? project.photoIds.length : undefined) ?? project?.count ?? normalizedImages.length;
+    const shareLineage = Array.isArray(project?.meta?.shareLineage) ? project.meta.shareLineage : [];
+    const lastShare = shareLineage[shareLineage.length - 1];
+    const originLabel = [lastShare?.organizationName, lastShare?.unitName].filter(Boolean).join(' / ');
+
+    return {
+      id,
+      title,
+      subtitle,
+      description,
+      originLabel,
+      date,
+      startDate,
+      createdAt,
+      updatedAt,
+      count,
+      images: normalizedImages,
+      cover: resolvedCover,
+      coverSrc: resolvedCover,
+      thumbnails: resolvedThumbnails,
+      previewPhotos: baseImages,
+      ...(projectResult.compact && {
+        previewSeeded: Array.isArray(project?.previewImages), allowLegacyPreviewFallback: false,
+        previewVersion: projectResult.version,
+      }),
+    };
+  }).filter((project) => project.id != null);
+}

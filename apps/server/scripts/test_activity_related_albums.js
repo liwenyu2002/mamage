@@ -346,7 +346,10 @@ test('one story at a time, keeping web and feed review provenance independent', 
     await api(endpoint, confirm(items.find(item => item.assetId === 1)));
     const target = await api('/albums/2/articles');
     assert.equal(target.articles.length, 1);
-    assert.equal(target.articles[0].sourceLabel, '全网报道');
+    assert.equal(target.articles[0].channel, '公众号');
+    assert.equal(target.articles[0].sourceLabel, '公众号');
+    const [[origin]] = await db.query('SELECT candidate_key FROM activity_web_reviews WHERE asset_id=?', [target.articles[0].id]);
+    assert.equal(origin.candidate_key, 'web');
     await api('/albums/1/articles/2/related-albums', confirm(items.find(item => item.assetId === 2)), 409);
     const [remaining] = await ready();
     assert.equal(remaining.assetId, 2);

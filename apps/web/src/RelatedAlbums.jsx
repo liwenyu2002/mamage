@@ -10,7 +10,8 @@ import useMaxWidth from './useMaxWidth';
 import { useNavigationState } from './useNavigation';
 import usePagedItems from './usePagedItems';
 import { eventDateKey } from './utils/projectCalendar';
-import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
+import ProjectCards from './ProjectCards';
+import { pickProjectPreviewSrc, normalizeProjectCards } from './utils/projectPreviewPhotos';
 import { parseRecordId } from './utils/recordId';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import './RelatedAlbums.css';
@@ -66,16 +67,17 @@ function useRelatedAlbums(query, unitId) {
   return usePagedItems(loadPage, { enabled: !denied });
 }
 
-function AlbumResults({ query, unitId, onOpenAlbum, renderPreviews }) {
-  const [preview, setPreview] = useNavigationState('albumSearchPreview', false);
-  const showGrid = preview && renderPreviews;
+function AlbumResults({ query, scope, onOpenAlbum, onHoverIntent }) {
+  const [showGrid, setPreview] = useNavigationState('albumSearchPreview', false);
   const listId = React.useId();
   const focusAfterRender = useFocusAfterRender();
   const [expanded, setExpanded] = React.useState(false);
   const mobile = useMaxWidth(660);
   const compact = useMaxWidth(960);
   const columns = mobile ? 1 : compact ? 2 : 3;
-  const { items: albums, hasMore, busy, error, loadNext, refresh } = useRelatedAlbums(query, unitId);
+  const { items: albums, hasMore, busy, error, loadNext, refresh } = useRelatedAlbums(query, scope.unitId);
+  const cards = React.useMemo(() => showGrid ? normalizeProjectCards({ list: albums }, resolveAssetUrl) : [],
+    [showGrid, albums]);
 
   async function loadMore(event) {
     if (busy) return;
@@ -98,14 +100,14 @@ function AlbumResults({ query, unitId, onOpenAlbum, renderPreviews }) {
     <div className="related-albums__heading">
       <h2><Images size={15} aria-hidden="true" />相关相册</h2>
       <small>{albums.length}{hasMore && '+'}</small>
-      {renderPreviews && <Button theme="borderless" size="small" aria-pressed={preview}
-        aria-controls={listId} onClick={() => setPreview(!preview)}>{showGrid ? '紧凑显示' : '预览相册'}</Button>}
+      <Button theme="borderless" size="small" aria-pressed={showGrid}
+        aria-controls={listId} onClick={() => setPreview(!showGrid)}>{showGrid ? '紧凑显示' : '预览相册'}</Button>
       {!showGrid && (albums.length > columns || hasMore) && <Button theme="borderless" size="small"
         aria-expanded={expanded} aria-controls={listId} aria-label={expanded ? '收起相关相册' : '展开更多相关相册'}
         onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开更多'}</Button>}
     </div>
     {showGrid ? <div className="app-search-project-results project-grid" id={listId} aria-busy={busy}>
-      {renderPreviews(visible)}
+      <ProjectCards items={cards} previewScope={scope} onOpen={onOpenAlbum} onHoverIntent={onHoverIntent} />
     </div> : <div className="related-albums__list" id={listId} aria-busy={busy}
       style={{ '--album-columns': columns }}>
       {visible.map(album => <AlbumButton key={album.id} album={album} query={query} onOpenAlbum={onOpenAlbum} />)}
@@ -119,10 +121,10 @@ function AlbumResults({ query, unitId, onOpenAlbum, renderPreviews }) {
   </section>;
 }
 
-export default function RelatedAlbums({ query, scope, onOpenAlbum, renderPreviews }) {
+export default function RelatedAlbums({ query, scope, onOpenAlbum, onHoverIntent }) {
   const q = query?.trim();
   if (!q || q.length > MAX_QUERY_LENGTH || !scope?.userId || scope.unitId === undefined) return null;
   // Remount before paint so neither results nor expansion cross a query or workspace change.
   const key = JSON.stringify([q, scope.userId, scope.organizationId, scope.unitId]);
-  return <AlbumResults key={key} query={q} unitId={scope.unitId} onOpenAlbum={onOpenAlbum} renderPreviews={renderPreviews} />;
+  return <AlbumResults key={key} query={q} scope={scope} onOpenAlbum={onOpenAlbum} onHoverIntent={onHoverIntent} />;
 }

@@ -34,7 +34,16 @@ before(async () => {
           const storageKey = 'mamage_video_publication_v1:' + JSON.stringify(['7', '11', projectId ? 'project' : 'local', projectId || 'draft-1']);
           const withExcerpt = new URL(location.href).searchParams.has('excerpt');
           function FixtureExcerpt({ onAppend }) {
-            return <button onClick={() => onAppend({ text: '已确认的采访原话', sourceTitle: '活动报道' })}>追加夹具引文</button>;
+            const pending = React.useRef(null);
+            async function verify() {
+              await new Promise(resolve => { pending.current = resolve; });
+              onAppend({ text: '校友参观实验室', sourceTitle: '返校日通讯', activity: { eventId: 24, assetId: 42, version: 'v3' } });
+            }
+            return <>
+              <button onClick={() => onAppend({ text: '已确认的采访原话', sourceTitle: '活动报道' })}>追加夹具引文</button>
+              <button onClick={verify}>复核报道选段</button>
+              <button onClick={() => pending.current()}>完成选段复核</button>
+            </>;
           }
           function App() {
             const [open, setOpen] = React.useState(false);
@@ -103,7 +112,6 @@ async function device(t, server, { seed, width = 1440, local = false, excerpt = 
     server.writes.push({ platform, data });
     if (server.denied) return route.fulfill({ status: 403, json: { error: 'FORBIDDEN' } });
     if (server.offline) return route.abort('internetdisconnected');
-    await server.pause?.(platform, data);
     const previous = server.items.get(platform);
     if (previous && JSON.stringify(previous.draft) === JSON.stringify(data.draft)) {
       return route.fulfill({ json: { item: previous } });
@@ -113,6 +121,7 @@ async function device(t, server, { seed, width = 1440, local = false, excerpt = 
     }
     const saved = { ...item(platform, data.expectedRevision + 1, ''), draft: data.draft };
     server.items.set(platform, saved);
+    await server.pauseReceipt?.(saved);
     return route.fulfill({ json: { item: saved } });
   });
   const options = new URLSearchParams();
@@ -131,7 +140,18 @@ async function device(t, server, { seed, width = 1440, local = false, excerpt = 
 
 const cloud = (...items) => ({ items: new Map(items.map(row => [row.platform, row])), reads: 0, writes: [] });
 
-test('打开只读取云稿，各平台防抖，关闭等候项后保留最后一笔并可换设备恢复', { timeout: 25000 }, async t => {
+function holdWechatReceipt(t, server, body) {
+  const saved = Promise.withResolvers(), gate = Promise.withResolvers();
+  server.pauseReceipt = row => {
+    if (row.platform !== 'wechat' || row.draft.body !== body) return;
+    saved.resolve(row);
+    return gate.promise;
+  };
+  t.after(() => gate.resolve());
+  return { saved: saved.promise, release: gate.resolve };
+}
+
+test('打开只读取云稿，各平台防抖，关闭重开等回执时继续编辑并可换设备恢复', { timeout: 25000 }, async t => {
   const server = cloud(item('wechat', 3, '云端原稿', { title: '旧标题' }), item('xiaohongshu', 1, '第三平台原稿'));
   const a = await device(t, server);
   await a.open();
@@ -142,20 +162,10 @@ test('打开只读取云稿，各平台防抖，关闭等候项后保留最后�
   await a.status('当前平台尚无云端文案');
   assert.equal(server.writes.length, 0);
   await a.platform('wechat');
-  const gate = Promise.withResolvers(), intercepted = Promise.withResolvers();
-  server.pause = async (platform, data) => {
-    if (platform === 'wechat' && data.draft.body === '第一笔发送') {
-      intercepted.resolve();
-      await gate.promise;
-    }
-  };
-  t.after(() => gate.resolve());
-  const first = a.page.waitForRequest(request => request.url().endsWith('/publications/wechat') && request.method() === 'PUT',
-    { timeout: 5000 });
+  const first = holdWechatReceipt(t, server, '第一笔发送');
   await a.body.fill('不会独立发送');
   await a.body.fill('第一笔发送');
-  await first;
-  await intercepted.promise;
+  await first.saved;
   assert.deepEqual(server.writes.map(entry => entry.data.draft.body), ['第一笔发送']);
   assert.equal(server.writes[0].data.expectedRevision, 3);
   assert.equal(server.writes[0].data.draft.reviewedCut, undefined);
@@ -164,24 +174,31 @@ test('打开只读取云稿，各平台防抖，关闭等候项后保留最后�
   await a.body.fill('抖音独立正文');
   await button(a.panel, '按当前片段重新核对').click();
   await button(a.panel, '确认已核对当前剪辑').click();
-  const last = a.page.waitForResponse(response => response.url().endsWith('/publications/wechat') &&
-    response.request().method() === 'PUT' && response.request().postDataJSON().draft.body === '关闭前最后一笔');
+  const last = holdWechatReceipt(t, server, '关闭前最后一笔');
   await a.close();
   await a.panel.waitFor({ state: 'hidden' });
+  first.release();
+  assert.equal((await last.saved).revision, 5);
   await a.open();
   await a.status('正在读取云端文案');
   assert.equal(await a.body.inputValue(), '关闭前最后一笔');
-  gate.resolve();
-  assert.ok((await last).ok());
-  assert.equal(server.items.get('wechat').draft.body, '关闭前最后一笔');
+  await a.body.fill('重开后接着写');
+  assert.equal(server.reads, 1);
+  last.release();
+  await a.status(/文案已同步到云端|本机文案与云端版本不同/);
+  assert.equal(await a.panel.getByRole('region', { name: '云端文案冲突' }).count(), 0);
+  assert.deepEqual(server.writes.filter(write => write.platform === 'wechat')
+    .map(({ data }) => [data.expectedRevision, data.draft.body]), [
+    [3, '第一笔发送'], [4, '关闭前最后一笔'], [5, '重开后接着写'],
+  ]);
+  assert.equal(server.items.get('wechat').draft.body, '重开后接着写');
   assert.equal(server.items.get('douyin').draft.body, '抖音独立正文');
-  await a.status('文案已同步到云端');
   assert.deepEqual(server.items.get('douyin').draft.reviewedCut, { version: 1, fingerprint: 'ab' });
 
   const b = await device(t, server, { width: 390 });
   await b.open();
   await b.status('文案已同步到云端');
-  assert.equal(await b.body.inputValue(), '关闭前最后一笔');
+  assert.equal(await b.body.inputValue(), '重开后接着写');
   await b.platform('douyin');
   await b.status('文案已同步到云端');
   assert.equal(await b.body.inputValue(), '抖音独立正文');
@@ -189,6 +206,35 @@ test('打开只读取云稿，各平台防抖，关闭等候项后保留最后�
   assert.equal(await b.body.inputValue(), '第三平台原稿');
   assert.equal(server.writes.some(entry => entry.platform === 'xiaohongshu'), false);
   assert.equal((await b.page.evaluate(() => window.renderPublications())).items[0].draft.body, '该次交付');
+});
+
+test('重开续写等待期间，另一标签页的云端回执不能作为续写基准', { timeout: 15000 }, async t => {
+  const server = cloud(item('wechat', 1, '共同底稿'));
+  const a = await device(t, server);
+  await a.open();
+  await a.status('文案已同步到云端');
+  const pending = holdWechatReceipt(t, server, '关闭时提交的文案');
+  await a.body.fill('关闭时提交的文案');
+  await a.close();
+  assert.equal((await pending.saved).revision, 2);
+  await a.open();
+  await a.status('正在读取云端文案');
+  await a.body.fill('重开后本机续写');
+
+  const other = await a.page.context().newPage();
+  await other.goto(origin);
+  server.items.set('wechat', item('wechat', 3, '另一标签页云稿'));
+  await other.evaluate(key => {
+    localStorage.setItem(key + ':cloud:wechat', JSON.stringify({ revision: 3, head: 'other-tab:1' }));
+  }, storageKey);
+  pending.release();
+
+  const compare = a.panel.getByRole('region', { name: '云端文案冲突' });
+  await compare.getByText('另一标签页云稿', { exact: true }).waitFor();
+  assert.equal(await a.body.inputValue(), '重开后本机续写');
+  await a.close();
+  assert.deepEqual(server.writes.map(write => write.data.draft.body), ['关闭时提交的文案']);
+  assert.equal(server.items.get('wechat').draft.body, '另一标签页云稿');
 });
 
 test('旧本机稿与云端冲突须选择，409 保住最新输入，并能在断网重开后重试', { timeout: 25000 }, async t => {
@@ -303,6 +349,26 @@ test('其他标签页的本机写入仍走原冲突保护，未保存稿不会�
   assert.equal(server.items.get('wechat').draft.body, '甲标签写入');
 });
 
+test('报道选段复核期间继续修改文案并追加采访，旧回调仍接在最新稿后', { timeout: 15000 }, async t => {
+  const server = cloud(item('wechat', 3, '原开场'));
+  const a = await device(t, server, { excerpt: true });
+  await a.open();
+  await a.status('文案已同步到云端');
+  await button(a.panel, '复核报道选段').click();
+  await a.title.fill('返校日');
+  await a.body.fill('新开场');
+  await a.panel.getByRole('textbox', { name: '话题', exact: true }).fill('#校园');
+  await button(a.panel, '追加夹具引文').click();
+  await button(a.panel, '完成选段复核').click();
+  await a.panel.getByText('文案出处（2）', { exact: true }).waitFor();
+  await a.status('文案已同步到云端');
+  const saved = server.items.get('wechat').draft;
+  assert.equal(saved.body, '新开场\n\n已确认的采访原话\n\n校友参观实验室');
+  assert.equal(saved.title, '返校日');
+  assert.equal(saved.topics, '#校园');
+  assert.deepEqual(saved.references.map(row => row.sourceTitle), ['活动报道', '返校日通讯']);
+  assert.deepEqual(saved.references[1].activity, { eventId: 24, assetId: 42, version: 'v3' });
+});
 
 test('已核对稿件载入保留审核，标题、正文、话题和追加引文各自使审核失效', { timeout: 25000 }, async t => {
   const reviewedCut = { version: 1, fingerprint: 'ab' };

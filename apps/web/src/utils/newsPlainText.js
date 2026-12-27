@@ -1,4 +1,5 @@
-import { parseNewsMarkdown, sanitizeArticleBody } from './newsMarkdown';
+import { renderArticleMarkdown } from './newsArticle';
+import { sanitizeArticleBody } from './newsMarkdown';
 
 const BLOCK_TAG = /^(?:P|DIV|SECTION|ARTICLE|BLOCKQUOTE|H[1-6]|PRE|FIGURE|FIGCAPTION)$/;
 
@@ -76,6 +77,6 @@ function nodeText(node) {
 }
 
 export function newsPlainText(markdown) {
-  const body = sanitizeArticleBody(parseNewsMarkdown(markdown));
+  const body = sanitizeArticleBody(renderArticleMarkdown(String(markdown || '')));
   return body ? childText(body).replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim() : '';
 }

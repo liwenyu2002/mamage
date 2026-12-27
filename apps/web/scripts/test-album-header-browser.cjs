@@ -720,18 +720,93 @@ async function checkDirectEntries(browser, base, images) {
     await page.waitForURL(url => url.searchParams.get('sharedPath') === 'sports' && !url.searchParams.has('projectId'));
     await page.getByRole('heading', { name: folderName, exact: true }).waitFor();
 
+    await page.addInitScript(() => {
+      if (new URLSearchParams(location.search).get('upload') === '1') {
+        window.addEventListener('beforeunload', event => event.preventDefault(), { once: true });
+      }
+    });
+    await page.goto(base + '/?projectId=3&upload=1&unitId=2');
+    await page.getByText('请先保存修改或完成当前任务，再切换工作空间。', { exact: true }).waitFor();
+    await button(header, rootAlbumName).waitFor();
+    assert.equal(page.url(), base + '/?projectId=3');
+    assert.deepEqual(state.writes, [], 'An upload link must pass the same preflight as a manual switch');
+    assert.equal(state.activeUnitId, 1);
+    assert.equal(await page.locator('#root').evaluate(root => root.inert), false);
+
     await page.goto(base + '/?projectId=3');
     await button(header, rootAlbumName).tap();
     await details.getByText(workspaceName, { exact: true }).waitFor();
     const account = button(header, `${userName}，账户菜单`);
     await account.tap();
     await page.getByRole('button', { name: '切换工作空间' }).click();
-    await page.getByRole('list', { name: '可切换的工作空间' }).getByRole('button', { name: '学生摄影工作室', exact: true }).click();
+    const target = button(page.getByRole('list', { name: '可切换的工作空间' }), '学生摄影工作室');
+    const currentUrl = page.url();
+    // Match the editor/upload guard for one attempt, then allow a clean retry.
+    await page.evaluate(() => window.addEventListener('beforeunload', event => {
+      event.preventDefault();
+      event.returnValue = '';
+    }, { once: true }));
+    await target.click();
+    await page.getByText('请先保存修改或完成当前任务，再切换工作空间。', { exact: true }).waitFor();
+    assert.deepEqual(state.writes, [], 'An unsaved edit must block the workspace POST, not just the reload');
+    assert.equal(state.activeUnitId, 1);
+    assert.equal(page.url(), currentUrl);
+    assert.ok(await target.isEnabled(), 'The user can retry after saving');
+    await assertFocused(target);
+
+    let respond;
+    const pending = new Promise(resolve => { respond = resolve; });
+    await page.route('**/api/workspaces/active', async route => {
+      await pending;
+      await route.fulfill({ status: 403, json: { message: '工作空间切换被拒绝' } });
+    }, { times: 1 });
+    const switching = page.getByRole('dialog', { name: '正在切换工作空间' });
+    try {
+      await target.click();
+      await switching.waitFor();
+      assert.equal(await page.locator('#root').evaluate(root => root.inert), true);
+      await page.keyboard.press('Escape');
+      await assertFocused(switching);
+    } finally {
+      respond();
+    }
+    await page.getByText('工作空间切换被拒绝', { exact: true }).waitFor();
+    await switching.waitFor({ state: 'hidden' });
+    await assertFocused(account);
+    assert.equal(await page.locator('#root').evaluate(root => root.inert), false);
+    assert.equal(page.url(), currentUrl);
+    await account.tap();
+    await page.getByRole('button', { name: '切换工作空间' }).click();
+    await target.click();
     await page.waitForURL(base + '/');
-    await page.locator('.mamage-header .mamage-user-chip').waitFor();
+    const homeAccount = page.locator('.mamage-header .mamage-user-chip');
+    await homeAccount.waitFor();
     assert.deepEqual(state.writes, [{ unitId: 2 }]);
+
+    // A native warning can still cancel the reload after a successful POST.
+    await homeAccount.tap();
+    await page.getByRole('button', { name: '切换工作空间' }).click();
+    await page.evaluate(() => window.addEventListener('beforeunload', function blockReload(event) {
+      if (!event.isTrusted) return;
+      window.removeEventListener('beforeunload', blockReload);
+      event.preventDefault();
+      event.returnValue = '';
+    }));
+    const [dialogType] = await Promise.all([
+      page.waitForEvent('dialog').then(async dialog => {
+        await dialog.dismiss();
+        return dialog.type();
+      }),
+      button(page.getByRole('list', { name: '可切换的工作空间' }), workspaceName).click(),
+    ]);
+    assert.equal(dialogType, 'beforeunload');
+    await switching.waitFor({ state: 'hidden' });
+    await assertFocused(homeAccount);
+    assert.equal(await page.locator('#root').evaluate(root => root.inert), false);
+    assert.deepEqual(state.writes, [{ unitId: 2 }, { unitId: 1 }]);
     assert.deepEqual(state.errors, []);
-    return { sharedParent: true, workspaceSwitch: true };
+    return { sharedParent: true, workspaceSwitch: true, unsavedSwitchBlocked: true,
+      uploadSwitchBlocked: true, switchFailureRecovered: true, reloadCancelRecovered: true };
   } finally {
     await context.close();
   }
@@ -995,11 +1070,11 @@ async function main() {
     const chosen = pathCheck ? [sizes[1], sizes[3]] : sizes;
     for (const viewport of chosen) viewports.push(await (pathCheck ? checkAncestorJourney : checkViewport)(browser, base, viewport, images));
     const results = { stage, viewports };
+    if (!before && !pathBefore) results.directEntries = await checkDirectEntries(browser, base, images);
     if (pathCheck) {
       results.recovery = await checkLocationRecovery(browser, base, images);
       if (!pathBefore) results.entries = await checkLocationEntries(browser, base, images);
     } else if (!before) {
-      results.directEntries = await checkDirectEntries(browser, base, images);
       results.darkMobileDetails = await checkDarkMobileDetails(browser, base, images);
       results.glassNavigation = await checkHeaderGlassNavigation(browser, base, images);
       results.desktopAlignment = await checkDesktopHeaderAlignment(browser, base, images);

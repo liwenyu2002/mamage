@@ -27,6 +27,8 @@ before(async () => {
           import { createRoot } from 'react-dom/client';
           import NewsPhotoPicker from './NewsPhotoPicker';
           import NewsSourcePhoto from './NewsSourcePhoto';
+          import useNewsStationDrop from './useNewsStationDrop';
+          import { writeStationPhotoDrag } from './utils/photoDrag';
           import { addMany, getAll, setStationUser } from './services/transferStore';
           import { readableStationPhotos } from './services/newsStationPhotos';
           import './newsWriter.css';
@@ -35,11 +37,31 @@ before(async () => {
           window.readStationPhotos = getAll;
           window.readableStationPhotos = readableStationPhotos;
           const root = createRoot(document.getElementById('root'));
-          window.renderPicker = (workspaceId = 8, materialPhotos) => root.render(
-            <NewsPhotoPicker workspaceId={workspaceId} photos={[]} materialPhotos={materialPhotos}
+          window.renderPicker = (workspaceId = 8, materialPhotos, single = false, maxPhotos, photos = []) => root.render(
+            <NewsPhotoPicker workspaceId={workspaceId} photos={photos} materialPhotos={materialPhotos} single={single} maxPhotos={maxPhotos}
               onClose={() => { window.closedPicker = true; }}
               onConfirm={photos => { window.confirmed = photos; }} />
           );
+          function StationTarget({ photos, maxPhotos, accept }) {
+            const { dropProps } = useNewsStationDrop({ workspaceId: 8, selectedPhotos: photos, maxPhotos,
+              onAccept(next) {
+                window.proposed = next.map(photo => photo.id);
+                if (!accept) return false;
+              },
+            });
+            return <>
+              <div id="target" {...dropProps} onDrop={event => { window.finished = dropProps.onDrop(event); }}>拖入配图</div>
+              <div className="mamage-toast-root"><div role="status" /></div>
+            </>;
+          }
+          window.renderTarget = props => root.render(<StationTarget {...props} />);
+          window.dropAll = async () => {
+            const dataTransfer = new DataTransfer();
+            writeStationPhotoDrag(dataTransfer, 'all');
+            document.querySelector('#target').dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer }));
+            await window.finished;
+            return window.proposed;
+          };
           window.renderSource = (id, workspaceId = 8) => root.render(
             <NewsSourcePhoto id={id} workspaceId={workspaceId} label="核对配图原图" caption="稿件手写图题" onEditCaption={() => {}} />
           );
@@ -82,9 +104,9 @@ async function fixture(t, options = {}, readStation = ids => ids.map(id => pictu
       { id: 3, projectName: '长相册', meta: { timelineEnabled: true } },
     ] } });
     if (url.pathname === '/api/photos/station-items' && request.method() === 'POST') {
-      const { photoIds } = request.postDataJSON();
+      const { photoIds, ...options } = request.postDataJSON();
       const workspace = request.headers()['x-mamage-unit-id'];
-      stationReads.push({ method: 'POST', ids: photoIds, workspace });
+      stationReads.push({ method: 'POST', ids: photoIds, workspace, ...options });
       if (legacyStatus) return route.fulfill({ status: legacyStatus, json: {} });
       const items = await readStation(photoIds, workspace);
       return route.fulfill(items ? { json: { items } } : { status: 503, json: { error: '暂时无法核对照片' } });
@@ -210,6 +232,9 @@ test('station only offers scoped readable photos in batches and leaves persisted
   await page.waitForFunction(() => Array.isArray(window.confirmed));
   assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.url)),
     [502, 503, 531].map(id => '/original/current-' + id + '.svg'));
+  assert.deepEqual(stationReads.slice(2), [
+    { method: 'POST', ids: [502, 503, 531], workspace: '8', projection: 'editor' },
+  ]);
   assert.deepEqual(originals, []);
   assert.deepEqual(await page.evaluate(() => window.readStationPhotos().map(photo => photo.id)), ids);
 
@@ -267,7 +292,7 @@ for (const status of [404, 405]) {
     assert.deepEqual(stationReads, [
       { method: 'POST', ids: [59], workspace: '8' },
       { method: 'GET', ids: [59], workspace: '8' },
-      { method: 'POST', ids: [59], workspace: '8' },
+      { method: 'POST', ids: [59], workspace: '8', projection: 'editor' },
       { method: 'GET', ids: [59], workspace: '8' },
     ]);
   });
@@ -295,6 +320,7 @@ test('mouse, keyboard and removal update the same selection order', async t => {
   assert.deepEqual(await order(), [90, 89]);
   await selected.getByRole('button', { name: '移除照片 90', exact: true }).click();
   assert.deepEqual(await order(), [89]);
+  assert.ok(await handle(89).evaluate(button => document.activeElement === button));
   assert.equal(await pick(90).getAttribute('aria-pressed'), 'false');
   await dialog.getByRole('button', { name: '使用所选照片' }).click();
   await page.waitForFunction(() => Array.isArray(window.confirmed));
@@ -311,7 +337,9 @@ test('touch drag and tap controls reorder without losing selected photos', async
   const handle = id => selected.getByRole('button', { name: '调整照片 ' + id + ' 的顺序', exact: true });
   // Wait for the second card to settle before measuring either touch point.
   await handle(89).scrollIntoViewIfNeeded();
-  const from = await coordinates(handle(90)), to = await coordinates(handle(89));
+  // Releasing over the other card's remove button must only reorder.
+  const from = await coordinates(handle(90));
+  const to = await coordinates(selected.getByRole('button', { name: '移除照片 89', exact: true }));
   const session = await page.context().newCDPSession(page);
   await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
   await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [to] });
@@ -325,6 +353,59 @@ test('touch drag and tap controls reorder without losing selected photos', async
   await selected.getByRole('button', { name: '将照片 90 前移', exact: true }).tap();
   await selected.locator('[data-photo-id="90"]:first-child').waitFor();
   assert.deepEqual(await order(), [90, 89]);
+  await selected.getByRole('button', { name: '将照片 89 移至首位', exact: true }).tap();
+  await selected.locator('[data-photo-id="89"]:first-child').waitFor();
+  await dialog.getByRole('button', { name: '使用所选照片' }).tap();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), [89, 90]);
+});
+
+test('320px tray fits two sets of controls and cancels edge scrolling without losing focus', async t => {
+  const { page, pick, selected, order } = await fixture(t, {
+    viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true,
+  });
+  const ids = [70, 71, 72];
+  await page.evaluate(rows => window.renderPicker(9, rows), ids.map(id => picture(id, 2)));
+  for (const id of ids) await pick(id).tap();
+  const first = selected.getByRole('button', { name: '调整照片 70 的顺序' });
+  await first.scrollIntoViewIfNeeded();
+  const controls = await selected.evaluate(strip => {
+    const tray = strip.getBoundingClientRect();
+    const buttons = [...strip.querySelectorAll('li:nth-child(-n+2) .news-picker-selection-controls button')];
+    const boxes = buttons.map(button => button.getBoundingClientRect());
+    return boxes.map((box, i) => {
+      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+      return box.left >= tray.left && box.right <= tray.right && box.top >= tray.top && box.bottom <= tray.bottom &&
+        buttons[i].contains(hit) && boxes.every((other, j) => i === j || box.right <= other.left ||
+          box.left >= other.right || box.bottom <= other.top || box.top >= other.bottom);
+    });
+  });
+  assert.deepEqual(controls, Array(10).fill(true));
+
+  const from = await coordinates(first);
+  const tray = await selected.boundingBox();
+  const edge = { x: Math.floor(tray.x + tray.width - 5), y: from.y };
+  const session = await page.context().newCDPSession(page);
+  await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+  await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [edge] });
+  await selected.locator('[data-drop-target]').waitFor();
+  assert.ok(await selected.evaluate(strip => strip.scrollLeft > 0));
+  await session.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+  await selected.locator('[data-drop-target]').waitFor({ state: 'detached' });
+  assert.equal(await selected.evaluate(strip => strip.scrollLeft), 0);
+
+  assert.ok(await first.evaluate(button => button === document.activeElement));
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(edge.x, edge.y);
+  await page.keyboard.press('Escape');
+  await page.mouse.up();
+  assert.equal(await page.evaluate(() => window.closedPicker), undefined);
+  assert.equal(await selected.evaluate(strip => strip.scrollLeft), 0);
+  assert.deepEqual(await order(), ids);
+  await page.keyboard.press('End');
+  assert.deepEqual(await order(), [71, 72, 70]);
+  assert.ok(await first.evaluate(button => button === document.activeElement));
 });
 
 test('existing bulk selection, paging and clearing keep the 30-photo limit and a visible tray', async t => {
@@ -341,11 +422,107 @@ test('existing bulk selection, paging and clearing keep the 30-photo limit and a
   assert.deepEqual(photoPages, [['3', '', '40', '8'], ['3', '161', '40', '8']]);
   const tray = await selected.boundingBox();
   assert.ok(tray.y >= 0 && tray.y + tray.height <= 680);
+  const beforeMove = await order();
+  const eleventh = beforeMove[10];
+  const promote = selected.getByRole('button', { name: `将照片 ${eleventh} 移至首位`, exact: true });
+  await promote.press('Enter');
+  assert.deepEqual(await order(), [eleventh, ...beforeMove.filter(id => id !== eleventh)]);
+  assert.ok(await promote.isDisabled());
+  assert.ok(await selected.getByRole('button', { name: `调整照片 ${eleventh} 的顺序` })
+    .evaluate(button => button === document.activeElement));
   await dialog.getByRole('button', { name: '清空选择', exact: true }).click();
   await pick(160).click();
   assert.deepEqual(await order(), [160]);
 });
 
+
+test('one poster leaves 29 gallery places across bulk selection, manual replacement and confirmation', async t => {
+  const { page, dialog, pick, order, stationReads } = await fixture(t);
+  await page.evaluate(rows => window.renderPicker(9, undefined, false, 29, rows), [190, 60].map(id => picture(id, 2)));
+  await dialog.getByText('已选 2 / 29 张').waitFor();
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await dialog.getByRole('button', { name: '选择本页' }).click();
+  const full = dialog.getByText('已选 29 / 29 张，已达上限');
+  await full.waitFor();
+  const ids = [190, 60, ...Array.from({ length: 28 }, (_, i) => 200 - i).filter(id => id !== 190)];
+  assert.deepEqual(await order(), ids);
+  await pick(190).click();
+  await dialog.getByText('已选 28 / 29 张', { exact: true }).waitFor();
+  await pick(170).click();
+  await pick(169).click();
+  await full.waitFor();
+  assert.equal(await pick(169).getAttribute('aria-pressed'), 'false');
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  const expected = [...ids.slice(1), 170];
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), expected);
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: expected, workspace: '9', projection: 'editor' }]);
+});
+
+test('zero gallery places allow only an empty confirmation and skip station lookups', async t => {
+  const { page, dialog, pick, order, stationReads } = await fixture(t);
+  await page.evaluate(photo => window.renderPicker(9, undefined, false, 0, [photo]), picture(60, 2));
+  await dialog.getByText('已选 0 / 0 张，已达上限').waitFor();
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(90).click();
+  await dialog.getByRole('button', { name: '选择本页' }).click();
+  assert.deepEqual(await order(), []);
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  assert.deepEqual(await page.evaluate(() => window.confirmed), []);
+  await page.evaluate(() => window.renderPicker(9, undefined, true, 0));
+  const replacement = page.getByRole('dialog', { name: '选择替换照片' });
+  await replacement.getByText('已达上限，无法再添加照片').waitFor();
+  assert.ok(await replacement.getByRole('button', { name: '确认更换' }).isDisabled());
+  await page.evaluate(() => window.renderTarget({ photos: [], maxPhotos: 0, accept: true }));
+  await page.locator('#target').waitFor();
+  assert.equal(await page.evaluate(() => window.dropAll()), undefined);
+  await page.getByText('已达上限，无法再添加照片').waitFor();
+  assert.deepEqual(stationReads, []);
+});
+
+for (const accept of [false, true]) {
+  test(`station drop fills only remaining places and reports success only on acceptance (accept=${accept})`, async t => {
+    const { page, stationReads } = await fixture(t, {}, ids => ids.filter(id => id !== 2).map(id => picture(id, 2)));
+    const ids = Array.from({ length: 32 }, (_, i) => i + 1);
+    await page.evaluate(async ({ rows, accept }) => {
+      await window.addStationPhotos(rows);
+      window.renderTarget({ photos: [rows[0]], maxPhotos: 29, accept });
+    }, { rows: ids.map(id => picture(id, 2)), accept });
+    await page.locator('#target').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.dropAll()), [1, ...ids.slice(2, 30)]);
+    assert.deepEqual(stationReads, [{ method: 'POST', ids: ids.slice(1, 31), workspace: '8', projection: 'editor' }]);
+    assert.equal(await page.locator('.mamage-toast-root').textContent(), accept ? '已添加 28 张活动照片，已达上限' : '');
+  });
+}
+
+test('reducing gallery capacity during confirmation cancels the old selection and preserves the album', async t => {
+  const started = Promise.withResolvers();
+  const settle = Promise.withResolvers();
+  t.after(settle.resolve);
+  const { page, dialog, pick, order, photoPages, stationReads } = await fixture(t, {}, async ids => {
+    if (ids.length > 1) { started.resolve(); await settle.promise; }
+    return ids.map(id => picture(id, 1));
+  });
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await pick(89).click();
+  await pick(90).click();
+  const confirm = dialog.getByRole('button', { name: '使用所选照片' });
+  await confirm.click();
+  await started.promise;
+  const canceled = page.waitForEvent('requestfailed', { predicate: req => req.url().endsWith('/station-items') });
+  await page.evaluate(() => window.renderPicker(8, undefined, false, 1));
+  await canceled;
+  settle.resolve();
+  await dialog.getByText('已选 1 / 1 张，已达上限').waitFor();
+  assert.deepEqual(await order(), [89]);
+  assert.equal(await pick(90).getAttribute('aria-pressed'), 'false');
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  await confirm.click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), [89]);
+  assert.deepEqual(stationReads.map(read => read.ids), [[89, 90], [89]]);
+  assert.equal(photoPages.length, 1);
+});
 
 test('a late real section opens directly and pages only its own photos', async t => {
   const { dialog, pick, order, sectionPages } = await fixture(t, {}, undefined, undefined, true);
@@ -401,12 +578,16 @@ test('confirmation rechecks one ordered batch, reports revoked photos, and uses 
   assert.equal(await page.evaluate(() => window.confirmed), undefined);
   assert.deepEqual(await order(), [503, 502]);
   assert.equal(await pick(501).count(), 0);
-  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: [503, 501, 502], workspace: '8' });
+  assert.deepEqual(stationReads.slice(1), [
+    { method: 'POST', ids: [503, 501, 502], workspace: '8', projection: 'editor' },
+  ]);
   await confirm.click();
   await page.waitForFunction(() => Array.isArray(window.confirmed));
   assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id, projectId, projectTitle, eventDate }) =>
     [id, projectId, projectTitle, eventDate])), [[503, 2, '旧相册', '2026-12-25'], [502, 3, '新相册', '2026-12-26']]);
-  assert.deepEqual(stationReads.at(-1), { method: 'POST', ids: [503, 502], workspace: '8' });
+  assert.deepEqual(stationReads.slice(2), [
+    { method: 'POST', ids: [503, 502], workspace: '8', projection: 'editor' },
+  ]);
 });
 
 test('confirmation ignores delayed authorization after a workspace switch', async t => {
@@ -443,12 +624,57 @@ test('a shared single photo can be checked without private fields and disappears
   await preview.locator('img[src="/original/51.svg"]').waitFor();
   await preview.getByText('稿件手写图题', { exact: true }).waitFor();
   assert.equal(await preview.getByText('暂无描述', { exact: true }).count(), 1);
-  assert.deepEqual(stationReads, [{ method: 'POST', ids: [51], workspace: '8' }]);
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: [51], workspace: '8', projection: 'editor' }]);
   await page.evaluate(() => window.renderSource(51, 9));
   await preview.getByText('这张照片已移除或当前没有查看权限', { exact: true }).waitFor();
   assert.equal(await preview.locator('img').count(), 0);
   assert.equal(await preview.getByText('稿件手写图题').count(), 0);
   assert.deepEqual(otherRequests, []);
+});
+
+test('revoked manuscript photo offers albums and a scoped recheck before a separate replacement confirmation', async t => {
+  let reads = 0;
+  const { page, stationReads } = await fixture(t, {}, ids => {
+    reads++;
+    if (reads <= 2) return [];
+    return ids.map(id => ({ ...picture(id, 2), url: '/original/current-' + reads + '.svg',
+      thumbUrl: '/thumb/current-' + reads + '.svg' }));
+  });
+  await page.evaluate(photo => window.renderPicker(9, [photo], true), picture(70, 2));
+  const dialog = page.getByRole('dialog', { name: '选择替换照片', exact: true });
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  const photo = button('选择照片 70');
+  const confirm = button('确认更换');
+  const empty = dialog.getByText('本稿配图暂不可用，可切换到相册选图。', { exact: true });
+  await photo.click();
+  await confirm.click();
+  await empty.waitFor();
+  assert.ok(await confirm.isDisabled());
+  assert.equal(await photo.count(), 0);
+  await button('从相册选图').click();
+  const search = dialog.getByRole('textbox', { name: '搜索活动相册', exact: true });
+  assert.ok(await search.evaluate(input => document.activeElement === input), '空态切到相册后焦点应落在搜索框');
+  await dialog.getByRole('button', { name: /会议一/ }).click();
+  await button('选择照片 90').click();
+  assert.ok(await confirm.isEnabled());
+  await button('选择照片 90').click();
+  await button('本稿配图').click();
+  await empty.waitFor();
+  const retry = button('重新核验本稿配图');
+  await retry.click();
+  await dialog.getByText('重新核验后仍无可用配图，请从相册选图。', { exact: true }).waitFor();
+  assert.equal(await photo.count(), 0);
+  assert.ok(await confirm.isDisabled());
+  await retry.click();
+  await photo.locator('img[src$="/thumb/current-3.svg"]').waitFor();
+  assert.equal(await photo.getAttribute('aria-pressed'), 'false');
+  assert.ok(await confirm.isDisabled());
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  await photo.click();
+  await confirm.click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(({ id, url }) => [id, url])), [[70, '/original/current-4.svg']]);
+  assert.deepEqual(stationReads, Array(4).fill({ method: 'POST', ids: [70], workspace: '9', projection: 'editor' }));
 });
 
 test('a failed confirmation keeps the current selection available for retry', async t => {

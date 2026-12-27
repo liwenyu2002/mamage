@@ -299,7 +299,7 @@ async function verifySearch(page, allowed, { calls, finishOld }) {
 async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, photoReads, photoChecks, deliveryReads, deliveredPhoto }) {
   calls.length = 0;
   const original = '未提交的采访草稿';
-  const field = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const field = page.getByRole('textbox', { name: '采访记录', exact: true });
   await page.goto(origin + '/function/news');
   await field.fill(original);
   await page.waitForFunction(value => Object.values(localStorage).some(item => item.includes(value)), original);
@@ -477,7 +477,7 @@ async function verifyReportReturn(page, { calls }) {
 async function verifyWriter(page, { calls }) {
   calls.length = 0;
   await page.goto(origin + '/function/news');
-  const field = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const field = page.getByRole('textbox', { name: '采访记录', exact: true });
   const original = '手写采访记录  \n';
   const open = button(page, '取用活动资料');
   const preview = button(page, '预览资料');
@@ -533,7 +533,7 @@ async function verifyWriter(page, { calls }) {
 
 async function verifyMaterialBoundary(page) {
   await page.goto(origin + '/function/news');
-  const field = page.getByRole('textbox', { name: '写作材料', exact: true });
+  const field = page.getByRole('textbox', { name: '采访记录', exact: true });
   const dialog = page.getByRole('dialog', { name: '预览活动资料' });
   const limit = 20000;
   for (const excess of [1, 0]) {

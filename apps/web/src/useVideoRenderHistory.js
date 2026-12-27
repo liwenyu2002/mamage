@@ -5,9 +5,8 @@ const EMPTY_HISTORY = { status: 'loading', jobs: [], nextBeforeId: null, loading
 
 const DENIED_HISTORY = { ...EMPTY_HISTORY, status: 'error', accessDenied: true, error: '当前无法访问此工程的导出历史。' };
 
-export default function useVideoRenderHistory(projectId, generation, headers, completedRenderId) {
-  const scope = React.useMemo(() => ({ projectId, generation, headers, completedRenderId }),
-    [projectId, generation, headers, completedRenderId]);
+export default function useVideoRenderHistory(projectId, generation, headers, completedJob) {
+  const scope = React.useMemo(() => ({ projectId, generation, headers }), [projectId, generation, headers]);
   const [history, setHistory] = React.useState(null);
   const requestRef = React.useRef(null);
   const load = React.useCallback(async (request, beforeId) => {
@@ -66,6 +65,18 @@ export default function useVideoRenderHistory(projectId, generation, headers, co
     setHistory({ ...DENIED_HISTORY, scope });
   }, [scope]);
   const current = history?.scope === scope ? history : EMPTY_HISTORY;
+  // The job receipt already contains the delivery. Keep paged results and
+  // any preview open without fetching the entire project again.
+  React.useEffect(() => {
+    if (current.status !== 'cloud' || !completedJob?.outputUrl ||
+        String(completedJob.projectId) !== String(projectId)) return;
+    setHistory(previous => {
+      if (previous?.scope !== scope || previous.status !== 'cloud' ||
+          previous.jobs.some(item => String(item.id) === String(completedJob.id))) return previous;
+      const job = { ...completedJob, projectVersion: completedJob.options?.projectVersion ?? completedJob.projectVersion };
+      return { ...previous, jobs: [job, ...previous.jobs] };
+    });
+  }, [scope, projectId, current.status, completedJob]);
   const continueHistory = () => {
     const request = requestRef.current;
     if (request?.scope === scope) load(request, current.nextBeforeId);

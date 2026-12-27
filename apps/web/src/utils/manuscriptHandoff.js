@@ -1,11 +1,14 @@
 import { articleBodyMarkdown, articleImages, changeArticleBlock, resolveNewsPhotos } from './newsArticle';
 import { getPhotoId } from './photoMedia';
+import { galleryRenditionKey } from './galleryOriginals';
+import { CHANNELS, isSocialChannel } from './mediaPlatforms';
+import { xhsManuscriptText, xhsShareTopics } from './xhsCardText.mjs';
 import {
   indexArticlePhotoReferences, NEWS_PHOTO_LIMIT, newsPhotoUrls, normalizeNewsPhoto, withArticleDescriptions,
 } from './newsPhotoSelection';
 import { parseRecordId } from './recordId';
 import { newsPlainText } from './newsPlainText';
-import { topicNames } from './socialNote';
+import { resolveNotePhotos, topicNames } from './socialNote';
 import { getToken, tabWorkspaceHeaders } from '../services/sessionToken';
 
 // Use the writer's saved value, never a second read that could already belong
@@ -106,6 +109,53 @@ export function indexManuscriptPhotoReferences(photos) {
   return indexArticlePhotoReferences(references);
 }
 
+// Store hand-placed records with the article even when the shared material strip is full.
+// Only run on insertion or replacement, never on a text edit.
+export function retainArticlePhotos(content, candidates) {
+  if (!candidates.length) return content;
+  const placed = content.photos || [];
+  const images = articleImages(content.markdownText);
+  if (!images.length) return content;
+  const identify = indexManuscriptPhotoReferences([...candidates, ...placed]);
+  const records = new Map(candidates.map(photo => [getPhotoId(photo), photo]));
+  const used = new Set(), additions = new Map();
+  for (const { href } of images) {
+    const id = identify(href);
+    if (!id) continue;
+    used.add(id);
+    const photo = records.get(id);
+    if (photo && !additions.has(id) && indexManuscriptPhotoReferences([photo])(href) === id) additions.set(id, photo);
+  }
+  if (!additions.size) return content;
+  const remaining = placed.filter(photo => !additions.has(getPhotoId(photo)));
+  const positions = new Map([...used].map((id, i) => [id, i]));
+  const rank = photo => positions.get(getPhotoId(photo)) ?? positions.size;
+  const photos = [...additions.values(), ...remaining].sort((a, b) => rank(a) - rank(b));
+  return { ...content, photos: photos.slice(0, NEWS_PHOTO_LIMIT) };
+}
+
+// Old batch drafts may keep their only photo records in the shared selection.
+// Bind those placements before another channel replaces that selection.
+export function retainSiblingPhotos(channels, target, selection) {
+  const next = { ...channels };
+  for (const [key, content] of Object.entries(channels)) {
+    if (key === target || !content) continue;
+    if (isSocialChannel(key)) {
+      const order = content.extra?.deliveryPhotoIds;
+      if (Array.isArray(order)) {
+        const saved = new Set((content.photos || []).filter(photo => photo?.url).map(getPhotoId));
+        if (order.every(id => saved.has(parseRecordId(id)))) continue;
+      }
+      const { photos, deliveryPhotoIds } = resolveNotePhotos(content, selection);
+      next[key] = { ...content, photos, extra: { ...content.extra, deliveryPhotoIds } };
+    } else if (selection.length) {
+      const saved = new Set((content.photos || []).filter(photo => photo?.url).map(getPhotoId));
+      next[key] = retainArticlePhotos(content, selection.filter(photo => !saved.has(getPhotoId(photo))));
+    }
+  }
+  return next;
+}
+
 // Only our own editor marker and Markdown's parenthesis escaping are aliases.
 // Other fragments and query parameters can select a different rendition.
 function photoVersion(id, url) {
@@ -114,6 +164,20 @@ function photoVersion(id, url) {
   if (hash < 0) return encoded;
   const rest = encoded.slice(hash + 1).split('&').filter(part => part !== 'mamage-photo=' + id).join('&');
   return encoded.slice(0, hash) + (rest ? '#' + rest : '');
+}
+
+function sameCaptionSource(id, current, previous) {
+  if (typeof current !== 'string' || typeof previous !== 'string') return false;
+  const left = photoVersion(id, current), right = photoVersion(id, previous);
+  if (left === right) return true;
+  // Only the managed gallery can renew a signature. A conflicting placement
+  // marker must not be stripped by the rendition lookup.
+  if ([current, previous].some(url => {
+    const markers = new URLSearchParams(url.split('#')[1]).getAll('mamage-photo');
+    return markers.length && (markers.length !== 1 || markers[0] !== String(id));
+  })) return false;
+  const key = galleryRenditionKey(left);
+  return key !== null && key === galleryRenditionKey(right);
 }
 
 // Rechecking a social selection returns gallery data without the manuscript's
@@ -128,8 +192,8 @@ export function restoreManuscriptCaptions(photos, materials = []) {
     const id = getPhotoId(photo);
     const saved = byId.get(id);
     if (!id || typeof photo.caption === 'string' || typeof saved?.manuscriptCaption !== 'string') return photo;
-    if (!photo.url || !saved.url || photoVersion(id, photo.url) !== photoVersion(id, saved.url) ||
-        photoVersion(id, photo.fullUrl || photo.url) !== photoVersion(id, saved.fullUrl || saved.url)) return photo;
+    if (!photo.url || !saved.url || !sameCaptionSource(id, photo.url, saved.url) ||
+        !sameCaptionSource(id, photo.fullUrl || photo.url, saved.fullUrl || saved.url)) return photo;
     const caption = photo.manuscriptCaption ?? saved.manuscriptCaption;
     return { ...photo, caption, manuscriptCaption: caption,
       ...(photo.altText == null && typeof saved.altText === 'string' && { altText: saved.altText }) };
@@ -277,11 +341,68 @@ export function normalizeManuscriptHandoff({
   const editable = new Map(resultPhotos.map(photo => [photo.id, photo]));
   const content = resolveNewsPhotos(markdown, [...placeholders].map(([reference, id]) => ({ id: reference, url: editable.get(id).src })));
   const blocks = appended.map(photo => changeArticleBlock({ type: 'image', href: editable.get(photo.id).src },
-    String(photo.caption ?? '')).raw);
+    String(photo.caption ?? photo.manuscriptCaption ?? '')).raw);
   const separator = !content || content.endsWith('\n\n') ? '' : content.endsWith('\n') ? '\n' : '\n\n';
   return {
     ok: true, markdown: blocks.length ? content + separator + blocks.join('\n\n') : content, photos: resultPhotos,
     ...(photoReview && { photoReview }),
     ...(unlinkedImages > 0 && { unlinkedImages }),
+  };
+}
+
+export function prepareTransfer({ source, content, note, photos, open }) {
+  // Defer layout serialization and card extraction until the chooser opens.
+  const pages = source === 'xiaohongshu' && note?.xhsPages;
+  if (!open && content.read) return null;
+  const social = Boolean(note);
+  let title = (social ? note.title : content.title) || '';
+  if (!open && (title.trim() || note?.text.trim())) return null;
+  let text = social ? note.text : articleBodyMarkdown(content.markdownText, title);
+  if (note?.xhsPagesInvalid) return {};
+  if (!open && pages) {
+    // Never send a local attachment or a background as a gallery photo.
+    // With no copy, only a placed original, text on a card or a topic can travel.
+    return note.hashtags?.length || pages.some(page => page.kind === 'photo' ||
+      (page.kind === 'card' && (page.title.trim() || page.body.trim()))) ? null : {};
+  }
+  if (pages) ({ title, body: text } = xhsManuscriptText(pages, title, text));
+  const excerpt = social ? text : newsPlainText(text);
+  if (!open && excerpt.trim()) return null;
+  const hashtags = pages ? xhsShareTopics(note.hashtags) : manuscriptTopics(note || content);
+
+  const name = CHANNELS.find(item => item.key === source)?.name || '当前';
+  // A card background is a source, not a standalone placement. Limit both
+  // candidate pools so even an inline marker cannot resolve a hidden source.
+  const originals = pages && new Set(pages.filter(page => page.kind === 'photo').map(page => page.photoId));
+  const placed = list => originals ? (list || []).filter(photo => originals.has(getPhotoId(photo))) : list;
+  const selectedPhotos = placed(photos);
+  const options = {
+    photos: social ? restoreManuscriptCaptions(placed(note.photos), selectedPhotos) : content.photos,
+    selectedPhotos,
+    deliveryPhotoIds: originals ? [...originals] : social ? content.extra?.deliveryPhotoIds ?? note.photos.map(p => p.id) : [],
+    reportUnlinkedImages: !social && source !== 'wechat_article',
+  };
+  const gallery = normalizeManuscriptHandoff({ ...options, markdown: social ? '' : text });
+  const article = social ? normalizeManuscriptHandoff({
+    ...options, markdown: plainTextToManuscriptMarkdown(text), appendUnplaced: true,
+  }) : gallery;
+  function prepare(target, converted) {
+    if (!converted.ok) return { error: converted.message };
+    const photoReview = target === 'social' && (content.read?.().photoReview || converted.photoReview);
+    const draft = {
+      target, title, markdown: social && target === 'social' ? text : converted.markdown,
+      photos: converted.photos, name, unlinkedImages: target === 'social' ? converted.unlinkedImages : undefined,
+      text, plain: social, hashtags, ...(photoReview && { photoReview }),
+    };
+    const available = manuscriptAvailability(draft);
+    if (available.edit) return { draft };
+    // A conflict needs an explanation at the chosen destination. Only a
+    // genuinely empty handoff should remove an editor from the menu.
+    return available.photoReview ? { error: available.photoReview.message } : null;
+  }
+  return {
+    article: prepare('article', article),
+    social: prepare('social', gallery),
+    video: excerpt.trim() ? { draft: { title, text: excerpt, name } } : null,
   };
 }

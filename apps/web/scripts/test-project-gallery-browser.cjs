@@ -51,6 +51,8 @@ before(async () => {
           import React from 'react';
           import { createAppRoot } from './createAppRoot';
           import ProjectDetail from './ProjectDetail';
+          import AlbumPhotoWindow from './AlbumPhotoWindow';
+          import useAlbumSelection from './useAlbumSelection';
           import useProjectDetailGallery from './useProjectDetailGallery';
           import useNavigation from './useNavigation';
           import { navigate } from './utils/navigation';
@@ -82,10 +84,34 @@ before(async () => {
               <button onClick={() => navigate('/?projectId=' + id + '&hook=1')}>查看整册</button>
             </>;
           }
+          const recordId = row => row.id;
+          function WindowProbe() {
+            const [rows, setRows] = React.useState(() => Array.from({ length: 2000 }, (_, i) => ({ id: i + 1 })));
+            const items = React.useMemo(() => rows.map((row, idx) => ({ src: 'shared', idx })), [rows]);
+            const { selectedMap, toggleSelection } = useAlbumSelection(rows, recordId);
+            const renderItem = React.useCallback((src, idx) => {
+              window.cardCalls++;
+              const { id, title } = rows[idx];
+              return <div key={id} data-photo-id={id} className="detail-photo-item">
+                <button draggable aria-pressed={!!selectedMap[idx]} onClick={() => toggleSelection([idx])}>
+                  {title || id}
+                </button>
+              </div>;
+            }, [rows, selectedMap, toggleSelection]);
+            return <>
+              <button onClick={() => setRows(old => [{ id: 2001 }, ...old.map(row =>
+                row.id === 1 ? { ...row, title: '已刷新' } : row)])}>刷新列表</button>
+              <div style={{ display: 'grid', width: '100%', maxWidth: 990, gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', gap: 10 }}>
+                <AlbumPhotoWindow items={items} keyForIndex={idx => rows[idx].id}
+                  renderItem={renderItem} className="album-photo-window--flat" />
+              </div>
+            </>;
+          }
           function Fixture() {
             const route = useNavigation();
             const params = new URL(route.url, location.origin).searchParams;
             const id = Number(params.get('projectId'));
+            if (params.has('windowProbe')) return <WindowProbe />;
             if (params.has('hook')) return <GalleryState key={id} id={id} query={params.get('q') || ''} />;
             return <>
               <button type="button" onClick={() => navigate('/?projectId=${legacyId}')}>切换到旧服务相册</button>
@@ -580,6 +606,54 @@ for (const [size, timeline] of [[4000, false], [10000, true]]) {
   });
 }
 
+test('相册窗口滚动只构建新卡片，选择和刷新后保留正确的焦点与拖动源', async t => {
+  const { page, open } = await fixture(t);
+  await page.addInitScript(() => { window.cardCalls = 0; });
+  await open(projectId, { windowProbe: 1 });
+  const cards = page.locator('[data-window-photo]');
+  const button = id => page.locator('[data-photo-id="' + id + '"] button');
+  await button(1).waitFor();
+  const last = () => cards.last().evaluate(node => Number(node.dataset.windowPhoto));
+  const start = await last();
+  const calls = await page.evaluate(() => window.cardCalls);
+  for (let step = 0; step < 12; step++) {
+    const previous = await last();
+    await page.evaluate(() => window.scrollBy(0, 256));
+    await page.waitForFunction(index => Number(document.querySelector('[data-window-photo]:last-child')?.dataset.windowPhoto) > index, previous);
+  }
+  const added = (await last()) - start;
+  const rendered = (await page.evaluate(() => window.cardCalls)) - calls;
+  t.diagnostic(`新增 ${added} 张，renderItem 调用 ${rendered} 次`);
+  assert.ok(await cards.count() < 60);
+  assert.equal(rendered, added);
+  await page.evaluate(() => window.scrollTo(0, 0));
+  await button(1).click();
+  await page.locator('[data-photo-id="1"] [aria-pressed="true"]').waitFor();
+  await page.getByText('刷新列表').evaluate(node => node.click());
+  await button(1).filter({ hasText: '已刷新' }).waitFor();
+  assert.equal(await button(1).getAttribute('aria-pressed'), 'true');
+  assert.equal(await button(2001).getAttribute('aria-pressed'), 'false');
+  assert.ok(await button(1).evaluate(node => node === document.activeElement));
+  const width = await cards.first().evaluate(node => node.offsetWidth);
+  await page.setViewportSize({ width: 820, height: 820 });
+  await page.waitForFunction(oldWidth => document.querySelector('[data-window-photo]').offsetWidth < oldWidth, width);
+  // User input cancels the delayed rotation correction. A synthetic scrollTo
+  // alone can be treated as part of the browser's ongoing resize restoration.
+  await page.mouse.wheel(0, await page.evaluate(() => document.documentElement.scrollHeight));
+  await button(2000).waitFor();
+  await button(2).waitFor({ state: 'detached' });
+  await page.keyboard.press('Tab');
+  await page.locator('[data-photo-id="2"] button:focus').waitFor();
+  await button(1).waitFor();
+  await button(2).dispatchEvent('dragstart');
+  await button(2).blur();
+  await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+  await button(2000).waitFor();
+  await button(1).waitFor({ state: 'detached' });
+  await button(2).dispatchEvent('dragend');
+  await button(2).waitFor({ state: 'detached' });
+});
+
 test('滚出窗口后的键盘导航、拖动源和查看器返回保留原卡片', async t => {
   const size = 4000;
   const f = await fixture(t, null, { size, timeline: false });
@@ -770,6 +844,24 @@ test('续页期间用户滚动取消待定位，加载完成不抢焦点', async
 test('时间线在新闻栏开合、缩放和旋转后保留阅读位置及卡片热区', async t => {
   const f = await fixture(t, null, { size: 4000, timelineJump: true });
   const page = f.page;
+  await page.addInitScript(() => {
+    const observers = new WeakMap();
+    window.IntersectionObserver = class extends IntersectionObserver {
+      constructor(callback, options) {
+        super(callback, options);
+        this.notify = callback;
+      }
+      observe(node) {
+        if (node.classList.contains('album-photo-window')) observers.set(node, this);
+        super.observe(node);
+      }
+    };
+    window.deliverPreviousExit = id => {
+      const node = document.querySelector(`[data-photo-id="${id}"]`).closest('.album-photo-window');
+      const observer = observers.get(node);
+      observer.notify([{ target: node, isIntersecting: false }], observer);
+    };
+  });
   await f.open(projectId, { layout: 'grid', articles: 1 });
   await f.nextPage();
   f.release();
@@ -818,6 +910,8 @@ test('时间线在新闻栏开合、缩放和旋转后保留阅读位置及卡�
   await preserve(() => articleRail.click());
   await preserve(() => articleRail.click());
   await preserve(() => setZoom(0.8));
+  // The browser may deliver the exit measured before the scroll anchor was restored.
+  await preserve(() => page.evaluate(id => window.deliverPreviousExit(id), before[0].id));
   await preserve(() => articleRail.click());
   await preserve(() => page.setViewportSize({ width: 430, height: 820 }));
   await articleRail.click();

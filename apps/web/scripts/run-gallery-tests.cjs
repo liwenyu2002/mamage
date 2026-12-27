@@ -29,7 +29,8 @@ const steps = [
 for (const step of steps) {
   console.log(`\n[test:gallery] ${step}`);
   const result = spawnSync(process.execPath, [path.join(__dirname, step)], { stdio: 'inherit', env: process.env });
-  if (result.status !== 0 && result.status !== null) process.exit(result.status || 1);
   if (result.error) { console.error(result.error.message); process.exit(1); }
+  if (result.signal) console.error(`[test:gallery] ${step} stopped by ${result.signal}`);
+  if (result.status !== 0) process.exit(result.status || 1);
 }
 console.log('\n[test:gallery] all gallery browser suites passed');

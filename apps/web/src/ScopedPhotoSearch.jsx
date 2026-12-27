@@ -1,10 +1,16 @@
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import React from 'react';
-import { Button } from './ui';
-import SearchFeedback, { SearchScopeHeading, SearchCriteria, SearchEmpty, SearchFailure, PhotoSearchResult, SearchSkeleton } from './SearchFeedback';
+import { PhotoSearchResults } from './SearchStatus';
 import usePhotoSearchResults from './usePhotoSearchResults';
 import { navigate } from './utils/navigation';
 import './scopedPhotoSearch.css';
+
+function SearchScopeHeading({ title, description, total }) {
+  return <div className="scoped-search-heading">
+    <div><strong>{title}</strong>{description && <span>{description}</span>}</div>
+    {Number.isFinite(total) && <span role="status">{total} 张结果</span>}
+  </div>;
+}
 
 export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, onOpen, children }) {
   const folderId = folder?.id;
@@ -15,18 +21,7 @@ export default function ScopedPhotoSearch({ query, folder, scopeName, unitId, on
     <SearchScopeHeading title={folder?.name || scopeName || '小组空间'} total={state.total}
       description={folder?.kind === 'smart' ? '符合智能文件夹规则的相册' : folderId ? '本文件夹及子文件夹' : '当前小组'} />
     {children}
-    {!state.loading && <SearchCriteria search={state.search} />}
-    <SearchFeedback search={state.search} loading={state.loading} phase={state.phase} found={state.list.length} displayedTotal={state.total}
-      unconfirmed={state.unconfirmed} onUnconfirmed={() => state.setUnconfirmed(true)}
-      onRefresh={state.refresh} onRelated={() => state.setRelated(true)} onStrict={() => state.setRelated(false)} />
-    <SearchFailure error={state.error} onRetry={state.retry} />
-    {state.loading && !state.list.length && <SearchSkeleton />}
-    {!state.loading && !state.error && !state.list.length && <SearchEmpty search={state.search} unconfirmed={state.unconfirmed} scoped />}
-    <div className="scoped-search-grid">{state.list.map((photo, index) =>
-      <PhotoSearchResult key={photo.id} photo={photo} index={index} previewInAlbum workspaceId={unitId} onAlbum={navigate}
-        onPreview={item => onOpen({ id:item.projectId }, { photoId:item.id, src:item.thumbUrl })} />
-    )}</div>
-    {state.hasMore && <div className="scoped-search-more"><Button disabled={state.loading} loading={state.loading}
-      onClick={state.loadMore}>加载更多</Button></div>}
+    <PhotoSearchResults state={state} scoped workspaceId={unitId} onAlbum={navigate}
+      onPreview={item => onOpen({ id: item.projectId }, { photoId: item.id, src: item.thumbUrl })} />
   </section>;
 }

@@ -17,6 +17,7 @@
 }
 .station-launcher.is-desktop { z-index: 2000; }
 .station-launcher.is-mobile { z-index: 2140; }
+.station-launcher.is-studio-nav { position: relative; z-index: 20; }
 body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .station-panel {
   border: var(--liquid-glass-stroke-width, 1px) solid var(--liquid-glass-border, #ddd);
@@ -48,19 +49,15 @@ body:has(.detail-sim-modal) .station-launcher.is-dragging { z-index: 10001; }
 .is-mobile .station-trigger { width: 56px; height: 56px; padding: 0; }
 .is-mobile .station-trigger svg { width: 22px; height: 22px; }
 .is-mobile .station-count { position: absolute; right: -2px; top: -4px; }
-.station-launcher.is-studio-nav { position: relative; }
-.is-studio-nav .station-trigger { width: 44px; height: 44px; }
-.is-studio-nav .station-trigger svg { width: 19px; height: 19px; }
-.is-studio-nav .station-count { min-width: 16px; height: 16px; padding-inline: 3px; font-size: 10px; }
 .station-shade { position: fixed; inset: 0; z-index: 2080; background: #10182838; pointer-events: none; opacity: 0; transition: opacity 160ms ease; }
 .station-shade[data-open="true"] { opacity: 1; }
 .station-panel {
   position: absolute; width: min(340px, var(--station-visible-width)); box-sizing: border-box;
   padding: 14px; border-radius: 16px; overflow-y: auto; overscroll-behavior: contain;
 }
-.is-desktop .station-panel { right: calc(100% + 10px); width: min(340px, calc(var(--station-visible-width) - 100% - 14px)); }
+.is-desktop:not(.is-studio-nav) .station-panel { right: calc(100% + 10px); width: min(340px, calc(var(--station-visible-width) - 100% - 14px)); }
 .is-desktop[data-dock-side="left"] .station-panel { right: auto; left: calc(100% + 10px); }
-.is-mobile .station-panel { right: 0; }
+.is-mobile .station-panel, .is-studio-nav .station-panel { right: 0; }
 .is-mobile[data-dock-side="left"] .station-panel { right: auto; left: 0; }
 .station-panel:focus { outline: none; }
 .station-panel-heading { display: flex; align-items: center; justify-content: space-between; min-height: 26px; gap: 8px; margin-bottom: 10px; font-size: 14px; }

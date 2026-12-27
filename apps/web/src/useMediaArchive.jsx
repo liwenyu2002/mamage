@@ -35,6 +35,7 @@ export function CancelArchive({ task }) {
 
 export function useMediaArchive(workspaceId, platform) {
   const running = useRef(null);
+  const [editorToken] = useState(getToken);
   const [task, setTask] = useState(null);
   useEffect(() => {
     setTask(null);
@@ -62,6 +63,10 @@ export function useMediaArchive(workspaceId, platform) {
         if (workspace !== tabWorkspaceHeaders(token)) throw new Error('工作空间已切换，请重新打包');
       };
       checkScope();
+      const designed = platform === 'xiaohongshu' && data.xhsPages !== undefined;
+      // The note's owner was supplied by the editor. Do not open their local
+      // files if another tab changed accounts before the click.
+      if (designed) assertCurrentSession(editorToken);
       const withText = platform === 'xiaohongshu' || platform === 'weibo';
       if (!withText && !data.photos?.length) return Toast.warning('当前内容没有可下载的图片');
       const download = withText ? delivery.downloadMediaDelivery : delivery.downloadImagePack;
@@ -87,7 +92,8 @@ export function useMediaArchive(workspaceId, platform) {
         if (!request.signal.aborted) Toast.success('已交给浏览器下载，可在下载列表查看进度');
       };
       const count = await download({ ...data, platform, workspaceId, signal: request.signal, onProgress: request.onProgress, onLargePack });
-      if (count != null && !request.signal.aborted) Toast.success(withText ? (count ? `已打包文案和 ${count} 张照片` : '已打包文案')
+      if (count != null && !request.signal.aborted) Toast.success(designed ? `已打包文案和 ${count} 页笔记`
+        : withText ? (count ? `已打包文案和 ${count} 张照片` : '已打包文案')
         : `已打包 ${count} 张图片，按正文顺序编号`);
     } catch (error) {
       if (!request.signal.aborted) Toast.error(error.message || '打包失败，请重试');

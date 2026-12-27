@@ -1,3 +1,57 @@
+// 017 may not be installed yet. Keep this fallback local to statements that
+// reference only news_publications.
+async function publicationQuery(db, sql, params) {
+  try {
+    const [result] = await db.query(sql, params);
+    return result;
+  } catch (error) {
+    if (error.code === 'ER_NO_SUCH_TABLE') return null;
+    throw error;
+  }
+}
+
+async function countNewsPublications(db, userId) {
+  const rows = await publicationQuery(db, 'SELECT COUNT(*) AS n FROM news_publications WHERE created_by = ?', [userId]);
+  return Number(rows?.[0]?.n ?? 0);
+}
+
+const publicationConflict = () => Object.assign(new Error('两个账号的个人已发稿库中有相同稿件或原文链接，请先核对后再合并'),
+  { code: 'NEWS_PUBLICATION_MERGE_CONFLICT', status: 409 });
+
+async function publicationMergeBlock(db, from, to) {
+  // Only personal rows change unique-key scope. Probe each unique index separately.
+  const matches = column => `EXISTS (SELECT 1 FROM news_publications dst
+    WHERE dst.organization_id = src.organization_id AND dst.unit_scope_id = 0
+      AND dst.personal_scope_id = ? AND dst.${column} = src.${column})`;
+  const orgId = Number(from.organization_id) === Number(to.organization_id) ? to.organization_id : null;
+  const rows = await publicationQuery(db, `SELECT src.organization_id FROM news_publications src
+    WHERE src.created_by = ? AND (NOT (src.organization_id <=> ?)
+      OR (src.unit_id IS NULL AND (${matches('content_hash')}
+        OR (src.url_hash IS NOT NULL AND ${matches('url_hash')}))))
+    LIMIT 1`, [from.id, orgId, to.id, to.id]);
+  if (!rows?.length) return null;
+  if (Number(rows[0].organization_id) !== Number(orgId)) {
+    return Object.assign(new Error('来源账号有跨组织的已发稿件，不能合并'),
+      { code: 'NEWS_PUBLICATION_SCOPE_CONFLICT', status: 409 });
+  }
+  return publicationConflict();
+}
+
+// Account merges preserve the author's rights. The administrative cutover
+// uses transferNewsOwnership separately and must never inherit these rights.
+async function mergeNewsPublications(conn, from, to) {
+  try {
+    const result = await publicationQuery(conn,
+      'UPDATE news_publications SET created_by = ? WHERE organization_id = ? AND created_by = ?',
+      [to.id, to.organization_id, from.id]);
+    return result?.affectedRows || 0;
+  } catch (error) {
+    // A concurrent insert can still collide after the preview.
+    if (error.code === 'ER_DUP_ENTRY') throw publicationConflict();
+    throw error;
+  }
+}
+
 async function transferNewsOwnership(conn, { sourceId, targetId, organizationId }) {
   // Move a receipt only if its job and its entire scope still agree. The
   // surviving account's receipt or legacy reservation keeps priority.
@@ -36,4 +90,4 @@ async function deleteUserNewsReceipts(conn, userIds) {
   await conn.query('DELETE FROM ai_news_job_receipts WHERE user_id IN (?)', [userIds]);
 }
 
-module.exports = { transferNewsOwnership, deleteUserNewsReceipts };
+module.exports = { countNewsPublications, publicationMergeBlock, mergeNewsPublications, transferNewsOwnership, deleteUserNewsReceipts };

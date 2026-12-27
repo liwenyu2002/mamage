@@ -57,9 +57,10 @@ test('按链接关联全网报道只检索一次，并保存候选来源和正�
     lockProject, lockEvent, byUrl, ...reviewSources,
     [/^INSERT INTO activity_assets/, { insertId: 13 }, [2, null, null, '其他', title, url, hash(url), date, plainText, 'linked']],
     [/^INSERT INTO activity_web_reviews/, {}, [13, reportKey]],
-    [/SELECT a.id, a.event_id AS eventId/, [{ id: 13, url }], ['10:20', [2], 13]],
+    [/SELECT a.id, a.event_id AS eventId/, [{ id: 13, eventId: 2, url, revisionId: null }], ['10:20', [2], 13]],
     [/w.blocks AS webBlocks/, [{ id: 13, webBlocks: JSON.stringify(blocks) }], ['10:20', '10:20', [13]]],
-    [/^INSERT INTO activity_article_archives/, {}, [JSON.stringify(blocks), plainText, null, 0, 13]],
+    [/^INSERT INTO activity_article_archives.*a\.state='linked'.*a\.event_id=\?.*a\.source_url=BINARY \?.*a\.revision_id <=> \?/s,
+      { affectedRows: 1 }, [JSON.stringify(blocks), plainText, null, 0, 13, 2, url, null]],
     [/^INSERT INTO activity_history/, {}, [2, 7, 'linked', null, null, 13]],
   ]);
   assert.deepEqual(await activities.linkArticle(db, ctx, 1, {

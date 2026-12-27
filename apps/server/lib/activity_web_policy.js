@@ -126,7 +126,13 @@ function article(row) {
   const lines = body.split(/[。！？\r\n]+/).filter(line => line.trim());
   const lead = lines.slice(0, 3).join('。').slice(0, 480);
   const fields = [title, ...lines].map(raw => ({ raw, text: fold(raw), topic: topicKey(raw) }));
-  return { title, body, lead, fields, heading: fields[0].topic, published: day(row?.publishedAt) };
+  // In an illustrated post the first sentence can follow a multi-line
+  // masthead. Only extend to that sentence, never into a later recap.
+  const banner = body.match(/^(?:[^\r\n。！？；]{1,24}\r?\n){3,6}/u)?.[0];
+  const first = key(lines[0] || '');
+  const leadEnd = banner && banner.length <= 96 && first.length >= 4 && key(title).includes(first) &&
+    !/\d月|(?:19|20)\d{2}/.test(banner) ? banner.split('\n').length : 3;
+  return { title, body, lead, leadEnd, fields, heading: fields[0].topic, published: day(row?.publishedAt) };
 }
 
 function matches(terms, ...fields) {
@@ -134,6 +140,8 @@ function matches(terms, ...fields) {
 }
 
 const TIME_LABEL = /(?:(?:活动|举办|会议|大会|开幕|讲座)(?:时间|日期)[:为]?|(?:举行|举办|召开|开展|开幕|开讲|开赛)于)$/;
+const OCCURRENCE = /召开|举办|举行|开幕|开展|开讲|开赛|决赛|启幕|走进|走访|参访|参观|调研|赴.{1,24}(?:交流|学习|考察)/;
+const CANCELLED = /(?:本次|本场|该|原定的?)(?:参访|走访|交流|研学|讲座|会议|比赛|活动){1,2}[^。！？\n]{0,16}(?:已|将|决定|临时|正式|宣布|被)?(?:取消(?!报名|资格|限制)|延期|推迟|改期)|(?:决定|宣布)(?:取消|延期|推迟)(?:本次|本场|该|原定)/;
 const HOST = /([\p{L}\d]{2,40}(?:大学|学院|中学|小学|研究院|协会|公司))(?:主办|举办|召开|举行|承办)/u;
 function eventDates(text, clues, anchored, published) {
   const dates = [];
@@ -180,8 +188,7 @@ function facts(clues, page, quote = '', visual = false) {
   if (late && (!named || !hasOrg || date == null)) return null;
   const relevant = [], dates = [];
   for (const [i, { raw, topic, text }] of fields.entries()) {
-    const anchored = terms.some(pattern => pattern.test(topic)) || (visual && i <= 3 &&
-      /召开|举办|举行|开幕|开展|开讲|开赛|决赛|启幕/.test(text));
+    const anchored = terms.some(pattern => pattern.test(topic)) || (visual && i <= page.leadEnd && OCCURRENCE.test(text));
     if (i > 3 && !anchored && !(quote && raw.includes(quote)) && !/(?:时间|日期|(?:会|活动|讲座).{0,6}于\d)/.test(text)) continue;
     // The target institution may only be a guest at another institution's congress.
     if (clues.congress && anchored) {
@@ -192,7 +199,14 @@ function facts(clues, page, quote = '', visual = false) {
     const host = org && anchored && text.match(HOST);
     if (host && !org.test(key(host[1]))) return null;
     if (year && (i === 0 || anchored)) {
-      const years = text.replace(DATE, '').match(YEAR) || [];
+      // A company profile often repeats the short album name next to its
+      // founding year. Keep date, headline, event and retrospective vetoes.
+      let undated = text.replace(DATE, '');
+      if (i > 0 && !OCCURRENCE.test(text) && !/活动|往年|往届|回顾|去年|会议|比赛|讲座|沙龙|论坛/.test(text)) {
+        undated = undated.replace(/(?:公司|企业|中心|研究院|研究所)(?:成立|创建|创立|创办)于(?:19|20)\d{2}年/g, '')
+          .replace(/(?:从|自)(?:19|20)\d{2}年(?:启动|开始)(?=.{0,16}(?:研发|开发|研制|设计))/g, '');
+      }
+      const years = undated.match(YEAR) || [];
       if (years.some(item => item.slice(0, 4) !== year)) return null;
     }
     relevant.push(text);
@@ -210,6 +224,7 @@ function facts(clues, page, quote = '', visual = false) {
   // A bare month/day can disprove a match but cannot identify its year.
   const dated = published == null ? dates.find(d => d.full) : dates[0];
   return { found, when: (exact || dated)?.value, published, named, hasOrg, late,
+    consistentDay: dates.length > 0 && dates.every(({ value }) => value === date),
     exactOccurrence: !!exact && dates.every(({ value }) => value === date) };
 }
 
@@ -261,10 +276,44 @@ function references(clues, confirmed) {
 
 // A descriptive name remains the primary query. Occasionally search by the
 // public institution and event day to find stories with entirely different
-// headlines. An ambiguous album needs independent support before doing this.
+// headlines. A short label is never used as a standalone search for a person.
+function dateSearch(event, context) {
+  if (!event?.date || !context?.byId.size || (context.day && context.day !== event.date)) return false;
+  const short = /^[\p{Script=Han}]{2}$/u.test(event.name) && specific(event.name);
+  const minimum = context.byId.size === 1 && context.singleGroup === true ? 1 : short ? 2 : 3;
+  if (context.byId.size < minimum) return false;
+  return context.day === event.date || ![...context.byId.values()].some(photo => photo.day && photo.day !== event.date);
+}
+
+// Keep a two-character label (potentially a name), a generic title and an
+// unverified section out of external verification as well as web search.
+function verificationTarget(event) {
+  return eventClues(event) ? event : { name: '活动', organization: event.organization, date: event.date };
+}
+
+// Keep the first named search and its alternate wording. Short or generic
+// titles get a chance at the public series from the very first search.
+function trySeries(event, context, round) {
+  return dateSearch(event, context) && (eventClues(event) ? round % 4 === 3 : round % 3 === 0);
+}
+
+// Only a public series name may be reused. Folder paths, ad hoc notes,
+// inferred labels and unrelated private names must not enter a search.
+function seriesLabel(value) {
+  const field = publicField(value, 40);
+  const label = field && /^([\p{Script=Han}a-zA-Z0-9]{3,18})系列(?:活动|讲座|交流|参访|走访|访学)?$/u.exec(field)?.[1];
+  return label && publicField(label, 18) && specific(label) ? label : null;
+}
+
+function seriesQuery(event, label) {
+  if (!event.date || !label || seriesLabel(label + '系列') !== label ||
+      !eventClues(event, true)?.organization) return '';
+  const [y, m, d] = event.date.split('-');
+  return [words(event.organization), label, y + '年' + Number(m) + '月' + Number(d) + '日'].join(' ');
+}
+
 function buildQuery(event, confirmed, round = 0, context) {
-  const explore = context?.byId.size >= 3 && event?.date &&
-    (context.day === event.date || context.agenda.length >= 2 || context.recurring.length > 0);
+  const explore = dateSearch(event, context);
   const clues = eventClues(event, !!explore);
   if (!clues || !Number.isSafeInteger(round) || round < 0) return '';
   if (clues.generic || (explore && clues.organization && round % 4 === 3)) {
@@ -285,12 +334,38 @@ function buildQuery(event, confirmed, round = 0, context) {
   return round % 3 === 2 ? query : withYear(query);
 }
 
-function assess(event, confirmed, row, verdict, signals, { requireExactOccurrence = false } = {}) {
+// A burst may show the same occasion without proving which frame was used.
+// Require a dated occurrence, never a dateline, a gallery or a model claim alone.
+function sceneOccurrence(page, clues, info, quote, { groupVerified = false, requireYear = false } = {}) {
+  const { date, organization } = clues;
+  if (!organization || date == null || info.late || !info.consistentDay || info.when !== date) return false;
+  const span = quote.replace(/[。！？\r\n]+$/, '').trim();
+  const excerpt = fold(span);
+  if (/往[届年期]|历届|去年|资料图|预告|招募|报名/.test(page.title) ||
+      key(span).length < 8 || !OCCURRENCE.test(excerpt) || /(?:走进|走访|参访|参观|赴)$/.test(excerpt)) return false;
+  const recent = info.published != null && info.published >= date && info.published <= date + 3 * DAY;
+  const org = term(organization);
+  return page.fields.slice(1, page.leadEnd + 1).some(({ raw, text }, index) => {
+    if (!raw.includes(span)) return false;
+    // A year or a preview heading may live in the sentence before a short
+    // month/day, e.g. a previous year's recap posted on this year's event day.
+    const lead = page.fields.slice(1, index + 2).map(field => field.text).join('。');
+    if (/报名|招募|截止|往[年届期]|历届|去年|资料图|预告|拟于|计划于|即将|将于|将组织|取消|延期/.test(lead) ||
+        (lead.match(YEAR) || []).some(y => y.slice(0, 4) !== clues.year)) return false;
+    if (!org.test(key(span)) && !(groupVerified && org.test(key(page.title)) &&
+        !/大学(?!生)|学院|中学(?!生)|小学(?!生)|研究院/.test(text.split(OCCURRENCE, 1)[0]))) return false;
+    const dates = eventDates(excerpt, clues, true, info.published);
+    return dates.some(d => d.value === date && (d.full || (!requireYear && recent)));
+  });
+}
+
+function assess(event, confirmed, row, verdict, signals, { requireExactOccurrence = false, groupVerified = false } = {}) {
   if (verdict?.sameEvent !== true || !Number.isSafeInteger(verdict.index) || verdict.index < 0 ||
     typeof verdict.evidence !== 'string') return null;
   const quote = verdict.evidence.trim();
   if (quote.length < 3 || quote.length > 96) return null;
   const page = article(row);
+  if (/延期|改期|推迟|取消(?!报名|资格|限制)/.test(page.title) || CANCELLED.test(page.body)) return null;
   // Verify a literal span in one original field before folding punctuation or
   // numerals. In particular, neither the summary nor a stitched quote can pass.
   const inTitle = page.title.includes(quote);
@@ -299,10 +374,15 @@ function assess(event, confirmed, row, verdict, signals, { requireExactOccurrenc
   // literal-name requirement. A model's own claim about a photo never counts.
   const visual = signals?.photos >= 2 &&
     (signals.repeated || signals.steps >= 2 || (signals.sections >= 2 && signals.inOrder));
-  const clues = eventClues(event, !!visual);
+  const set = signals?.photos === 0 && signals.similarPhotos === 3 && signals.scenePhotos == null;
+  const scene = signals?.photos === 0 && !row.partial && (set || (signals.similarPhotos == null &&
+    (signals.scenePhotos === 2 || (signals.scenePhotos === 1 && groupVerified === true))));
+  const single = signals?.photos === 1 && signals.scenePhotos == null && !row.partial && !event.sectionName;
+  const datedSet = signals?.photos >= 3 && !row.partial && !event.sectionName;
+  const clues = eventClues(event, !!visual || scene || single || datedSet);
   if (!clues) return null;
   const { terms, organization, date, required } = clues;
-  const info = facts(clues, page, quote, visual);
+  const info = facts(clues, page, quote, visual || scene || single || datedSet);
   if (!info || (organization && !info.hasOrg) || (requireExactOccurrence && !info.exactOccurrence)) return null;
   const { phrases, inferred } = references(clues, confirmed);
   let corroborated = false;
@@ -314,7 +394,15 @@ function assess(event, confirmed, row, verdict, signals, { requireExactOccurrenc
   const excerpt = topicKey(quote);
   const quotedName = !PHASE.test(excerpt) && terms.some(pattern => pattern.test(excerpt));
   const shared = phrases.find(phrase => term(key(phrase)).test(key(quote)));
-  const visualAnchor = visual && organization && date != null && !info.late &&
+  // A similar backdrop cannot override the subject of a descriptive album.
+  // A unique photo, unlike a near tie, can stand alone alongside a full
+  // original date, institution and occurrence in one sentence.
+  const sameScene = scene && !event.sectionName &&
+    (clues.generic || info.named || shared || groupVerified || signals.repeated || signals.steps >= 2) &&
+    sceneOccurrence(page, clues, info, quote, { groupVerified });
+  const explicitPhoto = single && info.exactOccurrence && sceneOccurrence(page, clues, info, quote, { requireYear: true });
+  const visualAnchor = sameScene || explicitPhoto || (datedSet && sceneOccurrence(page, clues, info, quote)) ||
+    visual && organization && date != null && !info.late &&
     (info.when === date || (info.when == null && info.published != null && info.published >= date && info.published <= date + 3 * DAY &&
       (signals.repeated || signals.steps >= 2))) &&
     (!event.sectionName || info.named) && key(quote).length >= 6 && key(quote) !== organization &&
@@ -327,8 +415,10 @@ function assess(event, confirmed, row, verdict, signals, { requireExactOccurrenc
   if (!info.named && !visualAnchor && !(shared?.length >= 6 && organization && terms.length === 1 &&
     (required.size || (date != null && info.when != null)))) return null;
   const reasons = [];
+  if (sameScene && set) reasons.push('疑似同场，至少 3 个不同画面分别与本册照片高度相似');
+  else if (sameScene) reasons.push(groupVerified ? '疑似同场，合影中多人及站位相符' : '疑似同场，配图与本册多张照片场景相似');
   if (signals?.photos) {
-    let matched = '本册匹配 ' + signals.photos + ' 张配图';
+    let matched = signals.sampled === true ? '抽样相似 · ' + signals.photos + ' 张配图' : '本册匹配 ' + signals.photos + ' 张配图';
     if (signals.sections >= 2) matched += '，覆盖 ' + signals.sections + ' 个环节' + (signals.inOrder ? '且顺序一致' : '');
     reasons.push(matched);
     if (signals.repeated) reasons.push('多张照片中的活动文字与正文吻合');
@@ -435,4 +525,5 @@ function isDuplicate(row, previousRows) {
   return Boolean(link && previous.some(old => linkKey(old?.url) === link)) || !textCopies(row, previous).next().done;
 }
 
-module.exports = { buildQuery, assess, isDuplicate, articleBody, linkKey, textCopies, COPY_BODY_LIMIT };
+module.exports = { buildQuery, dateSearch, verificationTarget, seriesLabel, seriesQuery, trySeries,
+  assess, isDuplicate, articleBody, linkKey, textCopies, COPY_BODY_LIMIT };

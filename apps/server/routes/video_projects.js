@@ -829,7 +829,8 @@ router.post('/:id/render', requirePermission('ai.generate'), async (req, res) =>
     }
     const limit = renderLimitMessage(project);
     if (limit) return { status: 422, error: 'VIDEO_RENDER_LIMIT', message: limit };
-    const options = { ...renderOptions, projectVersion };
+    // Only old jobs lack a count. A new MP4-only export explicitly binds no copy.
+    const options = { ...renderOptions, projectVersion, publicationCount: 0 };
     const task = { userId, projectRow, options };
     const projectId = projectRow.id;
     const { insertId: jobId } = await videoDao.insertRenderJob(connection, { ...task, projectId });

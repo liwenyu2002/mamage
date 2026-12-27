@@ -64,7 +64,7 @@ function PhotoEvidenceNote() {
   return <p className="activity-lookup-photo-note">此处按相册和环节查找候选活动。刊用需核对报道配图。</p>;
 }
 
-function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }) {
+function EventResult({ event, onOpenAlbum, onPreview, onPickReport, photoDetails, photoCount }) {
   const headingId = React.useId();
   const count = event.linkedCount ?? event.reports?.length ?? 0;
   return <article className="activity-lookup-event" aria-labelledby={headingId}>
@@ -77,6 +77,8 @@ function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }
       <div key={id ?? index} className="activity-lookup-report">
         <span>{channel}</span>
         <ReportLink title={title} url={url} />
+        {onPickReport && <Button size="small" onDemand aria-label={`选段 ${title || url}`}
+          disabled={!parseRecordId(id)} onClick={() => onPickReport({ eventId: event.id, assetId: id })}>选段</Button>}
       </div>)}
     {photoDetails && <PhotoCoverage event={event} photoDetails={photoDetails} total={photoCount} showPhotos />}
     {!event.matchedPhotoIds && event.albums.map(album => {
@@ -90,7 +92,7 @@ function EventResult({ event, onOpenAlbum, onPreview, photoDetails, photoCount }
     {!event.albums.length && <span className="activity-lookup-meta">暂无可查看的相册</span>}
     {onPreview && <Button onDemand id={`activity-preview-${event.id}`} aria-describedby={headingId}
       disabled={!count} onClick={() => onPreview(event)}>
-      {count ? '预览资料' : '暂无已确认资料'}
+      {count ? (onPickReport ? '选择报道' : '预览资料') : '暂无已确认资料'}
     </Button>}
   </article>;
 }
@@ -147,15 +149,16 @@ function matchedSummary(data, matchedIds) {
     : { error: '命中报道的要点暂不可用，请从「取用范围」选择单篇报道。' };
 }
 
-export default function ActivityLookup({ scope, onSearch, initialQuery = '', intent, photoIds = [], onClose, onOpenAlbum, onWrite,
-  onAppend, materialLength = 0, materialLimit, draftMaterial, attachedPhotoIds, attachedPhotoCount = 0, headers }) {
+export default function ActivityLookup({ scope, onSearch, initialQuery = '', startWithReports = false, intent, photoIds = [], onClose, onOpenAlbum, onWrite,
+  onAppend, onPickReport, materialLength = 0, materialLimit, draftMaterial, attachedPhotoIds, attachedPhotoCount = 0, headers }) {
   const lookupId = React.useId();
-  const writing = Boolean(onAppend);
+  const pickingReport = Boolean(onPickReport);
+  const writing = Boolean(onAppend || pickingReport);
   const photos = writing ? photoIds.join(',') : '';
   const direct = writing && Boolean(intent);
-  const [mode, setMode] = React.useState(photos ? 'photos' : writing ? 'events' : 'search');
+  const [mode, setMode] = React.useState(startWithReports ? 'search' : photos ? 'photos' : writing ? 'events' : 'search');
   const [keyword, setKeyword] = React.useState(initialQuery);
-  const [search, setSearch] = React.useState(!direct && (writing || initialQuery) ? { q: initialQuery } : null);
+  const [search, setSearch] = React.useState(!direct && ((writing && !startWithReports) || initialQuery) ? { q: initialQuery } : null);
   const [lookupResults, setResults] = React.useState(null);
   const [selected, setSelected] = React.useState(() => direct
     ? { id: parseRecordId(intent.eventId), name: intent.name || '活动报道', assetId: parseRecordId(intent.assetId),
@@ -184,6 +187,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     new Map((matchedPhotos || []).map(photo => [photo.photoId, photo])), [matchedPhotos]);
   const byReport = mode === 'search';
   const archiveResults = byReport && !writing;
+  const publishedSearch = startWithReports && byReport && Boolean(onAppend);
   const { read, controlId, reader } = useReportReader('lookupReader', scope, archiveResults && results
     ? results.reports || [] : null);
   const lookupVisible = !reader;
@@ -211,37 +215,50 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     const query = encodeURIComponent(search.q);
     const path = byPhoto ? `/events?photoIds=${photos}` : `/${mode}?q=${query}${byReport ? '&preview=1' : ''}`;
     activityRequest(path, { signal, headers }).then(data => {
-      if (!signal.aborted) setResults(archiveResults
+      if (signal.aborted) return;
+      setResults(archiveResults
         ? { reports: collectRelatedReports(data.events, search.q) }
         : { events: data.events, photos: data.photos, photoKey: photos });
+      if (publishedSearch && data.events.length === 1 && /^https?:\/\//i.test(search.q)) {
+        const [event] = data.events;
+        const report = event.reports?.length === 1 && event.reports[0];
+        const assetId = parseRecordId(report?.id);
+        // A URL in the body of another article can also produce a search hit.
+        if (assetId && report.url === search.q) setSelected({ ...event, assetId, singleReport: true });
+      }
     }, error => {
       if (!signal.aborted) setResults({ error: error.message || '查询失败，请重试', photoKey: photos });
     });
     return () => controller.abort();
-  }, [mode, search, byPhoto, byReport, photos, archiveResults, headers]);
+  }, [mode, search, byPhoto, byReport, photos, archiveResults, headers, publishedSearch]);
 
   const eventId = selected?.id;
   const assetId = selected?.assetId;
+  const singleReport = direct || Boolean(selected?.singleReport);
   const matchedIds = selected?.matchedIds;
   const matchedOnly = matchedIds && !assetId;
   const path = eventId && '/events/' + eventId + '/material?versioned=1&' + (assetId ? 'assetId=' + assetId : 'sources=1&attribute=1');
+  React.useLayoutEffect(() => {
+    if (eventId && !direct) previewHeading.current?.focus();
+  }, [eventId, direct]);
+
   React.useEffect(() => {
-    if (!eventId || direct) return;
+    if (!eventId || singleReport) return;
     const controller = new AbortController();
     const { signal } = controller;
     activityRequest('/events/' + eventId + '/material?versioned=1&sources=1&catalog=1', { signal, headers }).then(data => {
       if (signal.aborted) return;
       setCatalog(data);
       // Older servers may ignore catalog=1 and return the complete preview.
-      if (!matchedIds && typeof data.text === 'string') setPreview(data);
+      if (!pickingReport && !matchedIds && typeof data.text === 'string') setPreview(data);
     }, error => {
       if (!signal.aborted) setCatalog({ error: error.message || '报道目录加载失败，请重试' });
     });
     return () => controller.abort();
-  }, [eventId, direct, headers, matchedIds]);
+  }, [eventId, singleReport, headers, matchedIds, pickingReport]);
 
   React.useEffect(() => {
-    if (!direct && !assetId) return;
+    if (!singleReport && !assetId) return;
     if (!eventId || !assetId) {
       setPreview({ error: '报道链接无效，请重新选择' });
       return;
@@ -255,13 +272,13 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     });
     // Keep navigation to one specific report immediate. In the chooser,
     // let rapid option changes settle before starting a full-text request.
-    const timer = direct ? null : setTimeout(load, SOURCE_SWITCH_DELAY);
-    if (direct) void load();
+    const timer = singleReport ? null : setTimeout(load, SOURCE_SWITCH_DELAY);
+    if (singleReport) void load();
     return () => {
       clearTimeout(timer);
       controller.abort();
     };
-  }, [eventId, path, direct, assetId, headers]);
+  }, [eventId, path, singleReport, assetId, headers]);
 
   // A link may have been removed or its confirmed version replaced during preview.
   async function confirmAppend(previewOnly = false) {
@@ -380,7 +397,6 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
     setAppendError('');
     const matchedIds = byReport ? new Set((event.reports || []).map(report => parseRecordId(report.id)).filter(Boolean)) : null;
     setSelected({ id: event.id, name: event.name, date: event.date, albums: event.albums, matchedIds });
-    focusAfterRender(() => previewHeading.current);
   }
 
   function backToResults() {
@@ -395,7 +411,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   const sourceLabels = sources.map(source => [source.title || source.url, source.channel, source.publishedAt?.slice(0, 10),
     source.stale && '原文已更新'].filter(Boolean).join(' · '));
   const loading = direct || assetId ? !preview : !catalog;
-  const canUseAll = !assetId && !direct && (!preview || preview.error) && sources.length > 0;
+  const canUseAll = !pickingReport && !assetId && !singleReport && (!preview || preview.error) && sources.length > 0;
   const text = preview?.text;
   const separator = materialLength ? '\n\n' : '';
   const fullLength = materialLength + separator.length + (text?.length || 0);
@@ -419,8 +435,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           : `追加后 ${total} / ${materialLimit} 字`}
     </span>}
     {direct ? <Button onClick={onClose}>取消</Button> : <Button disabled={checking} onClick={backToResults}>返回选择</Button>}
-    <Button type="primary" disabled={(!canUseAll && !suffix) || overLimit || checking}
-      onClick={() => confirmAppend()}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>
+    {onAppend && <Button type="primary" disabled={(!canUseAll && !suffix) || overLimit || checking}
+      onClick={() => confirmAppend()}>{checking ? '正在核对资料…' : '追加到写作材料'}</Button>}
   </>;
 
   if (reader) return <AlbumArticleReader {...reader} locateMatchedPhotos onWrite={onWrite} />;
@@ -428,7 +444,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
   return <><Modal visible lockBackground className="activity-lookup"
     maskClassName={viewport ? 'activity-lookup-mask' : undefined}
     maskStyle={viewport ? { '--activity-viewport-height': `${viewport.height}px`, '--activity-viewport-top': `${viewport.top}px` } : undefined}
-    title={selected ? '预览活动资料' : writing ? '取用活动资料' : '按报道找相册'}
+    title={selected ? (onPickReport ? '选择活动报道' : '预览活动资料') : writing ? '取用活动资料' : '按报道找相册'}
     onCancel={onClose} footer={footer || null}>
     {selected ? <section className="activity-lookup-preview" aria-busy={loading || checking}>
       <h3 tabIndex={-1} ref={previewHeading}>{selected.name}</h3>
@@ -438,7 +454,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
           photoDetails={photoDetails} total={photoIds.length} />}
         <PhotoEvidenceNote />
       </>}
-      {!direct && sources.length > 0 && <Select className="activity-lookup-source" aria-label="取用范围"
+      {!singleReport && !pickingReport && sources.length > 0 && <Select className="activity-lookup-source" aria-label="取用范围"
         value={assetId || ''} disabled={checking} onChange={value => {
           setAppendError('');
           setPreview(null);
@@ -459,6 +475,11 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
       {preview?.changed && <p role="alert">资料已变化，请重新核对后追加</p>}
       {loading ? <p role="status">正在加载已确认资料…</p>
         : (preview?.error || catalog?.error) ? <p role="alert">{preview?.error || catalog?.error}</p>
+        : onPickReport && sources.length ? sources.map((source, index) =>
+          <Button className="activity-lookup-album" key={source.id} onDemand disabled={!parseRecordId(source.id)}
+            onClick={() => onPickReport({ eventId, assetId: source.id })}>
+            <span>选段</span><span>{sourceLabels[index]}</span><ChevronRight size={16} aria-hidden="true" />
+          </Button>)
         : text?.trim() ? <p className="activity-lookup-text">{text}</p>
           : canUseAll ? <Button size="small" disabled={checking} onClick={() => confirmAppend(true)}>{matchedIds ? '预览命中报道要点' : '预览全部要点'}</Button>
             : <p role="status">暂无已确认资料可追加</p>}
@@ -497,7 +518,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', int
         </> : <p role="status">未找到匹配的已确认报道</p>)
         : !results.events.length ? <p role="status">{byPhoto ? '所选照片暂无可推荐的活动，可查看全部活动或按报道查找' : byReport ? '未找到匹配的已确认报道' : '未找到匹配的活动'}</p>
         : results.events.map(event => <EventResult key={event.id} event={event}
-          onOpenAlbum={onOpenAlbum} onPreview={writing ? previewEvent : null}
+          onOpenAlbum={onOpenAlbum} onPickReport={onPickReport}
+          onPreview={writing && !(pickingReport && byReport) ? previewEvent : null}
           photoDetails={byPhoto ? photoDetails : null} photoCount={photoIds.length} />)}
     </>}
   </Modal>

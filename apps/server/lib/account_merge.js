@@ -1,7 +1,7 @@
 // 账号合并：把「重复/临时账号」上的数据与身份链路并入保留账号，并退役来源账号。
 // 只在超级管理员后台使用；整个过程在一个事务里完成，来源账号保留行以便审计与追溯。
 const { isMergeReviewNumber, mergeReviewNumber } = require('./iam_profile_links');
-const { transferNewsOwnership } = require('./account_ownership');
+const { countNewsPublications, publicationMergeBlock, mergeNewsPublications, transferNewsOwnership } = require('./account_ownership');
 const fail = (code, message, status = 400) => Object.assign(new Error(message), { code, status });
 
 const positiveId = value => (typeof value === 'number' || (typeof value === 'string' && /^[1-9]\d*$/.test(value)))
@@ -77,6 +77,7 @@ async function summary(db, userId) {
   const [[identities]] = await db.query('SELECT COUNT(*) AS n FROM iam_login_identities WHERE user_id = ?', [userId]);
   counts['face_search_grants.user_id'] = Number(faces.n);
   counts['iam_login_identities.user_id'] = Number(identities.n);
+  counts['news_publications.created_by'] = await countNewsPublications(db, userId);
   return Object.fromEntries(Object.entries(counts).filter(([, n]) => n > 0));
 }
 
@@ -86,11 +87,15 @@ async function preview(db, sourceId, targetId) {
   if (source === target) throw fail('SAME_ACCOUNT', '不能把账号合并到自己');
   const rows = { source: await userRow(db, source), target: await userRow(db, target) };
   if (!rows.source || !rows.target) throw fail('USER_NOT_FOUND', '账号不存在', 404);
-  const blocked = await mergeBlock(db, rows.source, rows.target);
+  let blocked = await mergeBlock(db, rows.source, rows.target);
+  const moving = await summary(db, source);
+  if (!blocked && moving['news_publications.created_by']) {
+    blocked = await publicationMergeBlock(db, rows.source, rows.target);
+  }
   return {
     source: { id: rows.source.id, name: rows.source.name, email: rows.source.email, student_no: rows.source.student_no, role: rows.source.role },
     target: { id: rows.target.id, name: rows.target.name, email: rows.target.email, student_no: rows.target.student_no, role: rows.target.role },
-    moving: await summary(db, source),
+    moving,
     targetExisting: await summary(db, target),
     blocked: blocked?.message || null, blockedCode: blocked?.code || null,
   };
@@ -107,9 +112,11 @@ async function mergeAccounts(db, actorId, sourceId, targetId) {
     const from = await userRow(conn, source, true);
     const to = await userRow(conn, target, true);
     if (!from || !to) throw fail('USER_NOT_FOUND', '账号不存在', 404);
-    const blocked = await mergeBlock(conn, from, to, true);
+    const blocked = await mergeBlock(conn, from, to, true) || await publicationMergeBlock(conn, from, to);
     if (blocked) throw blocked;
 
+    const publications = await mergeNewsPublications(conn, from, to);
+    if (publications) moved['news_publications.created_by'] = publications;
     const newsMoved = await transferNewsOwnership(conn, { sourceId: source, targetId: target, organizationId: to.organization_id });
     for (const [key, count] of Object.entries(newsMoved)) if (count) moved[key] = count;
     // Photo ownership moves without rekeying upload receipts, which still belong to the original caller.

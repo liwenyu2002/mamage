@@ -5,6 +5,7 @@ const { date } = require('./activity_values');
 const { isRestricted } = require('./activity_web_backoff');
 
 const HTML_SAMPLE = 512 * 1024;
+const normalize = title => String(title || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
 
 function publicationDay(value) {
   if (typeof value !== 'string') return null;
@@ -20,7 +21,6 @@ function publicationDay(value) {
 
 function articleNodes($, article, publisherUrl) {
   const nodes = [];
-  const normalize = title => String(title || '').normalize('NFKC').replace(/\s+/g, '').toLowerCase();
   const title = normalize(article.title);
   for (const script of $('script[type="application/ld+json"]').slice(0, 12).toArray()) {
     const raw = $(script).text();
@@ -45,6 +45,28 @@ function articleNodes($, article, publisherUrl) {
   return nodes;
 }
 
+// A bare 日期 is only meaningful in a dedicated headline header. Never
+// search the article text or walk past the immediately adjacent byline.
+function headerDay($, title) {
+  const heading = $('h1');
+  if (heading.length !== 1 || normalize(heading.text()) !== normalize(title)) return null;
+  const header = heading.parent('header,div');
+  const info = heading.next('div,span,time');
+  if (!header.length || !info.length || header.children().length !== 2) return null;
+  const mark = node => [node.attribs.id, node.attribs.class].join(' ').replace(/_/g, '-');
+  if (!header.is('header') && !/\b(?:head|header)\b/i.test(mark(header[0]))) return null;
+  const scope = [...header.parents(), header[0], ...header.find('*')];
+  if ($(scope).is('aside,nav,footer,a,template,form,[hidden],[aria-hidden="true"]') ||
+      scope.some(node => /\b(?:related|recommend\w*|sidebar|hidden|d-none|event-date)\b/i.test(mark(node)) ||
+        /(?:display\s*:\s*none|visibility\s*:\s*hidden)/i.test(node.attribs.style))) return null;
+  const hasText = el => el.contents().toArray().some(node => node.type === 'text' && node.data.trim());
+  const fields = info.children();
+  if (hasText(header) || (fields.length && hasText(info)) || info.find(':not(span,time)').length) return null;
+  const labels = (fields.length ? fields : info).toArray()
+    .map(node => /^(?:日期|发布日期|发布时间)\s*[:：](.*)$/s.exec($(node).text().trim())).filter(Boolean);
+  return labels.length === 1 ? publicationDay(labels[0][1]) : null;
+}
+
 function publisherMetadata(html, article, publisherUrl, mime) {
   const encoding = { transportLayerEncodingLabel: /charset\s*=\s*['"]?([^\s;'"]+)/i.exec(mime)?.[1] };
   const $ = cheerio.loadBuffer(html, { encoding });
@@ -62,8 +84,10 @@ function publisherMetadata(html, article, publisherUrl, mime) {
       wechat.push(new Date(time).toISOString());
     }
   }
+  const structured = nodes.filter(node => Object.hasOwn(node, 'datePublished')).map(node => node.datePublished);
+  const tiers = [metadata, structured, specific, wechat];
   let publishedAt = null;
-  for (const tier of [metadata, nodes.map(node => node.datePublished), specific, wechat]) {
+  for (const tier of tiers) {
     const days = new Set(tier.map(publicationDay).filter(valid));
     if (days.size) {
       if (days.size === 1) publishedAt = days.values().next().value;
@@ -73,7 +97,12 @@ function publisherMetadata(html, article, publisherUrl, mime) {
   const title = $('title').first().text().trim();
   const restricted = nodes.some(node => node.isAccessibleForFree === false || node.isAccessibleForFree === 'false') ||
     /^(?:访问受限|访问验证|安全验证|人机验证|请先登录|仅限订阅用户|captcha|access denied|verify (?:that )?you are human|sign in required)(?:$|[\s:：｜|—-])/i.test(title);
-  return { publishedAt, restricted, loginForm: $('form input[type="password"]').length > 0 };
+  const loginForm = $('form input[type="password"]').length > 0;
+  if (article.title && !restricted && !loginForm && !tiers.some(tier => tier.length)) {
+    const day = headerDay($, article.title);
+    if (valid(day)) publishedAt = day;
+  }
+  return { publishedAt, restricted, loginForm };
 }
 
 function restrictedError(response, now) {
@@ -89,6 +118,7 @@ function restrictedError(response, now) {
 // Observe the same response being consumed by the existing parser, stopping at
 // a bounded prefix. This does not issue a second request or change its profile.
 async function fetchDiscoveryArticle(article, { open = openPublicHttps, now = Date.now() } = {}) {
+  if (article.title == null) article = { ...article, title: '' };
   const chunks = [];
   let size = 0, mime = '', publisherUrl = article.url;
   const observe = async (url, options) => {

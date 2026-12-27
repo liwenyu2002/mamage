@@ -1,6 +1,7 @@
 import React from 'react';
 import { Button, SegmentedControl, Select, Toast } from './ui';
 import { ExcerptDialog } from './NewsExcerpt';
+import { appendExcerpt } from './utils/newsExcerpt';
 import { getToken, subscribeSessionChange, tabWorkspaceHeaders } from './services/sessionToken';
 import { parseRecordId } from './utils/recordId';
 import { CHANNELS, isSocialChannel } from './utils/mediaPlatforms';
@@ -71,7 +72,7 @@ export default function NewsLocalManuscript({ target, workspaceId, material, sav
     }
     // Only the checked text crosses editors. Never interpret a literal image marker as a gallery attachment.
     const text = insert && !isSocialChannel(channel) ? plainTextToManuscriptMarkdown(excerpt) : excerpt;
-    const combined = [insert ? body : material, text].filter(Boolean).join('\n\n');
+    const combined = appendExcerpt(insert ? body : material, text);
     if (combined.length > limit) {
       Toast.warning(`追加后${insert ? '正文' : '材料'}超过 ${limit} 字，请减少选段`);
       return false;
@@ -80,9 +81,12 @@ export default function NewsLocalManuscript({ target, workspaceId, material, sav
   }
 
   return <>
-    <Button size="small" theme="borderless" loading={loading} onClick={open}>从本机稿件选段</Button>
-    {current && <ExcerptDialog key={`${dialog.index}:${dialog.revision}`} label="从本机稿件选段"
-      original={{ ...current, label: label(current) }} changed={body !== dialog.body || material !== dialog.material}
+    <Button size="small" theme="borderless" loading={loading} onClick={open} aria-label="从本机稿件选段">
+      <span><span className="news-action-detail">从</span>本机<span className="news-action-detail">稿件</span>选段</span>
+    </Button>
+    {current && <ExcerptDialog key={`${dialog.index}:${dialog.revision}`} label="从本机稿件选段" searchable
+      original={{ ...current, label: label(current) }}
+      changed={body !== dialog.body || material !== dialog.material}
       replaceLabel={insert ? body ? '追加到正文末尾' : '插入正文' : '追加到材料'}
       onUse={take} onClose={() => setDialog(null)}>
       <div className="news-import-preview" style={{ display: 'grid', gap: 8, marginBottom: 12, minWidth: 0 }}>

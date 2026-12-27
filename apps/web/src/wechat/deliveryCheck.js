@@ -1,7 +1,7 @@
 import { missingRequiredFields } from '../utils/wechatRequiredFields';
 import { docToPlainText, listRawPhotos, unproxyWeChatImages } from './docModel';
 import { isPlaceholderImage } from './imagePlaceholders';
-import { renderClipboardArticle } from './wechatExport';
+import { deliveryPhotoId, renderClipboardArticle } from './wechatExport';
 import { openCoverImage } from './coverFile';
 
 const PLACEHOLDER = /\{\{[^}]+\}\}/;
@@ -14,12 +14,15 @@ function fragment(html) {
   return template.content;
 }
 
-function imageProblem(value) {
+const missingId = '无法核对图库编号，请重新选图';
+function imageProblem(value, photoId) {
   const src = String(value || '').trim();
   if (!src) return '有图片缺少地址';
   if (isPlaceholderImage(src)) return '有占位图待替换';
   if (/^data:image\//i.test(src)) return '有内嵌图片，公众号粘贴时可能失效';
   if (/^blob:/i.test(src)) return '有临时图片地址，需重新选图';
+  const id = deliveryPhotoId(src, photoId);
+  if (id !== undefined) return id ? '' : missingId;
   try {
     const url = new URL(src);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return '有不安全的图片地址';
@@ -47,7 +50,7 @@ export function inspectClipboardOutput({ html, imageCount, diagnostics, imageSou
     missingImages: diagnostics ? diagnostics.reduce((total, item) => total + item.missingImages, 0)
       : Math.max(0, imageCount - urls.length),
     hasPlaceholder: diagnostics ? diagnostics.some(item => item.hasPlaceholder) : PLACEHOLDER.test(html),
-    imageProblems: [...new Set([...urls.map(imageProblem).filter(Boolean),
+    imageProblems: [...new Set([...urls.map(url => imageProblem(url)).filter(Boolean),
       ...(diagnostics?.some(item => item.retainedSvgCrop) ? ['复杂 SVG 裁切保留了原样式，普通粘贴可能丢失'] : [])])],
   };
 }
@@ -86,6 +89,26 @@ export async function checkDeliveryCovers(meta, headers, signal) {
   return results.filter(Boolean);
 }
 
+function blockPhotos(block) {
+  if (block.type === 'imageCard') return [{ url: block.src, photoId: block.photoId }];
+  return /<(?:img|image)\b|background-image/i.test(block.html || '') ? listRawPhotos(block.html) : [];
+}
+
+// Export may reorder galleries and flatten SVG. Locate by gallery identity in
+// the original blocks, never by the exported image's ordinal.
+export function failedPhotoIssues(doc, photoIds) {
+  const failed = new Set(photoIds);
+  return doc.flatMap((block, index) => {
+    const replacements = [];
+    blockPhotos(block).forEach(({ url, photoId }, position) => {
+      if (failed.has(deliveryPhotoId(url?.trim(), photoId))) replacements.push(position);
+    });
+    if (!replacements.length) return [];
+    return [{ target: 'block', uid: block.uid, label: `第 ${index + 1} 块`, replacements,
+      problems: [failed.has(null) ? missingId : '图库配图无法核对或已失效，请重新选图'] }];
+  });
+}
+
 export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, renderOptions }) {
   const issues = [];
   const titleLength = Array.from(title).length;
@@ -119,8 +142,7 @@ export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, ren
     const heading = content?.querySelector('h2, h3')?.textContent || (['h2', 'h3'].includes(block.type) ? text : '');
     if (heading.trim()) section = Array.from(heading.trim().replace(/\s+/g, ' ')).slice(0, 24).join('');
     const label = [section, `第 ${index + 1} 块`].filter(Boolean).join(' · ');
-    const photos = block.type === 'imageCard' ? [{ url: block.src }] :
-      /<(?:img|image)\b|background-image/i.test(html) ? listRawPhotos(html) : [];
+    const photos = blockPhotos(block);
     hasBody ||= Boolean(visibleText.replace(/[\s\u200b-\u200d\ufeff]/g, '') || photos.some(({ url }) => !isPlaceholderImage(url?.trim())));
     const problems = new Set();
     if (PLACEHOLDER.test(visibleText) || PLACEHOLDER.test(text)) problems.add('有占位文字待填写');
@@ -130,14 +152,17 @@ export function checkDelivery({ doc, title, digest, titleLimit, digestLimit, ren
       const result = linkProblem(anchor.getAttribute('href'));
       if (result) problems.add(result);
     }
-    for (const { url } of photos) {
-      const result = imageProblem(unproxyWeChatImages(url).replace(/&amp;/g, '&'));
+    const replacements = [];
+    for (const [position, { url, photoId }] of photos.entries()) {
+      const result = imageProblem(unproxyWeChatImages(url).replace(/&amp;/g, '&'), photoId);
       if (result) {
         imageProblems.add(result);
         problems.add(result);
+        if (result === missingId || isPlaceholderImage(url?.trim())) replacements.push(position);
       }
     }
     addBlockIssue(index, label, [...problems]);
+    if (replacements.length) blockIssues.get(index).replacements = replacements;
     return label;
   });
   if (!hasBody) bodyProblems.push('正文为空，请添加文字或配图');

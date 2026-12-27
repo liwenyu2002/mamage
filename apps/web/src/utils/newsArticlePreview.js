@@ -51,7 +51,10 @@ function repairNestedImages(line) {
 export function normalizeDraftMarkdown(markdown) {
   return markdownLines(markdown).map(({ line, literal }) => {
     if (literal) return line;
-    const cleaned = line.replace(/^[\uFEFF\u200B-\u200F]+/u, '')
+    const original = line.replace(/^[\uFEFF\u200B-\u200F]+/u, '');
+    // A paired social topic can start a paragraph in a repurposed note.
+    if (/^ {0,3}[#＃][^\s#＃][^#＃]*[#＃](?:\s|$)/u.test(original)) return repairNestedImages(original);
+    const cleaned = original
       .replace(/^( {0,3})([#＃]{1,6})(?![#＃])([\u3000\u00a0]*)(?=\S)/u,
         (_, indent, hashes) => indent + '#'.repeat(hashes.length) + ' ')
       .replace(/^( {0,3})([＃#]{1,6})(?=[ \t]|$)/u, (_, indent, hashes) => indent + '#'.repeat(hashes.length));
@@ -68,8 +71,11 @@ function addFigure(image) {
   if (image.closest('figure')) return;
   const doc = image.ownerDocument;
   const figure = doc.createElement('figure');
-  image.replaceWith(figure);
-  figure.append(image);
+  // Keep a picture-only link around the image, outside the caption.
+  const link = image.parentElement;
+  const content = link.matches('a') && link.childElementCount === 1 && !link.textContent.trim() ? link : image;
+  content.replaceWith(figure);
+  figure.append(content);
   let next = figure.nextSibling;
   while (next?.nodeType === 3 && !next.textContent.trim()) next = next.nextSibling;
   const labelText = (image.dataset.caption || image.alt || '').trim();
@@ -107,6 +113,19 @@ function formatImageGroups(body) {
   }
 }
 
+// Give each wide table its own scroll area without changing the clipboard HTML.
+export function cloneArticlePreview(body) {
+  const copy = body?.cloneNode(true);
+  if (!copy) return null;
+  for (const table of copy.querySelectorAll('table')) {
+    const container = copy.ownerDocument.createElement('div');
+    container.className = 'news-preview-table';
+    table.replaceWith(container);
+    container.append(table);
+  }
+  return copy;
+}
+
 export function renderNewsPreviewHtml(markdown, fallbackHtml, selectedPhotos, articlePhotos) {
   return renderNewsPreviewBody(markdown, fallbackHtml, selectedPhotos, articlePhotos)?.innerHTML || '';
 }
@@ -120,7 +139,7 @@ export function renderNewsPreviewBody(markdown, fallbackHtml, selectedPhotos, ar
   const all = [...(selectedPhotos || []), ...(articlePhotos || [])];
   const byId = newsPhotoUrls(all);
   const gallerySource = indexArticleGallerySources(all);
-  const altFor = indexArticleDescriptions(withArticleDescriptions(all, articlePhotos));
+  const altFor = indexArticleDescriptions(withArticleDescriptions(all, articlePhotos), undefined, byId);
   doc.querySelectorAll('img').forEach(image => {
     const href = image.getAttribute('src') || '';
     const id = /^PHOTO:([\w-]+)$/.exec(href)?.[1];

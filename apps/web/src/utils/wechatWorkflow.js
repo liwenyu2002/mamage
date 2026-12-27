@@ -2,7 +2,7 @@ import { galleryOriginalId, withGalleryPhotoId } from './galleryOriginals.js';
 import { indexArticleDescriptions, indexArticleGallerySources, indexArticlePhotoReferences, newsPhotoUrls } from './newsPhotoSelection';
 import { markdownToDoc, sanitizeParaHtml } from '../wechat/docModel';
 import { articleBodyMarkdown, contentSignature, changeArticleBlock, hasReviewCredits, normalizeReviewCredits } from './newsArticle';
-import { BUILTIN_BLOCKS_BY_ID, THEME_PRESETS } from '../wechat/themes';
+import { BUILTIN_BLOCKS_BY_ID, escapeHtml, THEME_PRESETS } from '../wechat/themes';
 import { arrangeImageGroups, imageRuns, normalizeImageGroup } from '../wechat/imageGroups';
 import { withDraftImageGroups, imageGroupMetadata } from './newsImageGroups';
 import { versionedStyle } from '../wechat/styleReplacement';
@@ -103,13 +103,27 @@ function layoutHtmlToText(html) {
 }
 
 function paragraphMarkdown(html) {
-  const inline = sanitizeParaHtml(html)
+  const clean = sanitizeParaHtml(html);
+  // markdownToDoc keeps fenced examples as a single verbatim paragraph.
+  if (/^ {0,3}(?:`{3,}|~{3,})/.test(clean) && !/<(?!br>)/.test(clean)) return layoutHtmlToText(clean);
+  const inline = clean
+    // Escape text before generating markup. Skip tag attributes and inline code.
+    .replace(/<[^>]+>|`[^`<]+`|&(?:amp|lt|gt);|[\\*_[\]!>]/g,
+      part => part[0] === '<' || part[0] === '`' ? part : '\\' + part)
     .replace(/<a href="([^"]*)">([\s\S]*?)<\/a>/g, (_, href, label) =>
-      `[${label.replace(/<[^>]*>/g, '').replace(/[\\[\]]/g, '\\$&')}](${href
+      `[${label}](${href
         .replace(/&(?:amp;)+/g, '&').replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/\s/g, encodeURIComponent)})`)
     .replace(/<strong>([\s\S]*?)<\/strong>/g, (_, text) => markEmphasis(text, '**'))
     .replace(/<em>([\s\S]*?)<\/em>/g, (_, text) => markEmphasis(text, '*'));
-  return layoutHtmlToText(inline);
+  // Check each line after <br>. Lists have no separate canvas block type.
+  return layoutHtmlToText(inline)
+    .replace(/^([ \t]*)\\\*(?=[ \t])/gm, '$1*')
+    .replace(/^([ \t]*)(#|-{3,}$)/gm, '$1\\$2');
+}
+
+function blockMarkdown(block) {
+  if (!block) return null;
+  return paragraphMarkdown(block.html ?? blockText(block).split('<br>').map(escapeHtml).join('<br>'));
 }
 
 function markEmphasis(text, delimiter) {
@@ -137,7 +151,7 @@ export function layoutToMarkdown(doc, formatPhoto) {
       return block.linkHref ? image.replace(/(^|\n)(!\[[\s\S]*)$/, (_, newline, markup) =>
         `${newline}[${markup}](<${block.linkHref.replace(/[<>\s]/g, encodeURIComponent)}>)`) : image;
     }
-    const text = block.html != null ? paragraphMarkdown(block.html) : blockText(block);
+    const text = blockMarkdown(block);
     if (!text) return '';
     if (block.headingLevel === 1) return `# ${text.replace(/\n+/g, ' ')}`;
     if (block.type === 'h2' || block.headingLevel === 2) return `## ${text.replace(/\n+/g, ' ')}`;
@@ -188,10 +202,11 @@ export function writeLayoutToContent(article, layout, resolutions) {
       ...(block.altText !== undefined ? { altText: block.altText } : {}) });
     return changeArticleBlock({ ...block, type: 'image', href }, String(block.caption || '')).raw;
   });
-  const snapshot = freezeContent({ ...article, title: article?.title || layout.title || '', markdown, photos: [...photos.values()] });
+  const title = hasContent ? merged.title : article?.title || layout.title || '';
+  const snapshot = freezeContent({ ...article, title, markdown, photos: [...photos.values()] });
   const shared = merged.doc.filter(sharedBlock);
   const contentOrder = matchContent(snapshot.source.doc, shared).map(index => shared[index]?.uid || null);
-  return { snapshot, layout: { ...merged, title: layout.title,
+  return { snapshot, layout: { ...merged, title,
     sourceDocument: { ...merged.sourceDocument, ...snapshot.article, contentOrder, confirmedAt: snapshot.confirmedAt } } };
 }
 
@@ -316,6 +331,20 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
   const ids = matches.map(index => index >= 0 ? previous.order[index] : null);
   const deleted = new Set(previous.order.filter(id => id && !ids.includes(id)));
   const conflicts = [];
+  const chooseContent = (uid, content, canvas) => {
+    const choice = resolutions.text?.[uid];
+    if (choice === 'content' || choice === 'layout') return choice === 'content';
+    conflicts.push({ uid, content, layout: canvas });
+    return false;
+  };
+  const originalTitle = layout.sourceDocument.title ?? '';
+  const canvasTitle = layout.title ?? originalTitle;
+  const draftTitle = snapshot.source.title;
+  let title = canvasTitle;
+  if (draftTitle !== originalTitle && draftTitle !== canvasTitle &&
+      (canvasTitle === originalTitle || chooseContent('$title', '标题：' + draftTitle, '标题：' + canvasTitle))) {
+    title = draftTitle;
+  }
   const photoConflicts = [];
   const photoChoice = (uid, next, existing) => {
     const choice = resolutions === true || resolutions.useIncomingPhotos ? 'content' : resolutions.photos?.[uid];
@@ -334,20 +363,18 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
     const original = blockText(prior);
     const draft = next ? blockText(next) : null;
     const canvas = existing ? blockText(existing) : null;
-    const sameWords = original === draft && original === canvas &&
-      prior.html !== next.html && prior.html !== existing.html && next.html !== existing.html;
-    const markup = block => block.html != null ? paragraphMarkdown(block.html) : blockText(block);
-    const originalMarkup = sameWords ? markup(prior) : '';
-    const draftMarkup = sameWords ? markup(next) : '';
-    const canvasMarkup = sameWords ? markup(existing) : '';
-    const competingMarkup = sameWords && originalMarkup !== draftMarkup && originalMarkup !== canvasMarkup && draftMarkup !== canvasMarkup;
+    // Visible text alone cannot distinguish a corrected destination from an unchanged link.
+    const sameWords = original === draft && original === canvas;
+    const linked = [prior, next, existing].some(block => /<a\b/i.test(block?.html || ''));
+    if (sameWords || linked) {
+      const before = blockMarkdown(prior), draftMarkup = blockMarkdown(next), canvasMarkup = blockMarkdown(existing);
+      if (draftMarkup === before || draftMarkup === canvasMarkup) return false;
+      return canvasMarkup === before || chooseContent(uid, draftMarkup, canvasMarkup);
+    }
     const deletedEditedMarkup = !next && existing && prior.html !== existing.html;
-    if (!competingMarkup && !deletedEditedMarkup && (original === draft || original === canvas || draft === canvas)) return true;
-    const choice = resolutions.text?.[uid];
-    if (choice === 'content' || choice === 'layout') return choice === 'content';
-    conflicts.push({ uid, content: competingMarkup ? draftMarkup : draft,
-      layout: competingMarkup ? canvasMarkup : deletedEditedMarkup ? paragraphMarkdown(existing.html) : canvas });
-    return false;
+    if (original === draft || draft === canvas) return false;
+    if (!deletedEditedMarkup && original === canvas) return true;
+    return chooseContent(uid, draft, deletedEditedMarkup ? blockMarkdown(existing) : canvas);
   };
   for (const [index, uid] of previous.order.entries()) {
     if (!deleted.has(uid)) continue;
@@ -374,10 +401,8 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
     if (!textBlock(block)) return;
     const changed = (prior.html ?? prior.content) !== (block.html ?? block.content);
     if (!changed || !canApplyText(prior, block, existing, uid)) return;
-    if (blockText(prior) === blockText(block)) {
-      if (existing && blockText(existing) === blockText(prior)) textUpdates.add(index);
-    } else if (!existing) { restore.add(index); ids[index] = null; }
-    else if (blockText(existing) !== blockText(block)) textUpdates.add(index);
+    if (!existing) { restore.add(index); ids[index] = null; }
+    else textUpdates.add(index);
   });
   if (conflicts.length) throw Object.assign(Error('同一段文字在两份稿件中都有改动'), { code: 'TEXT_EDIT_CONFLICT', conflicts });
   const updates = new Map();
@@ -388,19 +413,27 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
       const replaced = !samePhoto(prior, block);
       const recaptioned = prior.caption !== block.caption;
       const cropped = existing.originalImageSrc && existing.src !== existing.originalImageSrc;
-      const sourceConflict = replaced && (!samePhoto(existing, prior) || cropped) && !samePhoto(existing, block);
-      const captionConflict = recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption;
+      const layoutReplaced = !samePhoto(existing, prior);
+      const differentPhotos = !samePhoto(existing, block);
+      // When one side changed the photo and the other edited its caption, keep the chosen pair together.
       const linkChanged = prior.linkHref !== block.linkHref;
+      const sourceConflict = differentPhotos && (
+        (replaced && (layoutReplaced || cropped || existing.caption !== prior.caption || existing.linkHref !== prior.linkHref)) ||
+        (layoutReplaced && (recaptioned || linkChanged)));
+      const captionConflict = recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption;
       const linkConflict = linkChanged && existing.linkHref !== prior.linkHref && existing.linkHref !== block.linkHref;
       const choice = sourceConflict || captionConflict || linkConflict ? photoChoice(existing.uid, block, existing) : 'content';
+      const takePhoto = sourceConflict ? choice === 'content' : replaced;
+      const takeCaption = sourceConflict || captionConflict ? choice === 'content' : recaptioned;
+      const takeLink = sourceConflict || linkConflict ? choice === 'content' : linkChanged;
       const regrouped = prior.galleryId !== block.galleryId || prior.galleryColumns !== block.galleryColumns;
       updates.set(existing.uid, { ...existing,
-        ...(recaptioned && (!captionConflict || choice === 'content') ? { caption: block.caption } : {}),
+        ...(takeCaption ? { caption: block.caption } : {}),
         ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns,
           galleryColumnsAutomatic: block.galleryColumnsAutomatic } : {}),
-        ...(linkChanged && (!linkConflict || choice === 'content') ? { linkHref: block.linkHref } : {}),
-        ...(replaced && (!sourceConflict || choice === 'content') ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
-          : block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
+        ...(takeLink ? { linkHref: block.linkHref } : {}),
+        ...(takePhoto ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
+          : !differentPhotos && block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
     } else if (textUpdates.has(index)) {
       updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }
         : { content: block.content ?? blockText(block), html: block.html }) });
@@ -429,8 +462,8 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
     ids.slice(0, i).reverse().find(id => id && doc.some(item => item.uid === id)),
     ids.slice(i + 1).find(id => id && doc.some(item => item.uid === id)) || footer?.uid, true);
   }
-  return { ...layout, title: snapshot.source.title, doc,
-    sourceDocument: { ...layout.sourceDocument, ...snapshot.article, contentOrder: ids, confirmedAt: snapshot.confirmedAt } };
+  return { ...layout, title, doc,
+    sourceDocument: { ...layout.sourceDocument, ...snapshot.article, title: draftTitle, contentOrder: ids, confirmedAt: snapshot.confirmedAt } };
 }
 
 export function captureStyleSource(doc, title, forAi = false) {

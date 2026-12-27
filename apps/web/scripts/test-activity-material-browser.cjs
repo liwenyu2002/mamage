@@ -213,6 +213,47 @@ test('identical excerpts are not appended twice, URL edits retain the pin and re
   assert.ok(detached.sourceMaterial.includes(b.url));
 });
 
+test('deleting one whole report keeps only the other event at the shared URL', () => {
+  const { appendActivityMaterial, editSourceMaterial } = require('../src/utils/newsSourceLinks.js');
+  const source = (eventId, assetId, name, version) => ({
+    eventId, assetId, url: report.url, version,
+    excerpts: [name + '\n\n公众号 · 已确认报道', '存档原文\n同一篇报道正文'],
+  });
+  const a = source(10, 1, '开幕式', firstVersion);
+  const b = source(11, 2, '闭幕式', secondVersion);
+  const text = ref => ref.excerpts.join('\n' + ref.url + '\n\n');
+  const add = (form, ref) => appendActivityMaterial(form, text(ref), [ref]);
+  const both = add(add({ sourceMaterial: '手填材料' }, a), b);
+  assert.deepEqual(both.activitySources, [a, b]);
+  for (const kept of [a, b]) {
+    const material = '手填材料\n\n' + text(kept);
+    const edited = editSourceMaterial(both, material);
+    assert.equal(edited.sourceMaterial, material);
+    assert.deepEqual(edited.activitySources, [kept]);
+    assert.equal(add(edited, { ...kept, version: 'c'.repeat(64) }), null);
+  }
+});
+
+test('shared URL excerpts keep ambiguous identical text, bare links and edits pinned', () => {
+  const { appendActivityMaterial, editSourceMaterial } = require('../src/utils/newsSourceLinks.js');
+  const a = { eventId: 10, assetId: 1, url: report.url, version: firstVersion, excerpts: ['甲摘录'] };
+  const b = { eventId: 11, assetId: 2, url: report.url, version: secondVersion, excerpts: ['乙摘录'] };
+  const text = ref => ref.excerpts[0] + '\n\n' + ref.url;
+  const add = (form, ref) => appendActivityMaterial(form, text(ref), [ref]);
+  const both = add(add({}, a), b);
+  assert.deepEqual(editSourceMaterial(both, text(b)).activitySources, [b]);
+  for (const material of [report.url, '甲改写\n\n' + text(b), both.sourceMaterial.replace(report.url, '')]) {
+    assert.deepEqual(editSourceMaterial(both, material).activitySources, [a, b]);
+  }
+  const same = { ...b, excerpts: a.excerpts };
+  const identical = add(add({}, a), same);
+  assert.equal(identical.sourceMaterial, text(a));
+  assert.deepEqual(editSourceMaterial(identical, text(a)).activitySources, [a, same]);
+  const links = [a, b].map(ref => ({ ...ref, excerpts: [] }));
+  const bare = { sourceMaterial: report.url + '\n' + report.url, activitySources: links };
+  assert.deepEqual(editSourceMaterial(bare, report.url).activitySources, links);
+});
+
 test('removing a source deletes only unique unchanged paragraphs and reports ambiguous text', () => {
   const { appendActivityMaterial, detachActivitySource } = require('../src/utils/newsSourceLinks.js');
   const a = { eventId: 10, assetId: 1, url: report.url, version: firstVersion,

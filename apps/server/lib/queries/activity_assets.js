@@ -6,6 +6,7 @@ const { unitRoleAllows } = require('../access_policy');
 const { LIVE_RECIPIENT_GRANT } = require('./internal_shares');
 const { mediaTypeWhere } = require('./photos');
 const { parsed } = require('../wechat_monitor_content');
+const { webPublication } = require('../activity_values');
 const { bodyMatches, captionPreview } = require('./activity_report_search');
 
 const articleJoin = `LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=?
@@ -521,7 +522,7 @@ async function assets(db, scope, eventId, assetId = null, lock = false) {
     LEFT JOIN activity_intel_articles ia ON ia.id=ir.intel_id AND ia.scope_key=?
     WHERE a.event_id=? AND ${available} ${assetId ? 'AND a.id=?' : ''}
     ORDER BY a.published_at DESC,a.id DESC${lock ? ' FOR UPDATE' : ''}`, [scope, scope, eventId, ...(assetId ? [assetId] : [])]);
-  return rows.map(({ webId, ...a }) => ({ ...a, ...(webId && { sourceLabel: a.channel === '小红书' ? '小红书' : '全网报道' }), stale: Boolean(a.stale) }));
+  return rows.map(({ webId, ...a }) => ({ ...a, ...(webId && webPublication(a.url)), stale: Boolean(a.stale) }));
 }
 
 // Read the pinned edition, including decisions whose observation revision is

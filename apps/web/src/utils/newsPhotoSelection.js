@@ -66,23 +66,93 @@ export function indexArticlePhotoReferences(photos) {
   };
 }
 
-// Article captions remain editable in Markdown. A separate description follows only its own source image.
+// One gallery ID can occur in both the selection and the manuscript with different URLs.
+// Reuse the reference checks for aliases, escaped paths and renewed gallery signatures.
+function recordsBySource(photos) {
+  const groups = new Map();
+  const references = new Map();
+  for (const photo of photos || []) {
+    const id = getPhotoId(photo);
+    if (!id) continue;
+    if (!groups.has(id)) groups.set(id, []);
+    groups.get(id).push(photo);
+  }
+  return (id, href) => {
+    const group = groups.get(id) || [];
+    if (!href) return group;
+    return group.filter(photo => {
+      if (!references.has(photo)) references.set(photo, indexArticlePhotoReferences([photo]));
+      return references.get(photo)(href) === id;
+    });
+  };
+}
+
+export function indexArticlePhotoRecords(photos, idFor = indexArticlePhotoReferences(photos), urls) {
+  const records = recordsBySource(photos);
+  return href => {
+    const id = idFor(href);
+    if (!id) return [];
+    const group = records(id);
+    if (group.length < 2) return group;
+    // Resolve PHOTO placeholders exactly as the preview does. Old drafts may only have an ID.
+    if (/^PHOTO:\d+$/.test(href)) {
+      urls ??= newsPhotoUrls(photos);
+      return records(id, urls.get(href.slice(6)));
+    }
+    return records(id, href);
+  };
+}
+
+export function indexArticlePhotoSuppliers(photos) {
+  const records = indexArticlePhotoRecords(photos);
+  const nameOf = photo => {
+    const name = Object.hasOwn(photo, 'photographerName') ? photo.photographerName : photo.photographer_name;
+    return typeof name === 'string' ? name.trim() : '';
+  };
+  return href => {
+    // Current selections precede historical placements. A missing name may reflect revoked access.
+    const [current, ...older] = records(href);
+    const name = current && nameOf(current);
+    if (!name) return '';
+    for (const photo of older) {
+      const other = nameOf(photo);
+      if (other && other !== name) return '';
+    }
+    return name;
+  };
+}
+
+// Source photos and placed photos are separate lists. Prefer the current
+// gallery record while keeping photos placed by an imported manuscript.
+export function articlePhotoSet(selected = [], placed = []) {
+  const photos = new Map();
+  for (const list of [selected, placed]) {
+    for (const photo of Array.isArray(list) ? list : []) {
+      const id = getPhotoId(photo);
+      if (id && !photos.has(id)) photos.set(id, photo);
+    }
+  }
+  return withArticleDescriptions([...photos.values()], placed);
+}
+
 export function withArticleDescriptions(selected = [], generated = []) {
-  const descriptions = new Map((Array.isArray(generated) ? generated : []).filter(photo => getPhotoId(photo) && typeof photo?.alt === 'string' && typeof photo.caption === 'string'
-    && photo.alt.trim() && photo.alt !== photo.caption).map(photo => [getPhotoId(photo), photo.alt.trim()]));
+  const descriptions = recordsBySource((Array.isArray(generated) ? generated : []).filter(photo =>
+    typeof photo?.alt === 'string' && typeof photo.caption === 'string' && photo.alt.trim() && photo.alt !== photo.caption));
   return (Array.isArray(selected) ? selected : []).map(photo => {
-    const text = descriptions.get(getPhotoId(photo));
-    return text && photo.altText == null ? { ...photo, altText: text } : photo;
+    const id = getPhotoId(photo);
+    if (!id || photo.altText != null) return photo;
+    const candidates = descriptions(id);
+    if (!candidates.length) return photo;
+    const source = photoUrlCandidates(photo).find(Boolean);
+    const match = candidates.length === 1 && !photoUrlCandidates(candidates[0]).some(Boolean)
+      ? candidates[0] : descriptions(id, source).at(-1);
+    return match ? { ...photo, altText: match.alt.trim() } : photo;
   });
 }
 
-export function indexArticleDescriptions(photos = [], idFor = indexArticlePhotoReferences(photos)) {
-  const text = new Map();
-  for (const photo of photos || []) {
-    const id = getPhotoId(photo);
-    if (id && !text.has(id) && typeof photo.altText === 'string') text.set(id, photo.altText);
-  }
-  return href => text.get(idFor(href));
+export function indexArticleDescriptions(photos = [], idFor, urls) {
+  const records = indexArticlePhotoRecords(photos, idFor, urls);
+  return href => records(href).find(photo => typeof photo.altText === 'string')?.altText;
 }
 
 export function normalizeNewsPhoto(photo, album = {}) {

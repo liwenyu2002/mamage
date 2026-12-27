@@ -1,26 +1,19 @@
 import React from 'react';
 import SearchMatchText from './SearchMatchText';
+import PhotoStationButton from './PhotoStationButton';
 import SearchVideoCover from './SearchVideoCover';
 import PhotoAlbumLink from './PhotoAlbumLink';
-import PhotoStationButton from './PhotoStationButton';
 import { formatVideoSemanticTime } from './utils/videoTime';
 import { photoThumbnailDragProps } from './utils/photoDrag';
 import { Button, Empty } from './ui';
 import { IconChevronRight, IconFaceScan, IconSearch, IconSimilarStack, IconSparkleAI } from './ui/icons';
-import './searchFeedback.css';
+export { SearchFailure, SearchSkeleton } from './SearchStatus';
 
 const evidenceLabels = {
   transcript: '视频原话', filename: '文件名', title: '标题', tag: '标签', ocr: '图中文字', description: '画面描述',
   album: '相册', albumDescription: '相册描述', albumTag: '相册标签',
   section: '活动环节', visual: '画面核验', person: '人物档案',
 };
-
-export function SearchScopeHeading({ title, description, total }) {
-  return <div className="scoped-search-heading">
-    <div><strong>{title}</strong>{description && <span>{description}</span>}</div>
-    {Number.isFinite(total) && <span role="status">{total} 张结果</span>}
-  </div>;
-}
 
 export function SearchCriteria({ search, query, compact = false }) {
   if (!Array.isArray(search?.chips) || !search.chips.length) return null;
@@ -36,13 +29,6 @@ export function SearchCriteria({ search, query, compact = false }) {
 }
 
 export { describeSearchFailure } from './services/searchFailure';
-
-export function SearchFailure({ error, onRetry }) {
-  if (!error) return null;
-  return <div className="photo-search-error" role="alert"><span>{error.message}</span>
-    <Button size="small" onClick={onRetry}>重试</Button>
-  </div>;
-}
 
 function albumAnalysisMessage(search) {
   if (search?.scope?.type !== 'album' || search.visual || search.relatedAvailable) return null;
@@ -126,12 +112,6 @@ export function PhotoSearchResult({ photo, index, demo, previewInAlbum = false, 
       {dragProps.draggable && <PhotoStationButton photo={photo} workspaceId={workspaceId} label={photo.title || photo.id} />}
     </div>
   </article>;
-}
-
-export function SearchSkeleton({ count = 8, square = false }) {
-  return <div className={`search-skeleton${square ? ' is-square' : ''}`} aria-hidden="true">
-    {Array.from({ length: count }, (_, index) => <div className="search-skeleton__tile" key={index} />)}
-  </div>;
 }
 
 export default function SearchFeedback({ search = {}, loading, phase = 'idle', found = 0, displayedTotal, onRelated, onStrict, onRefresh,

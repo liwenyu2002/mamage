@@ -10,6 +10,7 @@ const platforms = Object.keys(videoPublicationPlatforms);
 const debounceMs = 700;
 const draftLimit = 256 * 1024;
 const comparable = draft => JSON.stringify(cloudPublicationDraft(draft));
+const receiptsByClose = new WeakMap();
 
 function validItem(item, platform) {
   return item?.platform === platform && Number.isSafeInteger(item.revision) && item.revision > 0 && cloudPublicationDraft(item.draft);
@@ -20,7 +21,7 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
     remote: null, base: checkpoint(storageKey, platform), writes: 0,
   }]));
   let readRequest, loaded = false, suspended = false, closed = false, closing = false;
-  let unsubscribe, releaseClosing;
+  let unsubscribe, releaseClosing, closeReceipts;
   const currentSession = () => !suspended && getToken() === token;
   function status(platform, phase) {
     const slot = slots[platform];
@@ -31,6 +32,7 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
     const base = { revision: item.revision, head };
     slots[platform].base = base;
     checkpoint(storageKey, platform, base);
+    if (closeReceipts) closeReceipts[platform] = base;
   }
   const stopTimers = () => platforms.forEach(platform => clearTimeout(slots[platform].timer));
   function stop() {
@@ -153,8 +155,17 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
     try {
       // A panel reopened in this tab should read after its earlier close-time PUTs.
       const preceding = pendingPublicationWrites(storageKey);
-      if (preceding && !closing) await preceding;
-      if (!currentSession() || closed) return;
+      if (preceding && !closing) {
+        await preceding;
+        if (!currentSession() || closed) return;
+        // Checkpoints are shared across tabs. Only follow this close's exact acknowledgements.
+        for (const [platform, receipt] of Object.entries(receiptsByClose.get(preceding) ?? {})) {
+          const confirmed = checkpoint(storageKey, platform);
+          if (confirmed && confirmed.head === receipt.head && confirmed.revision === receipt.revision) {
+            slots[platform].base = confirmed;
+          }
+        }
+      }
       const { items } = await listVideoPublications(projectId, headers, { signal: controller.signal });
       if (!currentSession() || closed) return;
       if (!Array.isArray(items) || items.some(item => !platforms.includes(item?.platform) || !validItem(item, item.platform)) ||
@@ -214,6 +225,8 @@ function publicationSync({ projectId, headers, storageKey, getLocal, adopt, emit
       closing = true;
       if (loaded && platforms.some(platform => slots[platform].request || slots[platform].queued)) {
         releaseClosing = trackPublicationClose(storageKey);
+        closeReceipts = {};
+        receiptsByClose.set(pendingPublicationWrites(storageKey), closeReceipts);
       }
       for (const platform of platforms) {
         clearTimeout(slots[platform].timer);

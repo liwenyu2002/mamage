@@ -1,12 +1,13 @@
 import { Schema } from 'prosemirror-model';
-import { articleBlocks, changeArticleBlock, normalizeReviewCredits } from './newsArticle';
+import { articleBlocks, changeArticleBlock, editedBlockReferences, normalizeReviewCredits } from './newsArticle';
+import { appendArticleBlock } from '../../../server/lib/editor_shared/markdownLines.mjs';
 import { sourceRanges } from './newsEditorSelection';
 import { MAX_WECHAT_GROUP_PHOTOS, withDraftImageGroups } from './newsImageGroups';
 
 const attrs = { original: { default: null } };
 export const newEditorGalleryId = () => `group-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 export const newsEditorSchema = new Schema({ nodes: {
-  doc: { content: 'block+' },
+  doc: { content: 'block+', attrs: { definitions: { default: null } } },
   paragraph: { content: 'text*', group: 'block', attrs, toDOM: () => ['div', { class: 'news-edit-block news-edit-paragraph' }, 0], parseDOM: [{ tag: 'p' }, { tag: 'div' }] },
   heading: { content: 'text*', group: 'block', defining: true, attrs: { ...attrs, depth: { default: 1 } },
     toDOM: node => [`h${node.attrs.depth}`, { class: node.attrs.depth === 1 ? 'news-edit-title' : 'news-edit-subtitle' }, 0],
@@ -22,18 +23,31 @@ export const newsEditorSchema = new Schema({ nodes: {
 export function editorDocument(markdown, altFor, displayFor) {
   const nodes = []; let gap = '', hasBlock = false;
   const empty = count => { for (let i = 0; i < count; i++) nodes.push(newsEditorSchema.nodes.paragraph.create()); };
-  for (const block of articleBlocks(normalizeReviewCredits(markdown))) {
+  const blocks = articleBlocks(normalizeReviewCredits(markdown), { keepDefinitions: true });
+  const definitions = [], imageTags = new Set();
+  for (const block of blocks) {
+    if (block.type === 'def') { definitions.push(block); continue; }
     if (block.type === 'space') { gap += block.raw; continue; }
+    block.references?.forEach(ref => { if (ref.image) imageTags.add(ref.tag); });
     // Two newlines separate blocks; each additional pair represents an empty paragraph.
     empty(Math.max(0, Math.floor((gap.match(/\n/g) || []).length / 2) - (hasBlock ? 1 : 0)));
     const type = block.type === 'image' && /^(https?:\/\/|\/[^/])/.test(block.href) ? 'photo' : block.type === 'heading' ? 'heading' : 'paragraph';
+    // A non-previewable image must round-trip as literal Markdown, not just its label.
+    const text = block.type === 'image' && type === 'paragraph' ? block.raw.trimEnd() : block.text;
     nodes.push(newsEditorSchema.nodes[type].create({ original: block, depth: block.depth, href: block.href, altText: altFor?.(block.href) ?? null, displaySrc: displayFor?.(block.href) ?? null,
-      galleryId: block.galleryId || null, galleryColumns: block.galleryColumns || 1 }, block.text ? newsEditorSchema.text(block.text) : null));
+      galleryId: block.galleryId || null, galleryColumns: block.galleryColumns || 1 }, text ? newsEditorSchema.text(text) : null));
     gap = block.tail; hasBlock = true;
   }
+  // The separator before a definition footer is not a blank editable paragraph.
+  if (blocks.at(-1)?.type === 'def') gap = gap.replace(/\n\n$/, '');
   empty(Math.floor((gap.match(/\n/g) || []).length / 2) + (hasBlock ? 0 : 1));
+  // A footnote can refer to an image even after its last visible placement is gone.
+  for (const def of definitions) def.references?.forEach(ref => imageTags.delete(ref.tag));
+  const docAttrs = definitions.length ? { definitions: definitions.map(def => ({
+    ...def, pruneWhenUnused: imageTags.has(def.tag) && !def.tag.startsWith('^'),
+  })) } : null;
   const grouped = withDraftImageGroups(nodes.map(node => ({ ...node.attrs, type: node.type.name })), block => block.type === 'photo');
-  return newsEditorSchema.nodes.doc.create(null, nodes.length ? nodes.map((node, i) => node.type.name === 'photo'
+  return newsEditorSchema.nodes.doc.create(docAttrs, nodes.length ? nodes.map((node, i) => node.type.name === 'photo'
     ? node.type.create({ ...node.attrs, galleryId: grouped[i].galleryId, galleryColumns: grouped[i].galleryColumns }, node.content) : node) : newsEditorSchema.nodes.paragraph.create());
 }
 
@@ -134,19 +148,69 @@ export function setEditorBlockStyle(style) {
   };
 }
 
-export function editorMarkdown(doc) {
+// ProseMirror shares unchanged nodes across edits. Reuse their parsed references
+// while the document's definitions are the same, without retaining old drafts.
+const editedReferences = new WeakMap();
+function blockReferences({ node, block, raw }, definitions) {
+  if (block === node.attrs.original || block.type === 'image' || !raw.includes('[')) return block.references || [];
+  const cached = editedReferences.get(node);
+  if (cached?.definitions === definitions) return cached.references;
+  const references = editedBlockReferences(raw, definitions);
+  editedReferences.set(node, { definitions, references });
+  return references;
+}
+
+function withDefinitions(entries, definitions) {
+  if (!definitions) return entries.map(entry => entry.raw).join('\n\n');
+  const used = new Set();
+  if (definitions.some(def => def.pruneWhenUnused)) {
+    for (const entry of entries) {
+      for (const ref of blockReferences(entry, definitions)) used.add(ref.tag);
+    }
+  }
+  // Only prune definitions known to have supplied a removed image. A surviving
+  // text link, inline image or second placement can still need the same label.
+  const kept = definitions.filter(def => !def.pruneWhenUnused || used.has(def.tag));
+  // Leave definitions before their following blocks. Moving them past a
+  // same-named definition in a quote can change which image Marked resolves.
+  // Public articleBlocks() skips definitions but counts indented footnote
+  // continuations as code. Keep selection offsets in that coordinate system.
+  let next = 0, continuationLength = 0, changedFence = false;
+  const parts = entries.map(entry => {
+    const original = entry.node.attrs.original;
+    let prefix = '';
+    while (next < kept.length && kept[next].id < original?.id) {
+      const def = kept[next++];
+      prefix += def.raw;
+      continuationLength += def.continuationLength || 0;
+    }
+    if ((entry.raw.includes('~~~') || entry.raw.includes('```')) && entry.raw !== original?.raw.trimEnd()) changedFence = true;
+    entry.start += continuationLength;
+    return prefix + entry.raw;
+  });
+  const body = parts.join('\n\n');
+  if (next === kept.length) return body;
+  let footer = kept.slice(next).map(def => def.raw).join('');
+  if (kept.at(-1) !== definitions.at(-1)) footer = footer.trimEnd();
+  // Only a newly edited fence can swallow a previously parsed footer.
+  if (changedFence) return appendArticleBlock(body, footer);
+  return body ? body + '\n\n' + footer : footer;
+}
+
+export function editorMarkdown(doc, { omitPos } = {}) {
   const entries = []; let offset = 0;
   doc.forEach((node, pos) => {
+    if (pos === omitPos) return;
     const original = node.attrs.original, text = node.textContent;
     const kind = node.type.name === 'photo' ? 'image' : node.type.name;
     const block = original?.text === text && original.type === kind && (kind !== 'heading' || original.depth === node.attrs.depth)
       && (kind !== 'image' || (original.href === node.attrs.href && (original.galleryId || null) === node.attrs.galleryId && (original.galleryColumns || 1) === node.attrs.galleryColumns)) ? original : changeArticleBlock({
       type: kind, depth: node.attrs.depth, href: node.attrs.href, galleryId: node.attrs.galleryId, galleryColumns: node.attrs.galleryColumns, tail: '',
-    }, kind === 'heading' || kind === 'image' ? text.replace(/[\r\n]+/g, ' ') : text);
+    }, kind === 'heading' || kind === 'image' ? text.replace(/[\r\n]+/g, ' ') : text, original);
     const raw = block.raw.trimEnd();
     entries.push({ node, pos, block, raw, start: offset }); offset += raw.length + 2;
   });
-  return { markdown: entries.map(entry => entry.raw).join('\n\n'), entries };
+  return { markdown: withDefinitions(entries, doc.attrs.definitions), entries };
 }
 
 export function editorSelection(doc, selection) {

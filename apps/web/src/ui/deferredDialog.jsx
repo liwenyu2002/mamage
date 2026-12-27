@@ -6,9 +6,11 @@ import useDeferredComponent from './useDeferredComponent';
 // dismount the editor behind it or discard an unsaved manuscript.
 export default function deferredDialog(load, title) {
   return function DeferredDialog({ onClose, ...props }) {
-    const { Component: Dialog, failed, loading, retry } = useDeferredComponent(load);
+    // Controlled dialogs may keep their state between opens without loading on first paint.
+    const enabled = props.visible !== false;
+    const { Component: Dialog, failed, loading, retry } = useDeferredComponent(load, enabled);
     if (Dialog) return <Dialog {...props} onClose={onClose} />;
-    if (!loading && !failed) return null;
+    if (!enabled || (!loading && !failed)) return null;
     return <Modal visible lockBackground title={title} onCancel={onClose}
       footer={failed ? <Button onClick={retry}>重试</Button> : null}>
       <p role="status">{failed ? '暂时无法打开，请重试。' : '正在打开…'}</p>

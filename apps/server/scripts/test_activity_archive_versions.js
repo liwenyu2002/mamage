@@ -6,6 +6,7 @@ const { createArchiveCapture, encodeArchiveImage } = require('../lib/activity_ar
 const { loadArchives, legacySearchText } = require('../lib/activity_article_archive');
 const { createMatcher } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
+const { withTransaction } = require('../lib/db_transaction');
 const dao = require('../lib/queries/activity_assets');
 const { hash } = require('../lib/wechat_monitor_content');
 const { sandbox, activityDbTest } = require('./test_activity_assets_mysql');
@@ -17,24 +18,96 @@ const [a, b] = ['a', 'b'].map(photo);
 const paragraph = text => ({ type: 'paragraph', text });
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+test('网页候选只归档公开图文，保留重复配图、字段和顺序，不改动候选', async () => {
+  const layout = '<p>决赛</p>';
+  const blocks = [{ ...a, alt: '开场', width: 900, height: 600 }, paragraph('决赛'), a];
+  const candidate = [{ ...blocks[0], activityWebEvidence: { photoIds: [17, 21] } },
+    blocks[1], { ...a, activityWebEvidence: null }];
+  const original = JSON.stringify(candidate);
+  for (const persist of [false, true]) {
+    const article = { id: 1, eventId: 2, webId: 1, url };
+    let saved;
+    const db = { async query(sql, params) {
+      if (sql.startsWith('SELECT')) return [[{ id: 1, webBlocks: persist ? candidate : original, webLayout: layout }]];
+      assert.match(sql, /^INSERT INTO activity_article_archives/);
+      saved = [JSON.parse(params[0]), ...params.slice(1, 4)];
+      return [{ affectedRows: 1 }];
+    } };
+    await loadArchives(db, { scope }, [article], { persist, capture: true });
+    assert.deepEqual(article.archive, { blocks, layout, partial: false, imageKeys: [] });
+    assert.deepEqual(saved, persist ? [blocks, '决赛', layout, 0] : undefined);
+    assert.deepEqual(article.capture?.blocks, persist ? blocks : undefined);
+    assert.equal(JSON.stringify(candidate), original);
+  }
+});
+
+test('网页旧归档只读时隐藏证据，允许持久化时仅清理一次，供后续相册复制', async () => {
+  const blocks = [paragraph('颁奖'), b];
+  const legacy = JSON.stringify([{ ...blocks[0], activityWebEvidence: { refs: [42] } }, b]);
+  let stored = legacy, writes = 0;
+  const db = { async query(sql, params) {
+    if (sql.startsWith('SELECT')) return [[{ id: 1, blocks: stored, partial: 1 }]];
+    assert.match(sql, /^UPDATE activity_article_archives/);
+    assert.deepEqual(params.slice(1), [1, 2, url, legacy]);
+    writes++;
+    stored = params[0];
+    return [{ affectedRows: 1 }];
+  } };
+  for (const persist of [false, true, true]) {
+    // The original candidate and its review may already have been deleted.
+    const article = { id: 1, eventId: 2, url };
+    await loadArchives(db, { scope }, [article], { persist, capture: true });
+    assert.deepEqual(article.archive, { blocks, partial: true, imageKeys: [] });
+    assert.deepEqual(article.capture.blocks, blocks);
+    assert.equal(stored, persist ? JSON.stringify(blocks) : legacy);
+    assert.equal(writes, Number(persist));
+  }
+});
+
+test('网页旧归档复制到另一相册前清理证据，保留校订正文和候选来源', activityDbTest, () => sandbox(async db => {
+  const { copyArticle } = require('../lib/queries/activity_related_albums');
+  const ctx = { scope, workspace: { userId: 7 } };
+  const blocks = [paragraph('赛后报道'), a];
+  const candidate = [{ ...blocks[0], activityWebEvidence: { photoIds: [17] } }, a];
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (1,?,'决赛',7),(2,?,'颁奖',7);
+    INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
+      VALUES (1,1,'公众号','赛后报道',?,?,'linked');
+    INSERT INTO activity_web_candidates(candidate_key,scope_key,project_id,event_id,fingerprint,title,source_url,reason,plain_text,blocks,partial,discovered_at)
+      VALUES ('web',?,1,1,'test','赛后报道',?,'命中','赛后报道',?,0,1);
+    INSERT INTO activity_web_reviews(asset_id,candidate_key) VALUES (1,'web');
+    INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
+      SELECT 1,blocks,'独立校订',partial FROM activity_web_candidates WHERE candidate_key='web'`,
+  [scope, scope, url, hash(url), scope, url, JSON.stringify(candidate)]);
+  await withTransaction(db, async conn => {
+    const [article] = await dao.linkedArticles(conn, scope, [1], 1, true);
+    await loadArchives(conn, ctx, [article]);
+    await copyArticle(conn, ctx, article, 2);
+  });
+  const [copies] = await db.query(`SELECT c.blocks,c.plain_text,w.blocks AS candidate
+    FROM activity_article_archives c JOIN activity_web_reviews r USING(asset_id)
+    JOIN activity_web_candidates w USING(candidate_key)`);
+  assert.deepEqual(copies, Array(2).fill({ blocks, plain_text: '独立校订', candidate }));
+}));
+
 test('补齐已关联的纯文字稿时核对公众号版本，不改动其他正文、已有配图或只读请求', async () => {
   const title = '迎新赛回顾', publishedAt = '2026-11-20';
   const report = { url, title, publishedAt, publisher: '研究生会', blocks: [paragraph('第一届羽毛球赛'), a], layout: '<p>版式</p>' };
   const ctx = { scope, reports: new Map([[url, report]]) };
   const text = [paragraph('第一届“羽毛球赛”')];
   let writes = 0;
-  const read = async (overrides = {}, blocks = text, options = {}) => {
-    const article = { id: 1, title, publishedAt, url, ...overrides };
+  const read = async (overrides = {}, blocks = text, options = {}, affectedRows = 1) => {
+    const article = { id: 1, eventId: 1, title, publishedAt, url, ...overrides };
     const db = { async query(sql) {
       if (sql.startsWith('SELECT')) return [[{ id: 1, blocks, partial: 1 }]];
       writes++;
-      return [{ affectedRows: 1 }];
+      return [{ affectedRows }];
     } };
     await loadArchives(db, ctx, [article], { capture: true, ...options });
     return article;
   };
   for (const item of [await read({ title: '其他标题' }), await read({ publishedAt: '2025-11-20' }),
     await read({ url: url + '-else' }), await read({}, [paragraph('另一届比赛')]),
+    await read({ revisionId: 19 }), await read({ webId: 1 }),
     await read({}, [...text, b]), await read({}, text, { persist: false }), await read({}, text, { capture: false })]) {
     assert.equal(item.archive.partial, true);
   }
@@ -44,7 +117,118 @@ test('补齐已关联的纯文字稿时核对公众号版本，不改动其他�
   assert.equal(restored.archive.layout, report.layout);
   assert.deepEqual(restored.capture.blocks, report.blocks);
   assert.equal(restored.capture.unverified, false);
+  const changed = await read({}, text, {}, 0);
+  assert.deepEqual(changed.archive, { blocks: text, partial: true, imageKeys: [] });
+  assert.equal(changed.capture, undefined);
 });
+
+test('并发首次归档只使用先写入的版本，不能拿迟到的图文覆盖已校正文稿', activityDbTest, () => sandbox(async db => {
+  const title = '迎新赛事';
+  const report = { url, title, publisher: '研究生会', blocks: [paragraph('原始稿'), a] };
+  const confirmed = [paragraph('编审已核对')];
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (1,?,'迎新赛',7);
+    INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state)
+      VALUES (1,1,'公众号',?,?,?,'linked')`, [scope, title, url, hash(url)]);
+  const read = async beforeInsert => {
+    const article = { id: 1, eventId: 1, title, url };
+    const reader = { async query(sql, params) {
+      if (sql.startsWith('INSERT INTO activity_article_archives')) await beforeInsert();
+      return db.query(sql, params);
+    } };
+    await loadArchives(reader, { scope }, [article], { capture: true, approvedReport: report });
+    return article;
+  };
+  const winner = await read(() => db.query(`INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial)
+    VALUES (1,?,'独立检索正文',1)`, [JSON.stringify(confirmed)]));
+  const [[saved]] = await db.query('SELECT blocks,plain_text,partial FROM activity_article_archives WHERE asset_id=1');
+  assert.deepEqual(saved, { blocks: confirmed, plain_text: '独立检索正文', partial: 1 });
+  assert.deepEqual(winner.archive, { blocks: confirmed, partial: true, imageKeys: [] });
+  assert.equal(winner.capture, undefined);
+  await db.query('DELETE FROM activity_article_archives WHERE asset_id=1');
+  const removed = await read(() => db.query("UPDATE activity_assets SET state='excluded' WHERE id=1"));
+  assert.equal(removed.archive, undefined);
+  assert.equal(removed.capture, undefined);
+  const [archives] = await db.query('SELECT asset_id FROM activity_article_archives');
+  assert.equal(archives.length, 0);
+}));
+
+test('纯文字归档补图在写入时核对审批和旧版，保留独立校订的检索正文', activityDbTest, () => sandbox(async db => {
+  const title = '迎新赛回顾', publishedAt = '2026-11-20';
+  const original = 'A组“决赛”', text = [paragraph(original)];
+  const report = { url, title, publishedAt, publisher: '研究生会', layout: '<p>A组决赛</p>',
+    blocks: [paragraph('A组决赛'), { ...a, alt: '现场' }, b, a] };
+  const reference = 'cos:v1:' + 'a'.repeat(64);
+  await db.query(`INSERT INTO activity_intel_articles(id,scope_key,feed_key,url_hash,version,channel,title,source_url,published_at,summary,plain_text)
+    VALUES (1,?,'feed',?,'first','公众号',?,?,?,'摘要',?);
+    INSERT INTO activity_web_candidates(candidate_key,scope_key,project_id,event_id,fingerprint,title,source_url,reason,plain_text,blocks,partial,discovered_at)
+    VALUES ('web',?,1,0,'test',?,?,'候选',?,'[]',1,1)`,
+  [scope, hash(url), title, url, publishedAt, original, scope, title, url, original]);
+
+  let sequence = 0;
+  async function supplement(change, plain = original, feed = true) {
+    const id = ++sequence;
+    await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (?,?,'迎新赛',7);
+      INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,published_at,state)
+        VALUES (?,?,'公众号',?,?,?,?,'linked');
+      INSERT INTO activity_article_archives(asset_id,blocks,plain_text,wechat_layout,partial)
+        VALUES (?,?,?,?,1)`, [id, scope, id, id, title, url, hash(url), publishedAt, id, JSON.stringify(text), plain, reference]);
+    if (feed) await db.query(`INSERT INTO activity_intel_reviews VALUES (?,1,'first');
+      INSERT INTO activity_history(event_id,actor_id,asset_id,action) VALUES (?,7,?,'linked')`, [id, id, id]);
+    const stored = async () => (await db.query('SELECT * FROM activity_article_archives WHERE asset_id=?', [id]))[0][0];
+    // Commit on a second connection between the reader's SELECT and UPDATE.
+    let before;
+    const article = await withTransaction(db, async conn => {
+      const [copy] = await dao.linkedArticles(conn, scope, [id], id);
+      const reader = { async query(sql, params) {
+        const result = await conn.query(sql, params);
+        if (!before) {
+          if (change) await db.query(change, [id]);
+          before = await stored();
+        }
+        return result;
+      } };
+      await loadArchives(reader, { scope }, [copy], { capture: true, approvedReport: report });
+      return copy;
+    });
+    return { article, before, after: await stored() };
+  }
+
+  for (const change of [
+    "UPDATE activity_assets SET state='pending' WHERE id=?",
+    "INSERT INTO activity_history(event_id,actor_id,asset_id,action) SELECT event_id,7,id,'linked' FROM activity_assets WHERE id=?",
+    'UPDATE activity_assets SET article_id=1,revision_id=1 WHERE id=?',
+    "UPDATE activity_assets SET source_url=UPPER(source_url) WHERE id=?",
+    "UPDATE activity_assets SET title='其他比赛' WHERE id=?",
+    'UPDATE activity_assets SET published_at=NULL WHERE id=?',
+    "INSERT INTO activity_web_reviews VALUES (?,'web')",
+    'UPDATE activity_intel_reviews SET intel_id=2 WHERE asset_id=?',
+    "UPDATE activity_intel_reviews SET version='second' WHERE asset_id=?",
+    "UPDATE activity_article_archives SET wechat_layout=UPPER(wechat_layout) WHERE asset_id=?",
+    "UPDATE activity_article_archives SET blocks='[]' WHERE asset_id=?",
+    'UPDATE activity_article_archives SET partial=0 WHERE asset_id=?',
+  ]) {
+    const { article, before, after } = await supplement(change);
+    assert.deepEqual(after, before, change);
+    assert.deepEqual(article.archive, { blocks: text, partial: true, imageKeys: [] }, change);
+    assert.equal(article.capture, undefined, change);
+  }
+
+  for (const [plain, change, expected, feed] of [
+    [original, null, 'A组决赛', true],
+    ['', null, 'A组决赛', false],
+    ['编辑核对稿', null, '编辑核对稿', true],
+    [original, "UPDATE activity_article_archives SET plain_text='a组“决赛”' WHERE asset_id=?", 'a组“决赛”', true],
+  ]) {
+    const { article, after } = await supplement(change, plain, feed);
+    assert.equal(after.plain_text, expected);
+    assert.deepEqual(after.blocks, report.blocks);
+    assert.equal(after.wechat_layout, report.layout);
+    assert.equal(after.partial, 0);
+    assert.equal(article.archive.partial, false);
+    assert.deepEqual(article.capture.blocks, report.blocks);
+    assert.equal(article.capture.unverified, false);
+  }
+}));
 
 function fixture() {
   const assets = new Map(), images = new Map();
@@ -143,6 +327,105 @@ test('changed source, deadline and unlinked confirmation cannot seed missing ima
   t.mock.restoreAll();
   assert.deepEqual(await removed(state.pool, scope, article), { saved: 0, missing: 2, reason: 'access_changed', retryable: false });
   assert.equal(state.images.size, 0);
+});
+
+test('微信补图遇到访问限制时取消同批请求，保留已有图片，普通失败仍可重试', async () => {
+  const article = { id: 1, url, blocks: [paragraph('正文'), a, ...Array.from({ length: 8 }, (_, i) => photo(i))],
+    imageKeys: [hash(a.url)] };
+  for (const error of [{ httpStatus: 429 }, { code: 'SOURCE_ACCESS_DENIED' }, { status: 503 }]) {
+    const restricted = error.status !== 503;
+    const calls = [];
+    const capture = createArchiveCapture({ wechat: true, verify: async () => article, download: async (src, signal) => {
+      calls.push({ src, signal });
+      if (restricted && calls.length > 1) {
+        await new Promise(resolve => setImmediate(resolve));
+        signal.throwIfAborted();
+      }
+      throw Object.assign(Error(), error);
+    } });
+    const result = await capture(null, scope, article);
+    assert.equal(calls.length, restricted ? 3 : 8);
+    assert.ok(calls.every(call => call.src !== a.url && call.signal.aborted === restricted));
+    assert.deepEqual(result, { saved: 1, missing: 8, reason: restricted ? 'restricted' : 'incomplete', retryable: true });
+  }
+});
+
+test('微信补图后续请求受限时保留已完成的配图，写入失败或配额耗尽也要冷却', async () => {
+  const photos = Array.from({ length: 5 }, (_, i) => photo(i));
+  const article = { id: 1, eventId: 1, approvalId: 1, url, blocks: [paragraph('正文'), ...photos], linked: true, scope };
+  const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'blue' } }).png().toBuffer();
+  const first = '1:' + hash(photos[0].url);
+  const run = async ({ external = false, authorize, onLimit, isActive } = {}) => {
+    const state = fixture(), calls = [], objects = new Map();
+    state.assets.set(1, { ...article });
+    const capture = createArchiveCapture({ wechat: true, verify: async () => article, isActive,
+      external: () => external, storage: {
+        isConfigured: () => true, isSafeKey: () => true, keyFromUrlOrPath: key => key,
+        async uploadBuffer(key, bytes) { objects.set(key, bytes); },
+        async getObject(key) { return { Body: [objects.get(key)] }; },
+      },
+      async download(src, signal) {
+        calls.push(src);
+        if (src === photos[0].url) return png;
+        // Keep two slots occupied until the first image frees its slot for the fourth request.
+        if (src === photos[3].url) {
+          onLimit?.(state);
+          throw Object.assign(Error(), { httpStatus: external ? 403 : 429 });
+        }
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        signal.throwIfAborted();
+      },
+    });
+    const result = await capture(state.pool, scope, article, authorize);
+    assert.deepEqual(calls, photos.slice(0, 4).map(block => block.url));
+    assert.equal(result.reason, 'restricted');
+    return { result, images: state.images, objects };
+  };
+  for (const external of [false, true]) {
+    const { result, images, objects } = await run({ external });
+    assert.deepEqual(result, { saved: 1, missing: 4, reason: 'restricted', retryable: true });
+    assert.deepEqual([...images.keys()], [first]);
+    assert.equal(images.get(first).digest, digest(external ? [...objects.values()][0] : images.get(first).bytes));
+  }
+  assert.equal((await run({ authorize: async () => false })).images.size, 0);
+  assert.equal((await run({ onLimit: state => state.assets.get(1).approvalId++ })).images.size, 0);
+  let active = true;
+  assert.equal((await run({ isActive: () => active, onLimit() { active = false; } })).images.size, 0);
+  const full = await run({ onLimit: state => state.images.set('1:' + hash(photos[1].url),
+    { bytes: { length: 4 * 1024 * 1024 } }) });
+  assert.equal(full.images.has(first), false);
+  assert.deepEqual(full.result, { saved: 1, missing: 4, reason: 'restricted', retryable: false });
+  const failQuery = async () => { throw Error('DB_FAILED'); };
+  const failed = await run({ onLimit(state) { state.conn.query = failQuery; } });
+  assert.equal(failed.result.saved, 0);
+  const state = fixture();
+  state.conn.query = failQuery;
+  const normal = createArchiveCapture({ wechat: true, verify: async copy => copy,
+    external: () => false, download: async () => png });
+  await assert.rejects(normal(state.pool, scope, { ...article, blocks: [paragraph('正文'), a] }), /DB_FAILED/);
+});
+
+test('失主后返回的图片不得上传或入库', async () => {
+  const article = { id: 1, url, blocks: [paragraph('正文'), a, b] };
+  const bytes = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'blue' } }).png().toBuffer();
+  let leader = true, uploads = 0, downloads = 0;
+  const capture = createArchiveCapture({ wechat: true, isActive: () => leader, verify: async () => article,
+    download: async () => { downloads++; leader = false; return bytes; },
+    external: () => true, storage: { async uploadBuffer() { uploads++; } } });
+  const result = await capture(null, scope, article);
+  assert.equal(result.reason, 'access_changed');
+  assert.equal(downloads, 1);
+  assert.equal(uploads, 0);
+});
+
+test('对象存储拒绝写入不触发微信冷却', async () => {
+  const article = { id: 1, url, blocks: [paragraph('正文'), a] };
+  const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'blue' } }).png().toBuffer();
+  let uploads = 0;
+  const capture = createArchiveCapture({ wechat: true, verify: async () => article, download: async () => png,
+    external: () => true, storage: { async uploadBuffer() { uploads++; throw Object.assign(Error(), { status: 403 }); } } });
+  assert.deepEqual(await capture(null, scope, article), { saved: 0, missing: 1, reason: 'incomplete', retryable: true });
+  assert.equal(uploads, 1);
 });
 
 test('a 21-image article archives the closing photo and reports missing unique positions', async () => {
@@ -336,8 +619,46 @@ test('legacy repair needs a pinned revision and preserves repeated image order',
   await loadArchives(db, ctx, [restored], { includeLayout: true });
   assert.deepEqual(restored.archive.blocks, [paragraph('已确认正文'), ...current]);
   assert.equal(writes.length, 1);
+  assert.equal(restored.archive.partial, false);
   assert.equal(forReader(restored.archive).partial, true);
+
+  const fallback = { ...pinned, blocks: pinned.blocks.slice(1), plainText: '只有原文，没有段落位置' };
+  snapshots.mock.mockImplementation(async () => new Map([[19, fallback]]));
+  const partial = { ...article };
+  await loadArchives(db, ctx, [partial], { includeLayout: true, capture: true });
+  assert.deepEqual(partial.archive.blocks, [paragraph(fallback.plainText), ...current]);
+  assert.equal(partial.archive.partial, true);
+  assert.equal(partial.capture.unverified, true);
+  assert.equal(writes.length, 2);
 });
+
+test('旧纯图归档从锁定版补回正文，按能否还原段落位置写入 partial', activityDbTest, () => sandbox(async db => {
+  const manifest = [a, b, a];
+  const images = manifest.map(block => '<img src="' + block.url + '">');
+  await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (1,?,'赛后回顾',7);
+    INSERT INTO activity_assets(id,event_id,article_id,revision_id,channel,title,source_url,url_hash,state)
+      VALUES (1,1,1,1,'公众号','赛后回顾',?,?,'linked');
+    UPDATE wechat_monitor_articles SET source_url=? WHERE id=1`, [scope, url, hash(url), url]);
+  for (const [previous, source, plain, partial] of [
+    [0, ['<p style="color:#125">原文</p>', ...images], '', 0],
+    [1, ['<p style="color:#125">原文</p>', ...images], '编辑校订', 0],
+    [0, images, '', 1],
+  ]) {
+    await db.query(`UPDATE wechat_monitor_revisions SET blocks=?,plain_text='原文' WHERE id=1;
+      REPLACE INTO activity_article_archives(asset_id,blocks,plain_text,partial) VALUES (1,?,?,?)`,
+    [JSON.stringify(source), JSON.stringify(manifest), plain, previous]);
+    const [article] = await dao.linkedArticles(db, scope, [1], 1);
+    await loadArchives(db, { scope }, [article], { capture: true, includeLayout: true });
+    const [[saved]] = await db.query('SELECT * FROM activity_article_archives WHERE asset_id=1');
+    assert.deepEqual(saved.blocks, [paragraph('原文'), ...manifest]);
+    assert.equal(saved.plain_text, plain || '原文');
+    assert.equal(saved.partial, partial);
+    assert.equal(Boolean(saved.wechat_layout), !partial);
+    assert.deepEqual(article.archive.blocks, saved.blocks);
+    assert.equal(article.archive.partial, !!partial);
+    assert.equal(article.capture.unverified, !!partial);
+  }
+}));
 
 test('photo matching cannot share a source URL between archived editions', async () => {
   const readIds = [];

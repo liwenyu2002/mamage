@@ -238,9 +238,11 @@ async function verifyNavigation(page, writerReads, appWriterPath) {
 
 async function main() {
   const app = await bundle();
-  const browser = await chromium.launch({
-    ...(!fs.existsSync(chromium.executablePath()) && process.platform === 'darwin' ? { channel: 'msedge' } : {}),
-    args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'],
+  // The headless shell can be installed without the full Chromium executable.
+  const args = ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'];
+  const browser = await chromium.launch({ args }).catch(error => {
+    if (process.platform !== 'darwin' || !/Executable doesn't exist/.test(error.message)) throw error;
+    return chromium.launch({ channel: 'msedge', args });
   });
   try {
     await fixture(browser, app, verifyRestoredLayout);

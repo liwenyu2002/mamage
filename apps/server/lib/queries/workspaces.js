@@ -51,8 +51,15 @@ async function renameUnit(db, { orgId, unitId, name }) {
     [name, orgId, unitId]);
 }
 
-async function setActiveUnit(db, { unitId, userId, orgId }) {
-  await db.query('UPDATE users SET active_unit_id = ? WHERE id = ? AND organization_id = ?', [unitId, userId, orgId]);
+async function setActiveUnit(db, { unitId, userId, orgId, expectedUnitId }) {
+  // mysql2 would otherwise bind a missing snapshot as an explicit NULL.
+  if (expectedUnitId === undefined) return false;
+  // mysql2 reports matched rows (FOUND_ROWS), including a retry of the same target.
+  const [result] = await db.query(
+    `UPDATE users SET active_unit_id = ? WHERE id = ? AND organization_id = ?
+       AND (active_unit_id <=> ? OR active_unit_id <=> ?)`,
+    [unitId, userId, orgId, expectedUnitId, unitId]);
+  return result.affectedRows === 1;
 }
 
 async function insertAudit(conn, { orgId, unitId, userId, action, resourceType, resourceId, details }) {
@@ -64,9 +71,12 @@ async function insertAudit(conn, { orgId, unitId, userId, action, resourceType, 
       details ? JSON.stringify(details) : null]);
 }
 
-async function lockUserRole(conn, { userId, orgId }) {
-  const [rows] = await conn.query(
-    'SELECT id, role FROM users WHERE id = ? AND organization_id = ? LIMIT 1 FOR UPDATE', [userId, orgId]);
+async function lockUserRole(conn, { userId, orgId, includeCollegeAdmin = false }) {
+  const [rows] = await conn.query(includeCollegeAdmin
+    ? `SELECT u.id, u.role, g.user_id IS NOT NULL AS collegeAdmin FROM users u
+         LEFT JOIN organization_admin_grants g ON g.organization_id = u.organization_id AND g.user_id = u.id
+        WHERE u.id = ? AND u.organization_id = ? LIMIT 1 FOR UPDATE`
+    : 'SELECT id, role FROM users WHERE id = ? AND organization_id = ? LIMIT 1 FOR UPDATE', [userId, orgId]);
   return rows && rows.length ? rows[0] : null;
 }
 

@@ -20,16 +20,18 @@ async function main() {
   fs.writeFileSync(path.join(output, 'gallery-dist/observed-library.json'), JSON.stringify(library));
   const server = createServer({ distDirectory: path.join(output, 'gallery-dist') });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch();
   fs.mkdirSync(path.join(output, 'gallery-shots'), { recursive: true });
   try {
     for (const width of [1440, 390]) {
       const context = await browser.newContext({ permissions: ['clipboard-read','clipboard-write'], viewport: { width, height: 960 }, isMobile: width === 390, hasTouch: width === 390 });
+      await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       try {
-        await page.goto(`http://127.0.0.1:${server.address().port}/?channel=wechat`);
+        await page.goto(origin + '/?channel=wechat');
         const draft = page.locator('.news-edit-document');
         await draft.waitFor();
         assert.equal(await draft.locator('.news-edit-gallery-header').count(), 4);

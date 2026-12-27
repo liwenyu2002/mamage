@@ -60,7 +60,11 @@
 .ve-project-heading span:last-child { color: var(--ve-muted); font-size: 11px; }
 .ve-save-status.is-pending,.ve-save-status.is-saving { color: #aeb2ff; }
 .ve-save-status.is-error { color: #ff929d; }
-.ve-top-actions { gap: 8px; }
+.ve-top-actions { min-width: 0; gap: 8px; }
+.ve-delivery-actions, .ve-edit-actions { display: flex; align-items: center; gap: 8px; }
+.ve-delivery-actions { flex: none; }
+.ve-edit-actions { min-width: 0; overflow-x: auto; padding: 3px; }
+.ve-edit-actions > * { flex: none; }
 .ve-burn-captions { display: flex; align-items: center; gap: 4px; white-space: nowrap; font-size: 13px; }
 .ve-top-actions button,
 .ve-panel-head button,
@@ -255,7 +259,16 @@
 @media (max-width: 760px) {
   .video-editor { border-radius: 0; }
   .ve-topbar { height: auto; align-items: stretch; flex-direction: column; gap: 10px; padding: 12px; }
-  .ve-top-actions { overflow-x: auto; }
+  .ve-top-actions { flex-direction: column; align-items: stretch; gap: 2px; }
+  .ve-delivery-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr);
+    gap: 4px;
+  }
+  .ve-top-actions .ve-delivery-actions button { min-width: 0; padding-inline: 3px; overflow-wrap: anywhere; }
+  .ve-top-actions button, .ve-top-actions select, .ve-burn-captions { min-height: 44px; }
+  .ve-edit-actions { gap: 5px; }
+  .ve-edit-actions button { min-width: 44px; }
   .ve-project-heading input { width: 190px; }
   .ve-body { display: flex; flex-direction: column; }
   .ve-media-panel { border-right: 0; border-bottom: 1px solid var(--ve-border); }
@@ -511,6 +524,29 @@
 }
 .ve-render-card a,
 .ve-render-card button { border-color: rgba(15, 23, 42, .1); color: #176b4a; background: #fff; }
+.ve-render-card .ve-render-meta {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #425f54;
+  font-variant-numeric: tabular-nums;
+}
+.ve-render-card .ve-render-actions { flex-wrap: wrap; justify-content: flex-start; align-items: center; }
+.ve-render-actions > :is(a, button) { margin-inline-end: 0; font-size: 12px; }
+.ve-render-card summary { margin-top: 6px; padding-block: 8px; cursor: pointer; }
+.ve-render-card .ve-history-entry {
+  width: 100%;
+  margin: 4px 0 0;
+  text-align: start;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+.ve-render-card :is(button, a, summary):focus-visible,
+.ve-top-actions :is(button, select):focus-visible { outline: 2px solid var(--ve-text); outline-offset: 1px; }
+@media (pointer: coarse), (max-width: 760px) {
+  .ve-render-card :is(button, a, summary) { box-sizing: border-box; min-height: 44px; padding-block: 12px; }
+}
 
 @media (max-width: 1100px) {
   .ve-inspector { border-top: 1px solid rgba(15, 23, 42, .085); }
@@ -518,8 +554,7 @@
 
 @media (max-width: 768px) {
   .video-editor { border-radius: 16px; }
-  .ve-topbar { height: auto; padding: 14px; }
-  .ve-top-actions { min-height: 38px; padding-bottom: 2px; }
+  .ve-topbar { height: auto; padding: 8px 10px; gap: 6px; }
   .ve-body { gap: 8px; padding: 8px; }
   .ve-media-panel { border-right: 1px solid rgba(15, 23, 42, .085); border-bottom: 1px solid rgba(15, 23, 42, .085); }
   .ve-stage-column { border-radius: 13px; }

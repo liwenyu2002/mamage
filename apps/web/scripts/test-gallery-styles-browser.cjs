@@ -5,23 +5,35 @@ const path = require('node:path');
 const { createRequire } = require('node:module');
 const { createServer, root, output } = require('./serve-news-usability.cjs');
 const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
-const readDoc = page => page.evaluate(() => JSON.parse(localStorage.getItem(Object.keys(localStorage)
-  .find(key => key.startsWith('wechat-composer-draft.v2:') && key.endsWith(':ai')))).doc);
+// Wait for an actual persisted revision. Reading the old draft immediately
+// after a click races the editor's debounced save.
+async function readDoc(page, previous) {
+  const saved = await page.waitForFunction(before => {
+    const key = Object.keys(localStorage).find(name => name.startsWith('wechat-composer-draft.v2:') && name.endsWith(':ai'));
+    const doc = key && JSON.parse(localStorage.getItem(key))?.doc;
+    return doc && JSON.stringify(doc) !== before && doc;
+  }, JSON.stringify(previous), { polling: 100, timeout: 5000 });
+  try { return await saved.jsonValue(); } finally { await saved.dispose(); }
+}
 
 async function main() {
   const server = createServer({ distDirectory: path.join(output, 'gallery-dist') });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
   const browser = await chromium.launch();
   const shots = path.join(output, 'gallery-style-shots');
   fs.mkdirSync(shots, { recursive: true });
   try {
     for (const width of [1440, 390]) {
       const context = await browser.newContext({ viewport: { width, height: 960 }, hasTouch: width < 600 });
+      // Photo replacement checks the current viewer against the offline station-items fixture.
+      await context.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'gallery-offline-fixture'));
+      await context.route('**/*', route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
       const page = await context.newPage();
       const errors = [];
       page.on('pageerror', error => errors.push(error.message));
       try {
-        await page.goto(`http://127.0.0.1:${server.address().port}/?channel=wechat`);
+        await page.goto(origin + '/?channel=wechat');
         await page.getByRole('button', { name: '确认内容，选择样式', exact: true }).click();
         await page.locator('.wechat-layout-templates button').filter({ hasText: '· 组图' }).first().click();
         await page.getByRole('button', { name: '整篇试排', exact: true }).click();
@@ -50,7 +62,7 @@ async function main() {
         const secondId = ids.find(id => id !== carouselId);
         await page.locator(`[data-style-id="${carouselId}"]`).click();
         await confirm.getByRole('button', { name: '应用样式', exact: true }).click();
-        const expected = await readDoc(page);
+        const expected = await readDoc(page, original);
         assert.deepEqual(expected.map(({ galleryStyle, galleryTemplate, ...block }) => block), original, 'all photo IDs, URLs, captions and adjacent groups are retained');
         assert(expected.filter(block => groupIds.includes(block.uid)).every(block => block.galleryStyle === carouselId && block.galleryTemplate?.slots === appliedSlots));
         assert(expected.filter(block => !groupIds.includes(block.uid)).every(block => !block.galleryStyle));
@@ -60,9 +72,9 @@ async function main() {
         await page.waitForFunction(() => document.querySelectorAll('.mamage-toast').length === 0);
         await page.screenshot({ path: path.join(shots, `${width}-applied.png`) });
         await page.locator('.wxc-undo-group').getByRole('button', { name: '撤销', exact: true }).click();
-        assert.deepEqual(await readDoc(page), original);
+        assert.deepEqual(await readDoc(page, expected), original);
         await page.locator('.wxc-undo-group').getByRole('button', { name: '重做', exact: true }).click();
-        assert.deepEqual(await readDoc(page), expected);
+        assert.deepEqual(await readDoc(page, original), expected);
 
         await gallery.locator('summary').click();
         const slot = page.locator(`.cve-observed-images [data-cve-uid="${target.uid}"]`);
@@ -72,10 +84,19 @@ async function main() {
         await picker.locator('.ppk-search-input').fill('活动');
         await picker.getByRole('button', { name: 'AI 搜图', exact: true }).click();
         await picker.locator('.wxc-photopick-thumb').nth(1).click();
-        const replaced = await readDoc(page);
-        assert.equal(replaced.find(block => block.uid === target.uid).src, '/__news-qa/images/1682.jpg?original=1');
+        const replaced = await readDoc(page, expected);
         assert.deepEqual(replaced, expected.map(block => block.uid === target.uid
-          ? { ...block, src: '/__news-qa/images/1682.jpg?original=1' } : block), 'slot replacement preserves captions, styles and all other images');
+          ? { ...block, photoId: 9202, src: '/__news-qa/images/1682.jpg?original=1&fresh=1' } : block),
+          'slot replacement refreshes the selected photo and preserves captions, styles and all other images');
+        await picker.waitFor({ state: 'hidden' });
+        await slot.locator('img').click();
+        await picker.getByRole('tab', { name: 'AI 搜图', selected: true }).waitFor();
+        await page.keyboard.press('Escape');
+        await picker.waitFor({ state: 'hidden' });
+        await slot.locator('img').click();
+        await picker.getByRole('tab', { name: '中转站', selected: true }).waitFor();
+        await page.keyboard.press('Escape');
+        await picker.waitFor({ state: 'hidden' });
         await page.reload();
         await page.locator('.cve-canvas').waitFor();
         assert.deepEqual(await readDoc(page), replaced);
@@ -124,7 +145,7 @@ async function main() {
           await confirm.waitFor();
           assert.equal(await confirm.locator('[data-gallery-slot]').count(), 8);
           await confirm.getByRole('button', { name: '应用样式', exact: true }).click();
-          const afterDrop = await readDoc(page);
+          const afterDrop = await readDoc(page, replaced);
           assert(afterDrop.filter(block => groupIds.includes(block.uid)).every(block => block.galleryStyle === secondId && block.galleryTemplate.slots === 4));
           assert.deepEqual(afterDrop.map(({ galleryStyle, galleryTemplate, ...block }) => block), replaced.map(({ galleryStyle, galleryTemplate, ...block }) => block));
         }

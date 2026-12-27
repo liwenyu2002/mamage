@@ -7,10 +7,11 @@ const { test } = require('node:test');
 const { gzipSync } = require('node:zlib');
 const { dockerRunner, runMatrix } = require('./verify-release-restore-matrix.cjs');
 
-function fixture(version, {wrongDigest = false, wrongDefinerError = false} = {}) {
+function fixture(version, {wrongDigest = false, wrongDefinerError = false, missingPersonal = false} = {}) {
   const bytes = gzipSync('synthetic dump');
   const digest = createHash('sha256').update(bytes).digest('hex');
-  const restored = [`restore-result\t${version}.0\tverified\tverified`,8,1,1,0,0,2].join('\n');
+  const scopes = missingPersonal ? ['news-017\t9\t0'] : ['news-017\t0\t7','news-017\t9\t0'];
+  const restored = [...scopes,`restore-result\t${version}.0\tverified\tverified`,9,1,1,0,0,3].join('\n');
   let calls = 0;
   return (script,input) => {
     if (!calls++) {
@@ -18,29 +19,36 @@ function fixture(version, {wrongDigest = false, wrongDefinerError = false} = {})
       assert.match(script,/--log-bin=\/drill\/binlog/);
       assert.match(script,/CREATE TRIGGER activity_web_media_insert/);
       assert.match(script,/20261227_015_video_publications.sql/);
+      assert.match(script,/CREATE TABLE IF NOT EXISTS news_publications/);
+      assert.match(script,/20261227_017_news_publications.sql/);
       return {status:0,stdout:bytes,stderr:Buffer.from(`matrix-source\t${version}.0\t1419\t1142\tverified\n`)};
     }
     assert.equal(input,bytes);
     assert.match(script,/sha256sum/);
     const marker = 'snapshot-sha256\t' + (wrongDigest ? '0'.repeat(64) : digest) + '\n';
-    if (calls === 2) return {status:0,stdout:Buffer.from(marker + restored)};
+    if (calls === 2) {
+      assert.match(script,/SELECT 'news-017', unit_scope_id, personal_scope_id FROM news_publications/);
+      return {status:0,stdout:Buffer.from(marker + restored)};
+    }
     const error = wrongDefinerError || calls === 4 ? 1142 : 1449;
     return {status:1,stdout:Buffer.from(marker + 'activity-014-mysql-error ' + error)};
   };
 }
 
-test('each matrix version requires the same compressed snapshot, valid 014/015 and both definer failures', () => {
+test('each matrix version requires the same compressed snapshot, valid 014/015/017 and both definer failures', () => {
   for (const version of ['8.4','9.6']) {
     const receipt = runMatrix(version,fixture(version));
     assert.equal(receipt.mysqlVersion,version+'.0');
     assert.equal(receipt.activity014,'verified');
     assert.equal(receipt.videoPublications015,'verified');
+    assert.equal(receipt.newsPublications017,'verified');
     assert.deepEqual(receipt.binlog,{untrustedError:1419,missingTriggerGrantError:1142,trusted:'verified'});
     assert.deepEqual(receipt.definerFailures,[1449,1142]);
   }
   assert.throws(()=>runMatrix('8.4',fixture('9.6')),/binlog authorization evidence/);
   assert.throws(()=>runMatrix('9.6',fixture('9.6',{wrongDigest:true})),/same compressed snapshot/);
   assert.throws(()=>runMatrix('9.6',fixture('9.6',{wrongDefinerError:true})),/different check/);
+  assert.throws(()=>runMatrix('8.4',fixture('8.4',{missingPersonal:true})),/both 017 scopes/);
   assert.throws(()=>runMatrix('8.4',()=>({status:0,stderr:Buffer.alloc(0)})),/binlog authorization evidence/);
 });
 
@@ -80,4 +88,5 @@ test('native socket-only rehearsal validates the real binlog fixture and the exa
     } finally { fs.rmSync(work,{recursive:true,force:true}); }
   });
   assert.equal(receipt.videoPublications015,'verified');
+  assert.equal(receipt.newsPublications017,'verified');
 });
