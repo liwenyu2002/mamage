@@ -109,8 +109,9 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     await db.query('UPDATE activity_assets SET article_id=1,revision_id=1,source_url=? WHERE id IN (11,69)', [pinned.url]);
     await db.query('UPDATE activity_article_archives SET blocks=? WHERE asset_id=69', [JSON.stringify([pinned.blocks[1]])]);
     await db.query('UPDATE wechat_monitor_articles SET source_url=? WHERE id=1', [pinned.url]);
-    await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1",
-      [JSON.stringify(['<p>编码&#25214;<span>旧</span>文，别名北岸会，编号100%_。</p>', '<img src="' + pinned.blocks[1].url + '">'])]);
+    const pinnedBlocks = JSON.stringify(['<p>编码&#25214;<span>旧</span>文，别名北岸会，编号100%_。</p>',
+      '<img src="' + pinned.blocks[1].url + '">']);
+    await db.query("UPDATE wechat_monitor_revisions SET blocks=?,plain_text='' WHERE id=1", [pinnedBlocks]);
     const current = measure(db);
     const query = '编码找旧文';
     const { events: hits } = await activities.search(current.conn, fixture, query, { reports: true, preview: true });
@@ -124,6 +125,18 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     const cold = await activities.search(noCatalog.conn, ctx, query, { reports: true, preview: true });
     assert.deepEqual(cold.events, hits);
     assert.deepEqual(noCatalog.reads.map(read => read.rows), [1, 1]);
+    const encodedShort = measure(db);
+    const encoded = await activities.search(encodedShort.conn, ctx, '找旧', { reports: true, preview: true });
+    assert.deepEqual(encoded.events.map(event => event.id), [11], 'the first character exists only as a numeric entity');
+    assert.deepEqual(encodedShort.reads.map(read => read.rows), [1, 1]);
+    try {
+      await db.query('UPDATE wechat_monitor_revisions SET blocks=? WHERE id=1',
+        [JSON.stringify(['<p>独立段<span>落</span></p>', '<img src="' + pinned.blocks[1].url + '">'])]);
+      const inline = await activities.search(db, ctx, '段落', { reports: true, preview: true });
+      assert.deepEqual(inline.events.map(event => event.id), [11], 'inline markup splits the term without a numeric entity');
+    } finally {
+      await db.query('UPDATE wechat_monitor_revisions SET blocks=? WHERE id=1', [pinnedBlocks]);
+    }
     const miss = measure(db);
     assert.deepEqual((await activities.search(miss.conn, ctx, '从未出现在文章的关键词', { reports: true, preview: true })).events, []);
     assert.deepEqual(miss.reads.map(read => read.rows), [0, 0]);

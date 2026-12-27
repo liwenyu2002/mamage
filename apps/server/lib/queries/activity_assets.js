@@ -136,8 +136,6 @@ async function legacyReportCandidates(db, { scope, workspace }, query, _catalogU
   if (!terms.length) return [];
   const visible = visibleEvents(workspace, null, projectId, dates);
   const probes = terms.map(legacyProbe);
-  // Most pinned revisions have neither a literal anchor nor an encoded one.
-  // Do not expand their blocks or run the HTML pattern against them.
   const anchors = probes.map(([[fragment]]) => [...fragment][0]);
   const markup = anchors.some(anchor => !/[\p{Script=Han}A-Za-z0-9]/u.test(anchor)) ? '&' : '&#';
   const possible = anchors.map(anchor => /\p{Script=Han}/u.test(anchor)
@@ -145,6 +143,18 @@ async function legacyReportCandidates(db, { scope, workspace }, query, _catalogU
     .concat('LOCATE(CAST(? AS BINARY),CAST(old.html AS BINARY))>0').join(' OR ');
   const blockMatch = probes.map(parts =>
     '(' + parts.map(() => "(LOCATE(?,old.html)>0 OR REGEXP_LIKE(old.html,?,'i'))").join(' AND ') + ')').join(' OR ');
+  const matchingBlock = `EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
+    WHERE CASE WHEN ${possible} THEN
+      NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
+      AND (${blockMatch}) ELSE FALSE END)`;
+  const shortHan = terms.length === 1 && /^\p{Script=Han}{1,8}$/u.test(terms[0]);
+  // MySQL's JSON rendering keeps literal Han characters in UTF-8. A match
+  // needs either the first character or a numeric HTML entity that can encode it.
+  // Skip JSON_TABLE on misses and keep the same block check on survivors.
+  const matchingRevision = shortHan ? `CASE WHEN
+    LOCATE(CAST(? AS BINARY),CAST(r.blocks AS BINARY))>0
+      OR LOCATE(CAST('&#' AS BINARY),CAST(r.blocks AS BINARY))>0
+    THEN ${matchingBlock} ELSE FALSE END` : matchingBlock;
   const [rows] = await db.query(`WITH visible_events AS (${visible.sql})
     SELECT a.id,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
       archive.blocks AS savedBlocks,r.blocks AS revisionBlocks
@@ -156,11 +166,8 @@ async function legacyReportCandidates(db, { scope, workspace }, query, _catalogU
       AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
         kind VARCHAR(24) PATH '$.type', alt TEXT PATH '$.alt'
       )) AS block WHERE block.kind IS NULL OR block.kind<>'image' OR COALESCE(block.alt,'')<>'')
-      AND EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
-        WHERE CASE WHEN ${possible} THEN
-          NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
-          AND (${blockMatch}) ELSE FALSE END)`,
-  [scope, ...visible.params, scope, ...anchors, markup, ...probes.flat(2)]);
+      AND ${matchingRevision}`,
+  [scope, ...visible.params, scope, ...(shortHan ? [anchors[0]] : []), ...anchors, markup, ...probes.flat(2)]);
   return rows;
 }
 
