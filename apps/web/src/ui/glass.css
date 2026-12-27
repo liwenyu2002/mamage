@@ -78,7 +78,7 @@
   .acp-album-actions, .acp-collection-popup, .detail-bottom-nav,
   .detail-bottom-upload, .detail-actions-fab,
   .mamage-sidesheet-content, .detail-actions-sheet, .acp-sidebar-directory,
-  .scenery-toolbar, .auth-card, .viewer-topbar, .viewer-dock-actions, .viewer-tone-panel) {
+  .auth-card, .viewer-topbar, .viewer-dock-actions, .viewer-tone-panel) {
   border: 0 !important;
   background: var(--glass-material) !important;
   box-shadow: var(--glass-edge) !important;

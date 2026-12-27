@@ -1214,8 +1214,7 @@
     .viewer-action,
     .auth-card,
     .cam-file-picker,
-    .cam-preview-item,
-    .scenery-toolbar {
+    .cam-preview-item {
         background: rgba(255, 255, 255, 0.86) !important;
     }
 }

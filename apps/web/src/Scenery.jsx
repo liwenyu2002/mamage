@@ -1,4 +1,5 @@
 import React from 'react';
+import { Info } from 'lucide-react';
 import { Button, Empty, SegmentedControl } from './ui';
 import PhotoImage from './PhotoImage';
 import { SearchSkeleton } from './SearchFeedback';
@@ -6,6 +7,32 @@ import { fetchSceneryPhotos } from './services/photoQueryService';
 import './Scenery.css';
 
 const galleryLayouts = [{ value: 'grid', label: '宫格' }, { value: 'masonry', label: '瀑布流' }];
+
+function SceneryInfo() {
+  const [open, setOpen] = React.useState(false);
+  const hintId = React.useId();
+  React.useEffect(() => {
+    if (!open) return;
+    const dismiss = event => { if (event.key === 'Escape') setOpen(false); };
+    document.addEventListener('keydown', dismiss);
+    return () => document.removeEventListener('keydown', dismiss);
+  }, [open]);
+
+  return <span className="scenery-info"
+    onPointerEnter={event => { if (event.pointerType !== 'touch') setOpen(true); }}
+    onPointerLeave={event => { if (event.pointerType !== 'touch') setOpen(false); }}>
+    <button type="button" aria-label="风景说明" aria-describedby={hintId}
+      onFocus={event => { if (event.currentTarget.matches(':focus-visible')) setOpen(true); }}
+      onBlur={() => setOpen(false)}
+      onClick={event => {
+        event.currentTarget.focus({ preventScroll: true });
+        setOpen(event.nativeEvent.pointerType === 'mouse' || !open);
+      }}>
+      <Info size={15} aria-hidden="true" />
+    </button>
+    <span id={hintId} role="tooltip" hidden={!open}>未检测到人脸的照片</span>
+  </span>;
+}
 
 export default function Scenery({ unitId, onPreview }) {
   const [galleryMode, setGalleryMode] = React.useState('masonry');
@@ -47,13 +74,13 @@ export default function Scenery({ unitId, onPreview }) {
 
   return (
     <section className="scenery-page" aria-labelledby="scenery-title" aria-busy={state.loading}>
-      <div className="scenery-toolbar">
-        <div>
+      <header className="scenery-heading">
+        <div className="scenery-intro">
           <h1 id="scenery-title">风景</h1>
-          <p>系统标注为无人或无可见人脸的照片</p>
+          <SceneryInfo />
         </div>
         <SegmentedControl label="照片排列" compact value={galleryMode} options={galleryLayouts} onChange={setGalleryMode} />
-      </div>
+      </header>
       {state.loading && !state.list.length && <SearchSkeleton />}
       <div className="scenery-gallery" data-layout={galleryMode}>
         {visiblePhotos.map(photo => {

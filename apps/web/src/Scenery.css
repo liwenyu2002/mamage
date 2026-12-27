@@ -4,17 +4,74 @@
   --scenery-gap: clamp(8px, 1.4vw, 16px);
 }
 
-.scenery-toolbar {
+.scenery-heading {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin-block: 4px 20px;
+  gap: 12px 16px;
+  padding-block: clamp(6px, 1vw, 12px) clamp(16px, 2.5vw, 24px);
 }
 
-.scenery-toolbar h1 { margin: 0; font-size: clamp(22px, 2.6vw, 30px); }
-.scenery-toolbar p { margin: 6px 0 0; font-size: 13px; color: var(--app-muted); }
+.scenery-intro {
+  display: inline-flex;
+  align-items: flex-start;
+}
+
+.scenery-intro h1 {
+  margin: 0;
+  color: var(--glass-ink);
+  font-size: clamp(22px, 2.6vw, 28px);
+  line-height: 1.25;
+  font-weight: 650;
+}
+
+.scenery-info {
+  position: relative;
+  margin-block-start: -3px;
+}
+
+.scenery-info button {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--glass-control-muted);
+  cursor: help;
+}
+
+.scenery-info button:is(:hover, :focus-visible) { color: var(--glass-ink); }
+.scenery-info button:focus-visible { outline: 2px solid var(--glass-focus); }
+
+.scenery-info [role="tooltip"] {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: 100%;
+  inset-inline-start: 0;
+  width: max-content;
+  max-width: min(16rem, 65vw);
+  padding: 7px 11px;
+  border-radius: 10px;
+  background: var(--glass-fallback-fill);
+  box-shadow: var(--glass-edge), var(--glass-float-shadow);
+  color: var(--glass-ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.scenery-heading .mamage-segmented {
+  --glass-control-muted: color-mix(in srgb, var(--glass-muted) 70%, var(--glass-ink));
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+
+.scenery-heading .mamage-segmented button {
+  overflow-wrap: anywhere;
+}
+
 .scenery-gallery[data-layout="grid"] {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(100%, clamp(132px, 23vw, 220px)), 1fr));
