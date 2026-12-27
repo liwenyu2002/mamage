@@ -1,5 +1,6 @@
 // Keep clipboard compatibility transformations separate from the canvas and preview.
 import { copyContent } from '../utils/clipboard';
+import { hasAsciiControl } from '../utils/asciiControl';
 import { dequoteWeChatCssUrls, docToHtmlRaw, safeLayoutHref, sanitizeWechatHtml, unproxyWeChatImages } from './docModel';
 import { galleryDeliveryUrl, galleryOriginalId, isGalleryImageAddress, photoAddress, PHOTO_SOURCE_BATCH,
   requestOriginalBatch, withGalleryPhotoId } from '../utils/galleryOriginals';
@@ -267,7 +268,7 @@ function resolveClipboardLinks(root, base) {
     if (!href || (href.startsWith('#') && base === window.location.href) || /^(mailto|tel):/i.test(href)) continue;
     try {
       const url = new URL(href, base);
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || /[\\\u0000-\u001f\u007f]/.test(href)) throw Error();
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || hasAsciiControl(href) || /[\\\u007f]/.test(href)) throw Error();
       anchor.setAttribute('href', url.href);
     } catch { anchor.removeAttribute('href'); }
     anchor.removeAttribute('xlink:href');

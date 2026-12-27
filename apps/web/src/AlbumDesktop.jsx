@@ -427,14 +427,14 @@ function DesktopContent({ initial, userId, workspaceName, organizationName, onOp
     const latest = new Map([...(initial.sharedAlbums || []), ...initial.albums].map(album => [Number(album.id), album]));
     return albums.map(album => {
       const refreshed = latest.get(Number(album.id));
-      const media = refreshed && !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
+      const refreshedFields = refreshed && !(Date.parse(album.updatedAt) > Date.parse(refreshed.updatedAt)) ? {
         coverThumbUrl: refreshed.coverThumbUrl, coverUrl: refreshed.coverUrl, image: desktopAlbumCover(refreshed),
         previewImages: refreshed.previewImages, count: refreshed.count ?? album.count, updatedAt: refreshed.updatedAt ?? album.updatedAt,
         ...(refreshed.eventDate !== undefined ? { eventDate: refreshed.eventDate } : {}),
         ...(refreshed.year !== undefined ? { year: refreshed.year } : {}),
       } : {};
       return {
-        ...album, ...media,
+        ...album, ...refreshedFields,
         sharing: initial.sharingStatuses ? initial.sharingStatuses.albums?.[album.id] || null : undefined
       };
     });
@@ -1607,7 +1607,6 @@ function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
   const [initial, setInitial] = React.useState(null);
   const [error, setError] = React.useState('');
   const previousSharingOpen = React.useRef(sharingOpen);
-  const refreshSequence = React.useRef(0);
   const load = React.useCallback(async () => {
     const data = await loadAlbumDesktop();
     const actual = data.scope;
@@ -1625,10 +1624,7 @@ function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
     }).catch(err => {
       if (active) setError(err?.message || '桌面加载失败');
     });
-    return () => {
-      active = false;
-      refreshSequence.current++;
-    };
+    return () => { active = false; };
   }, [load]);
 
   const ready = Boolean(initial);
@@ -1636,17 +1632,18 @@ function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
     const sharingClosed = previousSharingOpen.current && !sharingOpen;
     previousSharingOpen.current = sharingOpen;
     if (!ready) return undefined;
+    let refreshSequence = 0;
     const refresh = async () => {
       if (sharingOpen || document.hidden) return;
-      const requestId = ++refreshSequence.current;
+      const requestId = ++refreshSequence;
       try {
         const data = await load();
-        if (requestId === refreshSequence.current) {
+        if (requestId === refreshSequence) {
           setInitial(old => old && { ...old, albums: data.albums, sharingStatuses: data.sharingStatuses,
             sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums });
         }
       } catch (err) {
-        if (requestId !== refreshSequence.current) return;
+        if (requestId !== refreshSequence) return;
         if (err.status === 401 || err.status === 403 || err.code === 'AUTH_SESSION_CHANGED' || err.code === 'DESKTOP_SCOPE_CHANGED') {
           setInitial(null);
           setError(err.message || '无法访问当前工作区');
@@ -1655,7 +1652,10 @@ function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
     };
     if (sharingClosed) void refresh();
     document.addEventListener('visibilitychange', refresh);
-    return () => document.removeEventListener('visibilitychange', refresh);
+    return () => {
+      refreshSequence++;
+      document.removeEventListener('visibilitychange', refresh);
+    };
   }, [load, ready, sharingOpen]);
 
   if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={onReload}>重新加载</Button></div>;
