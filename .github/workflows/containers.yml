@@ -51,7 +51,7 @@ jobs:
         run: docker run --rm --read-only --tmpfs /tmp --add-host mamage-api:127.0.0.1 --entrypoint nginx mamage-web:test -t
       - name: Build baseline x86-64 API
         if: matrix.component == 'api' && inputs.compatibility
-        run: docker build -f deploy/docker/Dockerfile.api.compat --build-arg API_IMAGE=mamage-api:test -t mamage-api:compat-test .
+        run: docker build -f deploy/docker/Dockerfile.api.compat --label "org.opencontainers.image.revision=$GITHUB_SHA" --build-arg API_IMAGE=mamage-api:test -t mamage-api:compat-test .
       - name: Check compatible image codecs and native dependencies
         if: matrix.component == 'api' && inputs.compatibility
         run: |
@@ -90,6 +90,27 @@ jobs:
             echo 'Expected npm to reject the fixture dependency with ENOTCACHED' >&2
             exit 1
           fi
+      - name: Seal the verified compatibility base for offline delivery
+        if: matrix.component == 'api' && inputs.compatibility && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MAMAGE_RELEASE_RECIPIENT != ''
+        env:
+          RECIPIENT: ${{ vars.MAMAGE_RELEASE_RECIPIENT }}
+        run: |
+          set -euo pipefail
+          mkdir -m 700 transfer
+          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/recipient.pem"
+          openssl x509 -in "$RUNNER_TEMP/recipient.pem" -noout -checkend 0
+          docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}}' mamage-api:compat-test | tee transfer/api-base.identity
+          docker tag mamage-api:compat-test "mamage-api:base-compatible-$GITHUB_SHA"
+          docker save "mamage-api:base-compatible-$GITHUB_SHA" | gzip -1 | openssl cms -encrypt -binary -stream -outform DER -aes256 -out transfer/api-base.cms "$RUNNER_TEMP/recipient.pem"
+          cd transfer && sha256sum api-base.cms | tee api-base.sha256
+      - uses: actions/upload-artifact@v4
+        if: matrix.component == 'api' && inputs.compatibility && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.MAMAGE_RELEASE_RECIPIENT != ''
+        with:
+          name: offline-api-${{ github.sha }}
+          path: transfer/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
   compatible-database:
     if: inputs.compatibility
     runs-on: ubuntu-latest
