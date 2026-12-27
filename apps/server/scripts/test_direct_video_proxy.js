@@ -20,10 +20,15 @@ process.env.DIRECT_VIDEO_MULTIPART_THRESHOLD_MB = String(2048);
 process.env.DIRECT_VIDEO_PART_SIZE_MB = String(32);
 process.env.DIRECT_VIDEO_PROXY_PART_SIZE_MB = String(8);
 
-// 假 DB pool：任何查询都返回最小结果集
+// 假 DB pool：模拟登录、事务内账号复核及媒体落库。
 const fakePool = {
   query: async (sql, params) => {
     if (/^INSERT INTO photos/i.test(String(sql).trim())) return [{ insertId: 4321 }, null];
+    if (sql === 'SELECT id, student_no FROM users WHERE id = ? FOR SHARE') {
+      const id = Number(params[0]);
+      return [[7, 999].includes(id) ? [{ id, student_no: 'fixture-' + id }] : [], null];
+    }
+    if (sql === 'SELECT disabled FROM iam_user_state WHERE user_id = ?') return [[{ disabled: 0 }], null];
     if (/SELECT id, role, organization_id FROM users/i.test(sql)) return [[{ id: Number(params[0]), organization_id: 1, role: 'admin' }], null];
     if (/SELECT role FROM users/i.test(sql)) return [[{ role: 'admin' }], null];
     if (/SELECT organization_id FROM users/i.test(sql)) return [[{ organization_id: 1 }], null];
