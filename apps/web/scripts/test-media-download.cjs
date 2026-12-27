@@ -16,7 +16,9 @@ async function fixture(options = {}) {
         body: { cancel: async () => { calls.cancels++; } }, arrayBuffer() { throw Error('Must not buffer the video'); } };
     },
   });
-  return { calls, run: (input = {}) => download({ photoId: 1, url: '/api/image/old?ma=expired', filename: 'video.mp4', ...input }) };
+  return { calls, run: (input = {}, assertCurrent) => download({
+    photoId: 1, url: '/api/image/old?ma=expired', filename: 'video.mp4', ...input,
+  }, assertCurrent) };
 }
 test('valid direct attachments retain direct storage without opening a tab or buffering the source', async () => {
   const f = await fixture(); assert.equal((await f.run()).direct, true); assert.equal(f.calls.fresh, 0);
@@ -60,6 +62,18 @@ test('stalled direct probes are aborted and fall back, rather than opening anoth
 test('denied metadata refresh does not reuse expired links or claim that a file was handed off', async () => {
   const f = await fixture({ getDirectUrl: async () => null, getFallbackUrl: async () => { throw Error('forbidden'); } });
   await assert.rejects(f.run(), /forbidden/); assert.equal(f.calls.clicks.length, 0);
+});
+test('a workspace change while verifying a direct attachment cancels the handoff', async () => {
+  let current = true;
+  const f = await fixture({ fetchFile: async () => {
+    current = false;
+    return new Response('media', { status: 206, headers: {
+      'Content-Type': 'video/mp4', 'Content-Disposition': 'attachment',
+    } });
+  } });
+  await assert.rejects(f.run({}, () => { if (!current) throw Error('scope changed'); }), /scope changed/);
+  assert.equal(f.calls.fresh, 0);
+  assert.equal(f.calls.clicks.length, 0);
 });
 test('untrusted fallback schemes and remote non-proxy pages cannot navigate the application', async () => {
   for (const url of ['javascript:alert(1)', 'https://storage.test/error.xml', '//storage.test/error']) {

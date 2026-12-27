@@ -54,7 +54,7 @@ before(async () => {
 
 after(async () => { await browser?.close(); });
 
-async function scenario(run, { remainingSeconds, onTicket, largeAlbum = false, folder = false } = {}) {
+async function scenario(run, { remainingSeconds, onTicket, onPhotoCheck, largeAlbum = false, folder = false } = {}) {
   const page = await browser.newPage({ reducedMotion: 'reduce', serviceWorkers: 'block' });
   page.setDefaultTimeout(5000);
   const downloads = [];
@@ -69,6 +69,9 @@ async function scenario(run, { remainingSeconds, onTicket, largeAlbum = false, f
         body: asset.code || asset.source,
       });
       if (pathname === '/api/share/test') {
+        if (onPhotoCheck && searchParams.has('photoId')) {
+          return route.fulfill(onPhotoCheck(Number(searchParams.get('photoId'))));
+        }
         if (folder && !searchParams.has('projectId')) return route.fulfill({ json: {
           folder: {
             public: true, share: { folderId: 'root', mode: 'read' },
@@ -91,7 +94,7 @@ async function scenario(run, { remainingSeconds, onTicket, largeAlbum = false, f
       if (pathname === '/api/share/test/download-ticket') {
         downloads.push(route.request().postDataJSON().photoIds);
         if (onTicket) {
-          const response = await onTicket();
+          const response = await onTicket(downloads.at(-1));
           return (response ? route.fulfill(response) : route.abort('failed')).catch(() => {});
         }
         return route.fulfill({ status: 409, json: { error: 'SHARED_MEDIA_UNAVAILABLE' } });
@@ -107,6 +110,35 @@ async function scenario(run, { remainingSeconds, onTicket, largeAlbum = false, f
     await run(page, downloads);
   } finally { await page.close(); }
 }
+
+test('a failed selection recheck keeps every original ID and does not start a partial download', async () => {
+  let failed = true;
+  await scenario(async (page, downloads) => {
+    for (const id of [1, 2, 3]) await page.getByRole('checkbox', { name: `选择第 ${id} 张照片`, exact: true }).click();
+    const download = page.getByRole('button', { name: '下载', exact: true });
+    await page.evaluate(() => {
+      HTMLAnchorElement.prototype.click = function () { window.lastHandoff = this.href; };
+    });
+    await download.click();
+    await page.getByRole('alert').getByText(/已保留原选择/).waitFor();
+    await page.getByText('已选 3 项', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('checkbox', { name: '选择第 1 张照片', exact: true }).isChecked(), true);
+    assert.equal(await page.evaluate(() => window.lastHandoff), undefined);
+    failed = false;
+    await download.click();
+    await page.getByRole('alert').getByText(/已保留其余 2 项/).waitFor();
+    await page.getByText('已选 2 项', { exact: true }).waitFor();
+    assert.deepEqual(downloads, [[1, 2, 3], [1, 2, 3]]);
+    assert.equal(await page.evaluate(() => window.lastHandoff), undefined);
+    await download.click();
+    await page.waitForFunction(() => window.lastHandoff?.endsWith('ticket=rechecked'));
+    assert.deepEqual(downloads, [[1, 2, 3], [1, 2, 3], [2, 3]]);
+  }, {
+    onTicket: ids => ids.includes(1) ? { status: 404, json: { error: 'PHOTO_NOT_FOUND' } } : { json: { ticket: 'rechecked' } },
+    onPhotoCheck: id => id === 2 && failed ? { status: 503, json: {} }
+      : { json: { photos: id === 1 ? [] : [album[id - 1]] } },
+  });
+});
 
 test('勾选一项不会重新解析其他卡片的媒体', async () => {
   await scenario(async page => {

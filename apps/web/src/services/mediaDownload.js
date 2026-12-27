@@ -20,16 +20,23 @@ export function createMediaDownloader({ getDirectUrl, getFallbackUrl, fetchFile 
       try { await response?.body?.cancel(); } catch (_) { /* Already aborted. */ }
     }
   }
-  return async function download({ photoId, url, filename, forceOriginal = false }) {
+  return async function download({ photoId, url, filename, forceOriginal = false }, assertCurrent = () => {}) {
     let directUrl;
     try { if (photoId) directUrl = await getDirectUrl(photoId, { original: forceOriginal }); } catch (_) { /* Refresh the authorized proxy below. */ }
+    assertCurrent();
     let probe = directUrl ? await probeAttachment(directUrl) : { ok: false, retryable: true };
     if (!probe.ok && probe.retryable && photoId) {
+      assertCurrent();
       try { directUrl = await getDirectUrl(photoId, { forceRefresh: true, original: forceOriginal }); } catch (_) { directUrl = null; }
+      assertCurrent();
       probe = directUrl ? await probeAttachment(directUrl) : { ok: false };
       // A gateway can reject Range preflights but still allow a simple signed attachment GET.
-      if (!probe.ok && probe.network) probe = await probeAttachment(directUrl, true);
+      if (!probe.ok && probe.network) {
+        assertCurrent();
+        probe = await probeAttachment(directUrl, true);
+      }
     }
+    assertCurrent();
     const direct = probe.ok;
     let target = directUrl;
     if (!direct) {
@@ -41,6 +48,7 @@ export function createMediaDownloader({ getDirectUrl, getFallbackUrl, fetchFile 
       else if (parsed.origin === getOrigin() && ['http:', 'https:', 'blob:'].includes(parsed.protocol)) target = parsed.href;
       else throw new Error('无法建立安全下载链接，请刷新后重试');
     }
+    assertCurrent();
     const doc = getDocument(), anchor = doc.createElement('a');
     anchor.href = target; anchor.download = filename || 'download'; anchor.target = '_self';
     doc.body.appendChild(anchor);

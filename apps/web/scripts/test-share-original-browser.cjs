@@ -62,7 +62,8 @@ async function main() {
         const oldSearch = new Promise(resolve => { oldSearchStarted = resolve; });
         let searchCount = 0, retryDetail = false;
         const details = [], pageQueries = [], selections = [];
-        let failDownloadOnce = true;
+        let removedPhoto = false;
+        const downloadChecks = [];
         const outsidePage = { id: 107, type: 'normal', title: '后页照片.jpg', url: '/api/image/original.jpg', thumbUrl: '/api/image/thumb.jpg' };
         await context.route('**/*', async route => {
           const url = new URL(route.request().url());
@@ -73,8 +74,8 @@ async function main() {
             const selection = route.request().postDataJSON();
             selections.push(selection);
             if (selection.format === 'file') return route.fulfill({ json: { ticket: 'fixture-original' } });
-            if (failDownloadOnce) {
-              failDownloadOnce = false;
+            if (selection.photoIds.includes(3)) {
+              removedPhoto = true;
               return route.fulfill({ status: 404, json: { error: 'PHOTO_NOT_FOUND' } });
             }
             return route.fulfill({ json: { ticket: 'fixture-download', highQualityCount: 1 } });
@@ -86,6 +87,13 @@ async function main() {
             return route.fulfill({ json: { ticket, highQualityCount: photoIds[0] === 2 ? 1 : 0 } });
           }
           if (url.pathname === '/api/share/paged') {
+            if (url.searchParams.has('photoId')) {
+              const id = Number(url.searchParams.get('photoId'));
+              downloadChecks.push(id);
+              return route.fulfill({ json: { photos: removedPhoto && id === 3 ? [] : [
+                { id, title: '第' + id + '张', url: '/api/image/original.jpg', thumbUrl: '/api/image/thumb.jpg' },
+              ] } });
+            }
             const cursor = url.searchParams.get('cursor');
             pageQueries.push([cursor, url.searchParams.get('includeTimeline')]);
             const ids = cursor ? [3, 4] : [1, 2];
@@ -251,10 +259,20 @@ async function main() {
         assert.deepEqual(fs.readFileSync(await (await singleSelectedDownload).path()), images['/api/image/original.jpg']);
         await page.getByRole('button', {name: '加载更多照片'}).click();
         const fourth = page.getByRole('checkbox', { name: '选择第 4 张照片', exact: true });
+        await page.getByRole('checkbox', { name: '选择第 3 张照片', exact: true }).click();
         await fourth.click();
-        await dock.getByText('已选 2 项').waitFor();
+        await dock.getByText('已选 3 项').waitFor();
+        const downloadRequests = [];
+        const onDownload = request => {
+          if (new URL(request.url()).pathname === '/api/share/paged/download') downloadRequests.push(request);
+        };
+        page.on('request', onDownload);
         await dock.getByRole('button', { name: '下载', exact: true }).click();
-        await page.getByRole('alert').filter({ hasText: '部分作品已移出分享' }).waitFor();
+        await page.getByRole('alert').filter({ hasText: /已保留其余 2 项.*再次点击下载/ }).waitFor();
+        await dock.getByText('已选 2 项').waitFor();
+        assert.equal(await page.getByRole('checkbox', { name: '选择第 2 张照片', exact: true }).isChecked(), false);
+        assert.deepEqual(downloadChecks.slice().sort((a, b) => a - b), [1, 3, 4]);
+        assert.deepEqual(downloadRequests, [], 'Removing stale IDs must not start a smaller archive silently');
         const selectedZipEvent = page.waitForEvent('download');
         await dock.getByRole('button', { name: '下载', exact: true }).click();
         const selectedZip = await selectedZipEvent;
@@ -264,13 +282,14 @@ async function main() {
         assert.deepEqual(await archive.file('中文相册/缺失原图（高清版）.jpg').async('nodebuffer'), images['/api/image/public.jpg']);
         await page.getByRole('status').getByText('1 项原图缺失，压缩包中已标记为高清版。').waitFor();
         assert.deepEqual(selections, [{ photoIds: [1], format: 'file' },
-          { photoIds: [1, 4], format: 'zip' }, { photoIds: [1, 4], format: 'zip' }]);
+          { photoIds: [1, 3, 4], format: 'zip' }, { photoIds: [1, 4], format: 'zip' }]);
+        page.off('request', onDownload);
         await dock.getByRole('button', { name: '全选', exact: true }).click();
-        await dock.getByText('已选 4 项').waitFor();
+        await dock.getByText('已选 3 项').waitFor();
         await dock.getByRole('button', { name: '完成', exact: true }).click();
-        await page.getByRole('button', {name: '查看第 4 张照片'}).waitFor();
+        await page.getByRole('button', {name: '查看第 3 张照片'}).waitFor();
         assert.equal(await page.getByRole('button', {name: '加载更多照片'}).count(), 0);
-        assert.equal(await page.locator('.share-gallery-toolbar strong').innerText(), '作品 4');
+        assert.equal(await page.locator('.share-gallery-toolbar strong').innerText(), '作品 3');
         assert.deepEqual(pageQueries, [[null, null], ['next-page', '0']]);
         assert.deepEqual(errors,[]);
         console.log(JSON.stringify({width,thumb:160,original:2400,originalDownload:true,videoDownload:true,

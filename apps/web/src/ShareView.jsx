@@ -146,6 +146,34 @@ function canDownloadPhoto(photo) {
   return Boolean(original && original !== preview || rendition && rendition !== preview);
 }
 
+async function recheckDownloadPhotos(code, projectId, ids, signal) {
+  const checked = new Map();
+  let index = 0;
+  let failed = false;
+  async function checkNext() {
+    while (index < ids.length && !failed && !signal.aborted) {
+      const photoId = ids[index++];
+      try {
+        const response = await fetchPublicShare(code, { projectId, photoId, limit: 1, signal });
+        if (response.status === 404 && response.data?.error === 'PHOTO_NOT_FOUND') {
+          checked.set(String(photoId), null);
+          continue;
+        }
+        const rows = response.data?.photos;
+        if (!response.ok || !Array.isArray(rows) || rows.some(photo => photoKey(photo) !== String(photoId))) {
+          throw Object.assign(new Error('无法核对所选作品'), { status: response.status, code: response.data?.error });
+        }
+        checked.set(String(photoId), rows.length ? rewriteMediaUrlsDeep(rows[0]) : null);
+      } catch (error) {
+        failed = true;
+        throw error;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(6, ids.length) }, checkNext));
+  return checked;
+}
+
 const SharePhotoCard = React.memo(function SharePhotoCard({
   item, masonry, single, timelineSections, selecting, checked, disabled, onSelect, onOpen,
 }) {
@@ -269,7 +297,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     || (share.project && (share.project.title || share.project.name)) || '照片分享';
 
   const loadMore = async () => {
-    if (!shareCode || !hasMore || moreLoading) return;
+    if (!shareCode || !hasMore || moreLoading || downloadRequest.current) return;
     setMoreLoading(true);
     setMoreError('');
     try {
@@ -418,7 +446,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     setDownloadQuality('');
     requestAnimationFrame(() => selectionButton.current?.focus());
   };
-  const downloadPhotos = async ids => {
+  const downloadPhotos = async (ids, recoverSelection = false) => {
     if (isUnavailable || !shareCode || !ids.length || downloadRequest.current) return;
     const controller = new AbortController();
     downloadRequest.current = controller;
@@ -436,6 +464,28 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
       if (!controller.signal.aborted) {
         if (error?.status === 410 || error?.status === 404 && error?.code === 'NOT_FOUND') {
           markLinkUnavailable(error.status, error.code);
+        } else if (recoverSelection && error?.code === 'PHOTO_NOT_FOUND') {
+          try {
+            const checked = await recheckDownloadPhotos(shareCode, share.projectId, ids, controller.signal);
+            if (controller.signal.aborted) return;
+            const removed = new Set([...checked].filter(([, photo]) => !photo || !canDownloadPhoto(photo)).map(([id]) => id));
+            setPhotos(current => current.flatMap((photo, index) => {
+              const id = photoKey(photo, index);
+              return checked.has(id) ? checked.get(id) || [] : photo;
+            }));
+            setSelectedIds(current => current && new Set([...current].filter(id => !removed.has(id))));
+            const remaining = ids.length - removed.size;
+            if (!removed.size) setDownloadError('已重新核对所选作品，请再次点击下载。');
+            else if (remaining) setDownloadError(`部分作品已移出分享或不可下载（${removed.size} 项）。已保留其余 ${remaining} 项，请核对后再次点击下载。`);
+            else setDownloadError(`所选 ${removed.size} 项作品已移出分享或不可下载，请重新选择。`);
+          } catch (cause) {
+            if (controller.signal.aborted) return;
+            if (cause?.status === 410 || cause?.status === 404 && cause?.code === 'NOT_FOUND') {
+              markLinkUnavailable(cause.status, cause.code);
+            } else {
+              setDownloadError('暂时无法核对所选作品，已保留原选择，请重试。');
+            }
+          }
         } else {
           setDownloadError(error?.status === 408 ? '准备下载超时，请重试。' : error?.message || '暂时无法下载，请重试。');
         }
@@ -443,13 +493,14 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
     } finally {
       if (downloadRequest.current === controller) {
         downloadRequest.current = null;
+        controller.abort();
         setDownloadPending(false);
       }
     }
   };
   const downloadSelection = () => {
-    if (!selectedIds?.size || overDownloadLimit) return;
-    void downloadPhotos(galleryIds.filter(id => selectedIds.has(id) && selectableIds.has(id)).map(parsePhotoId));
+    if (!selectedIds?.size || overDownloadLimit || moreLoading) return;
+    void downloadPhotos(galleryIds.filter(id => selectedIds.has(id) && selectableIds.has(id)).map(parsePhotoId), true);
   };
 
   // 拍照找我（公开分享页,分享码鉴权）：命中照片 → 打开查看器,且翻页限定在命中集合内(按相似度顺序)
@@ -559,7 +610,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
             {hasMore ? (
               <div className="share-load-more">
                 {moreError ? <span role="alert">{moreError}</span> : null}
-                <GlassButton pull={false} onClick={() => { void loadMore(); }} disabled={moreLoading}>
+                <GlassButton pull={false} onClick={() => { void loadMore(); }} disabled={moreLoading || downloadPending}>
                   {moreLoading ? '正在加载…' : '加载更多照片'}
                 </GlassButton>
               </div>
@@ -573,7 +624,7 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
                 </GlassButtonGroupItem>
                 <GlassButtonGroupText aria-live="polite">已选 {selectedIds.size} 项</GlassButtonGroupText>
                 <GlassButtonGroupItem className="share-download-button"
-                  disabled={!selectedIds.size || overDownloadLimit || downloadPending} onClick={downloadSelection}>
+                  disabled={!selectedIds.size || overDownloadLimit || moreLoading || downloadPending} onClick={downloadSelection}>
                   <IconDownload aria-hidden="true" />{downloadPending ? '准备中…' : '下载'}
                 </GlassButtonGroupItem>
                 <GlassButtonGroupItem onClick={endSelection}>完成</GlassButtonGroupItem>

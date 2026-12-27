@@ -1,6 +1,7 @@
 import { getMediaKind, videoFileSource } from '../utils/photoMedia';
 import { request } from './request';
 import { getToken } from './authService';
+import { tabWorkspaceHeaders } from './sessionToken';
 import { createMediaDownloader } from './mediaDownload';
 import { clearDirectMediaUrlCache, getDirectMediaCache, peekDirectMediaCache } from './directMediaCache';
 export { clearDirectMediaUrlCache };
@@ -152,13 +153,23 @@ export function triggerDirectDownload(url) {
   return true;
 }
 
-export const downloadOriginalMedia = createMediaDownloader({
-  getDirectUrl: (photoId, options) => getDirectMediaUrl(photoId, 'original', { ...options, download: true }),
+const downloadCurrentOriginal = createMediaDownloader({
+  getDirectUrl: (photoId, options) => getDirectMediaUrl(photoId, 'original', { ...options, download: true, forceRefresh: true }),
   getFallbackUrl: async ({ photoId, url, original }) => {
     const source = value => original && value ? `${value}${value.includes('?') ? '&' : '?'}original=1` : value;
     if (!photoId || !getToken()) return source(url);
-    const fresh = await request(`/api/photos/${encodeURIComponent(String(photoId))}`, { timeoutMs: 10000 });
+    const fresh = await request(`/api/photos/${encodeURIComponent(String(photoId))}`, { timeoutMs: 10000, cache: 'no-store' });
     if (getMediaKind(fresh) === 'video') return videoFileSource(fresh.url, fresh.playbackUrl || fresh.playback_url)?.url;
     return source(fresh?.url);
   },
 });
+
+export function downloadOriginalMedia(options) {
+  const token = getToken();
+  const workspace = tabWorkspaceHeaders(token);
+  return downloadCurrentOriginal(options, () => {
+    if (token !== getToken() || workspace !== tabWorkspaceHeaders(token)) {
+      throw new Error('账号或工作空间已切换，请重新下载');
+    }
+  });
+}
