@@ -1,4 +1,4 @@
-// The only development command that contacts production. Never loaded by the dev server.
+// Only explicit snapshot commands may contact production. Never loaded by the dev server.
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline');
@@ -98,15 +98,19 @@ async function sync(args) {
   init();
   const free = fs.statfsSync(home);
   if (free.bavail * free.bsize < 3 * 1024 ** 3) throw Error('剩余空间不足 3 GiB');
+  return runExport(exportWorkspace, config, receive);
+}
+
+async function runExport(exporter, config, consume) {
   const child = spawn('ssh', ['-oBatchMode=yes', '-oStrictHostKeyChecking=yes', '-oConnectTimeout=10',
     'ubuntu@10.1.131.37', 'sudo -n k3s kubectl exec -i -n mamage deploy/school-mamage-api -- node -'],
   { stdio: ['pipe', 'pipe', 'inherit'] });
   const finished = once(child, 'close').then(([code]) => code, () => 1);
   child.stdin.on('error', () => child.kill());
-  child.stdin.end('(' + exportWorkspace.toString() + ')(' + JSON.stringify(config) +
+  child.stdin.end('(' + exporter.toString() + ')(' + JSON.stringify(config) +
     ').catch(e=>{console.error(e.code||e.name);process.exit(1)})');
   try {
-    await receive(readline.createInterface({ input: child.stdout }), finished);
+    return await consume(readline.createInterface({ input: child.stdout }), finished);
   } finally { child.kill(); }
 }
 
@@ -114,4 +118,4 @@ if (require.main === module) sync(process.argv.slice(2)).catch(err => {
   console.error('同步未完成，原副本保持不变。', err.code || (err.name === 'Error' ? err.message : err.name));
   process.exitCode = 1;
 });
-module.exports = { options, receive };
+module.exports = { options, receive, runExport };

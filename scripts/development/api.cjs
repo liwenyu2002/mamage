@@ -41,7 +41,6 @@ process.env.ACTIVITY_REPORTS_FILE = fs.existsSync(indexFile(profile)) ? indexFil
 installArticleSources(profile, catalog(profile).article);
 
 const { app, runtime } = serverRequire('./app');
-app.locals.previewFaceBoxes = require('./face-preview.cjs').snapshotFacePreview(profile);
 const server = http.createServer((req, res) => {
   if (req.headers.host !== '127.0.0.1:8000' ||
       (req.headers.origin && req.headers.origin !== process.env.CORS_ORIGIN) ||

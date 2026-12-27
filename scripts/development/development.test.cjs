@@ -21,30 +21,6 @@ function sandbox(t) {
   return base;
 }
 
-test('viewer preview only reads this snapshot, requests offline boxes and keeps no identities', async t => {
-  const { snapshotFacePreview } = require('./face-preview.cjs');
-  const profile = version('20261226100000000', sandbox(t));
-  const photo = { id: 42, type: 'normal', url: '/uploads/units/1/snapshot/42.jpg' };
-  const bbox = { left: .1, top: .2, width: .3, height: .4 };
-  let calls = 0;
-  const read = snapshotFacePreview(profile, async (cmd, args, options) => {
-    calls++;
-    assert.equal(cmd, 'python3');
-    assert.equal(args[1], path.join(profile.snapshot, 'media/42.jpg'));
-    assert.equal(options.env.FACE_DETECTOR_BACKEND, 'opencv_haar');
-    assert.ok(!options.env.DB_PASSWORD && !options.env.JWT_SECRET);
-    return { stdout: JSON.stringify({ backend: 'opencv_haar', faces: [{ bbox, embedding: [1], personId: 7 }] }) };
-  });
-  for (const patch of [{ type: 'video' }, { id: 43 }, { url: '/uploads/42.jpg' }, { id: '../42' }]) {
-    assert.equal(await read({ ...photo, ...patch }), undefined);
-  }
-  assert.equal(calls, 0);
-  assert.deepEqual(await Promise.all([read(photo), read(photo)]), [[bbox], [bbox]]);
-  assert.equal(calls, 1);
-  const missing = snapshotFacePreview(profile, async () => { throw Error('No cv2'); });
-  assert.equal(await missing(photo), null);
-});
-
 test('editorial report cache is per snapshot, validates first and publishes only complete downloads', async t => {
   const base = sandbox(t);
   const profile = version('20261226100000000', base);

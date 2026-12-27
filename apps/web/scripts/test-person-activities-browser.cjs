@@ -99,8 +99,7 @@ async function setup(browser, app, { width = 1100, omit, workspace = 11, faceRes
 
 async function verifyViewerFaceRead(browser, app) {
   for (const [faceResponse, message] of [
-    [{ json: { faces: [], total: 0 } }, '暂无可显示的人脸框'],
-    [{ json: { faces: [], previewBoxes: null } }, '本地副本未同步人脸库，本机检测暂不可用'],
+    [{ json: { faces: [], total: 0 } }, '这张照片暂无人脸记录'],
     [{ status: 403, json: { error: 'forbidden' } }, '暂无权限查看这张照片的人脸'],
   ]) {
     const { page, showFaces, finish } = await setup(browser, app, { faceResponse });
@@ -110,13 +109,10 @@ async function verifyViewerFaceRead(browser, app) {
     assert.equal(await page.locator('.viewer-face-box').count(), 0);
     await finish();
   }
-  const box = { left: .2, top: .3, width: .15, height: .2 };
-  const { page, finish } = await setup(browser, app, { faceResponse: { json: { faces: [], previewBoxes: [box] } } });
-  const preview = page.locator('.viewer-face-box').filter({ hasText: '本机检测' });
-  await preview.waitFor();
-  assert.equal(await preview.evaluate(el => el.matches('button, a, [role=button]')), false, '临时框不能打开人物档案');
-  await page.getByTitle('隐藏人脸框').click();
-  await preview.waitFor({ state: 'hidden' });
+  const { page, open, sheet, finish } = await setup(browser, app, { faceResponse: { json: { faces } } });
+  await page.locator('button.viewer-face-box').first().waitFor();
+  await open();
+  await sheet.getByText('林岚', { exact: true }).first().waitFor();
   await finish();
 }
 

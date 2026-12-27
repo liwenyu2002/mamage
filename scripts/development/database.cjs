@@ -7,6 +7,17 @@ const { home, server, socket, serverRequire } = require('./paths.cjs');
 const { bootstrapDatabase } = require('./database-bootstrap.cjs');
 const mysql = serverRequire('mysql2/promise');
 
+async function verifySnapshotDatabase(db, profile) {
+  const [[vars]] = await db.query('SELECT @@datadir AS dir, @@skip_networking AS offline, DATABASE() AS db, @@pid_file AS pid');
+  const pidFile = path.join(profile.base, 'mysql.pid');
+  // A restart can reuse the socket and the database while changing the MySQL process.
+  if (path.resolve(vars.dir) !== path.join(profile.base, 'mysql') || Number(vars.offline) !== 1 ||
+      vars.db !== profile.database || vars.pid !== pidFile ||
+      fs.readFileSync(pidFile, 'utf8').trim() !== String(profile.mysqlPid)) {
+    throw Error('UNEXPECTED_MYSQL');
+  }
+}
+
 function environment(profile) {
   fs.mkdirSync(profile.overlay, { recursive: true });
   return {
@@ -64,4 +75,4 @@ async function prepare(daemon, env) {
     throw error;
   }
 }
-module.exports = { launch, prepare, environment };
+module.exports = { launch, prepare, environment, verifySnapshotDatabase };

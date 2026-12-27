@@ -118,20 +118,6 @@ function photoService(request) {
   });
 }
 
-test('viewer preview boxes are opt-in and never request a persisted detection', async () => {
-  const calls = [];
-  const client = photoService(async (url, { method, data }) => {
-    calls.push([url, method, { ...data }]);
-    return { faces: [] };
-  });
-  await client.getPhotoFaces(42);
-  await client.getPhotoFaces(42, { previewBoxes: true });
-  assert.deepEqual(calls, [
-    ['/api/photos/42/faces', 'GET', { compact: '1' }],
-    ['/api/photos/42/faces', 'GET', { compact: '1', previewBoxes: '1' }],
-  ]);
-});
-
 test('face and person profile misses preserve the first error and issue a single request', async () => {
   const calls = [];
   const missing = Object.assign(new Error('not found'), { status: 404 });

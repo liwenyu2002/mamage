@@ -2,6 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { parseArgs } = require('node:util');
 const { init, runningSnapshot, serverRequire } = require('./paths.cjs');
+const { verifySnapshotDatabase } = require('./database.cjs');
 const { project } = serverRequire('./lib/activity_intel_client');
 const { subscriptions } = serverRequire('./lib/activity_intel_config');
 
@@ -61,14 +62,7 @@ async function importIntel(profile, input, connect = serverRequire('mysql2/promi
   let stage;
   const db = await connect({ socketPath: path.join(profile.base, 'db.sock'), user: 'root', database: profile.database });
   try {
-    const [[vars]] = await db.query('SELECT @@datadir AS dir, @@skip_networking AS offline, DATABASE() AS db, @@pid_file AS pid');
-    const pidFile = path.join(profile.base, 'mysql.pid');
-    // A restart can reuse the socket and the database while changing the MySQL process.
-    if (path.resolve(vars.dir) !== path.join(profile.base, 'mysql') || Number(vars.offline) !== 1 ||
-        vars.db !== profile.database || vars.pid !== pidFile ||
-        fs.readFileSync(pidFile, 'utf8').trim() !== String(profile.mysqlPid)) {
-      throw Error('UNEXPECTED_MYSQL');
-    }
+    await verifySnapshotDatabase(db, profile);
     fs.mkdirSync(profile.overlay, { recursive: true, mode: 0o700 });
     stage = fs.mkdtempSync(path.join(profile.overlay, '.intel-'));
     fs.writeFileSync(path.join(stage, 'feeds.json'), JSON.stringify([...feeds.values()]), { mode: 0o600 });

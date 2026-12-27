@@ -4,7 +4,6 @@ const ROOT = path.join(__dirname, '..');
 const workspace = { enabled: true, orgId: 1, unitId: 3, userId: 17, collegeAdmin: false };
 const calls = [];
 let avatars = 0;
-let hasStoredFaces = true;
 const photos = Array.from({ length: 246 }, (_, i) => ({ id: 1000 - i, projectId: 9, projectName: 'Album',
   url: `original-${i}.jpg`, thumbUrl: `thumb-${i}.jpg`, title: `Photo ${i}`, createdAt: '2026-10-01' }));
 const face = { id: 101, photo_id: 1000, person_id: 1, face_no: 1, organization_id: 1,
@@ -20,7 +19,7 @@ async function query(sql, params = []) {
   if (text.includes('FROM photos WHERE id = ?')) return [params[0] === 1000 ? [{id: 1000, projectId: 9}] : []];
   if (text.includes('WHERE pf.photo_id = ?')) {
     assert(text.includes('pf.organization_id = ?')); assert.deepEqual(params, [1000, 1]);
-    return [hasStoredFaces ? groupFaces : []];
+    return [groupFaces];
   }
   if (text.includes('FROM face_persons WHERE id = ?')) return [params[0] === 1 ? [{ id: 1, name: 'Person', coverFaceId: 102 }] : []];
   if (text.includes('WHERE pf.id = ?')) {
@@ -82,21 +81,6 @@ async function main() {
     assert.equal(photoReads.length, 4);
     assert(photoReads.every(read => read.id === 1000 && read.action === 'read'));
     assert.equal((await call('/photos/999/faces?compact=1')).status, 404);
-    const viewer = '/photos/1000/faces?compact=1&previewBoxes=1';
-    const rect = { left: .2, top: .3, width: .15, height: .2 };
-    let previews = 0;
-    app.locals.previewFaceBoxes = async photo => { previews++; assert.equal(photo.id, 1000); return [rect]; };
-    assert.equal((await call(viewer)).body.previewBoxes, undefined, 'stored faces take priority');
-    hasStoredFaces = false;
-    assert.equal((await call('/photos/1000/faces?compact=1')).body.previewBoxes, undefined);
-    const local = await call(viewer);
-    assert.deepEqual(local.body.previewBoxes, [rect]);
-    assert.deepEqual(local.body.faces, []);
-    assert.equal(local.body.total, 0);
-    assert.equal(previews, 1);
-    delete app.locals.previewFaceBoxes;
-    assert.equal((await call(viewer)).body.previewBoxes, undefined, 'no detector on ordinary reads');
-    hasStoredFaces = true;
     for (const alias of ['person','profile']) {
       const moved = await call('/faces/'+alias+'?faceId=101&personId=999&compact=1');
       assert.equal(moved.body.person.personId,'1');
