@@ -6,6 +6,7 @@ const { bytes } = require('./release-capacity.cjs');
 const configId = /^sha256:[a-f0-9]{64}$/;
 const kinds = ['api', 'api-base', 'web'];
 const postBuildEvidence = ['import-started.json', 'images.json', 'protected-before.json', 'database-before.sql.gz', 'traffic-recovery.json'];
+const stagePattern = /^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/;
 
 function owned(file, directory = false) {
   const stat = fs.lstatSync(file, {throwIfNoEntry:false});
@@ -17,6 +18,58 @@ function marker(file) {
   if (!owned(file)) return null;
   try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
   catch { return null; }
+}
+
+// Executed by the remote Node bootstrap before either archive is transferred.
+function registerUploadStage(stageId) {
+  const assert = require('node:assert/strict');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const home = require('node:os').homedir();
+  assert.match(stageId, /^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/);
+  const deploy = path.join(home, 'mamage-deploy');
+  const releases = path.join(deploy, 'releases');
+  const stages = path.join(home, 'mamage-releases');
+  for (const dir of [home, deploy, releases, stages]) {
+    if (dir !== home) fs.mkdirSync(dir, {recursive:true, mode:0o700});
+    const stat = fs.lstatSync(dir);
+    assert.ok(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o022) &&
+      fs.realpathSync(dir) === dir, 'Unsafe release staging directory');
+  }
+  const archive = path.join(releases, stageId.slice(0, 54));
+  const parent = path.join(stages, stageId);
+  const source = path.join(parent, 'source');
+  assert.ok(!fs.lstatSync(parent, {throwIfNoEntry:false}), 'Source stage already exists');
+  fs.mkdirSync(archive, {mode:0o700});
+  const write = (file, value) => fs.writeFileSync(file, value, {flag:'wx', mode:0o600, flush:true});
+  const syncDirectory = dir => {
+    const fd = fs.openSync(dir, 'r');
+    try { fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+  };
+  write(path.join(archive, 'source-stage.json'), JSON.stringify({stageId, path:source, phase:'upload'}));
+  syncDirectory(archive);
+  syncDirectory(releases);
+  fs.mkdirSync(parent, {mode:0o700});
+  write(path.join(parent, '.source-stage'), stageId);
+  fs.mkdirSync(source, {mode:0o700});
+  syncDirectory(parent);
+  syncDirectory(stages);
+}
+
+function claimUploadStage(home, stageId, source) {
+  assert.match(stageId, stagePattern);
+  const archive = path.join(home, 'mamage-deploy', 'releases', stageId.slice(0, 54));
+  assert.ok(owned(archive,true) && fs.realpathSync(archive) === archive, 'Unsafe upload archive');
+  const attempt = {archive, sha:stageId.slice(0,40)};
+  const record = marker(path.join(archive, 'source-stage.json'));
+  assert.ok(record?.phase === 'upload' && record.stageId === stageId && stagedSource(home, attempt) === source,
+    'Source stage was not registered for this release');
+  for (const file of ['receipt.json', 'attention.json', 'build-attempt.json', 'import-started.json']) {
+    assert.ok(!present(path.join(archive, file)), 'Upload archive was already used');
+  }
+  fs.writeFileSync(path.join(archive, 'remote-started.json'), '{}', {flag:'wx', mode:0o600, flush:true});
+  return archive;
 }
 
 const present = file => Boolean(fs.lstatSync(file, {throwIfNoEntry:false}));
@@ -63,8 +116,11 @@ function readFailures(archives) {
     if (present(path.join(archive,'receipt.json'))) continue;
     // A killed process or full disk may leave measured outputs without the catch handler's record.
     const attention = path.join(archive,'attention.json');
+    const stage = marker(path.join(archive,'source-stage.json'));
+    const upload = stage?.phase === 'upload' && typeof stage.stageId === 'string' && stagePattern.test(stage.stageId) &&
+      path.basename(archive) === stage.stageId.slice(0,54);
     if (!present(attention) && !present(path.join(archive,'build-attempt.json')) &&
-        !kinds.some(kind => present(path.join(archive,'build-output-' + kind + '.json')))) continue;
+        !kinds.some(kind => present(path.join(archive,'build-output-' + kind + '.json'))) && !upload) continue;
     const interrupted = !marker(attention);
     const attempt = marker(path.join(archive,'build-attempt.json'));
     const tag = marker(path.join(archive,'candidate-tag.json'))?.tag;
@@ -77,7 +133,8 @@ function readFailures(archives) {
       if (row?.ref === imageRef(kind,tag) && configId.test(row.id) && Number.isSafeInteger(row.size) && row.size > 0) outputs[kind] = row;
     }
     const budget = marker(path.join(archive,'build-budget.json'));
-    result.push({archive, sha, interrupted, phase:valid ? attempt.phase : 'unknown', tag:valid ? tag : null,
+    const phase = valid ? attempt.phase : upload && !present(path.join(archive,'build-attempt.json')) ? 'upload' : 'unknown';
+    result.push({archive, sha, interrupted, phase, tag:valid ? tag : null,
       mode:budget?.mode, apiBaseId:budget?.apiBaseId, webBaseId:budget?.webBaseId,
       kept:present(path.join(archive,'.keep')), outputs});
   }
@@ -87,8 +144,6 @@ function readFailures(archives) {
 function failedAttempts(root, revision) {
   return readFailures(releaseArchives(root,revision));
 }
-
-const stagePattern = /^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/;
 
 function stagedSource(home, attempt) {
   const record = marker(path.join(attempt.archive,'source-stage.json'));
@@ -132,6 +187,13 @@ function failedBuildPlan(root, home, run) {
     const {archive, kept, interrupted, phase} = attempt;
     let reason;
     if (kept || archive === current?.archive) reason = 'protected';
+    else if (phase === 'upload' && !postBuildEvidence.some(file => present(path.join(archive,file)))) {
+      const protectedPaths = protectedSources(home,archives,new Map([[archive, attempt]]),current);
+      const source = stagedSource(home,attempt);
+      const reason = present(path.join(archive,'remote-started.json')) ? 'release stopped before build' : 'upload incomplete or in progress';
+      report.manualReview.push({archive, reason, ...(source && !protectedPaths.has(source) ? {source} : {})});
+      continue;
+    }
     else if (interrupted) reason = 'interrupted build';
     else if (phase === 'unknown') reason = 'missing build evidence';
     else if (phase !== 'build' || postBuildEvidence.some(file => present(path.join(archive,file)))) reason = 'possibly imported';
@@ -177,4 +239,4 @@ function failedBuildPlan(root, home, run) {
   return report;
 }
 
-module.exports = { buildOutput, recordImportStart, failedAttempts, failedBuildPlan };
+module.exports = { registerUploadStage, claimUploadStage, buildOutput, recordImportStart, failedAttempts, failedBuildPlan };

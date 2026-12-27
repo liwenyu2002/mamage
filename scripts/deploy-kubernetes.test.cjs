@@ -368,6 +368,70 @@ test('source cleanup refuses a mismatched stage, marker or symlinked source dire
   assert.ok(fs.existsSync(path.join(unrelated, 'release-web/index.html')));
 });
 
+test('upload failures record verified remnants before any build and check peak space before transfer', async t => {
+  const { uploadReleaseStage } = require('./deploy-kubernetes.cjs');
+  const { uploadBudget } = require('./release-build-budget.cjs');
+  const { failedBuildPlan, claimUploadStage } = require('./release-attempts.cjs');
+  const { gunzipSync } = require('node:zlib');
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-upload-stage-'));
+  t.after(() => fs.rmSync(home, {recursive:true,force:true}));
+  const root = path.join(home, 'mamage-deploy');
+  const bin = path.join(home, '.local/bin');
+  fs.mkdirSync(bin, {recursive:true});
+  fs.symlinkSync(process.execPath, path.join(bin, 'node'));
+  fs.writeFileSync(path.join(bin,'stat'), '#!/bin/sh\nprintf "4096\\n"\n', {mode:0o700});
+  fs.writeFileSync(path.join(bin,'df'), '#!/bin/sh\nprintf "Avail\\n%s\\n" "$STAGE_FREE"\n', {mode:0o700});
+  const fixture = path.join(home,'fixture');
+  fs.mkdirSync(fixture);
+  fs.writeFileSync(path.join(fixture,'index.html'), 'test homepage');
+  const archive = execFileSync('tar', ['-C',fixture,'-cf','-','index.html']);
+  const compressed = execFileSync('tar', ['-C',fixture,'-czf','-','index.html']);
+  const web = {bytes:compressed, hash:createHash('sha256').update(compressed).digest('hex')};
+  const values = Buffer.from('{}');
+  const budget = await uploadBudget(archive, compressed, values);
+  assert.equal(budget.payload, archive.length + compressed.length + gunzipSync(compressed).length + values.length);
+  const peak = budget.payload + 8192 * budget.entries + 64 * 1024 ** 2;
+  const sha = 'a'.repeat(40);
+  const inventory = () => failedBuildPlan(root,home,() => assert.fail('Upload-only reports need no Docker or K3s inventory'));
+
+  for (const [index, scenario] of ['budget', 'source', 'web', 'ready'].entries()) {
+    const stageId = sha + '-' + (1700000000000 + index) + '-' + 'b'.repeat(16);
+    const stage = path.join(home,'mamage-releases',stageId);
+    const source = path.join(stage,'source');
+    const registered = path.join(root,'releases',stageId.slice(0,54));
+    let calls = 0;
+    const ssh = (command, input) => {
+      calls++;
+      if (calls > 1) assert.equal(JSON.parse(fs.readFileSync(path.join(registered,'source-stage.json'))).path,source);
+      if (scenario === 'source' && calls === 2) input = Buffer.from('interrupted source');
+      if (scenario === 'web' && calls === 3) input = compressed.subarray(0, 10);
+      execFileSync('bash', ['-c',command], {input, stdio:['pipe','pipe','pipe'], env:{
+        HOME:home, PATH:bin + path.delimiter + process.env.PATH, STAGE_FREE:String(scenario === 'budget' ? peak - 1 : peak),
+      }});
+    };
+    const upload = () => uploadReleaseStage(ssh,{stageId,archive,web,values,budget});
+    if (scenario === 'ready') {
+      upload();
+      assert.equal(claimUploadStage(home,stageId,source),registered);
+      assert.throws(() => claimUploadStage(home,stageId,source), {code:'EEXIST'});
+      assert.equal(inventory().manualReview.find(row => row.archive === registered).reason,'release stopped before build');
+    } else {
+      assert.throws(upload,/release:plan-failed/);
+      assert.equal(calls,{budget:1,source:2,web:3}[scenario]);
+      const report = inventory();
+      assert.deepEqual(report.potential,[]);
+      assert.deepEqual(report.manualReview.find(row => row.archive === registered),
+        {archive:registered,reason:'upload incomplete or in progress',source});
+      if (scenario === 'web') {
+        assert.equal(fs.statSync(path.join(source,'web.tar.gz')).size,10);
+        fs.renameSync(source,path.join(stage,'moved'));
+        fs.symlinkSync(fixture,source);
+        assert.equal(inventory().manualReview.find(row => row.archive === registered).source,undefined);
+      }
+    }
+  }
+});
+
 test('API refresh permits JS updates but rejects browser, Sharp and lifecycle dependency changes', () => {
   const { checkLock } = require('../deploy/docker/check-api-base.cjs');
   const base = require('../apps/server/package-lock.json');

@@ -10,7 +10,7 @@ const { guardSensitiveMigrations, news009, upload010, news011, archive012 } = re
 const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./release-retention.cjs');
 const { GiB, bytes, databaseSizeSQL, imageStorage, checkImageImport, checkWebAssets } = require('./release-capacity.cjs');
 const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
-const { buildOutput, recordImportStart, failedAttempts } = require('./release-attempts.cjs');
+const { buildOutput, recordImportStart, failedAttempts, claimUploadStage } = require('./release-attempts.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName } = require('./deploy-kubernetes.cjs');
 
 const activityWebProgress014 = '20261226_014_activity_web_progress.sql';
@@ -693,7 +693,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   const root = path.resolve(__dirname, '..'), home = os.homedir();
   const stageId = options.stageId;
   const valuesDirectory = stageId === undefined ? root : stagedSourceParent({ root, home, sha, stageId });
-  const archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
+  let archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
   const lock = path.join(home, 'mamage-deploy/kubernetes-release.lock');
   fs.mkdirSync(path.dirname(archive), { recursive: true, mode: 0o700 });
   const lockFd = fs.openSync(lock, 'wx', 0o600);
@@ -725,10 +725,10 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   };
   let archiveCreated = false;
   try {
-    fs.mkdirSync(archive, { mode: 0o700 });
+    if (stageId) archive = claimUploadStage(home, stageId, root);
+    else fs.mkdirSync(archive, { mode: 0o700 });
     archiveCreated = true;
     fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, sha, archive }));
-    if (stageId) save('source-stage.json', { stageId, path:root });
     assertNoTransitionGuards(json, options.release);
     const requirements = workerRequirements();
     const verifyPodImage = createPodImageVerifier(

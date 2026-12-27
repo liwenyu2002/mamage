@@ -128,7 +128,27 @@ function releasePreflight(target, ssh, read) {
   return releaseCapacity(json, target.release);
 }
 
-function main() {
+function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
+  const { registerUploadStage } = require('./release-attempts.cjs');
+  if (!/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/.test(stageId) || !/^[a-f0-9]{64}$/.test(web.hash) ||
+      ![budget.payload, budget.entries].every(n => Number.isSafeInteger(n) && n > 0)) throw Error('Invalid source upload');
+  const location = `stage="$HOME/mamage-releases/${stageId}"; source="$stage/source"`;
+  try {
+    ssh(`set -eu; umask 077; ~/.local/bin/node -e ${quote('(' + registerUploadStage.toString() + ')(process.argv[1])')} ${quote(stageId)}
+      ${location}
+      block=$(stat -f -c '%S' -- "$source")
+      free=$(df -B1 --output=avail -- "$source" | tail -1)
+      need=$((${budget.payload} + 2 * block * ${budget.entries} + 64 * 1024 * 1024))
+      test "$free" -ge "$need" || { echo "Source and Web staging peak: need $need bytes, have $free" >&2; exit 1; }`);
+    ssh(`set -eu; umask 077; ${location}; tar -xf - -C "$source"`,archive);
+    ssh(`set -eu; umask 077; ${location}; cd "$source"; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
+    if (values) ssh(`set -eu; umask 077; ${location}; dd of="$stage/release-values.private.json" status=none`,values);
+  } catch {
+    throw Error('Source staging stopped for ' + stageId + '. Use npm run release:plan-failed to inspect verified remnants.');
+  }
+}
+
+async function deploy() {
   const root = path.resolve(__dirname, '..');
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
@@ -161,17 +181,17 @@ function main() {
   preflight();
   console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
   if (process.argv.includes('--verify-only')) return;
+  const budget = await require('./release-build-budget.cjs').uploadBudget(archive, web.bytes, values);
   const image = target.base || 'mamage-api:bootstrap';
   ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
   const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
-  const directory = `/home/${target.host.includes('@') ? target.host.split('@')[0] : 'ubuntu'}/mamage-releases/${stageId}`;
-  const source = directory + '/source';
-  ssh(`set -e; umask 077; mkdir -p ~/mamage-releases; mkdir ${quote(directory)}; mkdir ${quote(source)}; printf %s ${quote(stageId)} > ${quote(directory+'/.source-stage')}; tar -xf - -C ${quote(source)}`,archive);
-  ssh(`set -e; umask 077; cd ${quote(source)}; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
-  if (values) ssh(`umask 077; dd of=${quote(directory+'/release-values.private.json')} status=none`,values);
+  uploadReleaseStage(ssh, {stageId, archive, web, values, budget});
   const options = {...target,values:Boolean(values),runId,webSHA256:web.hash,stageId};
-  ssh(`~/.local/bin/node ${quote(source+'/scripts/deploy-kubernetes-remote.cjs')} ${quote(sha)} ${quote(JSON.stringify(options))}`);
+  ssh(`~/.local/bin/node "$HOME/mamage-releases/${stageId}/source/scripts/deploy-kubernetes-remote.cjs" ${quote(sha)} ${quote(JSON.stringify(options))}`);
+}
+function main() {
+  return deploy().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 if (require.main === module) main();
 module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
-  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName };
+  releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage };

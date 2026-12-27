@@ -1,4 +1,21 @@
 const { GiB, bytes, storageBudget, assertStorageBudget, importReservations } = require('./release-capacity.cjs');
+const { execFileSync } = require('node:child_process');
+const { Readable } = require('node:stream');
+const { createGunzip } = require('node:zlib');
+
+async function uploadBudget(source, web, values) {
+  const count = (flag, input) => execFileSync('tar', [flag, '-'], {
+    input, encoding:'utf8', maxBuffer:16 * 1024 ** 2,
+  }).split('\n').length;
+  let expanded = 0;
+  for await (const chunk of Readable.from([web]).pipe(createGunzip())) expanded += chunk.length;
+  // Tar stream sizes cover file payloads. Reserve extra blocks per listed
+  // entry for allocation rounding and filesystem metadata.
+  return {
+    payload:source.length + web.length + expanded + (values?.length ?? 0),
+    entries:count('-tf',source) + count('-tzf',web) + 2,
+  };
+}
 
 // Floors estimate unpacked image and build working space. The compatible path
 // retains a full base while fetching and compiling the native dependency stack.
@@ -42,4 +59,4 @@ function assertBuildBudget(budget) {
   assertStorageBudget(budget.devices);
 }
 
-module.exports = { planBuildBudget, assertBuildBudget };
+module.exports = { planBuildBudget, assertBuildBudget, uploadBudget };
