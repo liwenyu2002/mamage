@@ -135,9 +135,13 @@ async function main() {
       await card.waitFor();
       const covers = card.locator('.acp-fan-cover');
       assert.equal(await covers.count(), 2);
-      const emptyCover = covers.filter({ has: page.locator('.acp-fan-cover-placeholder') });
-      await emptyCover.waitFor();
-      assert.equal(await emptyCover.count(), 1);
+      await card.scrollIntoViewIfNeeded();
+      const filledCover = card.getByRole('button', {name:'预览相册 开学活动', exact:true});
+      await filledCover.locator('img:not(.acp-fan-cover-loading)').waitFor();
+      const emptyCover = card.getByRole('button', {name:'预览相册 毕业活动', exact:true});
+      await emptyCover.locator('.acp-fan-cover-placeholder').waitFor();
+      assert.equal(await covers.locator('.acp-fan-cover-placeholder').count(), 1);
+      assert.equal(await emptyCover.locator('img').count(), 0);
       assert.ok((await emptyCover.boundingBox()).width >= 44, 'Albums without images keep a usable cover target');
       await covers.first().focus();
       const stage = card.locator('.acp-fan-stage');
@@ -1426,10 +1430,14 @@ async function main() {
       await input.fill('speaker'); await input.press('Enter');
       await page.waitForFunction(() => new URL(location.href).searchParams.get('q') === 'speaker'
         && document.querySelectorAll('.detail-gallery [data-photo-id]').length === 96);
+      const photoIds = () => page.locator('.detail-gallery [data-photo-id]')
+        .evaluateAll(cards => cards.map(card => Number(card.dataset.photoId)).sort((a, b) => a - b));
+      assert.deepEqual(await photoIds(), Array.from({length:96}, (_, index) => 133 + index));
       await page.goBack();
       await page.waitForFunction(() => !new URL(location.href).searchParams.has('q')
         && document.querySelectorAll('.detail-gallery [data-photo-id]').length === 160);
       assert.equal(await page.evaluate(() => history.state.mamageNavigation.views.galleryLimit), 160);
+      assert.deepEqual(await photoIds(), Array.from({length:160}, (_, index) => 101 + index));
     },
     async sharedFolder(page) {
       await page.goto(base + '/?sharedFolder=5');
@@ -3324,7 +3332,8 @@ async function main() {
         caption: photo.querySelector('figcaption').textContent,
       })));
       const originalPhotos = await getPhotos();
-      const source = page.getByRole('textbox', { name: '稿件正文', exact: true, includeHidden: true });
+      await page.getByText('源码与导出', { exact: true }).click();
+      const source = page.getByRole('textbox', { name: '稿件正文', exact: true });
       const originalMarkdown = await source.inputValue();
       assert.equal(await clearCaptions.isEnabled(), true);
       await page.setViewportSize({ width: 390, height: 860 });
@@ -3770,6 +3779,30 @@ async function main() {
     },
     async articlePreviewDisclosure(page) {
       const stationReads = [];
+      const coverReads = [];
+      const albumCover = { id: 2, projectId: 765, url: '/api/image/exhibition-original.jpg',
+        thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' };
+      const stationPath = '/api/image/station-cover.jpg';
+      const coverFixtures = new Map([[albumCover.id, { path: albumCover.url, width: 280, height: 190 }],
+        [801, { path: stationPath, width: 330, height: 220 }]]);
+      await page.route('**/api/photos/delivery-sources', route => {
+        const request = route.request();
+        assert.equal(request.method(), 'POST');
+        assert.equal(request.headers()['x-mamage-unit-id'], '1');
+        const { photoIds } = request.postDataJSON();
+        assert.equal(photoIds.length, 1);
+        const [id] = photoIds;
+        assert.ok(coverFixtures.has(id));
+        coverReads.push(id);
+        return route.fulfill({ json: { items: [{ id, url: coverFixtures.get(id).path + '?ma=fresh&original=1' }] } });
+      });
+      for (const { path: coverPath, width, height } of coverFixtures.values()) {
+        const body = await sharp({ create: { width, height, channels: 3, background: '#7e9664' } }).jpeg().toBuffer();
+        await page.route(url => url.origin === base && url.pathname === coverPath, route => {
+          if (new URL(route.request().url()).search !== '?ma=fresh') return route.fulfill({ status: 403 });
+          return route.fulfill({ contentType: 'image/jpeg', body });
+        });
+      }
       await page.emulateMedia({ reducedMotion: 'no-preference' });
       await page.goto(base + '/function/wechat-composer');
       const open = page.getByRole('button', { name: /推文预览/ });
@@ -3824,10 +3857,20 @@ async function main() {
       const bigCard = details.getByRole('group', { name: '单图文分享卡片', exact: true });
       const smallCard = details.getByRole('group', { name: '次条列表卡片', exact: true });
       const cover = details.getByRole('button', { name: '更换大图封面', exact: true });
+      const loadedCover = () => bigCard.locator('img').evaluate(async img => {
+        await img.decode();
+        return { width: img.naturalWidth, height: img.naturalHeight };
+      });
+      const waitForCover = (id, { path: coverPath, cropped = false }) => page.waitForFunction(({ id, coverPath, cropped }) => {
+        const article = JSON.parse(localStorage.getItem('mamage.wechat.workflow.v1:7:1:active-article'));
+        const key = 'wechat-composer-draft.v2:7:1:ai' + (article ? ':article:' + article : '');
+        const meta = JSON.parse(localStorage.getItem(key))?.meta;
+        if (meta?.coverBigPhotoId !== String(id) || !meta.coverBig || meta.coverSmall || meta.coverSmallPhotoId) return false;
+        return cropped ? meta.coverBig.startsWith('data:image/') : new URL(meta.coverBig, location.origin).pathname === coverPath;
+      }, { id, coverPath, cropped });
+      assert.deepEqual(await loadedCover(), { width: 640, height: 480 });
       assert.equal(await smallCard.locator('img').getAttribute('src'), await bigCard.locator('img').getAttribute('src'));
       const picker = page.getByRole('dialog', { name: '选择照片（替换当前图片）', exact: true });
-      const albumCover = { id: 2, projectId: 765, url: '/api/image/exhibition-original.jpg',
-        thumbUrl: '/api/image/exhibition-thumb.jpg', description: '校园设计展合影' };
       await page.route('**/api/projects/list?**', route => {
         const params = new URL(route.request().url()).searchParams;
         return route.fulfill({ json: { page: Number(params.get('page')), hasMore: false,
@@ -3841,10 +3884,10 @@ async function main() {
         stationReads.push(ids);
         if (ids[0] === albumCover.id) {
           assert.deepEqual(ids, [albumCover.id]);
-          return route.fulfill({ json: { items: [{ ...albumCover, url: albumCover.url + '?verified=1' }] } });
+          return route.fulfill({ json: { items: [{ ...albumCover, url: albumCover.url + '?ma=old' }] } });
         }
         assert.deepEqual(ids, [801]);
-        return route.fulfill({ json: { items: [{ id: 801, url: '/api/image/test.jpg?replacement&verified=1',
+        return route.fulfill({ json: { items: [{ id: 801, url: stationPath + '?ma=old',
           description: '中转站封面' }] } });
       });
       await page.route('**/api/photos?**', route => {
@@ -3866,8 +3909,9 @@ async function main() {
       await photo.press('Enter');
       await picker.waitFor({ state: 'hidden' });
       assert.deepEqual(stationReads.filter(ids => ids[0] === albumCover.id), [[albumCover.id]]);
-      assert.equal(new URL(await bigCard.locator('img').getAttribute('src'), base).href,
-        new URL(albumCover.url + '?verified=1#mamage-photo=2', base).href);
+      await waitForCover(albumCover.id, { path: albumCover.url });
+      assert.deepEqual(await loadedCover(), { width: 280, height: 190 });
+      assert.deepEqual(coverReads, [2]);
       await cover.click();
       await page.keyboard.press('Escape');
       await picker.waitFor({ state: 'hidden' });
@@ -3880,9 +3924,10 @@ async function main() {
       await stationCover.click();
       await picker.waitFor({ state: 'hidden' });
       assert.deepEqual(stationReads.slice(readsBeforePick), [[801]], 'Choosing the cover rechecks its workspace access');
-      const replacement = await bigCard.locator('img').getAttribute('src');
-      assert.equal(new URL(replacement, base).search, '?replacement&verified=1');
-      assert.equal(await smallCard.locator('img').getAttribute('src'), replacement);
+      await waitForCover(801, { path: stationPath });
+      assert.deepEqual(await loadedCover(), { width: 330, height: 220 });
+      assert.deepEqual(coverReads, [2, 801]);
+      assert.equal(await smallCard.locator('img').getAttribute('src'), await bigCard.locator('img').getAttribute('src'));
 
       await details.getByRole('button', { name: '裁剪大图封面', exact: true }).click();
       const crop = page.locator('.wie-panel');
@@ -3895,7 +3940,9 @@ async function main() {
       await details.getByRole('button', { name: '裁剪大图封面', exact: true }).click();
       await crop.getByRole('button', { name: '应用', exact: true }).click();
       await crop.waitFor({ state: 'hidden' });
-      assert.match(await bigCard.locator('img').getAttribute('src'), /^data:image\//);
+      await waitForCover(801, { cropped: true });
+      const cropped = await loadedCover();
+      assert.ok(Math.abs(cropped.width / cropped.height - 2.35) < 0.02, 'the preview decodes the cropped wide cover');
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
       await page.getByText('已应用封面编辑', { exact: true }).waitFor({ state: 'hidden' });
       await screen.evaluate(node => { node.scrollTop = 0; });
@@ -4183,6 +4230,12 @@ async function main() {
             return route.fulfill({ json: { items: testPhotos.filter(photo => ids.includes(photo.id)) } });
           }
           if (req.method() !== 'GET') { writes.push(p); return route.abort(); }
+          if (p === '/api/photos/search' && name === 'galleryPaginationRestore') {
+            assert.equal(url.searchParams.get('q'), 'speaker');
+            const matches = testPhotos.slice(32, 128);
+            return route.fulfill({json:{list:matches,total:matches.length,hasMore:false,
+              search:{scope:{type:'project',id:'1'}}}});
+          }
           if (p === '/api/photos/search' && name === 'strictSearchQuery') {
             const related = url.searchParams.get('related') === '1';
             return route.fulfill({json:{list:related ? testPhotos.slice(0,1) : [], total: related ? 1 : 0,
