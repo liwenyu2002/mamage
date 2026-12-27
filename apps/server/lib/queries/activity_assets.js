@@ -13,27 +13,72 @@ const available = '(a.article_id IS NULL OR r.id IS NOT NULL)';
 const reportSearch = `${articleJoin} LEFT JOIN activity_article_archives archive ON archive.asset_id=a.id`;
 const body = "COALESCE(NULLIF(archive.plain_text,''),r.plain_text,'')";
 
+const dateToken = '20[0-9]{2}(?:\\s*年(?:\\s*[0-9]{1,2}\\s*月(?:\\s*[0-9]{1,2}\\s*日)?)?|[-/][0-9]{1,2}(?:[-/][0-9]{1,2})?)';
+const activityDatePattern = new RegExp(`(^|[\\s,，、])(${dateToken})(?:\\s*(?:至|到|~|～|—|\\s-\\s)\\s*(${dateToken}))?(?=[\\s,，、]|$)`, 'u');
+
+function dateBounds(token) {
+  const parts = token.match(/\d+/g).map(Number);
+  const [year, month = 1, day = 1] = parts;
+  const from = new Date(Date.UTC(year, month - 1, day));
+  if (from.getUTCMonth() !== month - 1 || from.getUTCDate() !== day) return null;
+  const end = parts.length === 1 ? Date.UTC(year + 1, 0, 1)
+    : parts.length === 2 ? Date.UTC(year, month, 1) : Date.UTC(year, month - 1, day + 1);
+  return [from.toISOString().slice(0, 10), new Date(end).toISOString().slice(0, 10)];
+}
+
+function reportQuery(query) {
+  if (/^https?:\/\//i.test(query)) return { terms: [query], titles: [], exact: query, url: true };
+  const titles = [...query.matchAll(/《([^《》]+)》/gu)].map(match => match[1].trim().replace(/\s+/g, ' ')).filter(Boolean);
+  if (titles.length > 6) return { terms: [query], titles: [], exact: query };
+  let text = titles.length ? query.replace(/《[^《》]+》/gu, ' ').trim() : query;
+  const date = activityDatePattern.exec(text);
+  let dates;
+  if (date) {
+    const start = dateBounds(date[2]), end = dateBounds(date[3] || date[2]);
+    if (!start || !end || start[0] > end[0]) return { terms: [], titles, invalidDate: true, exact: '' };
+    dates = [start[0], end[1]];
+    text = (text.slice(0, date.index) + ' ' + text.slice(date.index + date[0].length))
+      .replace(/(^|\s)[,，、]+\s*|[,，、]+$/gu, ' ').trim();
+  }
+  const words = text.split(/\s+/).filter(Boolean);
+  return { terms: words.length > 6 ? [text] : [...new Set(words)], titles, dates,
+    exact: (text || titles.join(' ')).replace(/\s+/g, ' ') };
+}
+
 // Keep pasted links and long quotations intact. Short terms must agree on
-// one linked report: two different articles cannot jointly satisfy a query.
-function reportFilter(query, searchableBody = body, workspace) {
-  const words = query.split(/\s+/);
-  const isUrl = /^https?:\/\//i.test(query);
-  const terms = isUrl || words.length > 6 ? [query] : [...new Set(words)];
+// one linked report and one eligible album.
+function reportFilter(query, searchableBody = body, workspace, projectId) {
+  const { terms, titles, dates, exact, url, invalidDate } = reportQuery(query);
+  if (invalidDate) return { terms, exact, sql: '0=1', params: [] };
   // Check short metadata before reading the normalized archive body.
   const fields = ['a.title', 'a.summary', 'a.source_url', 'e.name', searchableBody];
-  const conditions = fields.map(column => `LOCATE(?,${column})>0`);
-  const visible = !isUrl && workspace && projectListScope(workspace, 'named_album');
-  if (visible) {
-    conditions.push(`EXISTS (SELECT 1 FROM activity_albums binding
-      JOIN projects named_album ON named_album.id=binding.project_id
-      WHERE binding.event_id=e.id AND binding.detached=0
-        AND LOCATE(?,named_album.name)>0 AND named_album.organization_id=? AND ${visible.sql})`);
+  const visible = !url && workspace && projectListScope(workspace, 'named_album');
+  const album = visible && `SELECT 1 FROM activity_albums binding
+    JOIN projects named_album ON named_album.id=binding.project_id
+    WHERE binding.event_id=e.id AND binding.detached=0 AND named_album.organization_id=? AND ${visible.sql}
+      ${projectId == null ? '' : 'AND binding.project_id=?'}`;
+  const albumParams = visible ? [workspace.orgId, ...visible.params, ...(projectId == null ? [] : [projectId])] : [];
+  if (album && terms.length === 1 && !titles.length && !dates) {
+    const [term] = terms;
+    return { terms, exact, sql: '(' + fields.map(column => `LOCATE(?,${column})>0`).join(' OR ') +
+      ` OR EXISTS (${album} AND LOCATE(?,named_album.name)>0))`, params: [...fields.map(() => term), ...albumParams, term] };
   }
-  const clause = '(' + conditions.join(' OR ') + ')';
-  const params = terms.flatMap(term => [
-    ...fields.map(() => term), ...(visible ? [term, workspace.orgId, ...visible.params] : []),
-  ]);
-  return { terms, sql: terms.map(() => clause).join(' AND '), params };
+  const textFields = visible ? [...fields, 'named_album.name'] : fields;
+  const conditions = terms.map(() => '(' + textFields.map(column => `LOCATE(?,${column})>0`).join(' OR ') + ')');
+  const params = terms.flatMap(term => textFields.map(() => term));
+  for (const title of titles) {
+    const columns = visible ? ['a.title', 'named_album.name'] : ['a.title'];
+    conditions.push('(' + columns.map(column => `TRIM(REGEXP_REPLACE(${column},'[[:space:]]+',' '))=?`).join(' OR ') + ')');
+    params.push(...columns.map(() => title));
+  }
+  if (dates) {
+    const date = visible ? 'COALESCE(e.event_date,named_album.event_date)' : 'e.event_date';
+    conditions.unshift(`${date}>=? AND ${date}<?`);
+    params.unshift(...dates);
+  }
+  if (!visible) return { terms, exact, sql: conditions.join(' AND ') || '1=1', params };
+  return { terms, exact, dates, sql: `EXISTS (${album}${conditions.length ? ' AND ' + conditions.join(' AND ') : ''})`,
+    params: [...albumParams, ...params] };
 }
 function reportBody(legacyBodies) {
   if (!legacyBodies?.length) return { joins: reportSearch, text: body, params: [], cte: '' };
@@ -49,35 +94,57 @@ function reportBody(legacyBodies) {
   };
 }
 
-function visibleEvents(workspace, eventIds, projectId = null) {
+function visibleEvents(workspace, eventIds, projectId = null, dates) {
   const visible = projectListScope(workspace, 'p');
   // Narrow the candidate events without dropping other albums before the
   // all-bindings visibility check. Rank and limit within this album only.
   const bound = projectId == null ? '' : ` AND EXISTS (SELECT 1 FROM activity_albums local_album
         WHERE local_album.event_id=e.id AND local_album.project_id=? AND local_album.detached=0)`;
+  const dateWindow = dates ? ' AND (e.event_date IS NULL OR (e.event_date>=? AND e.event_date<?))' : '';
   return {
     sql: `SELECT e.id FROM activity_events e
       JOIN activity_albums b ON b.event_id=e.id AND b.detached=0
       JOIN projects p ON p.id=b.project_id
-      WHERE e.scope_key=? AND p.organization_id=? AND ${visible.sql}${eventIds ? ' AND e.id IN (?)' : ''}${bound}
+      WHERE e.scope_key=? AND p.organization_id=? AND ${visible.sql}${eventIds ? ' AND e.id IN (?)' : ''}${bound}${dateWindow}
       GROUP BY e.id
       HAVING COUNT(*)=(SELECT COUNT(*) FROM activity_albums x WHERE x.event_id=e.id AND x.detached=0)`,
-    params: [workspace.orgId, ...visible.params, ...(eventIds ? [eventIds] : []), ...(projectId == null ? [] : [projectId])],
+    params: [workspace.orgId, ...visible.params, ...(eventIds ? [eventIds] : []), ...(projectId == null ? [] : [projectId]), ...(dates || [])],
   };
 }
 
-async function legacyReportCandidates(db, { scope, workspace }, query, catalogUrls, { preview, projectId } = {}) {
-  const visible = visibleEvents(workspace, null, projectId);
-  const { terms } = reportFilter(query);
-  const blockMatch = terms.map(() => 'LOCATE(?,r.blocks)>0').join(' OR ');
-  // Catalog membership can flag a pinned revision whose HTML masks a term.
-  // Image-only HTML cannot restore text, and catalog text is not the approved revision.
-  const catalogMatch = !catalogUrls.length ? '' : preview
-    ? `(BINARY a.source_url IN (?) AND EXISTS (
-        SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
-        WHERE NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
-      )) OR `
-    : 'a.source_url IN (?) OR ';
+// Look for a necessary fragment in the pinned HTML before returning its blocks.
+// The archive reader still checks the edition and confirms the decoded match.
+function legacyProbe(term) {
+  const part = term.split(/\s+/u).sort((a, b) => b.length - a.length)[0];
+  const chars = [...part];
+  // Look at both ends of longer terms so common opening text doesn't send
+  // an entire revision back when the requested quotation is absent.
+  const fragments = chars.length <= 8 ? [chars] : [chars.slice(-8), chars.slice(0, 8)];
+  return fragments.map(fragment => {
+    const pattern = fragment.map(char => {
+      const code = char.codePointAt(0);
+      const hex = code.toString(16);
+      const named = /[\p{Script=Han}A-Za-z0-9]/u.test(char) ? '' : '|&[[:alpha:]][[:alnum:]]{1,31};';
+      return `(?:\\x{${hex}}|&#0*${code};?|&#x0*${hex};?${named})`;
+    }).join('(?:<!--(?s:.*?)-->|<[^<>]*>|[\u200b\ufeff]|&#(?:8203|65279|x200b|xfeff);)*');
+    return [fragment.join(''), pattern];
+  });
+}
+
+async function legacyReportCandidates(db, { scope, workspace }, query, _catalogUrls, { projectId } = {}) {
+  const { terms, dates } = reportQuery(query);
+  if (!terms.length) return [];
+  const visible = visibleEvents(workspace, null, projectId, dates);
+  const probes = terms.map(legacyProbe);
+  // Most pinned revisions have neither a literal anchor nor an encoded one.
+  // Do not expand their blocks or run the HTML pattern against them.
+  const anchors = probes.map(([[fragment]]) => [...fragment][0]);
+  const markup = anchors.some(anchor => !/[\p{Script=Han}A-Za-z0-9]/u.test(anchor)) ? '&' : '&#';
+  const possible = anchors.map(anchor => /\p{Script=Han}/u.test(anchor)
+    ? 'LOCATE(CAST(? AS BINARY),CAST(old.html AS BINARY))>0' : 'LOCATE(?,old.html)>0')
+    .concat('LOCATE(CAST(? AS BINARY),CAST(old.html AS BINARY))>0').join(' OR ');
+  const blockMatch = probes.map(parts =>
+    '(' + parts.map(() => "(LOCATE(?,old.html)>0 OR REGEXP_LIKE(old.html,?,'i'))").join(' AND ') + ')').join(' OR ');
   const [rows] = await db.query(`WITH visible_events AS (${visible.sql})
     SELECT a.id,a.title,a.source_url AS url,DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
       archive.blocks AS savedBlocks,r.blocks AS revisionBlocks
@@ -89,8 +156,11 @@ async function legacyReportCandidates(db, { scope, workspace }, query, catalogUr
       AND NOT EXISTS (SELECT 1 FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
         kind VARCHAR(24) PATH '$.type', alt TEXT PATH '$.alt'
       )) AS block WHERE block.kind IS NULL OR block.kind<>'image' OR COALESCE(block.alt,'')<>'')
-      AND (${catalogMatch}${blockMatch})`,
-  [scope, ...visible.params, scope, ...(catalogMatch ? [catalogUrls] : []), ...terms]);
+      AND EXISTS (SELECT 1 FROM JSON_TABLE(r.blocks, '$[*]' COLUMNS (html MEDIUMTEXT PATH '$')) AS old
+        WHERE CASE WHEN ${possible} THEN
+          NOT REGEXP_LIKE(old.html,'^[[:space:]]*<img[[:space:]][^>]*>[[:space:]]*$', 'i')
+          AND (${blockMatch}) ELSE FALSE END)`,
+  [scope, ...visible.params, scope, ...anchors, markup, ...probes.flat(2)]);
   return rows;
 }
 
@@ -197,7 +267,7 @@ async function eventRows(db, ctx, { eventId, eventIds, projectId, projectIds, qu
     params.push(workspace.userId);
   } else where.push('b.detached=0');
   if (prepared) {
-    const filter = reportFilter(query, prepared.text, workspace);
+    const filter = reportFilter(query, prepared.text, workspace, projectId);
     where.push(`EXISTS (SELECT 1 FROM activity_assets a ${prepared.joins}
       WHERE a.event_id=e.id AND a.state='linked' AND ${available}
       AND ${filter.sql})`);
@@ -245,10 +315,9 @@ function groupReports(rows) {
 }
 
 async function previewReports(db, { scope, workspace }, query, legacyBodies, projectId) {
-  const visible = visibleEvents(workspace, null, projectId);
   const prepared = reportBody(legacyBodies);
-  const filter = reportFilter(query, prepared.text, workspace);
-  const exactQuery = query.replace(/\s+/g, ' ');
+  const filter = reportFilter(query, prepared.text, workspace, projectId);
+  const visible = visibleEvents(workspace, null, projectId, filter.dates);
   // Rank exact titles before applying the cap, then project authorized destinations.
   const positions = filter.terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
   const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), matches AS (
@@ -272,14 +341,14 @@ async function previewReports(db, { scope, workspace }, query, legacyBodies, pro
       destinations.albums,NULL) AS albums,
     a.id, a.title, a.source_url AS url, a.channel,
     DATE_FORMAT(a.published_at,'%Y-%m-%d') AS publishedAt,
-    SUBSTRING(${prepared.text},GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35),120) AS excerpt,
+    SUBSTRING(${prepared.text},${positions ? `GREATEST(1,CAST(COALESCE(${positions},1) AS SIGNED)-35)` : '1'},120) AS excerpt,
     LEFT(a.summary,120) AS summary
   FROM matches JOIN activity_assets a ON a.id=matches.id
   JOIN activity_events e ON e.id=matches.event_id
   JOIN album_destinations destinations ON destinations.event_id=matches.event_id ${prepared.joins}
   ORDER BY MAX(matches.exact_title) OVER (PARTITION BY a.event_id) DESC,
     e.event_date DESC,e.id DESC,matches.exact_title DESC,a.published_at DESC,a.id DESC`,
-  [...prepared.params, scope, ...visible.params, exactQuery, scope, ...filter.params,
+  [...prepared.params, scope, ...visible.params, filter.exact, scope, ...filter.params,
     ...(projectId == null ? [] : [projectId]), ...filter.terms.slice().reverse(), scope]);
   const events = new Map();
   for (const { event_id, eventName, eventDate, albums, ...report } of rows) {

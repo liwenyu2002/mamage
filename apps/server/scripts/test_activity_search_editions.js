@@ -103,6 +103,41 @@ test('writer and preview search find the same reports by the activity name alone
   for (const preview of [false, true]) assert.deepEqual(await search(preview), []);
 }));
 
+test('scoped reports take the album title and fallback date from the same visible binding', activityDbTest, () => sandbox(async (db, base) => {
+  await db.query(`UPDATE projects SET name='主册图集',event_date='2026-06-10' WHERE id=1;
+    UPDATE projects SET name='会务分册',event_date='2025-06-10' WHERE id=2;
+    INSERT INTO activity_events(id,scope_key,name,event_date,created_by) VALUES
+      (10,'10:20','现场活动',NULL,7),(20,'10:20','往届活动','2025-06-10',7);
+    INSERT INTO activity_albums(event_id,project_id) VALUES (10,1),(10,2),(20,1);
+    INSERT INTO activity_assets(id,event_id,state,channel,title,source_url,url_hash) VALUES
+      (41,10,'linked','其他','现场访谈','https://fixture.invalid/new','a'),
+      (42,20,'linked','其他','现场访谈','https://fixture.invalid/old','b');
+    INSERT INTO activity_article_archives(asset_id,blocks,plain_text) VALUES
+      (41,'[]','林岚介绍海潮关键词'),(42,'[]','林岚介绍海潮关键词')`);
+  async function search(q, projectId, preview = true) {
+    const params = new URLSearchParams({ q, ...(preview ? { preview: '1' } : {}), ...(projectId ? { projectId } : {}) });
+    const response = await fetch(base + '/api/activity-assets/search?' + params);
+    assert.equal(response.status, 200);
+    return (await response.json()).events.map(event => event.id);
+  }
+  assert.deepEqual(await search('会务分册 海潮关键词'), [10]);
+  assert.deepEqual(await search('会务分册 海潮关键词', 1), []);
+  assert.deepEqual(await search('会务分册 海潮关键词', 2), [10]);
+  assert.deepEqual(await search('主册图集 会务分册 海潮关键词'), []);
+  assert.deepEqual(await search('会务分册 2026年 海潮关键词'), []);
+  assert.deepEqual(await search('《主册图集》 林岚 2026年 海潮关键词'), [10]);
+  assert.deepEqual(await search('《现场访谈》 林岚 2026年'), [10]);
+  assert.deepEqual(await search('《现场访》 林岚 2026年'), []);
+  assert.deepEqual(await search('林岚 2026-06-09 至 2026-06-10', 1), [10]);
+  assert.deepEqual(await search('林岚 2026-06-09 至 2026-06-09', 1), []);
+  assert.deepEqual(await search('2026 年 6 月 10 日，林岚', 1), [10]);
+  assert.deepEqual(await search('林岚 2026-06-10 至 2026-06-09', 1), []);
+  assert.deepEqual(await search('林岚 2026年', null, false), [10]);
+  assert.deepEqual(await search('林岚 2026-02-30'), []);
+  await db.query('UPDATE projects SET restricted_to_user_id=8 WHERE id=2');
+  assert.deepEqual(await search('林岚 2026年', 1), []);
+}));
+
 test('exact approved titles rank above recent mentions before the preview cap', activityDbTest, () => sandbox(async (db, base) => {
   const query = '海潮专题报道';
   const ids = Array.from({ length: 26 }, (_, index) => index + 1);

@@ -119,6 +119,19 @@ test('legacy preview hydrates only possible body hits and retains scope, edition
     assert.deepEqual(current.reads.map(read => read.rows), [1, 1]);
     assert.equal(current.reads[1].params.filter(value =>
       typeof value === 'string' && value.includes('编码找旧文，别名北岸会')).length, 1);
+    // Verified HTML must also work for editions no longer in the local catalog.
+    const noCatalog = measure(db);
+    const cold = await activities.search(noCatalog.conn, ctx, query, { reports: true, preview: true });
+    assert.deepEqual(cold.events, hits);
+    assert.deepEqual(noCatalog.reads.map(read => read.rows), [1, 1]);
+    const miss = measure(db);
+    assert.deepEqual((await activities.search(miss.conn, ctx, '从未出现在文章的关键词', { reports: true, preview: true })).events, []);
+    assert.deepEqual(miss.reads.map(read => read.rows), [0, 0]);
+    assert.ok(miss.reads.every(read => read.bytes === 2));
+    const commonPrefix = measure(db);
+    const absentQuote = '编码找旧文，别名北岸会，编号不存在于这份旧稿';
+    assert.deepEqual((await activities.search(commonPrefix.conn, ctx, absentQuote, { reports: true, preview: true })).events, []);
+    assert.deepEqual(commonPrefix.reads.map(read => read.rows), [0, 0]);
     console.log('300 legacy copies: one authorized manifest in two SQL statements, catalog inputs %d bytes',
       unpinned.reads[0].paramBytes);
     assert.deepEqual(await request(query), hits);
