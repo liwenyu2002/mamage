@@ -8,6 +8,7 @@ const web = path.resolve(__dirname, '..');
 const sharedDist = names => Object.fromEntries(names.map(name => [name, 'MAMAGE_WEB_DIST']));
 const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
+  'report-search': { files: ['related-albums-browser', 'related-reports-browser', 'search-video-cover-browser'] },
   'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-submission', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs'], node: true },
   'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'glass-color-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
   'activity': { files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },

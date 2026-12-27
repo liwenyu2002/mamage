@@ -210,10 +210,11 @@ async function renderProject({ project, assetRows, outputPath, options = {}, onP
     }
     const samples = audioSampleAt(end) - audioSampleAt(start);
     if (clip.kind !== 'blank' && Number(clip.asset.has_audio)) {
-      // Match the video cut length even if the source runs out of audio earlier.
+      // With no samples in the cut, apad emits silence without timestamps.
+      // After resampling, one tick is one sample, so N starts each cut at zero.
       filters.push(
         `[${index}:a]${trimAudio(clip)},${atempoChain(clip.speed)},volume=${clip.volume.toFixed(3)},` +
-        `apad=whole_len=${samples},atrim=end_sample=${samples}[a${index}]`
+        `apad=whole_len=${samples},atrim=end_sample=${samples},asetpts=N[a${index}]`
       );
     } else {
       filters.push(`anullsrc=r=48000:cl=stereo,atrim=end_sample=${samples}[a${index}]`);

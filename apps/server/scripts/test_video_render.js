@@ -412,22 +412,26 @@ test('a libass-capable export with only Latin glyphs degrades to a Chinese selec
   assert.ok(!frame.some(value => value > 128), 'the video must not contain missing-glyph boxes');
 });
 
-test('export keeps later clips and background audio aligned when the source audio ends early', async t => {
-  const dir = workDir(t);
+function shortAudioAsset(dir) {
   const input = path.join(dir, 'short-audio.mkv');
-  const outputPath = path.join(dir, 'output.mp4');
   execFileSync(ffmpeg, [
     '-v', 'error', '-f', 'lavfi', '-i', 'color=s=320x320:r=25:d=2',
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.25',
     '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'pcm_s16le', input,
   ], { timeout: 10000 });
+  return { id: 1, storage_path: input, duration_seconds: 2, has_audio: 1 };
+}
+
+test('export keeps later clips and background audio aligned when the source audio ends early', async t => {
+  const dir = workDir(t);
+  const outputPath = path.join(dir, 'output.mp4');
   const firstClip = { assetId: 1, inPoint: 0, outPoint: 1 };
   await renderProject({
     project: {
       clips: [firstClip, { assetId: 1, inPoint: 1, outPoint: 2 }, firstClip],
       audioClips: [{ assetId: 1, inPoint: 0, outPoint: 0.25, timelineStart: 1.5, volume: 1 }],
     },
-    assetRows: [{ id: 1, storage_path: input, duration_seconds: 2, has_audio: 1 }],
+    assetRows: [shortAudioAsset(dir)],
     options,
     outputPath,
   });
@@ -442,6 +446,21 @@ test('export keeps later clips and background audio aligned when the source audi
   assert.ok(peakBetween(samples, 1.1, 1.35) < 500, 'shot cut from beyond the end of the audio is silent');
   assert.ok(peakBetween(samples, 1.55, 1.7) > 1000, 'A1 plays at its specified timeline position');
   assert.ok(peakBetween(samples, 2.05, 2.15) > 1000, 'third shot starts at its video cut');
+});
+
+test('consecutive cuts beyond the source audio retain their full audio stream duration', async t => {
+  const dir = workDir(t);
+  const outputPath = path.join(dir, 'silent-cuts.mp4');
+  const silent = { assetId: 1, inPoint: 1, outPoint: 2 };
+  await renderProject({
+    project: { clips: [silent, silent, { assetId: 1, inPoint: 0, outPoint: 1 }] },
+    assetRows: [shortAudioAsset(dir)], outputPath, options,
+  });
+  // A raw PCM decode can return all samples even when the MP4 timestamps collapse.
+  const duration = Number(execFileSync(ffprobe, [
+    '-v', 'error', '-select_streams', 'a:0', '-show_entries', 'stream=duration', '-of', 'csv=p=0', outputPath,
+  ], { encoding: 'utf8', timeout: 10000 }));
+  assert.ok(Math.abs(duration - 3) < 0.025, `expected a 3s audio stream, got ${duration}s`);
 });
 
 test('export emits each progress percentage only once', async t => {

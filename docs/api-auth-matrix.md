@@ -3,7 +3,7 @@
 > 根据 app.js 的挂载及其引用的路由注册函数生成；不猜测文件名对应的路径。
 > 仅列出显式 HTTP 方法注册和可静态识别的鉴权。未标出守卫不代表匿名可访问；路由内部、动态中间件及对象权限靠行为测试验证。
 
-共 282 条显式路由。
+共 283 条显式路由。
 
 | 方法 | 路径 | 可识别的守卫 | 源文件 |
 | --- | --- | --- | --- |
@@ -171,6 +171,7 @@
 | GET | `/api/projects/import-status` | 未由静态检查确认 | `apps/server/routes/projects.js` |
 | GET | `/api/projects/list` | 未由静态检查确认 | `apps/server/routes/projects.js` |
 | GET | `/api/projects/scenery` | 未由静态检查确认 | `apps/server/routes/projects.js` |
+| GET | `/api/projects/search` | 未由静态检查确认 | `apps/server/routes/projects.js` |
 | POST | `/api/share` | 权限 photos.view | `apps/server/routes/share.js` |
 | GET | `/api/share/:code` | 未由静态检查确认 | `apps/server/routes/share.js` |
 | POST | `/api/share/:code/approve` | 权限 photos.view | `apps/server/routes/share.js` |
