@@ -3,6 +3,9 @@ const { test } = require('node:test');
 const { once } = require('node:events');
 const { createRequire } = require('node:module');
 const { Readable } = require('node:stream');
+const { mkdir, mkdtemp, rm, symlink, writeFile } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { dirname, join } = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const express = require('express');
 const jwt = require('jsonwebtoken');
@@ -104,7 +107,16 @@ async function fixture(t) {
   const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYfQAAAAASUVORK5CYII=', 'base64');
   add(205, { url: pngKey });
 
-  const queries = [], storageReads = [], requests = [], archives = [];
+  const temp = await mkdtemp(join(tmpdir(), 'mamage-delivery-fixture-'));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const uploadRoot = join(temp, 'uploads');
+  const queries = [], storageReads = [], requests = [], archives = [], heads = [];
+  let inTransaction = false;
+  const runTransaction = sql => {
+    sqlite.exec(sql);
+    inTransaction = sql === 'BEGIN';
+  };
+  const metadata = { head: async key => ({ ContentLength: key === pngKey ? pngBytes.length : 4 }) };
   const db = {
     async query(sql, params = []) {
       queries.push({ sql, params });
@@ -114,18 +126,21 @@ async function fixture(t) {
         'IN (' + arrays[arrayIndex++].map(() => '?').join(',') + ')');
       return [sqlite.prepare(query).all(...params.flat())];
     },
-    beginTransaction: async () => sqlite.exec('BEGIN'),
-    commit: async () => sqlite.exec('COMMIT'),
-    rollback: async () => sqlite.exec('ROLLBACK'),
+    beginTransaction: async () => runTransaction('BEGIN'),
+    commit: async () => runTransaction('COMMIT'),
+    rollback: async () => runTransaction('ROLLBACK'),
     release() {},
   };
   const uploadBase = 'https://gallery.example.test/api/image';
   stubModule('../db', { pool: { query: db.query, getConnection: async () => db }, UPLOAD_BASE_URL: uploadBase,
     buildUploadUrl: value => uploadBase + value, buildInternalMediaUrl: value => value });
-  stubModule('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase });
+  stubModule('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase, UPLOAD_ABS_DIR: uploadRoot });
   const storage = require('../lib/cos_storage');
   t.mock.method(storage, 'isConfigured', () => true);
-  t.mock.method(storage, 'headObject', async key => ({ ContentLength: key === pngKey ? pngBytes.length : 4 }));
+  t.mock.method(storage, 'headObject', async (key, options) => {
+    heads.push({ key, inTransaction, signal: options?.signal });
+    return metadata.head(key, options);
+  });
   t.mock.method(storage, 'getObject', async key => {
     storageReads.push(key);
     if (key === pngKey) return { Body: Readable.from([pngBytes]), ContentType: 'image/png', ContentLength: pngBytes.length };
@@ -167,7 +182,7 @@ async function fixture(t) {
   t.mock.method(URL, 'createObjectURL', blob => { archives.push(blob); return 'blob:test'; });
   t.mock.method(URL, 'revokeObjectURL', () => {});
   const fixtureState = {
-    queries, requests, sqlite, storageReads, archives, pngBytes, afterManifest: null,
+    queries, requests, sqlite, storageReads, archives, pngBytes, temp, heads, metadata, afterManifest: null,
     async post(path, body, unit = 23) {
       return requestFetch(origin + path, { method: 'POST', headers: {
         Authorization: 'Bearer ' + token, 'x-mamage-unit-id': String(unit), 'Content-Type': 'application/json',
@@ -287,6 +302,115 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
     f.sqlite.exec(`UPDATE iam_user_state SET media_revoked_before=${Date.now()} WHERE user_id=7`);
     assert.equal((await f.get(source)).status, 403);
     f.sqlite.exec('UPDATE iam_user_state SET media_revoked_before=0 WHERE user_id=7');
+  });
+
+  await t.test('size hints are opt-in and use the verified original and saved display in input order', async () => {
+    const offset = f.heads.length, reads = f.storageReads.length;
+    for (const options of [{}, { includeSizes: false }, { includeSizes: 'true' }]) {
+      const response = await f.post(endpoint, { photoIds: [100], ...options });
+      assert.equal(response.status, 200);
+      assert.deepEqual(Object.keys((await response.json()).items[0]).sort(), ['id', 'url']);
+    }
+    assert.equal(f.heads.length, offset);
+    const displayKey = 'uploads/photo-edits/100/11111111-1111-1111-1111-111111111111/image.jpg';
+    const local = join(f.temp, originalKey(101));
+    await mkdir(dirname(local), { recursive: true });
+    await writeFile(local, Buffer.alloc(123));
+    const originalHead = f.metadata.head;
+    f.metadata.head = async key => ({ ContentLength: key === displayKey ? 321 : 456 });
+    try {
+      const response = await f.post(endpoint, { photoIds: [101, 100, 101, 102], includeSizes: true });
+      assert.equal(response.status, 200);
+      const { items } = await response.json();
+      assert.deepEqual(items.map(({ id, originalBytes, displayBytes }) => [id, originalBytes, displayBytes]), [
+        [101, 123, 123], [100, 456, 321], [101, 123, 123], [102, 456, 456],
+      ]);
+      assert.ok(items.every(item => item.url.startsWith('/api/image/uploads/') && item.url.endsWith('&original=1')));
+      const heads = f.heads.slice(offset);
+      assert.deepEqual(heads.map(item => item.key).sort(), [displayKey, originalKey(100), originalKey(102)].sort());
+      assert.ok(heads.every(item => !item.inTransaction && item.signal instanceof AbortSignal));
+      assert.equal(f.storageReads.length, reads);
+    } finally {
+      f.metadata.head = originalHead;
+      await rm(local);
+    }
+  });
+
+  await t.test('only authorized safe sources are probed and unknown sizes leave signed items usable', async () => {
+    const offset = f.heads.length;
+    const requested = photoIds => f.post(endpoint, { photoIds, includeSizes: true });
+    assert.equal((await requested([100, 201])).status, 404);
+    assert.equal((await requested([100, 203])).status, 422);
+    assert.equal((await f.post(endpoint, { photoIds: [100], includeSizes: true }, 29)).status, 403);
+    assert.equal(f.heads.length, offset);
+
+    const outside = join(f.temp, 'outside.jpg');
+    const alias = join(f.temp, originalKey(103));
+    await writeFile(outside, Buffer.alloc(37));
+    await symlink(outside, alias);
+    const sources = new Map([
+      [104, 'https://outside.invalid/uploads/units/23/original/104.jpg'],
+      [105, 'uploads/units/24/original/105.jpg'],
+      [106, 'uploads/units/23/thumbs/thumb_106.jpg'],
+    ]);
+    const setUrl = f.sqlite.prepare('UPDATE photos SET url = ? WHERE id = ?');
+    for (const [id, url] of sources) setUrl.run(url, id);
+    const originalHead = f.metadata.head;
+    f.metadata.head = async key => {
+      if (key === originalKey(100)) return { ContentLength: 12 };
+      if (key === originalKey(102)) return { ContentLength: Number.MAX_SAFE_INTEGER + 1 };
+      if (key === originalKey(103)) return { ContentLength: 0 };
+      if (key === originalKey(107)) return { ContentLength: 38, ContentType: 'video/mp4' };
+      throw new Error('Object metadata unavailable');
+    };
+    try {
+      const response = await requested([100, 102, 103, 104, 105, 106, 107]);
+      assert.equal(response.status, 200);
+      const { items } = await response.json();
+      assert.equal(items[0].originalBytes, 12);
+      assert.equal(Object.hasOwn(items[0], 'displayBytes'), false);
+      assert.ok(items.slice(1).every(item => Object.keys(item).length === 2));
+      assert.deepEqual(f.heads.slice(offset).map(item => item.key).sort(), [
+        originalKey(100), originalKey(102), originalKey(103), originalKey(107),
+        'uploads/photo-edits/100/11111111-1111-1111-1111-111111111111/image.jpg',
+      ].sort());
+      const image = await f.get(items[0].url.replace('&original=1', ''));
+      assert.equal(image.status, 200);
+      assert.deepEqual(Buffer.from(await image.arrayBuffer()), jpeg(0));
+    } finally {
+      f.metadata.head = originalHead;
+      for (const id of sources.keys()) setUrl.run(originalKey(id), id);
+      await rm(alias);
+    }
+  });
+
+  await t.test('slow metadata obeys the shared concurrency budget and does not delay signing indefinitely', { timeout: 4000 }, async () => {
+    const originalHead = f.metadata.head;
+    const start = f.heads.length;
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    f.metadata.head = () => {
+      if (f.heads.length === start + 4) entered.resolve();
+      return release.promise;
+    };
+    const first = f.post(endpoint, { photoIds: [110, 111, 112, 113], includeSizes: true });
+    try {
+      await entered.promise;
+      const concurrent = await f.post(endpoint, { photoIds: [114], includeSizes: true });
+      assert.equal(concurrent.status, 200);
+      assert.deepEqual(Object.keys((await concurrent.json()).items[0]).sort(), ['id', 'url']);
+      const response = await first;
+      assert.equal(response.status, 200);
+      assert.ok((await response.json()).items.every(item => Object.keys(item).length === 2));
+      const afterTimeout = await f.post(endpoint, { photoIds: [115], includeSizes: true });
+      assert.equal(afterTimeout.status, 200);
+      assert.equal(Object.hasOwn((await afterTimeout.json()).items[0], 'originalBytes'), false);
+      assert.equal(f.heads.length, start + 4);
+      assert.ok(f.heads.slice(start).every(({ signal }) => signal.aborted));
+    } finally {
+      release.resolve({ ContentLength: 10 });
+      f.metadata.head = originalHead;
+    }
   });
 
   await t.test('legacy zip tickets still download deduplicated photos in selection order', async () => {

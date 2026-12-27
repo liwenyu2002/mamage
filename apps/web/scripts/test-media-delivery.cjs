@@ -550,3 +550,44 @@ test('上传时没有大小记录的单张大图可交给图库，裁切图和�
   assert.equal(plans.length, 1);
   assert.deepEqual(f.downloads, []);
 });
+
+test('大稿先核对指定版本的大小，重复位置分别计入，但只向图库查一次', async t => {
+  const f = fixture(t, { source: (ids, { body }) => {
+    assert.deepEqual(JSON.parse(body), { photoIds: [8], includeSizes: true });
+    const MiB = 1024 * 1024;
+    return Response.json({ items: [{ id: 8, url: proxy(8), originalBytes: 15 * MiB, displayBytes: 1 * MiB }] });
+  } });
+  const edited = { photoId: 8, url: displayProxy(8) };
+  const original = { photoId: 8, url: proxy(8) };
+  let sent;
+  const options = { workspaceId: 23, onLargePack: plan => { sent = plan; } };
+  await downloadImagePack({ ...options, photos: [...Array(7).fill(original), edited] });
+  assert.equal(sent.articlePack.placements.length, 8);
+  assert.deepEqual(sent.photoIds, [8]);
+  assert.deepEqual(f.requests.map(r => r.path), ['/api/photos/delivery-sources']);
+  assert.equal(f.blobs.length, 0);
+  sent = undefined;
+  assert.equal(await downloadImagePack({ ...options, photos: [...Array(7).fill(edited), original] }), 8);
+  assert.equal(sent, undefined);
+  assert.equal(f.blobs.length, 1);
+  assert.deepEqual(f.requests.slice(1).map(r => r.path), ['/api/photos/delivery-sources', displayProxy(8), proxy(8)]);
+});
+
+test('小稿不探测大小，服务端缺失或低估大小时仍受本机流式上限约束', async t => {
+  let probes = 0;
+  fixture(t, {
+    source: (ids, { body }) => {
+      if (JSON.parse(body).includeSizes) probes++;
+      return Response.json({ items: ids.map(id => ({ id, url: proxy(id), originalBytes: 12 })) });
+    },
+    read: () => new Response(jpeg(8), { headers: { 'content-length': String(20 * 1024 * 1024) } }),
+  });
+  const plans = [];
+  const onLargePack = data => { plans.push(data); };
+  await downloadMediaDelivery({ ...input, onLargePack });
+  assert.equal(probes, 0);
+  await downloadMediaDelivery({ ...input, onLargePack, photos: Array(11).fill(photos[0]) });
+  assert.equal(probes, 1);
+  assert.equal(plans.length, 2);
+  assert.equal(plans[1].articlePack.placements.length, 11);
+});

@@ -110,6 +110,14 @@ function originalKey(value) {
   return key;
 }
 
+function verifiedPhotoRenditions(row, unitId) {
+  let original;
+  try { original = originalKey(row.url); } catch { /* Malformed source records are unavailable. */ }
+  const sourceUnit = original && unitIdFromKey(original);
+  if (sourceUnit && sourceUnit !== Number(unitId)) original = null;
+  return { original, display: getBakedEdit(row)?.url || original };
+}
+
 async function articleSources(pool, req, photoIds, pack, expectedUnit) {
   return withTransaction(pool, async db => {
     // Do not reuse a cached scope from earlier middleware. Read the current
@@ -131,11 +139,7 @@ async function articleSources(pool, req, photoIds, pack, expectedUnit) {
       const row = byId.get(id);
       if (!row) throw new WorkspaceAccessError('PHOTO_NOT_FOUND', 404);
       if (getMediaKind(row) === 'video') throw new WorkspaceAccessError('PHOTOS_ONLY', 422);
-      let original;
-      try { original = originalKey(row.url); } catch { /* Malformed source records are unavailable. */ }
-      const sourceUnit = original && unitIdFromKey(original);
-      if (sourceUnit && sourceUnit !== units.get(id)) original = null;
-      verified.set(id, { original, display: getBakedEdit(row)?.url || original });
+      verified.set(id, verifiedPhotoRenditions(row, units.get(id)));
     }
 
     const digits = Math.max(2, String(pack.placements.length).length);
@@ -152,6 +156,11 @@ async function articleSources(pool, req, photoIds, pack, expectedUnit) {
   });
 }
 
+function isPhotoStorageType(contentType) {
+  const type = contentType?.split(';', 1)[0].trim().toLowerCase();
+  return !type || type.startsWith('image/') || type === 'application/octet-stream';
+}
+
 function createArticlePackReader(timeoutMs) {
   // Use only an owned upload path or a key in the configured storage bucket.
   // In particular, there is no fallback to an HTTP URL from a photo record.
@@ -160,8 +169,7 @@ function createArticlePackReader(timeoutMs) {
     keyFromUrlOrPath: key => key,
     async getObject(key, options) {
       const object = await storage.getObject(key, options);
-      const type = object?.ContentType?.split(';', 1)[0].trim().toLowerCase();
-      if (type && !type.startsWith('image/') && type !== 'application/octet-stream') {
+      if (!isPhotoStorageType(object?.ContentType)) {
         object.Body?.destroy();
         return null;
       }
@@ -226,5 +234,5 @@ async function streamArticlePack(res, { photos, texts, filename, reserve, openMe
 
 module.exports = {
   parseArticlePack, createArticleTicket, isArticleTicket, articleTicketKey, sealArticleTicket, openArticleTicket,
-  articleSources, createArticlePackReader, streamArticlePack,
+  articleSources, verifiedPhotoRenditions, isPhotoStorageType, createArticlePackReader, streamArticlePack,
 };

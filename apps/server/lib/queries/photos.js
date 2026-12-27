@@ -159,9 +159,9 @@ async function listDownloadPhotoRows(db, ids, orgId) {
   return rows;
 }
 
-async function listOriginalPhotoSources(db, ids, orgId) {
+async function listOriginalPhotoSources(db, ids, orgId, { includeAdjustments = false } = {}) {
   const [rows] = await db.query(
-    `SELECT p.id, p.url, p.type, p.playback_url FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
+    `SELECT p.id, p.url, p.type, p.playback_url${includeAdjustments ? ', p.adjustments' : ''} FROM photos p ${PHOTO_SOURCE_ALBUM_JOIN}
      WHERE p.id IN (?) AND p.organization_id <=> ? AND ${PHOTO_SOURCE_ALBUM_MATCH}`, [ids, orgId]);
   return rows;
 }

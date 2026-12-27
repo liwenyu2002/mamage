@@ -18,13 +18,28 @@ function placementUrl(photo) {
   return photo?.url || photo?.fullUrl || photo?.thumbUrl || photo?.thumbSrc || photo?.thumb || photo?.src;
 }
 
-async function loadPhotoSources(ids, photos, headers, signal, check) {
+function checkSizeHints(ids, photos, sizes) {
+  let bytes = 0;
+  for (let index = 0; index < ids.length; index++) {
+    const photo = photos[index];
+    const size = sizes?.get(ids[index])?.[galleryDeliveryVariant(placementUrl(photo))] ?? photo.fileSize;
+    if (!Number.isSafeInteger(size) || size <= 0) continue;
+    bytes += size;
+    if (size > MAX_IMAGE_BYTES || bytes > MAX_MEDIA_BYTES) throw mediaLimit();
+  }
+}
+
+async function loadPhotoSources(ids, photos, headers, signal, check, canStream) {
+  // Up to six images fit if each meets the per-file limit. Larger sets may
+  // exceed the total even when every image individually fits.
+  if (canStream) checkSizeHints(ids, photos);
+  const sizes = canStream && ids.length * MAX_IMAGE_BYTES > MAX_MEDIA_BYTES ? new Map() : null;
   const galleryIds = [...new Set(ids.filter(Number.isSafeInteger))];
   const signed = new Map();
   for (let start = 0; start < galleryIds.length; start += PHOTO_SOURCE_BATCH) {
     check();
     const batch = galleryIds.slice(start, start + PHOTO_SOURCE_BATCH);
-    const urls = await requestOriginalBatch(batch, headers, signal);
+    const urls = await requestOriginalBatch(batch, headers, signal, sizes);
     check();
     urls.forEach((url, i) => {
       const id = batch[i];
@@ -32,6 +47,7 @@ async function loadPhotoSources(ids, photos, headers, signal, check) {
       signed.set(id, url);
     });
   }
+  if (sizes) checkSizeHints(ids, photos, sizes);
   return ids.map((id, index) => typeof id === 'string' ? id
     : galleryDeliveryUrl(signed.get(id), placementUrl(photos[index])));
 }
@@ -237,18 +253,7 @@ async function saveLocalArchive({ ids, photos, textFiles, title, platform, nameF
     const headers = sessionHeaders(token, { ...workspaceHeaders(unitId), 'Content-Type': 'application/json' });
     let done = 0, mediaBytes = 0;
     onProgress?.({ done, total: ids.length });
-    // Known sizes can avoid reading the same camera files twice. Size hints
-    // are optional. Unknown sizes still encounter the exact streaming limits.
-    if (canStream) {
-      let bytes = 0;
-      for (const photo of photos) {
-        const size = photo.fileSize;
-        if (!Number.isSafeInteger(size) || size <= 0) continue;
-        bytes += size;
-        if (size > MAX_IMAGE_BYTES || bytes > MAX_MEDIA_BYTES) throw mediaLimit();
-      }
-    }
-    const sources = await loadPhotoSources(ids, photos, headers, controller.signal, check);
+    const sources = await loadPhotoSources(ids, photos, headers, controller.signal, check, canStream);
     // One authorization per photo ID, one byte stream per distinct rendition.
     const selections = new Map();
     sources.forEach((url, index) => {

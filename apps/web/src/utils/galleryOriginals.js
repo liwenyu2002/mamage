@@ -76,10 +76,10 @@ export function galleryDeliveryUrl(freshOriginal, placement) {
 
 // Validate the whole ordered manifest before accepting any response URL.
 // A Word export can keep a placeholder. A ZIP requires all entries.
-export async function requestOriginalBatch(ids, headers, signal) {
+export async function requestOriginalBatch(ids, headers, signal, sizes) {
   const response = await fetch('/api/photos/delivery-sources', {
     ...ORIGINAL_FETCH, method: 'POST', credentials: 'same-origin', headers, signal,
-    body: JSON.stringify({ photoIds: ids }),
+    body: JSON.stringify({ photoIds: ids, ...(sizes && { includeSizes: true }) }),
   });
   if (!response.ok) {
     const result = await response.json().catch(() => null);
@@ -89,6 +89,7 @@ export async function requestOriginalBatch(ids, headers, signal) {
   if (!Array.isArray(items) || items.length !== ids.length ||
       items.some((item, i) => parseRecordId(item?.id) !== ids[i])) throw new Error('服务未返回完整的照片清单');
   return items.map(item => {
+    if (sizes) sizes.set(Number(item.id), { original: item.originalBytes, display: item.displayBytes });
     const url = photoAddress(item.url);
     if (!managed(url) || url.hash || url.searchParams.getAll('original').length !== 1 ||
         url.searchParams.get('original') !== '1') return null;
