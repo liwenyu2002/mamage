@@ -42,6 +42,7 @@ import AppLoadingState from './ui/AppLoadingState';
 import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
 import { albumHeaderLocationKey, storeHeaderLocation } from './ui/albumHeaderLocation';
 import useMembershipNotifications from './useMembershipNotifications';
+import AiNewsWriter from './LazyAiNewsWriter';
 import './WorkspaceJoin.css';
 
 const lazyWithPreload = (loader) => {
@@ -63,7 +64,6 @@ const BatchVideoDownload = lazyWithPreload(() => import(/* webpackChunkName: "vi
 const PhotoPreviewOverlay = lazyWithPreload(() => import(/* webpackChunkName: "photo-preview" */'./PhotoPreviewOverlay.jsx'));
 const Scenery = lazyWithPreload(() => import(/* webpackChunkName: "scenery" */'./Scenery'));
 const AccountPage = lazyWithPreload(() => import(/* webpackChunkName: "account-page" */'./AccountPage'));
-const AiNewsWriter = lazyWithPreload(() => import(/* webpackChunkName: "ai-news-writer" */'./AiNewsWriter.jsx'));
 const GroupRescue = React.lazy(() => import(/* webpackChunkName: "group-rescue" */'./GroupRescue.jsx'));
 const WechatComposer = lazyWithPreload(() => import(/* webpackChunkName: "wechat-workspace" */'./WechatWorkspace.jsx'));
 const VideoEditor = lazyWithPreload(() => import(/* webpackChunkName: "video-editor" */'./VideoEditor.jsx'));

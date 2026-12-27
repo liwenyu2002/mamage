@@ -1886,31 +1886,54 @@ function createEngine(): GlassEngine | null {
   // Colour resolving: paint any CSS colour into a 1×1 canvas and read it back.
   const probeCanvas = document.createElement('canvas')
   probeCanvas.width = probeCanvas.height = 1
-  const probe = probeCanvas.getContext('2d', { willReadFrequently: true })
-  // A colour that means the same on every page and in every theme is resolved once: a scroll
-  // or a hover asks for the same few again and again, and asking touches the DOM.
+  const probe = (() => {
+    try { return probeCanvas.getContext('2d', { willReadFrequently: true }) }
+    catch { return null }
+  })()
+  // An unsupported fillStyle silently retains its old colour. A second starting
+  // colour distinguishes a rejected assignment from a valid match on the first.
+  const setProbeColor = (value: string) => {
+    if (!probe) return false
+    try {
+      for (const initial of ['#000000', '#ffffff']) {
+        probe.fillStyle = initial
+        probe.fillStyle = value
+        if (probe.fillStyle !== initial) return true
+      }
+    } catch { return false }
+    return false
+  }
   const ABSOLUTE = /^(?:#[0-9a-f]{3,8}|(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\([^()]*\)|black|white|transparent)$/i
   const resolved = new Map<string, Rgba>()
   const resolveColor = (css: string): Rgba => {
     if (!probe) return [1, 1, 1, 1]
-    const fixed = ABSOLUTE.test(css) && !/currentcolor/i.test(css)
+    const fixed = ABSOLUTE.test(css) && !/\b(currentcolor|from)\b/i.test(css)
     const known = fixed ? resolved.get(css) : undefined
     if (known) return [known[0], known[1], known[2], known[3]]
-    const span = document.createElement('span')
-    span.style.color = css
-    // Measured on <body>, never inside a host whose children are observed.
-    document.body.appendChild(span)
-    const computed = getComputedStyle(span).color
-    span.remove()
-    probe.clearRect(0, 0, 1, 1)
-    probe.fillStyle = computed
-    probe.fillRect(0, 0, 1, 1)
-    const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data
-    if (fixed) {
-      if (resolved.size > 400) resolved.clear()
-      resolved.set(css, [r / 255, g / 255, b / 255, a / 255])
+    const direct = fixed && setProbeColor(css)
+    if (!direct) {
+      // Resolve inherited values and CSS variables in the current theme.
+      const span = document.createElement('span')
+      span.style.color = css
+      document.body.appendChild(span)
+      try {
+        if (!setProbeColor(getComputedStyle(span).color)) return [1, 1, 1, 1]
+      } finally { span.remove() }
     }
-    return [r / 255, g / 255, b / 255, a / 255]
+    try {
+      probe.clearRect(0, 0, 1, 1)
+      probe.fillRect(0, 0, 1, 1)
+      const [r, g, b, a] = probe.getImageData(0, 0, 1, 1).data
+      const rgba: Rgba = [r / 255, g / 255, b / 255, a / 255]
+      if (direct) {
+        if (resolved.size > 400) resolved.clear()
+        resolved.set(css, rgba)
+      }
+      return [...rgba]
+    } catch {
+      // Readback can be blocked. Never cache the fallback.
+      return [1, 1, 1, 1]
+    }
   }
 
   // Cursor light: shared, fades in on the first mouse move, out when the pointer leaves.

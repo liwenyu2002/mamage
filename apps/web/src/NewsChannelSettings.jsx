@@ -6,10 +6,11 @@ import { NOTE_MODES, changeNoteMode, resolveAssignment } from './utils/newsAssig
 
 const lengths = ['40-180', '80-140', '100-500', '300-500', '300-900', '400-900', '500-800', '500-1000', '800-1200', '800-1800', '1200-1800'];
 
-function Length({ value, label, onChange }) {
+const Length = React.memo(function Length({ channel, value, label, onChange }) {
   const options = [...new Set([...lengths, value])].map(value => ({ value, label: `${value} 字` }));
-  return <GlassSelect label={label} value={value} options={options} onChange={targetWords => onChange({ targetWords, targetWordsEdited: true })} />;
-}
+  return <GlassSelect label={label} value={value} options={options}
+    onChange={targetWords => onChange(channel, { targetWords, targetWordsEdited: true })} />;
+});
 
 export default function NewsChannelSettings({ fixed, channels, setChannels, form, setForm, overrides, setOverrides, unavailable, children }) {
   const [main = 'press_release', ...others] = channels;
@@ -26,10 +27,10 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
   };
   const toggle = key => setChannels(previous => previous.includes(key)
     ? previous.filter(channel => channel !== key) : [...previous, key]);
-  const change = (key, patch) => {
+  const change = React.useCallback((key, patch) => {
     if (key === main) setForm(previous => ({ ...previous, ...patch }));
     else setOverrides(previous => ({ ...previous, [key]: { ...previous[key], ...patch } }));
-  };
+  }, [main, setForm, setOverrides]);
   return <details className="news-source-fields news-writing-settings">
     <summary><IconChevronRight />写作设置 <span>
       {CHANNELS.find(channel => channel.key === main)?.name} · {primary.targetWords} 字{others.length ? ` · 另 ${others.length} 个平台` : ''}
@@ -37,7 +38,7 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
     <div className="news-settings-grid">
       {!fixed && <GlassSelect label="主要渠道" value={main} options={CHANNELS.map(channel => ({ value: channel.key, label: channel.name }))}
         onChange={setPrimary} />}
-      <Length value={primary.targetWords} label="篇幅" onChange={patch => change(main, patch)} />
+      <Length channel={main} value={primary.targetWords} label="篇幅" onChange={change} />
     </div>
     <details className="news-additional-channels">
       <summary>同时生成其他平台</summary>
@@ -52,7 +53,7 @@ export default function NewsChannelSettings({ fixed, channels, setChannels, form
         if (!channel) return null;
         const settings = resolveAssignment(key, overrides[key]);
         return <div key={key} className="news-channel-length">
-          <Length label={channel.label + '篇幅'} value={settings.targetWords} onChange={patch => change(key, patch)} />
+          <Length channel={key} label={channel.label + '篇幅'} value={settings.targetWords} onChange={change} />
           {key === 'xiaohongshu' && <GlassSelect label="笔记写法" value={settings.noteMode} options={NOTE_MODES}
             onChange={mode => change(key, changeNoteMode(settings, mode))} />}
         </div>;

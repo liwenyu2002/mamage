@@ -9,7 +9,7 @@ const sharedDist = names => Object.fromEntries(names.map(name => [name, 'MAMAGE_
 const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
   'node': { files: ['activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-submission', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'similarity-photos', 'social-note', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs'], node: true },
-  'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
+  'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'glass-color-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },
   'activity': { files: ['activity-assets-panel-browser', 'activity-lookup-browser', 'activity-writer-browser', 'activity-material-browser', 'activity-source-handoff-browser', 'person-activities-browser', 'article-usage-browser'] },
   'article': { files: ['news-gallery-export-browser', 'news-export-browser', 'news-fact-location', 'news-intake-browser', 'news-photo-picker-browser', 'read-manuscript', 'social-editor-browser', 'news-article-typing-performance', 'word-photo-matches'] },
   'drafts': { files: ['wechat-cover-editor-browser', 'news-writer-switch-browser', 'wechat-clipboard-export', 'wechat-delivery-check-browser', 'wechat-draft-persistence-browser', 'wechat-content-conflicts-browser', 'wechat-long-editor-performance', 'wechat-workspace-persistence-browser'], repoConfig: true },
@@ -18,7 +18,7 @@ const suites = {
   'news-desk': { files: ['editor-keyboard-viewport-browser', 'studio-deferred-loading-browser', 'news-plain-text-browser', 'editor-job-polling-browser', 'news-rejected-submission-browser', 'news-usability-browser', 'news-task-recovery-hooks-browser'] },
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
-  'studio-budget': { dist: { 'studio-entry-budget': 'MAMAGE_STUDIO_DIST', 'studio-navigation-browser': 'MAMAGE_STUDIO_DIST' } },
+  'studio-budget': { dist: { 'studio-entry-budget': 'MAMAGE_STUDIO_DIST', 'studio-navigation-browser': 'MAMAGE_STUDIO_DIST', 'studio-interactions-browser': 'MAMAGE_STUDIO_DIST' } },
   'navigation': { dist: { 'navigation-browser': 'NAV_DIST' } },
   'people': { dist: sharedDist(['user-name-browser', 'account-password', 'personal-documents-browser', 'personal-workspace-browser']),
     outputs: ['MAMAGE_PERSONAL_DOCUMENTS_QA_DIR', 'MAMAGE_PERSONAL_WORKSPACE_QA_DIR'] },

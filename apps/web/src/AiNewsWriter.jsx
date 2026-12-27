@@ -66,6 +66,14 @@ function NewsArticleEditor(props) {
   return loading ? <p role="status">正在打开编辑器…</p> : null;
 }
 
+function NewsSourceEditor({ children }) {
+  const [open, setOpen] = React.useState(false);
+  return <details className="news-source-editor" onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>源码与导出</summary>
+    {open && children}
+  </details>;
+}
+
 // 渠道状态中文标签（ai_jobs.status 取值集：pending/running/succeeded/failed/cancelled）
 const CHANNEL_STATUS_LABEL = {
   pending: '排队中',
@@ -821,11 +829,11 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
     onAccept: photos => { acceptPhotos(photos); setSourceOpen(true); },
   });
 
-  const acceptManuscript = (draft, mode) => {
+  const acceptManuscript = (draft, mode, { fromIncoming = draft === incoming } = {}) => {
     if (isGenerating || !draftReady) return false;
     const incomingPhotos = mergeNewsPhotos([], draft.photos || []);
-    const replacing = mode === 'edit' && draft === incoming;
-    const localTextOnly = draft !== incoming && draft.localText && !incomingPhotos.length;
+    const replacing = mode === 'edit' && fromIncoming;
+    const localTextOnly = !fromIncoming && draft.localText && !incomingPhotos.length;
     const merged = replacing ? incomingPhotos : localTextOnly ? selectedPhotos : mergeNewsPhotos(selectedPhotos, incomingPhotos);
     if (incomingPhotos.some(p => !merged.some(item => item.id === p.id))) {
       Toast.warning(`超过 ${NEWS_PHOTO_LIMIT} 张，请先减少当前选图`);
@@ -952,6 +960,15 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
         sourceMaterial: [previous.sourceMaterial, `已确认的画面描述：${highlightSuggestion}`].filter(Boolean).join('\n\n') }))}>确认采用画面描述</Button>
     </details> : null}
   </div>;
+  // Body edits should not rewrite the template select's hidden form field.
+  const templatePicker = React.useMemo(() => isWechat && (
+    <WechatContentTemplatePicker key={`${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`}
+      form={formValues} workspaceId={workspaceId}
+      onChange={patch => {
+        setFormValues(previous => ({ ...previous, ...patch }));
+        setInputError('');
+      }} />
+  ), [isWechat, currentUser?.id, workspaceId, formValues]);
   const materialCount = <div className="news-field-count" data-over-limit={materialLength > MATERIAL_LIMIT}>
     {materialLength} 字{materialLength > 18000 ? ` / ${MATERIAL_LIMIT}` : ''}
   </div>;
@@ -1165,9 +1182,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                     <WechatReferencePicker key={`references:${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`} workspaceId={workspaceId}
                       selected={Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []}
                       onChange={(items) => setFormValues((previous) => ({ ...previous, monitorReferences: items }))} />
-                    <WechatContentTemplatePicker key={`${currentUser?.id || 'none'}:${workspaceId || 'legacy'}`}
-                      form={formValues} workspaceId={workspaceId}
-                      onChange={(patch) => {setFormValues((previous) => ({ ...previous, ...patch }));setInputError('');}} />
+                    {templatePicker}
                 </div>}
                 {inputError ? <p className="news-input-error" id="news-input-error" role="alert">{inputError}</p> : null}
                 {capabilities.message && <div role="status" className="news-ai-status">
@@ -1416,7 +1431,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                             photos.forEach((photo) => map.set(String(photo.id), photo));return [...map.values()].slice(0, 30);
                           })}
                           title={activeContent.title} onChangeTitle={(value) => updateChannelContent(activeChannelKey, { title: value, generatedHtml: '', factCheck: null }, { group: `title:${activeChannelKey}` })} />
-                          <details className="news-source-editor"><summary>源码与导出</summary>
+                          <NewsSourceEditor>
                           <TextArea aria-label="稿件正文" value={activeContent.markdownText} onChange={(value) => setActiveMarkdownText(value, { group: `source:${activeChannelKey}` })} rows={isMobile ? 8 : 12} />
                           <div className="news-editor-footer">
                             <span>Markdown</span>
@@ -1425,7 +1440,7 @@ const NewsWriter = ({ activityIntent, incoming, onDismiss, onTransfer, initialCh
                               <Button size="small" theme="borderless" onClick={copyHtml}>复制 HTML</Button>
                             </div>
                           </div>
-                          </details>
+                          </NewsSourceEditor>
                         </div> : <div className="news-paper-stage" role="tabpanel" aria-label="稿件预览">
                           <article className="news-article-preview" ref={previewContentRef}>
                             {activeContent.title && !manuscriptHeading ? <h1>{activeContent.title}</h1> : null}
