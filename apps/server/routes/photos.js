@@ -892,11 +892,23 @@ for (const [endpoint, handler] of [['manifest', videoDownloads.manifest], ['sour
 router.post('/delivery-sources', requirePermission('photos.view'), async (req, res) => {
   res.setHeader('Cache-Control', 'private, no-store');
   res.vary('Authorization');
+  res.vary('X-Mamage-Unit-Id');
+  const controller = req.body?.includeSizes === true ? new AbortController() : null;
+  const cancel = () => controller.abort();
+  if (controller) {
+    res.once('close', cancel);
+    if (res.destroyed) cancel();
+  }
   try {
-    res.json({ items: await readPhotoDeliverySources(pool, req) });
+    if (controller?.signal.aborted) return;
+    const items = await readPhotoDeliverySources(pool, req, controller?.signal);
+    if (!res.destroyed) res.json({ items });
   } catch (error) {
+    if (res.destroyed || controller?.signal.aborted) return;
     if (sendWorkspaceError(res, error)) return;
     res.status(error.status || 500).json({ error: error.status ? error.message : 'PHOTO_DELIVERY_FAILED' });
+  } finally {
+    if (controller) res.off('close', cancel);
   }
 });
 

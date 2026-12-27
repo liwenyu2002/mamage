@@ -111,12 +111,12 @@ async function fixture(t) {
   t.after(() => rm(temp, { recursive: true, force: true }));
   const uploadRoot = join(temp, 'uploads');
   const queries = [], storageReads = [], requests = [], archives = [], heads = [];
-  let inTransaction = false;
+  let inTransaction = false, checkedOut = 0;
   const runTransaction = sql => {
     sqlite.exec(sql);
     inTransaction = sql === 'BEGIN';
   };
-  const metadata = { head: async key => ({ ContentLength: key === pngKey ? pngBytes.length : 4 }) };
+  const metadata = { configured: true, head: async key => ({ ContentLength: key === pngKey ? pngBytes.length : 4 }) };
   const db = {
     async query(sql, params = []) {
       queries.push({ sql, params });
@@ -129,16 +129,16 @@ async function fixture(t) {
     beginTransaction: async () => runTransaction('BEGIN'),
     commit: async () => runTransaction('COMMIT'),
     rollback: async () => runTransaction('ROLLBACK'),
-    release() {},
+    release() { checkedOut--; },
   };
   const uploadBase = 'https://gallery.example.test/api/image';
-  stubModule('../db', { pool: { query: db.query, getConnection: async () => db }, UPLOAD_BASE_URL: uploadBase,
+  stubModule('../db', { pool: { query: db.query, getConnection: async () => { checkedOut++; return db; } }, UPLOAD_BASE_URL: uploadBase,
     buildUploadUrl: value => uploadBase + value, buildInternalMediaUrl: value => value });
   stubModule('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase, UPLOAD_ABS_DIR: uploadRoot });
   const storage = require('../lib/cos_storage');
-  t.mock.method(storage, 'isConfigured', () => true);
+  t.mock.method(storage, 'isConfigured', () => metadata.configured);
   t.mock.method(storage, 'headObject', async (key, options) => {
-    heads.push({ key, inTransaction, signal: options?.signal });
+    heads.push({ key, inTransaction, checkedOut, signal: options?.signal });
     return metadata.head(key, options);
   });
   t.mock.method(storage, 'getObject', async key => {
@@ -183,8 +183,8 @@ async function fixture(t) {
   t.mock.method(URL, 'revokeObjectURL', () => {});
   const fixtureState = {
     queries, requests, sqlite, storageReads, archives, pngBytes, temp, heads, metadata, afterManifest: null,
-    async post(path, body, unit = 23) {
-      return requestFetch(origin + path, { method: 'POST', headers: {
+    async post(path, body, unit = 23, signal) {
+      return requestFetch(origin + path, { method: 'POST', signal, headers: {
         Authorization: 'Bearer ' + token, 'x-mamage-unit-id': String(unit), 'Content-Type': 'application/json',
       }, body: JSON.stringify(body) });
     },
@@ -317,20 +317,34 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
     await mkdir(dirname(local), { recursive: true });
     await writeFile(local, Buffer.alloc(123));
     const originalHead = f.metadata.head;
-    f.metadata.head = async key => ({ ContentLength: key === displayKey ? 321 : 456 });
+    f.metadata.head = async key => ({ ContentLength: key === displayKey ? 321 : key === originalKey(101) ? 4 : 456 });
     try {
       const response = await f.post(endpoint, { photoIds: [101, 100, 101, 102], includeSizes: true });
       assert.equal(response.status, 200);
       const { items } = await response.json();
       assert.deepEqual(items.map(({ id, originalBytes, displayBytes }) => [id, originalBytes, displayBytes]), [
-        [101, 123, 123], [100, 456, 321], [101, 123, 123], [102, 456, 456],
+        [101, 4, 4], [100, 456, 321], [101, 4, 4], [102, 456, 456],
       ]);
       assert.ok(items.every(item => item.url.startsWith('/api/image/uploads/') && item.url.endsWith('&original=1')));
       const heads = f.heads.slice(offset);
-      assert.deepEqual(heads.map(item => item.key).sort(), [displayKey, originalKey(100), originalKey(102)].sort());
-      assert.ok(heads.every(item => !item.inTransaction && item.signal instanceof AbortSignal));
+      assert.deepEqual(heads.map(item => item.key).sort(), [displayKey, originalKey(100), originalKey(101), originalKey(102)].sort());
+      assert.ok(heads.every(item => !item.inTransaction && item.checkedOut === 0 && item.signal instanceof AbortSignal));
       assert.equal(f.storageReads.length, reads);
+      const signed = await f.get(items[0].url);
+      assert.equal((await signed.arrayBuffer()).byteLength, items[0].originalBytes);
+
+      f.metadata.head = async () => { throw new Error('COS metadata unavailable'); };
+      const missing = await f.post(endpoint, { photoIds: [101], includeSizes: true });
+      assert.equal(missing.status, 200);
+      assert.equal(Object.hasOwn((await missing.json()).items[0], 'originalBytes'), false);
+
+      f.metadata.configured = false;
+      const localOnly = await f.post(endpoint, { photoIds: [101], includeSizes: true });
+      assert.equal(localOnly.status, 200);
+      const [item] = (await localOnly.json()).items;
+      assert.deepEqual([item.originalBytes, item.displayBytes], [123, 123]);
     } finally {
+      f.metadata.configured = true;
       f.metadata.head = originalHead;
       await rm(local);
     }
@@ -377,7 +391,13 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
       const image = await f.get(items[0].url.replace('&original=1', ''));
       assert.equal(image.status, 200);
       assert.deepEqual(Buffer.from(await image.arrayBuffer()), jpeg(0));
+
+      f.metadata.configured = false;
+      const unsafeLocal = await requested([103]);
+      assert.equal(unsafeLocal.status, 200);
+      assert.equal(Object.hasOwn((await unsafeLocal.json()).items[0], 'originalBytes'), false);
     } finally {
+      f.metadata.configured = true;
       f.metadata.head = originalHead;
       for (const id of sources.keys()) setUrl.run(originalKey(id), id);
       await rm(alias);
@@ -409,6 +429,96 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
       assert.ok(f.heads.slice(start).every(({ signal }) => signal.aborted));
     } finally {
       release.resolve({ ContentLength: 10 });
+      f.metadata.head = originalHead;
+    }
+  });
+
+  await t.test('cancelling a manifest aborts its outstanding COS reads and frees capacity', { timeout: 4000 }, async () => {
+    const originalHead = f.metadata.head;
+    const start = f.heads.length;
+    const entered = Promise.withResolvers();
+    const aborted = Promise.withResolvers();
+    let cancelled = 0, deadline;
+    const controller = new AbortController();
+    f.metadata.head = (key, { signal }) => {
+      if (key === originalKey(114)) return originalHead(key);
+      if (f.heads.length === start + 4) entered.resolve();
+      return new Promise(resolve => signal.addEventListener('abort', () => {
+        if (++cancelled === 4) aborted.resolve();
+        resolve();
+      }, { once: true }));
+    };
+    const first = f.post(endpoint, { photoIds: [110, 111, 112, 113, 115], includeSizes: true }, 23, controller.signal);
+    const rejected = assert.rejects(first, { name: 'AbortError' });
+    try {
+      await entered.promise;
+      const prompt = new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(Error('COS probes outlived the cancelled request')), 350);
+      });
+      controller.abort();
+      await Promise.all([rejected, Promise.race([aborted.promise, prompt])]);
+      const next = await f.post(endpoint, { photoIds: [114], includeSizes: true });
+      assert.equal(next.status, 200);
+      assert.equal((await next.json()).items[0].originalBytes, 4);
+      assert.deepEqual(f.heads.slice(start).map(({ key }) => key).sort(), [110, 111, 112, 113, 114].map(originalKey).sort());
+    } finally {
+      clearTimeout(deadline);
+      controller.abort();
+      f.metadata.head = originalHead;
+    }
+  });
+
+  await t.test('revocation during COS metadata lookup prevents a signed response', { timeout: 4000 }, async () => {
+    const removal = "UPDATE organization_unit_memberships SET removed_at='now' WHERE unit_id=23 AND user_id=7";
+    const restore = 'UPDATE organization_unit_memberships SET removed_at=NULL WHERE unit_id=23 AND user_id=7';
+    const role = "DELETE FROM role_permissions WHERE role='viewer' AND permission='photos.view'";
+    const grant = "INSERT INTO role_permissions VALUES ('viewer','photos.view')";
+    const account = 'UPDATE iam_user_state SET disabled=1 WHERE user_id=7';
+    const enable = 'UPDATE iam_user_state SET disabled=0 WHERE user_id=7';
+    const originalHead = f.metadata.head;
+    for (const [revoke, reset] of [[removal, restore], [role, grant], [account, enable]]) {
+      const entered = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      f.metadata.head = () => { entered.resolve(); return release.promise; };
+      const pending = f.post(endpoint, { photoIds: [101], includeSizes: true });
+      try {
+        await entered.promise;
+        f.sqlite.exec(revoke);
+        release.resolve({ ContentLength: 19 });
+        const response = await pending;
+        assert.equal(response.status, 403);
+        assert.equal(Object.hasOwn(await response.json(), 'items'), false);
+      } finally {
+        release.resolve();
+        f.sqlite.exec(reset);
+        f.metadata.head = originalHead;
+      }
+    }
+  });
+
+  await t.test('a saved display changed during probing does not inherit an old size', { timeout: 4000 }, async () => {
+    const originalHead = f.metadata.head;
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const adjustment = f.sqlite.prepare('SELECT adjustments FROM photos WHERE id=100').get().adjustments;
+    const update = f.sqlite.prepare('UPDATE photos SET adjustments=? WHERE id=100');
+    f.metadata.head = async key => {
+      if (key === originalKey(100)) return { ContentLength: 4 };
+      entered.resolve();
+      return release.promise;
+    };
+    const pending = f.post(endpoint, { photoIds: [100], includeSizes: true });
+    try {
+      await entered.promise;
+      update.run(adjustment.replaceAll('11111111-1111-1111-1111-111111111111', '22222222-2222-2222-2222-222222222222'));
+      release.resolve({ ContentLength: 19 });
+      const response = await pending;
+      assert.equal(response.status, 200);
+      const [item] = (await response.json()).items;
+      assert.equal(item.originalBytes, 4);
+      assert.equal(Object.hasOwn(item, 'displayBytes'), false);
+    } finally {
+      release.resolve();
+      update.run(adjustment);
       f.metadata.head = originalHead;
     }
   });
