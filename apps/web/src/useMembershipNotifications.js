@@ -2,9 +2,9 @@ import React from 'react';
 import { getMembershipSummary, MEMBERSHIP_EVENT } from './services/workspaceJoinService';
 
 export default function useMembershipNotifications(userId) {
-  const [summary, setSummary] = React.useState(null);
+  const [snapshot, setSnapshot] = React.useState(null);
   React.useEffect(() => {
-    setSummary(null);
+    setSnapshot(null);
     if (!userId) return undefined;
     let live = true, running = false, refreshAgain = false;
     const controller = new AbortController();
@@ -14,7 +14,7 @@ export default function useMembershipNotifications(userId) {
       running = true;
       try {
         const value = await getMembershipSummary(controller.signal);
-        if (live) setSummary(value);
+        if (live) setSnapshot({ userId, value });
       } catch { /* Notifications must not block the rest of the workspace. */ }
       finally { running = false; if (refreshAgain && live) { refreshAgain = false; void refresh(); } }
     };
@@ -30,5 +30,5 @@ export default function useMembershipNotifications(userId) {
       document.removeEventListener('visibilitychange', refresh);
     };
   }, [userId]);
-  return summary;
+  return snapshot && snapshot.userId === userId ? snapshot.value : null;
 }

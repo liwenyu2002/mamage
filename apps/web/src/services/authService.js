@@ -25,8 +25,9 @@ async function requestJson(url, opts = {}) {
   return { ok: res.ok, data, status: res.status };
 }
 
-export async function me() {
-  const r = await requestJson(`${API_PREFIX}/me`, { method: 'GET' });
+export async function me({ signal } = {}) {
+  const r = await requestJson(`${API_PREFIX}/me`, { method: 'GET', signal });
+  signal?.throwIfAborted();
   if (!r.ok) return null;
   // Backend now returns: { id, username, role, permissions, ... }
   const perms = Array.isArray(r.data?.permissions) ? r.data.permissions : [];

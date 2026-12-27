@@ -279,16 +279,26 @@ function AppSession() {
   }, [currentUser?.id, isDemoPath, pageWorkspaceId]);
 
   const membershipSummary = useMembershipNotifications(isDemoPath ? null : currentUser?.id);
-  const membershipGranted = personalOnly && membershipSummary?.hasMembership === true;
-  const accountUserId = currentUser?.id;
+  const visitorId = !isDemoPath && personalOnly ? currentUser?.id : null;
+  const accountRefresh = React.useRef(null);
+  React.useEffect(() => () => {
+    const pending = accountRefresh.current;
+    accountRefresh.current = null;
+    pending?.abort();
+  }, [visitorId]);
   React.useEffect(() => {
-    if (!membershipGranted || !accountUserId) return undefined;
-    let cancelled = false;
-    authService.me().then(user => {
-      if (!cancelled && user?.id === accountUserId && !user.needsAssignment) setCurrentUser(user);
-    }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [membershipGranted, accountUserId]);
+    // Each successful summary poll can retry a temporary account refresh failure.
+    if (!visitorId || !membershipSummary?.hasMembership || accountRefresh.current) return;
+    const controller = new AbortController();
+    accountRefresh.current = controller;
+    authService.me({ signal: controller.signal }).then(user => {
+      if (!controller.signal.aborted && user?.id === visitorId && !user.needsAssignment) {
+        setCurrentUser(current => current?.id === visitorId && current.needsAssignment ? user : current);
+      }
+    }).catch(() => {}).finally(() => {
+      if (accountRefresh.current === controller) accountRefresh.current = null;
+    });
+  }, [membershipSummary, visitorId]);
 
   // 整体界面缩放：仅在桌面端的主应用视图生效（分享/登录/加载页强制 1，避免它们被缩放却没有控件可复位）。
   // 用 layoutEffect 在绘制前应用，避免刷新时从 100% 跳到已保存缩放的闪烁。
