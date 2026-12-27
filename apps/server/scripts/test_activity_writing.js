@@ -196,12 +196,6 @@ test('photo scope, confirmed sources and pinned revisions in isolated MySQL', ac
   const other = { eventId: 2, assetId: 15, url: 'https://example.org' };
   assert.equal((await evidence({ sourceMaterial: form.sourceMaterial + '\n' + other.url,
     activitySources: [...form.activitySources, other] })).status, 'ambiguous');
-  const extra = Array.from({ length: 7 }, (_, i) => ({
-    eventId: 1, assetId: 30 + i, url: 'https://example.org/extra-' + i,
-  }));
-  const refs = [...form.activitySources, ...extra, other];
-  assert.equal((await evidence({ sourceMaterial: refs.map(r => r.url).join('\n'),
-    activitySources: refs })).status, 'ambiguous', '跨场次判断须覆盖第六篇之后的来源');
   for (const [assetId, url] of [[12, 'https://wrong.test'], [13, 'https://example.org/c'], [14, 'https://example.org/d']]) {
     const ref = { assetId, url, eventId: 1 };
     assert.deepEqual((await evidence({ sourceMaterial: url, activitySources: [ref] })).reports, []);
@@ -236,6 +230,31 @@ test('photo scope, confirmed sources and pinned revisions in isolated MySQL', ac
   assert.ok(archived.partial);
   assert.match(archived.text, /已存档正文/);
   assert.doesNotMatch(archived.text, /财务实务/);
+
+  const extra = Array.from({ length: 7 }, (_, index) => ({
+    eventId: 1, assetId: 30 + index, url: `https://example.org/extra-${index}`,
+  }));
+  const evidenceWith = refs => evidence({ sourceMaterial: refs.map(ref => ref.url).join('\n'), activitySources: refs });
+  assert.deepEqual(await evidenceWith([...form.activitySources, ...extra, other]), { status: 'source_changed', reports: [] },
+    '不存在的引用不能被跨场次状态掩盖');
+  await db.query(`INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,state,summary) VALUES ?`,
+    [extra.map(({ assetId, eventId, url }) => [assetId, eventId, '其他', `报道 ${assetId}`, url, String(assetId), 'linked', '核实摘要'])]);
+  const last = extra.at(-1);
+  await db.query("INSERT INTO activity_article_archives(asset_id,blocks,plain_text,partial) VALUES (?,'[]','确认的尾篇正文',0)", [last.assetId]);
+  const { version } = await material(db, ctx, 1, { assetId: String(last.assetId), versioned: '1' });
+  assert.match(version, /^[a-f0-9]{64}$/);
+  const sameEvent = [...form.activitySources, ...extra.slice(0, -1), { ...last, version }];
+  const capped = await evidenceWith(sameEvent);
+  assert.equal(capped.status, 'available');
+  assert.equal(capped.incomplete, true);
+  assert.deepEqual(capped.reports.map(report => report.assetId), [11, 30, 31, 32, 33, 34]);
+  const mixed = [...sameEvent, other];
+  assert.deepEqual(await evidenceWith(mixed), { status: 'ambiguous', reports: [] }, '跨场次判断须覆盖第六篇之后的来源');
+
+  await db.query("UPDATE activity_article_archives SET plain_text='已更新的尾篇正文' WHERE asset_id=?", [last.assetId]);
+  for (const refs of [sameEvent, mixed]) {
+    assert.deepEqual(await evidenceWith(refs), { status: 'source_changed', reports: [] }, '第六篇之后的版本变化仍须阻断核对');
+  }
 }));
 
 test('material recovers only the approved legacy revision and revalidates it on confirmation', activityDbTest, () => sandbox(async (db, base) => {
