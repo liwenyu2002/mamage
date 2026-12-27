@@ -4,17 +4,18 @@
 .news-note-images, .news-note-copy { min-width: 0; }
 .news-note-copy > label { display: block; margin-bottom: 12px; }
 .news-note-label { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 36px; font-size: 13px; }
-.news-note-label > span { color: var(--app-muted, #717171); font-size: 12px; }
+.news-note-label > span { color: var(--glass-control-muted); font-size: 12px; }
 .news-note-copy :is(input, .news-note-title, .news-note-body) {
-  border: 1px solid color-mix(in srgb, currentColor 13%, transparent);
+  border: 1px solid color-mix(in srgb, var(--glass-control-muted) 75%, transparent);
   border-radius: 12px;
-  background: color-mix(in srgb, var(--app-bg, transparent) 50%, transparent);
+  background: var(--glass-control-fill);
   width: 100%;
   color: inherit;
   font: inherit;
   line-height: 1.75;
   padding: 10px 14px;
 }
+.news-note-copy :is(textarea, input)::placeholder { color: var(--glass-control-muted); opacity: 1; }
 .news-note-copy textarea {
   display: block;
   resize: vertical;
@@ -28,7 +29,8 @@
 }
 .news-note-copy .news-note-title { min-height: 48px; max-height: 160px; font-size: 17px; font-weight: 640; line-height: 1.5; }
 .news-note-copy .news-note-body { padding-inline: 0; }
-.news-note-copy .news-note-body:focus-within { outline: 2px solid var(--app-accent, #456686); outline-offset: 1px; }
+.news-note-copy .news-note-body:focus-within,
+.news-note-copy :is(input, .news-note-title, button):focus-visible { outline: 2px solid var(--glass-focus); outline-offset: 1px; }
 .news-note-copy .news-note-body textarea {
   background: transparent;
   padding: 0 14px;
@@ -39,14 +41,13 @@
   max-height: max(280px, 60dvh);
   max-height: round(down, max(9lh, 60dvh - 22px), 1lh);
 }
-.news-note-copy :is(input, .news-note-title):focus-visible { outline: 2px solid var(--app-accent, #456686); outline-offset: 1px; }
 .news-note-main-photo { position: relative; margin: 0; border-radius: 14px; overflow: hidden; aspect-ratio: 1/1.06; background: color-mix(in srgb, currentColor 5%, transparent); display: grid; place-items: center; }
 .news-note-main-photo > img { position: absolute; inset: 0; height: 100%; width: 100%; object-fit: contain; }
 .news-note-main-photo > figcaption, .news-note-thumbnails button span { color: white; background: #13161aaa; position: absolute; left: 8px; top: 8px; border-radius: 20px; padding: 4px 9px; font-size: 12px; }
 .news-note-thumbnails { display: grid; grid-template-columns: repeat(auto-fill,minmax(41px,1fr)); margin-top: 10px; gap: 6px; }
 .news-note-thumbnails > button { border: 0; padding: 0; overflow: hidden; border-radius: 7px; position: relative; aspect-ratio: 1; cursor: pointer; }
 .news-note-thumbnails button span { left: 1px; top: 1px; font-size: 11px; padding: 1px 4px; }
-.news-note-thumbnails [aria-pressed="true"] { outline: 2px solid var(--app-accent, #335275); outline-offset: 1px; }
+.news-note-thumbnails [aria-pressed="true"] { outline: 2px solid var(--glass-focus); outline-offset: 1px; }
 .news-note-thumbnails img, .news-note-grid img { display: block; width: 100%; height: 100%; aspect-ratio: 1; object-fit: cover; }
 .news-note-reorder { display: flex; justify-content: center; align-items: center; gap: 6px; margin: 12px 0 0; font-size: 12px; }
 .news-note-reorder button { min-height: 34px; min-width: 34px; }
@@ -57,7 +58,8 @@
 .news-note-topics > div { display: flex; flex: 1 1 160px; max-width: 250px; }
 .news-note-topics input { padding: 5px 34px 5px 10px; font-size: 13px; min-width: 0; }
 .news-note-topics > div button { margin-left: -34px; padding: 6px; background: transparent; }
-.news-note-topics button:disabled { opacity: .35; cursor: default; }
+.news-note-topics button:enabled:hover { background: var(--glass-active); }
+.news-note-topics button:disabled { color: var(--glass-control-muted); cursor: not-allowed; }
 .news-note-preview article { max-width: 430px; margin: 12px auto; padding: 16px; border: 1px solid color-mix(in srgb, currentColor 12%, transparent); border-radius: 20px; overflow-wrap: anywhere; }
 .news-note-preview .news-note-main-photo { aspect-ratio: auto; min-height: 64px; background: transparent; }
 .news-note-preview .news-note-main-photo > img { height: auto; max-height: 58vh; position: static; }

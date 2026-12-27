@@ -442,9 +442,9 @@ async function main() {
         assert.equal(writes.length, 1, 'refresh and double-click must not enqueue another generation');
         assert.deepEqual(writes[0].form.confirmedParticipantNames, []);
         assert.deepEqual(writes[0].channels, ['press_release']);
-        assert.equal(writes[0].selectedPhotos.length, 2);
-        assert.ok(writes[0].selectedPhotos.every(photo => Number.isSafeInteger(photo.id) && Object.keys(photo).length === 1),
-          'The writer sends selected record IDs and the server supplies current photo metadata');
+        assert.deepEqual(writes[0].selectedPhotos, [
+          { id: 9201, expectedProjectId: 9101 }, { id: 9202, expectedProjectId: 9101 },
+        ], 'Send only the selected IDs and original album IDs, so the server can reject moved photos');
         assert.equal(await material.isVisible(), false, 'material collapses after generation');
         assert.equal(await page.getByText('段落与来源', { exact: true }).count(), 0, 'the old paragraph panel is removed');
         await page.getByRole('complementary', { name: 'AI 建议补充' }).waitFor();

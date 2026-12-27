@@ -1,13 +1,10 @@
 .activity-lookup-header { flex-wrap: wrap; }
-.activity-lookup-actions,
-.activity-lookup-label {
+.activity-lookup-actions {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
-.activity-lookup-label { margin: 22px 0 10px; justify-content: space-between; }
-.activity-lookup-label .news-material-label { margin: 0; }
 
 .activity-lookup .mamage-modal-body {
   overflow-wrap: anywhere;

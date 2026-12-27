@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const { readFileSync } = require('node:fs');
 const { createRequire } = require('node:module');
 const JSZip = require('jszip');
 
@@ -29,10 +30,12 @@ async function bundle() {
   });
   const styles = output.filter(file => file.fileName.endsWith('.css'))
     .map(file => '<link rel="stylesheet" href="/' + file.fileName + '">').join('');
+  const darkTheme = readFileSync(path.join(root, 'src/ui/darkTheme.css'), 'utf8');
   const entry = output.find(file => file.isEntry).fileName;
   return {
     html: '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' +
-      styles + '<div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="root"></div><script type="module" src="/' + entry + '"></script>',
+      styles + '<style>' + darkTheme + '</style>' +
+      '<div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="root"></div><script type="module" src="/' + entry + '"></script>',
     files: new Map(output.map(file => ['/' + file.fileName, file])),
   };
 }
@@ -483,6 +486,86 @@ async function verifyTextReimport(page, mock, channel, bytes) {
   assert.deepEqual(mock.errors, []);
 }
 
+// Composite computed colors over the writer's translucent layers, including disabled controls.
+async function checkContrast(page, selectors) {
+  const results = await page.evaluate(selectors => {
+    const rgb = value => {
+      if (!/^rgba?\(/.test(value)) throw new Error('Expected an RGB color, got ' + value);
+      return value.match(/[\d.]+/g).map(Number);
+    };
+    const over = (base, [r, g, b, alpha = 1], opacity = 1) =>
+      [r, g, b].map((v, i) => base[i] + (v - base[i]) * alpha * opacity);
+    const luminance = color => color.reduce((sum, v, i) => {
+      const c = v / 255;
+      return sum + [0.2126, 0.7152, 0.0722][i] * (c <= .04045 ? c / 12.92 : ((c + .055) / 1.055) ** 2.4);
+    }, 0);
+    return selectors.flatMap(selector => {
+      const [query, pseudo] = selector.split('::');
+      const nodes = [...document.querySelectorAll(query)];
+      if (!nodes.length) throw new Error('Missing ' + selector);
+      return nodes.map(node => {
+        const layers = [];
+        for (let el = node; el; el = el.parentElement) layers.unshift(getComputedStyle(el));
+        const ink = getComputedStyle(node, pseudo ? '::' + pseudo : null);
+        let bg = [255, 255, 255];
+        const highlight = node.querySelector(':scope > .mamage-segment-highlight');
+        if (highlight) layers.push(getComputedStyle(highlight));
+        const fades = [];
+        for (const layer of layers) {
+          if (layer.opacity !== '1') fades.unshift([bg, Number(layer.opacity)]);
+          bg = over(bg, rgb(layer.backgroundColor));
+        }
+        let fg = over(bg, rgb(ink.color), pseudo ? Number(ink.opacity) : 1);
+        for (const [base, opacity] of fades) {
+          bg = over(base, bg, opacity);
+          fg = over(base, fg, opacity);
+        }
+        const [low, high] = [bg, fg].map(luminance).sort((a, b) => a - b);
+        return [selector, (high + .05) / (low + .05)];
+      });
+    });
+  }, selectors);
+  for (const [selector, ratio] of results) assert.ok(ratio >= 4.5, selector + ' contrast ' + ratio.toFixed(2));
+}
+
+async function verifyContrast(page, dark) {
+  await page.addInitScript(dark => localStorage.setItem('mamage-viewer-appearance', JSON.stringify({ dark })), dark);
+  await page.route(origin + '/api/ai/news/capabilities', route => route.fulfill({
+    json: { generationAvailable: false, channels: [{ key: 'xiaohongshu' }] },
+  }), { times: 1 });
+  await page.goto(origin + '/function/xiaohongshu');
+  await page.locator('.news-ai-status').waitFor();
+  assert.equal(await page.locator('html').getAttribute('data-glass-theme'), dark ? 'dark' : 'light');
+  const segments = '.news-delivery-mode button';
+  await checkContrast(page, [
+    '.news-page-heading h2', '.news-page-heading h2 svg', '.news-intake-heading h3', '.news-material-subtitle',
+    '.news-intake .mamage-button-content', '.news-intake svg', '.activity-lookup-label button', segments,
+    '.news-attachment-count', '.news-photo-empty', '.news-material-label', '.news-material-input',
+    '.news-material-input::placeholder', '.news-material-surface > .news-field-count', '.news-ai-status',
+    '.news-generate-button', '.news-generate-button svg', '.news-more-options > summary span',
+  ]);
+  await page.getByRole('button', { name: '直接写稿' }).hover();
+  await checkContrast(page, ['.news-intake button:hover .mamage-button-content', '.news-intake button:hover svg']);
+  const mode = page.locator(segments).nth(1);
+  await mode.hover();
+  await checkContrast(page, [segments]);
+  await mode.click();
+  await mode.locator('.mamage-segment-highlight').waitFor();
+  await page.locator('.news-material-input').focus();
+  assert.equal(await page.locator('.news-material-input').evaluate(el => getComputedStyle(el).outlineStyle), 'solid');
+  await page.getByRole('button', { name: '重试' }).click();
+  await page.locator('.news-generate-button:enabled').hover();
+  await checkContrast(page, [segments, '.news-generate-button', '.news-generate-button svg']);
+  await page.getByRole('button', { name: '直接写稿' }).click();
+  await page.locator('.news-note-title').waitFor();
+  await checkContrast(page, [
+    '.news-source-summary .mamage-button-icon', '.news-source-summary .mamage-button-content',
+    '.news-document-controls .mamage-segmented button', '.news-note-label > span', '.news-note-title',
+    '.news-note-title::placeholder', '.news-note-body textarea', '.news-note-body textarea::placeholder',
+    '.news-note-topics input::placeholder',
+  ]);
+}
+
 async function main() {
   const fixture = await bundle();
   const bytes = new Map(await Promise.all(photos.map(async ({ id }) => [id, await sharp({
@@ -492,13 +575,15 @@ async function main() {
   const failures = [];
   try {
     for (const [channel, mode, width] of [
+      ['xiaohongshu', 'dark', 705], ['xiaohongshu', 'light', 1280],
       ['xiaohongshu', 'manual', 390], ['weibo', 'ai', 390],
       ['xiaohongshu', 'ai', 1200], ['weibo', 'manual', 1200],
       ['xiaohongshu', 'advisories', 390], ['weibo', 'advisories', 390],
       ['xiaohongshu', 'text-reimport', 390], ['weibo', 'text-reimport', 1200],
       ['xiaohongshu', 'permission-revoked', 390],
     ]) {
-      const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width < 500,
+      const height = mode === 'dark' ? 813 : mode === 'light' ? 900 : 844;
+      const context = await browser.newContext({ viewport: { width, height }, isMobile: width < 500,
         hasTouch: width < 500, reducedMotion: 'reduce', serviceWorkers: 'block' });
       try {
         await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
@@ -506,7 +591,10 @@ async function main() {
         const page = await context.newPage();
         page.setDefaultTimeout(7500);
         const mock = await mockRequests(page, fixture, bytes, channel);
-        if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
+        if (mode === 'dark' || mode === 'light') {
+          await verifyContrast(page, mode === 'dark');
+          assert.deepEqual(mock.errors, []);
+        } else if (mode === 'advisories') await verifyAdvisories(page, mock, channel, bytes);
         else if (mode === 'text-reimport') await verifyTextReimport(page, mock, channel, bytes);
         else if (mode === 'permission-revoked') await verifyRevokedPhotos(page, mock, channel);
         else await verify(page, mock, { channel, mode, width }, bytes);
