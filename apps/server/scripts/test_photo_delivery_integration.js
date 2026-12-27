@@ -28,8 +28,35 @@ const token = jwt.sign({ id: 7 }, secret);
 const otherToken = jwt.sign({ id: 8 }, secret);
 const requestFetch = globalThis.fetch;
 const endpoint = '/api/photos/delivery-sources';
+const ticketEndpoint = '/api/photos/zip-ticket';
+const ticketDownload = ticket => '/api/photos/zip?ticket=' + encodeURIComponent(ticket);
 const draft = { title: '头图', body: '交付正文', platform: 'weibo', workspaceId: 23 };
 const zipInput = (ids, options) => ({ ...draft, photos: ids.map(id => ({ id })), ...options });
+const placement = (id, variant = 'original') => ({ id, variant });
+const packInput = (platform, placements, texts) => ({
+  photoIds: [...new Set(placements.map(({ id }) => id))],
+  articlePack: { platform, placements, ...(texts !== undefined && { texts }) },
+});
+
+async function issuePack(f, body, unit) {
+  const response = await f.post(ticketEndpoint, body, unit);
+  const receipt = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(receipt).slice(0, 300));
+  assert.equal(receipt.articlePack, true, 'the server must acknowledge article-pack support');
+  assert.equal(typeof receipt.ticket, 'string');
+  assert.ok(receipt.ticket && receipt.expiresInSeconds > 0);
+  return receipt;
+}
+
+async function readTicketZip(f, ticket) {
+  const response = await f.get(ticketDownload(ticket));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^application\/zip\b/);
+  assert.match(response.headers.get('content-disposition'), /^attachment\b/i);
+  const bytes = await response.arrayBuffer();
+  const zip = await JSZip.loadAsync(bytes, { checkCRC32: true });
+  return { zip, names: Object.values(zip.files).filter(entry => !entry.dir).map(entry => entry.name) };
+}
 
 async function fixture(t) {
   const sqlite = new DatabaseSync(':memory:');
@@ -73,6 +100,9 @@ async function fixture(t) {
   add(202, { projectId: 3 });
   add(203, { type: 'video', url: 'uploads/units/23/movie.mp4', playback: 'uploads/units/23/movie.mp4' });
   add(204, { url: null });
+  const pngKey = 'uploads/units/23/original/205.png';
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYfQAAAAASUVORK5CYII=', 'base64');
+  add(205, { url: pngKey });
 
   const queries = [], storageReads = [], requests = [], archives = [];
   const db = {
@@ -95,15 +125,17 @@ async function fixture(t) {
   stubModule('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase });
   const storage = require('../lib/cos_storage');
   t.mock.method(storage, 'isConfigured', () => true);
+  t.mock.method(storage, 'headObject', async key => ({ ContentLength: key === pngKey ? pngBytes.length : 4 }));
   t.mock.method(storage, 'getObject', async key => {
     storageReads.push(key);
+    if (key === pngKey) return { Body: Readable.from([pngBytes]), ContentType: 'image/png', ContentLength: pngBytes.length };
     const id = Number(/^uploads\/units\/23\/original\/(\d+)\.jpg$/.exec(key)?.[1] || 0);
     return { Body: Readable.from([jpeg(id)]), ContentType: 'image/jpeg', ContentLength: 4 };
   });
   t.mock.method(storage, 'signedGetUrl', () => { throw Error('Delivery should only mint proxy URLs'); });
 
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: '9mb' }));
   app.use('/api', require('../lib/iam_account_guard').bearerGuard(secret));
   app.use('/api/photos', require('../routes/photos'));
   app.use('/api/image', require('../routes/image_proxy'));
@@ -135,13 +167,13 @@ async function fixture(t) {
   t.mock.method(URL, 'createObjectURL', blob => { archives.push(blob); return 'blob:test'; });
   t.mock.method(URL, 'revokeObjectURL', () => {});
   const fixtureState = {
-    queries, requests, sqlite, storageReads, archives, afterManifest: null,
+    queries, requests, sqlite, storageReads, archives, pngBytes, afterManifest: null,
     async post(path, body, unit = 23) {
       return requestFetch(origin + path, { method: 'POST', headers: {
         Authorization: 'Bearer ' + token, 'x-mamage-unit-id': String(unit), 'Content-Type': 'application/json',
       }, body: JSON.stringify(body) });
     },
-    get: path => requestFetch(origin + path),
+    get: path => requestFetch(origin + path, { signal: AbortSignal.timeout(15000) }),
   };
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     const target = new URL(path, origin);
@@ -254,5 +286,138 @@ test('the registered photo handler, signed proxy and browser ZIP honor photo and
 
     f.sqlite.exec(`UPDATE iam_user_state SET media_revoked_before=${Date.now()} WHERE user_id=7`);
     assert.equal((await f.get(source)).status, 403);
+    f.sqlite.exec('UPDATE iam_user_state SET media_revoked_before=0 WHERE user_id=7');
+  });
+
+  await t.test('legacy zip tickets still download deduplicated photos in selection order', async () => {
+    const response = await f.post(ticketEndpoint, { photoIds: [102, 101, 102], zipName: 'legacy-fixture' });
+    assert.equal(response.status, 200);
+    const receipt = await response.json();
+    assert.notEqual(receipt.articlePack, true);
+    const { zip, names } = await readTicketZip(f, receipt.ticket);
+    assert.equal(names.length, 2);
+    const images = await Promise.all(names.map(name => zip.file(name).async('nodebuffer')));
+    assert.deepEqual(images, [jpeg(102), jpeg(101)]);
+  });
+
+  await t.test('native social packs preserve UTF-8 bytes, cover order and repeated display/original positions', async () => {
+    const texts = { title: ' 开场标题 \r\n', body: '中文正文 🎬\r\n\n保留尾空格  \n', captions: '封面\r\n第二张\n' };
+    const positions = [placement(205), placement(100, 'display'), placement(100), placement(100, 'display'), placement(101)];
+    for (const platform of ['xiaohongshu', 'weibo']) {
+      const copies = platform === 'xiaohongshu' ? texts : { ...texts, captions: '' };
+      const body = packInput(platform, positions, copies);
+      assert.deepEqual(body.photoIds, [205, 100, 101]);
+      const reads = f.storageReads.length;
+      const { ticket } = await issuePack(f, body);
+      assert.equal(f.storageReads.length, reads, 'minting a ticket does not read image bytes');
+      const { zip, names } = await readTicketZip(f, ticket);
+      const images = ['图片/01_封面.png', '图片/02.jpg', '图片/03.jpg', '图片/04.jpg', '图片/05.jpg'];
+      assert.deepEqual(names.filter(name => name.startsWith('图片/')), images);
+      assert.deepEqual(new Set(f.storageReads.slice(reads)), new Set([
+        'uploads/units/23/original/205.png',
+        'uploads/photo-edits/100/11111111-1111-1111-1111-111111111111/image.jpg',
+        originalKey(100), originalKey(101),
+      ]));
+      const textNames = ['标题.txt', '正文.txt', ...(copies.captions ? ['图题.txt'] : [])];
+      assert.deepEqual(names.filter(name => !name.startsWith('图片/')).sort(), textNames.sort());
+      for (const [index, bytes] of [f.pngBytes, jpeg(0), jpeg(100), jpeg(0), jpeg(101)].entries()) {
+        assert.deepEqual(await zip.file(images[index]).async('nodebuffer'), bytes);
+      }
+      for (const [filename, key] of [['标题.txt', 'title'], ['正文.txt', 'body'], ['图题.txt', 'captions']]) {
+        if (copies[key]) assert.deepEqual(await zip.file(filename).async('nodebuffer'), Buffer.from(copies[key], 'utf8'));
+      }
+      assert.equal((await f.get(ticketDownload(ticket))).status, 401, 'native tickets are single-use');
+    }
+  });
+
+  await t.test('native WeChat pack uses the position count for numbering and contains only images', async () => {
+    for (const count of [3, 1000]) {
+      const positions = Array.from({ length: count }, (_, index) => index === count - 1 ? placement(205) : placement(101));
+      const { ticket } = await issuePack(f, packInput('wechat_article', positions));
+      const { zip, names } = await readTicketZip(f, ticket);
+      const width = count === 3 ? 2 : 4;
+      assert.deepEqual(names, Array.from({ length: count }, (_, index) =>
+        '图' + String(index + 1).padStart(width, '0') + (index === count - 1 ? '.png' : '.jpg')));
+      assert.deepEqual(await zip.file(names[0]).async('nodebuffer'), jpeg(101));
+      assert.deepEqual(await zip.file(names.at(-1)).async('nodebuffer'), f.pngBytes);
+    }
+  });
+
+  await t.test('article tickets enforce shape, selection and per-platform position and text limits', async () => {
+    const texts = { title: '中', body: '字'.repeat(174761) + 'aa' };
+    assert.equal(Buffer.byteLength(texts.title + texts.body), 512 * 1024);
+    const social = packInput('weibo', Array.from({ length: 30 }, () => placement(100)), texts);
+    const cases = [
+      ['null article pack', { photoIds: [100], articlePack: null }, 400],
+      ['unknown platform', packInput('other', [placement(100)], texts), 400],
+      ['invalid variant', packInput('wechat_article', [placement(100, 'thumb')]), 400],
+      ['invalid ID', { ...social, articlePack: { ...social.articlePack, placements: [placement('100')] } }, 400],
+      ['empty placements', { ...social, articlePack: { ...social.articlePack, placements: [] } }, 400],
+      ['missing authorized ID', { ...social, articlePack: { ...social.articlePack, placements: [placement(201)] } }, 400],
+      ['extra ID outside positions', { ...social, photoIds: [100, 101] }, 400],
+      ['missing text', packInput('xiaohongshu', [placement(100)]), 400],
+      ['invalid title', packInput('weibo', [placement(100)], { title: [], body: '正文' }), 400],
+      ['invalid captions', packInput('weibo', [placement(100)], { title: '标题', body: '正文', captions: 1 }), 400],
+      ['WeChat has no text', packInput('wechat_article', [placement(100)], { title: '标题', body: '正文' }), 400],
+      ['31 social positions', packInput('xiaohongshu', Array.from({ length: 31 }, () => placement(100)), texts), 413],
+      ['1001 WeChat positions', packInput('wechat_article', Array.from({ length: 1001 }, () => placement(100))), 413],
+      ['one UTF-8 byte over the combined limit', packInput('weibo', [placement(100)], { ...texts, captions: 'x' }), 413],
+    ];
+    const reads = f.storageReads.length;
+    for (const [label, body, status] of cases) {
+      const response = await f.post(ticketEndpoint, body);
+      assert.equal(response.status, status, label);
+      assert.equal((await response.json()).ticket, undefined, label);
+    }
+    assert.equal(f.storageReads.length, reads);
+    const { ticket } = await issuePack(f, social);
+    const { zip, names } = await readTicketZip(f, ticket);
+    const pictures = names.filter(name => name.startsWith('图片/'));
+    assert.equal(pictures.length, 30);
+    assert.equal(pictures.at(-1), '图片/30.jpg');
+    assert.deepEqual(await zip.file('正文.txt').async('nodebuffer'), Buffer.from(texts.body, 'utf8'));
+  });
+
+  await t.test('native article tickets fail closed before storage on expiry or permission changes', async t => {
+    const body = packInput('wechat_article', [placement(100, 'display'), placement(100)]);
+    const blocked = await f.post(ticketEndpoint, packInput('wechat_article', [placement(201)]));
+    assert.equal(blocked.status, 404);
+    assert.equal((await blocked.json()).ticket, undefined);
+    const wrongUnit = await f.post(ticketEndpoint, packInput('wechat_article', [placement(101)]), 24);
+    assert.equal(wrongUnit.status, 404);
+
+    const expired = await issuePack(f, body);
+    const afterExpiry = Date.now() + (expired.expiresInSeconds + 2) * 1000;
+    const reads = f.storageReads.length;
+    const clock = t.mock.method(Date, 'now', () => afterExpiry);
+    try {
+      const response = await f.get(ticketDownload(expired.ticket));
+      assert.equal(response.status, 410);
+    } finally { clock.mock.restore(); }
+
+    const revokedRole = await issuePack(f, body);
+    f.sqlite.exec("DELETE FROM role_permissions WHERE role='viewer' AND permission='photos.view'");
+    try {
+      assert.equal((await f.get(ticketDownload(revokedRole.ticket))).status, 403);
+    } finally { f.sqlite.exec("INSERT INTO role_permissions VALUES ('viewer','photos.view')"); }
+
+    const revokedUnit = await issuePack(f, body);
+    f.sqlite.exec("UPDATE organization_unit_memberships SET removed_at='now' WHERE unit_id=23 AND user_id=7");
+    try {
+      assert.equal((await f.get(ticketDownload(revokedUnit.ticket))).status, 403);
+    } finally { f.sqlite.exec('UPDATE organization_unit_memberships SET removed_at=NULL WHERE unit_id=23 AND user_id=7'); }
+
+    const reassigned = await issuePack(f, body);
+    f.sqlite.exec('UPDATE photos SET project_id=2 WHERE id=100');
+    try {
+      assert.equal((await f.get(ticketDownload(reassigned.ticket))).status, 404);
+    } finally { f.sqlite.exec('UPDATE photos SET project_id=1 WHERE id=100'); }
+
+    const revokedSession = await issuePack(f, body);
+    f.sqlite.exec('UPDATE iam_user_state SET disabled=1 WHERE user_id=7');
+    try {
+      assert.equal((await f.get(ticketDownload(revokedSession.ticket))).status, 401);
+    } finally { f.sqlite.exec('UPDATE iam_user_state SET disabled=0 WHERE user_id=7'); }
+    assert.equal(f.storageReads.length, reads);
   });
 });

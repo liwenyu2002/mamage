@@ -6,7 +6,7 @@ const router = express.Router();
 const { pool, buildInternalMediaUrl } = require('../db');
 const fs = require('fs');
 const crypto = require('crypto');
-const { populateReqUserFromAuthIfPresent } = require('../lib/request_user');
+const { bearerUserId, populateReqUserFromAuthIfPresent } = require('../lib/request_user');
 const fetch = require('node-fetch');
 const { Transform } = require('stream');
 const keys = require('../config/keys');
@@ -85,6 +85,11 @@ const videoDownloads = createVideoDownloads({
 const { createSharedStore } = require('../lib/shared_runtime_state');
 const { coordinator, distributed } = require('../lib/distributed_runtime');
 const zipDownloadTickets = createSharedStore('zip-ticket');
+const {
+  parseArticlePack, createArticleTicket, isArticleTicket, articleTicketKey, sealArticleTicket, openArticleTicket,
+  articleSources, createArticlePackReader, streamArticlePack,
+} = require('../lib/article_photo_pack');
+const openArticlePackMedia = createArticlePackReader(ZIP_REMOTE_TIMEOUT_MS);
 const DIRECT_STORAGE_READ_ENABLED = String(process.env.DIRECT_STORAGE_READ_ENABLED || '1').trim() !== '0';
 const DIRECT_STORAGE_ALLOWED_HOSTS = new Set(String(
   process.env.DIRECT_STORAGE_ALLOWED_HOSTS || '10.100.83.67,10.100.65.147'
@@ -917,9 +922,34 @@ function readZipIds(req, res) {
   }
 }
 
+async function issueArticleZipTicket(req, res, ids) {
+  res.set('Cache-Control', 'private, no-store');
+  try {
+    const pack = parseArticlePack(req.body.articlePack, ids, req.body.photoIds);
+    if (req.body.videoOnly === true || (req.body.zipName != null && typeof req.body.zipName !== 'string')) {
+      return res.status(400).json({ error: 'INVALID_ARTICLE_PACK' });
+    }
+    const { unitId, revision } = await articleSources(pool, req, ids, pack);
+    const ticket = createArticleTicket();
+    const issuedAt = Date.now();
+    const entry = {
+      issuedAt, expiresAt: issuedAt + ZIP_TICKET_TTL_MS,
+      userId: req.user.id, organizationId: req.user.organization_id, unitId,
+      ids, revision, pack, filename: archiveName([], req.body.zipName),
+    };
+    await zipDownloadTickets.pruneExpired();
+    await zipDownloadTickets.set(articleTicketKey(ticket), sealArticleTicket(ticket, entry, JWT_SECRET));
+    return res.json({ ticket, expiresInSeconds: Math.floor(ZIP_TICKET_TTL_MS / 1000), articlePack: true });
+  } catch (error) {
+    if (sendWorkspaceError(res, error)) return;
+    return res.status(500).json({ error: 'INTERNAL_ERROR' });
+  }
+}
+
 router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) => {
   const ids = readZipIds(req, res);
   if (!ids) return;
+  if (Object.hasOwn(req.body, 'articlePack')) return issueArticleZipTicket(req, res, ids);
   try {
     await requirePhotosAccess(req, ids, 'read');
   } catch (err) {
@@ -928,9 +958,7 @@ router.post('/zip-ticket', requirePermission('photos.view'), async (req, res) =>
   }
 
   const now = Date.now();
-  for (const [key, entry] of await zipDownloadTickets.entries()) {
-    if (!entry || entry.expiresAt <= now) await zipDownloadTickets.delete(key);
-  }
+  await zipDownloadTickets.pruneExpired();
   const ticket = crypto.randomBytes(24).toString('base64url');
   await zipDownloadTickets.set(ticket, {
     issuedAt: now,
@@ -1076,10 +1104,48 @@ router.get('/zip-direct/:jobId', requirePermission('photos.view'), async (req, r
   }
 });
 
+async function redeemArticleZipTicket(req, res, next, ticket) {
+  res.set('Cache-Control', 'private, no-store');
+  res.set('Referrer-Policy', 'no-referrer');
+  if (req.method === 'HEAD') return res.set('Allow', 'GET').status(405).end();
+  try {
+    let bearerId;
+    if (req.get('authorization')) bearerId = bearerUserId(req);
+    const stored = await zipDownloadTickets.consume(articleTicketKey(ticket));
+    if (!stored) return res.status(401).json({ error: 'DOWNLOAD_TICKET_REQUIRED' });
+    if (stored.expiresAt <= Date.now()) return res.status(410).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
+    const entry = openArticleTicket(ticket, stored.sealed, JWT_SECRET);
+    if (!entry || entry.expiresAt <= Date.now()) return res.status(410).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
+    const user = await currentMediaUser(entry.userId, entry.issuedAt);
+    if (!user || Number(user.organization_id) !== Number(entry.organizationId) ||
+        (bearerId != null && Number(bearerId) !== Number(user.id))) {
+      return res.status(401).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
+    }
+    const unit = entry.unitId ?? 'legacy';
+    const requested = req.get('x-mamage-unit-id');
+    if (requested && requested !== unit) return res.status(403).json({ error: 'UNIT_FORBIDDEN' });
+    req.user = user;
+    req.headers['x-mamage-unit-id'] = unit;
+    res.locals.articleZipTicket = entry;
+    return next();
+  } catch (error) {
+    if (error.status === 401) return res.status(401).json({ error: 'DOWNLOAD_TICKET_REQUIRED' });
+    if (error.code === 'RUNTIME_STATE_BUSY' || error.message === 'RUNTIME_STATE_BUSY') {
+      return res.status(409).json({ error: 'RUNTIME_STATE_BUSY' });
+    }
+    return res.status(500).json({ error: 'INTERNAL_ERROR' });
+  }
+}
+
 // An authenticated client exchanges its short-lived ticket for a native download.
 router.get('/zip', async (req, res, next) => {
   if (req.query?.shareCode) return res.status(403).json({ error: 'PUBLIC_BULK_DOWNLOAD_DISABLED' });
+  if (Object.hasOwn(req.body || {}, 'articlePack') ||
+      Object.keys(req.query || {}).some(key => key === 'articlePack' || key.startsWith('articlePack[') || key.startsWith('articlePack.'))) {
+    return res.status(400).json({ error: 'INVALID_ARTICLE_PACK' });
+  }
   const ticket = req.query && req.query.ticket ? String(req.query.ticket).trim() : '';
+  if (isArticleTicket(ticket)) return redeemArticleZipTicket(req, res, next, ticket);
   const entry = ticket ? await zipDownloadTickets.consume(ticket) : null;
   if (!entry) return res.status(401).json({ error: 'DOWNLOAD_TICKET_REQUIRED' });
   if (entry.expiresAt <= Date.now()) return res.status(410).json({ error: 'DOWNLOAD_TICKET_EXPIRED' });
@@ -1095,10 +1161,28 @@ router.get('/zip', async (req, res, next) => {
 
 router.post('/zip', (req, res, next) => {
   if (req.body?.shareCode) return res.status(403).json({ error: 'PUBLIC_BULK_DOWNLOAD_DISABLED' });
+  if (Object.hasOwn(req.body || {}, 'articlePack')) return res.status(400).json({ error: 'INVALID_ARTICLE_PACK' });
   return requirePermission('photos.view')(req, res, next);
 }, handleZipRequest);
 
+async function downloadArticleZip(req, res, entry) {
+  try {
+    const { photos, revision } = await articleSources(pool, req, entry.ids, entry.pack, entry.unitId);
+    if (revision !== entry.revision) return res.status(409).json({ error: 'ZIP_SELECTION_CHANGED' });
+    return await streamArticlePack(res, {
+      photos, texts: entry.pack.texts, filename: entry.filename,
+      reserve: videoDownloads.reserve, openMedia: openArticlePackMedia, maxBytes: ZIP_MAX_REMOTE_BYTES,
+    });
+  } catch (error) {
+    if (res.destroyed) return;
+    if (res.headersSent) return res.destroy();
+    if (sendWorkspaceError(res, error)) return;
+    return res.status(500).json({ error: 'INTERNAL_ERROR' });
+  }
+}
+
 async function handleZipRequest(req, res) {
+  if (res.locals.articleZipTicket) return downloadArticleZip(req, res, res.locals.articleZipTicket);
   try {
     const ids = readZipIds(req, res);
     if (!ids) return;
