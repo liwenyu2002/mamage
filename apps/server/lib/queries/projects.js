@@ -252,17 +252,20 @@ async function listProjectPreviewPhotos(db, { projectIds, orgId, workspace, late
   const columns = 'p.id, p.project_id AS projectId, p.url, p.thumb_url AS thumbUrl, p.tags, p.type, p.created_at';
   const where = `${scope.sql} AND ${mediaTypeWhere('image')}`;
   try {
+    // Keep the window result narrow. Only join the latest photos and each
+    // album's winning cover back to their full preview fields.
     const [rows] = await db.query(`
-      SELECT ranked.id, ranked.projectId, ranked.url, ranked.thumbUrl, ranked.tags, ranked.type, ranked.created_at
+      SELECT ${columns}
       FROM (
-        SELECT ${columns},
+        SELECT p.id,
           ROW_NUMBER() OVER (PARTITION BY p.project_id ORDER BY p.created_at DESC, p.id DESC) AS latestRank,
           ROW_NUMBER() OVER (PARTITION BY p.project_id
             ORDER BY (${group.sql}) DESC, (${pick.sql}) DESC, p.created_at DESC, p.id DESC) AS coverRank
         FROM photos p WHERE ${where}
       ) ranked
+      JOIN photos p ON p.id = ranked.id
       WHERE ranked.latestRank <= ? OR ranked.coverRank = 1
-      ORDER BY ranked.projectId ASC, ranked.created_at DESC, ranked.id DESC`,
+      ORDER BY p.project_id ASC, p.created_at DESC, p.id DESC`,
     [...group.params, ...pick.params, ...scope.params, limit]);
     return rows || [];
   } catch (error) {

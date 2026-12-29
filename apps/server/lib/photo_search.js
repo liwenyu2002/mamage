@@ -357,7 +357,9 @@ async function searchPhotos(options = {}) {
   await notify({ type: 'status', phase: localIntent ? 'searching' : 'understanding' });
   const interpreted = filenameQuery
     ? { plan: normalizePhotoSearchPlan({ mustTerms: [query], termGroups: [[query]] }, query), aiUsed: false, cached: false, fallbackReason: null }
-    : await interpretPhotoSearch(query, { enableAi: options.enableAi !== false && !localIntent, selection: Boolean(options.collegeWindow) });
+    : await interpretPhotoSearch(query, {
+      enableAi: options.enableAi !== false && !localIntent, selection: Boolean(options.collegeWindow), signal: options.signal,
+    });
   checkActive();
   const plan = filenameQuery
     ? { ...interpreted.plan, unknownPeople: [], identityUncertain: false, faceSearchUnavailable: false }

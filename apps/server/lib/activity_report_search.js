@@ -1,5 +1,5 @@
 const dao = require('./queries/activity_assets');
-const { personPhotos, preparedPhotos } = require('./queries/activity_report_search');
+const { personPhotos, preparedPhotos, reportGalleries } = require('./queries/activity_report_search');
 const { canViewPhotos } = require('./queries/activity_person');
 const { getFacePermissions } = require('./face_access');
 const { workspacePermission, unitRoleAllows } = require('./access_policy');
@@ -8,6 +8,9 @@ const { hash, parsed } = require('./wechat_monitor_content');
 const { loadArchives } = require('./activity_article_archive');
 const { prepareArticle } = require('./activity_report_images');
 const { articleScopeKey, articleMatchKey, sectionManifests } = require('./activity_photo_lookup');
+
+// Bound the number of full gallery inventories held at once.
+const GALLERY_BATCH = 8;
 
 async function canSearchPeople(db, { workspace: w, scope }) {
   if (w.ownPhotosOnly || !workspacePermission(w, 'ai.generate', false) ||
@@ -98,9 +101,32 @@ async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
   const articles = new Map(candidates.map(row => [row.id, row]));
   await loadArchives(db, ctx, [...articles.values()], { persist: false, matchVersion: true });
 
-  const hits = new Map();
+  const hits = new Map(), pending = new Map(), pendingIds = new Set();
+  async function verifyBatch() {
+    if (!pending.size) return;
+    const sections = new Map();
+    for (const [id, rows] of pending) sections.set(id, [...new Set(rows.map(row => row.sectionId))]);
+    const galleries = pending.size > 1 ? await reportGalleries(db, ctx.workspace, sections) : null;
+    for (const [albumId, rows] of pending) {
+      const entry = entries.get(albumId);
+      const gallery = galleries?.get(albumId) ??
+        await dao.albumThumbnails(db, ctx.workspace, albumId, sections.get(albumId));
+      const manifest = sectionManifests(gallery);
+      for (const row of rows) {
+        if (row.manifest !== manifest(row.sectionId) || entry.expiresAt <= Date.now()) continue;
+        const reviewed = reviewedPhotos.has(row.photoId);
+        if (reviewed || !hits.has(row.id)) hits.set(row.id, { photoId: row.photoId, imageKey: row.imageKey, names, reviewed });
+      }
+    }
+    pending.clear();
+    pendingIds.clear();
+  }
+
   for (const [albumId, group] of Map.groupBy(candidates, row => row.projectId)) {
+    // Resolve an earlier copy first so a reviewed hit still skips later albums.
+    if (pending.size === GALLERY_BATCH || group.some(row => pendingIds.has(row.id))) await verifyBatch();
     const entry = entries.get(albumId);
+    if (!entry) continue;
     const valid = [];
     for (const [id, rows] of Map.groupBy(group, row => row.id)) {
       if (hits.get(id)?.reviewed) continue;
@@ -108,18 +134,10 @@ async function verifiedHits(db, ctx, query, legacyBodies, projectId, terms) {
       if (match) valid.push(match);
     }
     if (!valid.length) continue;
-    // As in single-article delivery, the ordered media manifest, not just
-    // a revision hint, must still match. No thumbnail bytes are read.
-    const sections = [...new Set(valid.map(row => row.sectionId))];
-    const gallery = await dao.albumThumbnails(db, ctx.workspace, albumId, sections);
-    const manifest = sectionManifests(gallery);
-    for (const row of valid) {
-      if (row.manifest === manifest(row.sectionId) && entry.expiresAt > Date.now()) {
-        const reviewed = reviewedPhotos.has(row.photoId);
-        if (reviewed || !hits.has(row.id)) hits.set(row.id, { photoId: row.photoId, imageKey: row.imageKey, names, reviewed });
-      }
-    }
+    pending.set(albumId, valid);
+    for (const row of valid) pendingIds.add(row.id);
   }
+  await verifyBatch();
   return hits;
 }
 

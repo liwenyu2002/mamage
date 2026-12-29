@@ -13,6 +13,7 @@ const TOP = 5;
 const MIN_CORRELATION = .58;
 const CACHE_LIMIT = 6200;
 const CACHE_TTL = 5 * 60 * 1000;
+const descriptorKey = (scope, photo) => hash([scope, photo.id, photo.thumbUrl]);
 
 function illustrations(blocks) {
   const urls = new Set();
@@ -134,15 +135,18 @@ function createRelatedMatcher(deps = {}) {
   // Only successful 400-float descriptors survive the job (~9.5 MiB at capacity).
   // Never reuse a previous manifest, ranking, thumbnail or failed read.
   async function descriptor(scope, photo, signal) {
-    const key = hash([scope, photo.id, photo.thumbUrl]);
+    // A replacement can keep its thumbnail URL. Reuse the same cache slot
+    // so a new revision won't evict an unrelated photo in a full album.
+    const key = descriptorKey(scope, photo);
+    const { mediaVersion } = photo;
     const entry = cache.get(key);
-    if (entry?.expires > now()) return entry.vector;
+    if (entry?.expires > now() && entry.mediaVersion === mediaVersion) return entry.vector;
     cache.delete(key);
     try {
       const vector = await thumbnail(photo, signal, bytes => extract(bytes, false));
       if (!vector || signal?.aborted) return null;
       if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value);
-      cache.set(key, { vector, expires: now() + CACHE_TTL });
+      cache.set(key, { vector, mediaVersion, expires: now() + CACHE_TTL });
       return vector;
     } catch (error) {
       if (error?.code === 'PHOTO_READ_BUSY') throw error;
@@ -178,7 +182,8 @@ function createRelatedMatcher(deps = {}) {
           const data = await thumbnail(photo, signal, reduce);
           return { id: photo.id, section: photo.sectionId ?? null, data };
         } catch (error) {
-          cache.delete(hash([scope, photo.id, photo.thumbUrl]));
+          const key = descriptorKey(scope, photo);
+          if (cache.get(key)?.mediaVersion === photo.mediaVersion) cache.delete(key);
           if (error?.code === 'PHOTO_READ_BUSY') throw error;
           return null;
         }

@@ -22,8 +22,9 @@ function pollState(row, fingerprint, now) {
   const nextRun = Number(baseNewer ? row.baseNext : row.nextRun) || 0;
   const lastPhoto = baseNewer ? row.basePhoto : row.lastPhoto;
   const approvalAt = Number(row.approvalAt) || 0;
-  const photoChanged = lastSuccess > 0 && Boolean(row.photoChanged);
   const noQuery = flags === NO_QUERY;
+  // A skipped first poll has a photo cursor but no success. More photos can enable date search.
+  const photoChanged = (lastSuccess > 0 || noQuery) && Boolean(row.photoChanged);
   const baseReserved = sameBase && Number(row.baseFailures) % NO_QUERY >= ATTEMPT_PENDING && row.baseNext > now;
   const boundReserved = same && Number(row.failures) % NO_QUERY >= ATTEMPT_PENDING && row.nextRun > now;
   const available = (!lastSuccess || lastSuccess <= now - MIN_POLL_MS) && !baseReserved && !boundReserved;

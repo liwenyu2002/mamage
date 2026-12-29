@@ -56,19 +56,20 @@ function createProjectPreviewReader(db, now = Date.now) {
     if (cached && cached.expires > now()) return cached.value;
     if (inFlight.has(key)) return inFlight.get(key);
     const promise = (async () => {
-      // Sample across the whole album, with extra recent frames. Only sampled
-      // photos have their vectors loaded, even for albums with thousands of photos.
+      // Sample IDs across the whole album, with extra recent frames. Keep
+      // preview paths out of the window result until the sample is selected.
       const [rows] = await db.query(`
-        SELECT id, url, thumbUrl FROM (
-          SELECT id, url, thumb_url AS thumbUrl,
-            ROW_NUMBER() OVER (ORDER BY created_at DESC, id DESC) AS position,
+        SELECT p.id, p.url, p.thumb_url AS thumbUrl FROM (
+          SELECT p.id,
+            ROW_NUMBER() OVER (ORDER BY p.created_at DESC, p.id DESC) AS position,
             COUNT(*) OVER () AS total
           FROM photos p WHERE p.project_id = ? AND p.organization_id <=> ?
-            ${photographerId == null ? '' : 'AND photographer_id = ?'}
+            ${photographerId == null ? '' : 'AND p.photographer_id = ?'}
             AND ${mediaTypeWhere('image')}
         ) sampled
-        WHERE position <= 24 OR MOD(position - 1, GREATEST(1, CEIL(total / 120))) = 0
-        ORDER BY position LIMIT ?`, [projectId, organizationId, ...(photographerId == null ? [] : [photographerId]), CANDIDATE_LIMIT]);
+        JOIN photos p ON p.id = sampled.id
+        WHERE sampled.position <= 24 OR MOD(sampled.position - 1, GREATEST(1, CEIL(sampled.total / 120))) = 0
+        ORDER BY sampled.position LIMIT ?`, [projectId, organizationId, ...(photographerId == null ? [] : [photographerId]), CANDIDATE_LIMIT]);
       let embeddings = [];
       if (rows.length) {
         [embeddings] = await db.query(`SELECT photo_id, embedding FROM ai_image_embeddings

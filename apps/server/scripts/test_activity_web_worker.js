@@ -588,6 +588,40 @@ test('losing album access while reading the publisher prevents a subsequent veri
   assert.equal(verified, 1);
 });
 
+test('an album without a first query wakes once when new photos enable date search', async t => {
+  const { db, sqlite } = pollDatabase();
+  t.after(() => sqlite.close());
+  sqlite.exec("UPDATE projects SET name='活动'; UPDATE photos SET thumb_url='one'");
+  const query = db.query;
+  db.query = async (sql, args) => {
+    if (sql.startsWith('WITH numbered AS')) {
+      return [sqlite.prepare('SELECT id,thumb_url AS thumbUrl FROM photos WHERE project_id=?').all(args[0])];
+    }
+    if (sql.startsWith('WITH distinctPhotos AS')) return [[]];
+    return query(sql, args);
+  };
+  const scopes = new Map([['10:20', { organization: config.organization, dailyLimit: 5 }]]);
+  const search = t.mock.fn(async () => []);
+  const first = Date.parse('2026-06-04T01:00:00Z');
+  const run = minutes => runBatch({ db, scopes, clock: () => first + minutes * 60000, provider: { search } });
+  const poll = () => sqlite.prepare('SELECT * FROM activity_web_polls').get();
+
+  assert.equal((await run(0)).searched, 0);
+  assert.equal(poll().last_success, 0);
+  assert.equal(poll().quota_used, 0);
+  sqlite.exec("INSERT INTO photos(id,project_id,thumb_url) VALUES (2,1,'two')");
+  assert.equal((await run(5)).searched, 0);
+  assert.equal(poll().quota_used, 0);
+  assert.deepEqual(await targets(db, '10:20', scopes.get('10:20'), { now: first + 6 * 60000, limit: 3 }), [],
+    'an insufficient update should not occupy the next batch');
+  sqlite.exec("INSERT INTO photos(id,project_id,thumb_url) VALUES (3,1,'three')");
+  assert.equal((await run(10)).searched, 1);
+  assert.match(search.mock.calls[0].arguments[0], /海岚大学 2026年6月1日/);
+  assert.equal((await run(15)).searched, 0);
+  assert.equal(search.mock.callCount(), 1);
+  assert.equal(poll().quota_used, 1);
+});
+
 test('a charged interruption survives a restart and new photos until the 12h floor', async () => {
   const { db, sqlite } = pollDatabase();
   const settings = { organization: config.organization, dailyLimit: 5 };

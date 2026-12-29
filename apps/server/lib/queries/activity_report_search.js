@@ -1,4 +1,5 @@
 const { projectListScope } = require('../workspace_access');
+const { photoOwnerFilter } = require('../access_policy');
 const { PROTECTED_FEEDBACK_KINDS_SQL } = require('../face_result_policy');
 const { mediaTypeWhere } = require('./photos');
 
@@ -41,6 +42,43 @@ async function preparedPhotos(db, keys) {
     FROM runtime_state WHERE namespace='activity-prepared-photos' AND state_key IN (?) AND expires_at>?`,
   [keys, Date.now()]);
   return rows;
+}
+
+const MAX_BATCH_ROWS = 4096;
+
+// Keep each album's section filter local. Only the four ordered fields used by
+// albumThumbnails belong in the worker's manifest, never the grouping key.
+async function reportGalleries(db, workspace, sectionsByProject) {
+  const owner = photoOwnerFilter(workspace, 'p');
+  const params = [workspace.orgId, workspace.unitId, ...owner.params];
+  const filters = [];
+  for (const [projectId, sections] of sectionsByProject) {
+    params.push(projectId);
+    if (sections.includes(null)) filters.push('p.project_id=?');
+    else {
+      filters.push('(p.project_id=? AND p.timeline_section_id IN (?))');
+      params.push(sections);
+    }
+  }
+  const [rows] = await db.query(`SELECT p.project_id AS projectId, p.id, p.thumb_url AS thumbUrl,
+      p.timeline_section_id AS sectionId, CAST(p.activity_media_version AS CHAR) AS mediaRevision
+    FROM photos p WHERE p.organization_id=? AND p.unit_id <=> ?${owner.sql}
+      AND (${filters.join(' OR ')}) AND ${mediaTypeWhere('image')}
+    ORDER BY p.project_id, p.id LIMIT ${MAX_BATCH_ROWS + 1}`, params);
+  // Rows are ordered by album. Only the album at the cutoff can be
+  // incomplete. Keep earlier albums to avoid reading their URLs twice.
+  const overflow = rows.length > MAX_BATCH_ROWS;
+  const cutoff = overflow ? rows[MAX_BATCH_ROWS].projectId : null;
+  const galleries = new Map();
+  for (const { projectId, ...photo } of rows) {
+    if (overflow && projectId === cutoff) break;
+    if (!galleries.has(projectId)) galleries.set(projectId, []);
+    galleries.get(projectId).push(photo);
+  }
+  if (!overflow) {
+    for (const id of sectionsByProject.keys()) if (!galleries.has(id)) galleries.set(id, []);
+  }
+  return galleries;
 }
 
 // Some WeChat copies flatten adjacent credit blocks onto a single line.
@@ -98,4 +136,4 @@ function captionPreview(terms) {
   };
 }
 
-module.exports = { personPhotos, preparedPhotos, bodyMatches, captionPreview };
+module.exports = { personPhotos, preparedPhotos, reportGalleries, bodyMatches, captionPreview };

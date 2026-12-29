@@ -209,6 +209,27 @@ test('cache keys include scope, photo ID and thumbnail URL, and successful entri
   assert.equal(reads, 8);
 });
 
+test('a media revision at the same thumbnail URL refreshes only one descriptor in a full cache', async () => {
+  const input = job([1, 2], [album(101, range(6200))]);
+  const replaced = input.albums[0].photos[1];
+  replaced.mediaVersion = '1';
+  const extracted = [];
+  const match = createRelatedMatcher({ ...fake,
+    readThumbnail: p => p.mediaVersion === '1' ? Buffer.from('3') : fake.readThumbnail(p),
+    feature(bytes, illustration) {
+      if (!illustration) extracted.push(Number(bytes));
+      return fake.feature(bytes);
+    },
+  });
+  assert.deepEqual(await match(input), []);
+  extracted.length = 0;
+  replaced.mediaVersion = '2';
+  const expected = [{ projectId: 101, photoIds: [1, 2] }];
+  assert.deepEqual(await match(input), expected);
+  assert.deepEqual(await match(input), expected);
+  assert.deepEqual(extracted, [2]);
+});
+
 test('isolates missing and stalled reads, then retries them on the next job', { timeout: 3000 }, async () => {
   const input = job(range(6), [album(101, range(6))]);
   let failing = true, timedOut, attempts = 0;

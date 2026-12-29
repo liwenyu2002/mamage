@@ -594,6 +594,8 @@ router.get('/search', async (req, res) => {
   const authorizedAt = Date.now();
   let telemetryContext = null;
   let stream = null;
+  let jsonController;
+  const cancelJson = () => jsonController.abort();
   try {
     await populateReqUserFromAuthIfPresent(req);
     const userId = req && req.user && req.user.id ? Number(req.user.id) : null;
@@ -634,13 +636,20 @@ router.get('/search', async (req, res) => {
     if (pollId !== undefined && (typeof pollId !== 'string' || !Number.isSafeInteger(visualPollPersonId) || visualPollPersonId <= 0)) {
       return res.status(400).json({ error: 'invalid visualPollPersonId' });
     }
+    if (res.destroyed) return;
     telemetryContext = { authorized: true, demo: isDemoRequest(req), q: req.query.q, page: req.query.page,
       orgId, userId, unitId: scopedProject ? scopedProject.unit_id : workspace.unitId, projectId, smart };
     if (req.query.stream === '1') {
       stream = createPhotoSearchStream(res);
       await stream.send({ type: 'status', phase: 'starting' });
+    } else {
+      jsonController = new AbortController();
+      res.once('close', cancelJson);
+      res.once('error', cancelJson);
     }
+    const signal = stream?.signal ?? jsonController.signal;
     const result = await runPhotoSearch({
+      signal,
       mediaType,
       q: req.query.q || '',
       page: req.query.page,
@@ -662,12 +671,13 @@ router.get('/search', async (req, res) => {
       // 公开演示口禁用付费模型，登录用户显式 smart=1 才调用；无论如何都有增强检索兜底。
       enableAi: Boolean(userId && smart && await allowAiSearchForUser(userId)),
       ...(stream ? {
-        signal: stream.signal, onProgress: stream.send, snapshot, visualPollPersonId,
+        onProgress: stream.send, snapshot, visualPollPersonId,
         revalidateScope: () => revalidateSearchScope(req, {
           workspace, project: scopedProject, searchScope, faceSearchAllowed, startedAt: authorizedAt,
         }),
       } : {}),
     });
+    if (signal.aborted) return;
     if (stream && visualPollPersonId) {
       stream.endSnapshot(result);
     } else if (stream) {
@@ -677,7 +687,7 @@ router.get('/search', async (req, res) => {
     } else res.json(result);
     recordSearchTelemetry({ ...telemetryContext, result, durationMs: performance.now() - startedAt });
   } catch (err) {
-    if (stream?.signal.aborted) return;
+    if (res.destroyed || stream?.signal.aborted || jsonController?.signal.aborted) return;
     if (!stream && sendWorkspaceError(res, err)) return;
     if (telemetryContext) recordSearchTelemetry({ ...telemetryContext,
       errorCode: /TIMEOUT|TIMEDOUT/.test(String(err?.code || '')) ? 'SEARCH_TIMEOUT' : 'SEARCH_FAILED',
@@ -690,7 +700,13 @@ router.get('/search', async (req, res) => {
         stream.end();
       } catch { }
     } else res.status(500).json({ error: 'Internal server error' });
-  } finally { stream?.dispose(); }
+  } finally {
+    stream?.dispose();
+    if (jsonController) {
+      res.off('close', cancelJson);
+      res.off('error', cancelJson);
+    }
+  }
 });
 
 router.get('/album-transfer-targets', requirePermission('photos.view'), async (req, res) => {

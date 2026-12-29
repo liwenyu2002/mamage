@@ -1,0 +1,122 @@
+const assert = require('node:assert/strict');
+const { afterEach, test } = require('node:test');
+const { EventEmitter } = require('node:events');
+const { setImmediate: nextTurn } = require('node:timers/promises');
+
+function stub(name, exports) {
+  const id = require.resolve(name);
+  require.cache[id] = { id, filename: id, loaded: true, exports };
+}
+
+process.env.AI_TEXT_API_KEY = 'offline-test';
+process.env.AI_TEXT_BASE_URL = 'https://search-fixture.invalid/v1';
+process.env.AI_SEARCH_MAX_INFLIGHT = '1';
+process.env.MAMAGE_DISTRIBUTED_RUNTIME = '0';
+const requests = [];
+const events = [];
+const sql = [];
+afterEach(() => {
+  for (const request of requests.splice(0)) request.finish('结束');
+  sql.length = events.length = 0;
+});
+
+// Deliberately let the provider finish after cancellation to exercise late completions.
+stub('openai', { OpenAI: class {
+  constructor() {
+    this.chat = { completions: { create: (_, { signal }) => new Promise(resolve => {
+      const finish = term => resolve({ choices: [{ message: { content: JSON.stringify({ mustTerms: [term] }) } }] });
+      requests.push({ signal, finish });
+    }) } };
+  }
+} });
+const { interpretPhotoSearch } = require('../lib/ai_photo_search');
+
+test('cancelled model work counts against concurrency until settled, with no stale result on retry', async () => {
+  const query = '舞台上正在排练节目';
+  const controller = new AbortController();
+  const first = interpretPhotoSearch(query, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(first, { name: 'AbortError' });
+  assert.equal(requests[0].signal.aborted, true);
+  const attempts = [query, '舞台上的主持人合照', query].map(q => interpretPhotoSearch(q));
+  assert.equal(requests.length, 1);
+  for (const result of await Promise.all(attempts)) assert.equal(result.fallbackReason, 'busy');
+  requests[0].finish('旧结果');
+  await nextTurn();
+  const retry = interpretPhotoSearch(query);
+  const shared = interpretPhotoSearch(query);
+  assert.equal(requests.length, 2);
+  requests[1].finish('排练');
+  for (const result of await Promise.all([retry, shared])) {
+    assert.deepEqual(result.plan.mustTerms, ['排练']);
+    assert.equal(result.cached, false);
+  }
+  await assert.rejects(interpretPhotoSearch(query, { signal: controller.signal }), { name: 'AbortError' });
+  assert.equal((await interpretPhotoSearch(query)).cached, true);
+});
+
+stub('../db', { pool: { query: async statement => { sql.push(statement); return [[{ total: 0 }]]; } } });
+stub('../config/keys', { JWT_SECRET: 'offline-test' });
+stub('../lib/cos_storage', { isConfigured: () => false });
+stub('../lib/media_access', { buildMediaUrl: value => value });
+stub('../lib/request_user', { populateReqUserFromAuthIfPresent: async () => {} });
+stub('../lib/permissions', { requirePermission: () => () => {}, hasPermissionForUserId: async () => true });
+stub('../lib/workspace_access', { resolveWorkspace: async () => ({ enabled: false, userId: 42, orgId: 2 }) });
+stub('../lib/face_access', { getFacePermissions: async () => ({ search: false }) });
+stub('../lib/search_telemetry', { recordSearchTelemetry: event => events.push(event) });
+const router = require('../routes/photos');
+const search = router.stack.find(layer => layer.route?.path === '/search').route.stack[0].handle;
+
+function runSearch(q, stream) {
+  const res = new EventEmitter();
+  res.set = res.flushHeaders = () => {};
+  res.write = () => true;
+  res.json = res.end = () => { res.sent = true; };
+  const req = { user: { id: 42, organization_id: 2 }, query: { q, smart: '1', stream }, get: () => undefined };
+  const done = search(req, res).then(() => { res.done = true; });
+  return { res, done };
+}
+
+test('stream and JSON callers disconnect independently without SQL, response or telemetry after close', async () => {
+  const q = '展会现场的灯光秀';
+  const stream = runSearch(q, '1');
+  const json = runSearch(q, '0');
+  await nextTurn();
+  assert.equal(requests.length, 1);
+  stream.res.emit('close');
+  await nextTurn();
+  assert.equal(stream.res.done, true);
+  assert.equal(requests[0].signal.aborted, false);
+  json.res.emit('close');
+  await nextTurn();
+  assert.equal(json.res.done, true);
+  assert.equal(requests[0].signal.aborted, true);
+  await Promise.all([stream.done, json.done]);
+  for (const { res } of [stream, json]) {
+    assert.equal(res.listenerCount('close'), 0);
+    assert.equal(res.listenerCount('error'), 0);
+    assert.equal(res.sent, undefined);
+  }
+  assert.deepEqual(sql, []);
+  assert.deepEqual(events, []);
+});
+
+test('cancelling one caller preserves the model result for an unsignalled caller and a JSON response', async () => {
+  const q = '图书馆门前的合影';
+  const pending = interpretPhotoSearch(q);
+  const controller = new AbortController();
+  const cancelled = interpretPhotoSearch(q, { signal: controller.signal });
+  controller.abort();
+  await assert.rejects(cancelled, { name: 'AbortError' });
+  assert.equal(requests[0].signal.aborted, false);
+  const json = runSearch(q, '0');
+  await nextTurn();
+  requests[0].finish('合影');
+  await json.done;
+  assert.equal(requests.length, 1);
+  assert.equal((await pending).aiUsed, true);
+  assert.equal(json.res.sent, true);
+  assert.equal(json.res.listenerCount('close'), 0);
+  assert.equal(json.res.listenerCount('error'), 0);
+  assert.equal(events.at(-1).result.search.aiUsed, true);
+});

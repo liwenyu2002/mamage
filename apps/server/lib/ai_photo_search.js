@@ -5,6 +5,8 @@ const CACHE_MAX = Math.max(20, Number(process.env.AI_SEARCH_CACHE_MAX || 300));
 const REQUEST_TIMEOUT_MS = Math.max(1500, Number(process.env.AI_SEARCH_TIMEOUT_MS || 7000));
 const cache = new Map();
 const inflight = new Map();
+// Aborted work can still be closing its connection after leaving the deduplication map.
+let activeRequests = 0;
 
 const MEDIA_TYPES = new Set(['all', 'image', 'video']);
 const QUALITY_TYPES = new Set(['any', 'recommended', 'medium', 'rejected']);
@@ -242,7 +244,7 @@ function cacheSet(key, value) {
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
-async function callSearchModel(query, selection, config) {
+async function callSearchModel(query, selection, config, signal) {
   const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
   const system = (selection ? [
     `你把高校展示照片的选图需求转成搜索条件。今天是北京时间 ${today}。仅输出精简 JSON，省略无条件的字段。`,
@@ -273,29 +275,53 @@ async function callSearchModel(query, selection, config) {
     ],
     temperature: 0.1,
     max_tokens: selection ? 1800 : 900,
-  }, { timeout, timeoutCode: 'AI_SEARCH_TIMEOUT', maxRetries: 0 });
+  }, { signal, timeout, timeoutCode: 'AI_SEARCH_TIMEOUT', maxRetries: 0 });
   if (!parsed) throw new Error('AI_SEARCH_INVALID_JSON');
   return { plan: normalizePhotoSearchPlan(parsed, query), model: config.model };
 }
 
+// A shared request belongs to all its callers, including those without a signal.
+function joinSearch(key, task, signal) {
+  task.waiters += 1;
+  if (!signal) return task.promise;
+  return new Promise((resolve, reject) => {
+    const cancel = () => {
+      if (--task.waiters === 0 && inflight.get(key) === task) {
+        inflight.delete(key);
+        task.controller.abort();
+      }
+      reject(signal.reason);
+    };
+    signal.addEventListener('abort', cancel, { once: true });
+    task.promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    if (signal.aborted) cancel();
+  });
+}
+
 async function interpretPhotoSearch(query, options = {}) {
-  const heuristic = heuristicPhotoSearchPlan(query);
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const local = fallbackReason => ({
+    plan: heuristicPhotoSearchPlan(query), aiUsed: false, cached: false, fallbackReason, model: null,
+  });
   if (!shouldUseAiPhotoSearch(query, options.enableAi !== false)) {
-    return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: null, model: null };
+    return local(null);
   }
 
   const cfg = textModelConfig(process.env.AI_SEARCH_MODEL);
-  if (!cfg.apiKey) {
-    return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: 'not_configured', model: null };
-  }
+  if (!cfg.apiKey) return local('not_configured');
   const selection = options.selection === true;
   const key = `v2:${selection ? 'selection' : 'search'}:${cfg.baseURL || 'default'}:${cfg.model}:${new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10)}:${String(query || '').trim().toLowerCase()}`;
   const cached = cacheGet(key);
   if (cached) return { ...cached, cached: true };
-  if (inflight.has(key)) return inflight.get(key);
-  if (inflight.size >= MAX_INFLIGHT) return { plan: heuristic, aiUsed: false, cached: false, fallbackReason: 'busy', model: null };
+  const pending = inflight.get(key);
+  if (pending) return joinSearch(key, pending, signal);
+  if (activeRequests >= MAX_INFLIGHT) return local('busy');
 
-  const task = callSearchModel(query, selection, cfg)
+  const heuristic = heuristicPhotoSearchPlan(query);
+  const task = { controller: new AbortController(), waiters: 0 };
+  activeRequests++;
+  task.promise = callSearchModel(query, selection, cfg, task.controller.signal)
     .then(({ plan, model }) => {
       // “仅此人物”属于明确且高风险的排他条件，模型漏字段时保留规则解析结果。
       const mergedPlan = { ...plan, peopleOnly: Boolean(plan.peopleOnly || heuristic.peopleOnly),
@@ -305,7 +331,7 @@ async function interpretPhotoSearch(query, options = {}) {
         quality: heuristic.quality !== 'any' ? heuristic.quality : plan.quality,
         sort: heuristic.sort !== 'relevance' ? heuristic.sort : plan.sort };
       const value = { plan: mergedPlan, aiUsed: true, cached: false, fallbackReason: null, model };
-      cacheSet(key, value);
+      if (!task.controller.signal.aborted) cacheSet(key, value);
       return value;
     })
     .catch((error) => ({
@@ -315,9 +341,12 @@ async function interpretPhotoSearch(query, options = {}) {
       fallbackReason: error?.message === 'AI_SEARCH_TIMEOUT' ? 'timeout' : 'model_failed',
       model: null,
     }))
-    .finally(() => inflight.delete(key));
+    .finally(() => {
+      activeRequests--;
+      if (inflight.get(key) === task) inflight.delete(key);
+    });
   inflight.set(key, task);
-  return task;
+  return joinSearch(key, task, signal);
 }
 
 function describePhotoSearchPlan(plan, matchedPeople = []) {
