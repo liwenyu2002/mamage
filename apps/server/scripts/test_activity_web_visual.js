@@ -113,6 +113,42 @@ test('blank image addresses never resolve to the article itself or consume a sam
   ]);
 });
 
+test('WeChat captions keep ceremony photos and deduplicate only identical URLs', () => {
+  const { articlesFor } = require('../lib/activity_web_illustrations');
+  const src = 'https://mmbiz.qpic.cn/mmbiz_jpg/album/640?wx_fmt=jpeg&';
+  const arrival = { type: 'image', url: src + 'id=1', alt: '学生代表前往年度表彰大会现场' };
+  const ceremony = { type: 'image', url: src + 'id=2' };
+  const blocks = [
+    arrival, arrival, ceremony, { type: 'caption', text: '校领导为新生佩戴校徽' },
+    { ...image(3), alt: '校徽' }, { ...image(4), alt: '往届学生佩戴校徽' },
+    image(5), { type: 'caption', text: '为新生佩戴校徽（资料图）' },
+  ];
+  const [article] = articlesFor([{ url: site + 'ceremony', blocks }], null, 16);
+  assert.deepEqual(article?.archive.blocks.map(b => b.url), [arrival.url, ceremony.url]);
+});
+
+test('English captions about sharing research keep the image without including share controls', () => {
+  const { articlesFor } = require('../lib/activity_web_illustrations');
+  const blocks = [
+    { ...image(1), alt: 'Students share their research at the annual meeting' },
+    { ...image(2), alt: 'Share' }, image('share@2x'), image('share-button'),
+    { ...image(3), caption: 'Share on WeChat' },
+  ];
+  const [article] = articlesFor([{ url: site + 'research', blocks }], null, 16);
+  assert.deepEqual(article?.archive.blocks.map(b => b.url), [image(1).url]);
+});
+
+test('bracketed decoration labels do not consume illustration slots', () => {
+  const { articlesFor } = require('../lib/activity_web_illustrations');
+  const blocks = [
+    { ...image(1), alt: '【LOGO】' }, { ...image(2), caption: '（QR Code）' },
+    image(3), { type: 'caption', text: '[divider]' }, { ...image(4), alt: ' 公众号LOGO ' },
+    { ...image(5), alt: '【现场合影】' }, { ...image(6), alt: '社团标志（Logo）设计大赛颁奖现场' },
+  ];
+  const [article] = articlesFor([{ url: site + 'ceremony', blocks }], null, 16);
+  assert.deepEqual(article.archive.blocks.map(b => b.url), [image(5).url, image(6).url]);
+});
+
 test('long articles keep the lead and group shot and sweep every interior slot on repeat visits', () => {
   const { articlesFor } = require('../lib/activity_web_illustrations');
   for (const [length, count] of [[29, 4], [29, 16], [6, 5], [10, 4], [60, 3], [3, 3]]) {

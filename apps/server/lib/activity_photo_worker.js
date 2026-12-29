@@ -41,7 +41,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
     if (active() && replenish) await replenish(active).catch(warn);
     // Keep only IDs from the existing pass. A hot album or a failing article
     // must not monopolize the one comparison batch allowed per sweep.
-    const candidates = [];
+    const remaining = [], first = [];
     let cursor = 0;
     while (active()) {
       const page = await targets(db, cursor);
@@ -55,13 +55,17 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
           await lookup.prepare({ scope, projectId }, withPhotos => withTransaction(db, async conn => {
             const input = await articles(conn, ctx, projectId, withPhotos);
             // One extra ID distinguishes a full final group from a page with more work.
-            if (unitId && projectId >= after.projectId && candidates.length <= RELATED_CHECKS) {
-              const ids = input.articles.filter(a => !a.unavailable &&
-                (projectId > after.projectId || a.id > after.assetId)).map(a => a.id).sort((a, b) => a - b);
-              for (const assetId of ids.slice(0, RELATED_CHECKS + 1 - candidates.length)) {
-                candidates.push({ projectId, assetId, orgId, unitId, reports: ctx.reports });
+            function collect(group, minId) {
+              if (!unitId || group.length > RELATED_CHECKS) return;
+              const ids = input.articles.filter(a => !a.unavailable && a.id > minId)
+                .map(a => a.id).sort((a, b) => a - b);
+              for (const assetId of ids.slice(0, RELATED_CHECKS + 1 - group.length)) {
+                group.push({ projectId, assetId, orgId, unitId, reports: ctx.reports });
               }
             }
+            if (projectId >= after.projectId) collect(remaining, projectId === after.projectId ? after.assetId : 0);
+            // The tail may have disappeared since the last sweep. Keep a bounded fallback.
+            if (projectId <= after.projectId && !remaining.length) collect(first, 0);
             return { ...input, readArchived };
           }));
         } catch (error) {
@@ -71,6 +75,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
       if (page.length < PAGE) break;
     }
     if (active()) await prepared.pruneExpired(128).catch(warn);
+    const candidates = remaining.length ? remaining : first;
     for (const candidate of candidates.slice(0, RELATED_CHECKS)) {
       if (!active()) return;
       after = candidate === candidates.at(-1)
@@ -79,9 +84,9 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
         if (await related.prepare(candidate, active)) return;
       } catch (error) { warn(error); }
     }
-    if (!candidates.length) after = START;
   }
   function sweep() {
+    if (stopped) return running || Promise.resolve();
     running ??= runSweep().finally(() => { running = null; });
     return running;
   }
@@ -91,8 +96,10 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
   }
   return {
     sweep,
-    start() {
-      if (timer || stopped) return;
+    start(leader = isLeader) {
+      if (timer || (stopped && running)) return;
+      isLeader = leader;
+      stopped = false;
       timer = setInterval(wake, INTERVAL);
       timer.unref();
       wake();
@@ -100,21 +107,22 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
     async stop() {
       stopped = true;
       clearInterval(timer);
+      timer = null;
       await running?.catch(() => {});
     },
   };
 }
 
 let instance;
-function start(isLeader) {
+function start(isLeader = () => true) {
   if (!instance) {
     const db = require('../db').pool;
     const enabled = !process.env.MAMAGE_DEV_SOCKET && process.env.ACTIVITY_INTEL_ENABLED === '1' &&
       process.env.ACTIVITY_WECHAT_ARCHIVE_ENABLED === '1';
     const replenish = enabled ? require('./activity_wechat_worker').createReplenisher({ db }) : null;
-    instance = createWorker({ db, isLeader, replenish });
+    instance = createWorker({ db, replenish });
   }
-  instance.start();
+  instance.start(isLeader);
 }
 
 module.exports = { createWorker, start, stop: () => instance?.stop() };

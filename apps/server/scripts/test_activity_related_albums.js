@@ -494,7 +494,7 @@ function photoWorkerFixture(t, ids, prune = async () => [{ affectedRows: 0 }]) {
     if (assetId) { checks.push(assetId); return []; }
     return ids.map(id => ({ id, eventId: 5, blocks: '[]' }));
   });
-  t.mock.method(assets, 'albumPhotoRevision', async () => ({ count: 0 }));
+  const revision = t.mock.method(assets, 'albumPhotoRevision', async () => ({ count: 0 }));
   t.mock.method(assets, 'albumThumbnails', async () => []);
   const db = {
     async getConnection() {
@@ -508,7 +508,7 @@ function photoWorkerFixture(t, ids, prune = async () => [{ affectedRows: 0 }]) {
   };
   const worker = createWorker({ db, reports: new Map(), matcher: async () => ({ matches: [] }) });
   t.after(() => worker.stop());
-  return { worker, checks };
+  return { worker, checks, revision };
 }
 
 test('photo worker wraps immediately after a full final group of idle checks', async t => {
@@ -518,6 +518,30 @@ test('photo worker wraps immediately after a full final group of idle checks', a
     await worker.sweep();
     assert.deepEqual(checks.splice(0), ids.slice(start, start + 8));
   }
+});
+
+test('photo worker retries from its cursor after a failed album read', async t => {
+  const warning = t.mock.method(console, 'warn', () => {});
+  const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+  const { worker, checks, revision } = photoWorkerFixture(t, ids);
+  await worker.sweep();
+  assert.deepEqual(checks.splice(0), ids.slice(0, 8));
+  revision.mock.mockImplementationOnce(async () => { throw Error('read failed'); });
+  await worker.sweep();
+  assert.equal(warning.mock.callCount(), 1);
+  assert.deepEqual(checks, []);
+  await worker.sweep();
+  assert.deepEqual(checks, [9]);
+});
+
+test('photo worker wraps in the same sweep if the remaining articles disappear', async t => {
+  const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+  const { worker, checks } = photoWorkerFixture(t, ids);
+  await worker.sweep();
+  assert.deepEqual(checks.splice(0), ids.slice(0, 8));
+  ids.pop();
+  await worker.sweep();
+  assert.deepEqual(checks, ids);
 });
 
 test('photo worker still checks related albums if expired cache cleanup fails', async t => {
@@ -540,10 +564,65 @@ test('photo worker shares concurrent sweeps and drains the active one before sto
   } };
   const worker = createWorker({ db, reports: new Map() });
   const jobs = [worker.sweep(), worker.sweep(), worker.stop().then(() => events.push('stop'))];
+  worker.start(); // A restart must not reactivate a sweep that is still draining.
   await new Promise(resolve => setImmediate(resolve));
   release.resolve();
   await Promise.all(jobs);
   assert.deepEqual(events, ['start', 'finish', 'stop']);
+});
+
+test('photo worker merges ticks during a failed sweep and retries on the next interval', async t => {
+  const { createWorker } = require('../lib/activity_photo_worker');
+  t.mock.method(require('../lib/activity_archive_storage'), 'enabled', () => false);
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const warning = t.mock.method(console, 'warn', () => {});
+  const first = Promise.withResolvers();
+  let attempts = 0;
+  const db = { async query(sql) {
+    if (sql.includes('FROM projects p') && ++attempts === 1) return first.promise;
+    return [[]];
+  } };
+  const worker = createWorker({ db, reports: new Map() });
+  t.after(() => worker.stop());
+  worker.start();
+  worker.start();
+  const running = worker.sweep();
+  t.mock.timers.tick(300000);
+  assert.equal(worker.sweep(), running);
+  first.reject(Error('offline'));
+  await assert.rejects(running, /offline/);
+  assert.equal(warning.mock.callCount(), 1);
+  t.mock.timers.tick(299999);
+  assert.equal(attempts, 1);
+  t.mock.timers.tick(1);
+  assert.equal(attempts, 2);
+  await worker.stop();
+  t.mock.timers.tick(300000);
+  assert.equal(attempts, 2);
+});
+
+test('photo worker restarts once after shutdown and resumes the pending articles', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const ids = Array.from({ length: 9 }, (_, i) => i + 1);
+  const { worker, checks } = photoWorkerFixture(t, ids);
+  worker.start();
+  await worker.sweep();
+  assert.deepEqual(checks.splice(0), ids.slice(0, 8));
+  await worker.stop();
+  t.mock.timers.tick(300000);
+  await worker.sweep();
+  assert.deepEqual(checks, []);
+  worker.start(() => false);
+  await worker.sweep();
+  assert.deepEqual(checks, []);
+  await worker.stop();
+  worker.start(() => true);
+  worker.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(checks, [9]);
+  t.mock.timers.tick(300000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(checks, [9, ...ids.slice(0, 8)]);
 });
 
 test('worker uses a null-user reader, shares the page lock and advances past a failed full batch', async t => {
