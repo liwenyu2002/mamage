@@ -1,16 +1,23 @@
+const { discardVideoObject } = require('./direct_video_cleanup');
+
 // The multipart upload belongs to init until its session has been saved.
 async function registerDirectVideoMultipart({ storage, sessions, session, cacheControl }) {
   const { originalKey, mimeType } = session;
   const { uploadId } = await storage.createMultipartUpload(originalKey, { contentType: mimeType, cacheControl });
+  const pending = { ...session, storageUploadId: uploadId };
   try {
-    await sessions.set(session.id, { ...session, storageUploadId: uploadId });
+    await sessions.set(session.id, pending);
   } catch (error) {
+    const cancelled = { ...pending, status: 'cancelled', initFailed: true };
     try {
-      if (!await storage.abortMultipartUpload(originalKey, uploadId)) {
-        throw new Error('VIDEO_ABORT_UNCONFIRMED');
-      }
+      await discardVideoObject(storage, cancelled);
     } catch (cleanupError) {
-      console.warn('[upload.video] unregistered multipart cleanup failed:', cleanupError?.code || cleanupError?.name || 'UNKNOWN_ERROR');
+      // A transient session write failure may have cleared while abort was in flight.
+      try {
+        await sessions.set(session.id, cancelled);
+      } catch {
+        console.warn('[upload.video] unregistered multipart cleanup failed:', cleanupError?.code || cleanupError?.name || 'UNKNOWN_ERROR');
+      }
     }
     throw error;
   }

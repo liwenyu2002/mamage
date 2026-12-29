@@ -21,8 +21,31 @@ assert.throws(() => sessions.readSession(sessions.createSession(data, -1), user)
   const committed = await sessions.withSessionLock({ getConnection: async () => conn }, data,
     db => sessions.findCommittedPhoto(db, data));
   assert.equal(committed.id, 77);
-  assert.equal(calls.at(-2), 'SELECT RELEASE_LOCK(?)');
+  assert.equal(calls.at(-2), 'SELECT RELEASE_LOCK(?) AS released');
   assert.equal(calls.at(-1), 'release');
+  for (const [failure, expected] of [
+    ['acquire', ['destroy']], ['unlock', ['run', 'destroy']],
+    ['unconfirmed', ['run', 'destroy']], ['busy', ['release']],
+  ]) {
+    const actions = [];
+    const pool = { getConnection: async () => ({
+      async query(sql) {
+        if (sql.includes('GET_LOCK')) {
+          if (failure === 'acquire') throw Error('lost acquisition reply');
+          return [[{ acquired: failure === 'busy' ? 0 : 1 }]];
+        }
+        if (failure === 'unlock') throw Error('lost unlock reply');
+        return [[{ released: null }]];
+      },
+      release() { actions.push('release'); },
+      destroy() { actions.push('destroy'); },
+    }) };
+    const attempt = sessions.withSessionLock(pool, data, () => { actions.push('run'); return 77; });
+    if (failure === 'busy') await assert.rejects(attempt, { status: 409, message: 'UPLOAD_SESSION_BUSY' });
+    else if (failure === 'acquire') await assert.rejects(attempt, /lost acquisition reply/);
+    else assert.equal(await attempt, 77);
+    assert.deepEqual(actions, expected, failure);
+  }
   const fs = require('node:fs');
   const vm = require('node:vm');
   const handlers = {}, photos = [], objects = new Set([data.originalKey, data.thumbKey]);

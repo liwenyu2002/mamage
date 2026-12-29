@@ -10,6 +10,8 @@ async function discardVideoObject(storage, session) {
       if (![error.name, error.Code, error.code].includes('NoSuchUpload')) throw error;
     }
   }
+  // Failed init never exposed a session to complete. Only its multipart can exist.
+  if (session.initFailed) return;
   const result = await storage.deleteObjects([session.originalKey]);
   if (!result?.deleted?.includes(session.originalKey)) throw Error('VIDEO_DELETE_UNCONFIRMED');
 }

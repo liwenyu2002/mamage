@@ -5,10 +5,10 @@ const vm = require('node:vm');
 
 const source = readFileSync(require.resolve('../lib/external_import_worker'), 'utf8');
 
-function fixture(total, { networkIds = [], networkStatus = 404, cancelOnFirstDelay = false } = {}) {
+function fixture(total, { networkIds = [], networkStatus = 404, cancelOnFirstDelay = false, cancelDuringFetch = false } = {}) {
   const events = [];
   let claimed = 0, cancellation = false, finished;
-  const pool = { async query(sql) {
+  const pool = { async query(sql, params) {
     if (sql.startsWith('SELECT organization_id, unit_id')) return [[{ organization_id: 2, unit_id: 1 }]];
     if (sql.startsWith('SELECT status, cancel_requested, scan_status')) {
       return [[{ status: finished || 'running', cancel_requested: Number(cancellation), scan_status: 'completed' }]];
@@ -19,6 +19,13 @@ function fixture(total, { networkIds = [], networkStatus = 404, cancelOnFirstDel
     }
     if (sql.includes("SET status = 'running', attempt_count")) { claimed++; return [{ affectedRows: 1 }]; }
     if (sql.startsWith('SELECT SUM(status')) return [[{ pending: 0, running: 0, failed: networkIds.length }]];
+    if (sql.includes("SET status = IF(cancel_requested, 'cancelled', 'paused')")) {
+      assert.deepEqual(Array.from(params), [60, 'SOURCE_RATE_LIMIT', 21]);
+      assert.match(sql, /finished_at = IF\(cancel_requested, NOW\(\), finished_at\)/);
+      assert.match(sql, /retry_after = IF\(cancel_requested, NULL, DATE_ADD/);
+      finished = cancellation ? 'cancelled' : 'paused';
+      return [{ affectedRows: 1 }];
+    }
     if (sql.includes("SET status = 'paused'")) { finished = 'paused'; return [{ affectedRows: 1 }]; }
     if (sql.includes("SET status = 'cancelled'")) { finished = 'cancelled'; return [{ affectedRows: 1 }]; }
     if (sql.startsWith('UPDATE external_import_jobs SET status = ?')) { finished = 'completed'; return [{ affectedRows: 1 }]; }
@@ -33,6 +40,7 @@ function fixture(total, { networkIds = [], networkStatus = 404, cancelOnFirstDel
       parsePublicHttpsUrl: value => new URL(value),
       async openPublicHttps() {
         events.push(['network', claimed]);
+        if (cancelDuringFetch) cancellation = true;
         return { response: { statusCode: networkStatus, destroy() {} } };
       },
     },
@@ -67,6 +75,12 @@ test('10k duplicate files yield in bounded local batches with no transfer', asyn
   assert.deepEqual(await worker.run(), { claimed: 10000, finished: 'completed' });
   assert.equal(worker.events.length, 400);
   assert.ok(worker.events.every(([type, ms]) => type === 'delay' && ms === 150));
+});
+
+test('cancellation during a rate-limited transfer must not leave a paused job excluded from retries', async () => {
+  const worker = fixture(2, { networkIds: [1], networkStatus: 429, cancelDuringFetch: true });
+  assert.deepEqual(await worker.run(), { claimed: 1, finished: 'cancelled' });
+  assert.deepEqual(worker.events, [['network', 1]]);
 });
 
 test('each network attempt keeps its pause and cancellation stops the local burst', async () => {

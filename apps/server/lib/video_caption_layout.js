@@ -11,7 +11,8 @@ function wrapForBurn(text, columns) {
     let width = 0;
     for (const { segment } of segmenter.segment(paragraph)) {
       if (width === columns) {
-        lines.push(line);
+        // FFmpeg treats a whitespace-only SRT line as the end of the cue.
+        if (line.trim()) lines.push(line);
         if (lines.length >= MAX_LINES) return null;
         line = '';
         width = 0;
@@ -19,7 +20,7 @@ function wrapForBurn(text, columns) {
       line += segment;
       width++;
     }
-    lines.push(line);
+    if (line.trim()) lines.push(line);
     if (lines.length > MAX_LINES) return null;
   }
   return lines.join('\n');

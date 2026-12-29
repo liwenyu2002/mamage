@@ -248,6 +248,15 @@ test('burn layout fits a title with long tokens without changing the selectable 
   assert.equal(layoutHardCaptions([{ text: text.repeat(10) }], { width: 1080, height: 1920 }), null);
 });
 
+test('burn layout never inserts a whitespace-only SRT separator inside a cue', () => {
+  for (const text of ['一二三四五六 \n下一行', '一二三四五六      下一行']) {
+    const segments = [{ start: 0, end: 1, text }];
+    const layout = layoutHardCaptions(segments, { width: 1080, height: 1920 });
+    assert.equal(layout.segments[0].text, '一二三四五六\n下一行');
+    assert.equal(segments[0].text, text);
+  }
+});
+
 test('portrait title burning keeps its pixels in the safe area when dependencies are available', async t => {
   const outputPath = path.join(workDir(t), 'wrapped-title.mp4');
   const text = '开场标题ICAIS2026Report现场活动记录汇总';

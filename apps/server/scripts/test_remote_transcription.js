@@ -4,7 +4,40 @@ const http = require('node:http');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const os = require('node:os');
-const { requestRemoteTranscript, whisperResult } = require('../lib/video_transcription');
+const { execFileSync } = require('node:child_process');
+const { buffer } = require('node:stream/consumers');
+const { requestRemoteTranscript, transcribeVideoAudio, whisperResult } = require('../lib/video_transcription');
+
+test('transcription preserves the first audio stream delay on the source timeline', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-asr-delay-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const input = path.join(dir, 'delayed.mka');
+  const ffmpeg = process.env.FFMPEG_PATH || 'ffmpeg';
+  // A silent second stream pins the container clock at zero without a video fixture.
+  try {
+    execFileSync(ffmpeg, ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=d=2',
+      '-itsoffset', '0.6', '-f', 'lavfi', '-i', 'sine=frequency=800:duration=1',
+      '-map', '1:a', '-map', '0:a', '-c:a', 'pcm_s16le', input], { timeout: 10000 });
+  } catch (error) {
+    if (error.code === 'ENOENT') return t.skip('ffmpeg unavailable');
+    throw error;
+  }
+  const env = process.env;
+  t.after(() => { process.env = env; });
+  process.env = { ...env, VIDEO_TRANSCRIPT_ENABLED: '1', VIDEO_TRANSCRIPT_SERVICE_URL: 'http://asr.invalid',
+    VIDEO_TRANSCRIPT_SERVICE_TOKEN: 'x'.repeat(32) };
+  let samples;
+  t.mock.method(globalThis, 'fetch', async (_, { body }) => {
+    const wav = await buffer(body);
+    samples = wav.subarray(wav.indexOf('data') + 8);
+    return Response.json({ transcription: [] });
+  });
+  const result = await transcribeVideoAudio(input, 2, { workDir: dir });
+  assert.equal(result.status, 'no-speech', result.error);
+  let onset = 0;
+  while (onset < samples.length && Math.abs(samples.readInt16LE(onset)) < 500) onset += 2;
+  assert.ok(Math.abs(onset / 32000 - 0.6) < 0.01, `tone started at ${onset / 32000}s`);
+});
 
 test('remote transcription streams private audio, bounds responses and cleans up on failures', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mamage-asr-test-'));

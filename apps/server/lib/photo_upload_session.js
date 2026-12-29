@@ -1,4 +1,5 @@
 const crypto = require('node:crypto');
+const { acquireJobLock } = require('./job_lock');
 
 function failure(message, status = 403) {
   return Object.assign(new Error(message), { status });
@@ -34,17 +35,12 @@ function readSession(token, user) {
 
 // Named locks survive transactions and serialize completion/abort across server processes.
 async function withSessionLock(pool, session, run) {
-  const conn = await pool.getConnection();
-  const name = crypto.createHash('sha256').update(`photo-upload:${session.originalKey}`).digest('hex');
-  let locked = false;
+  const lock = await acquireJobLock(pool, `photo-upload:${session.originalKey}`);
+  if (!lock) throw failure('UPLOAD_SESSION_BUSY', 409);
   try {
-    const [[row]] = await conn.query('SELECT GET_LOCK(?, 0) AS acquired', [name]);
-    locked = Number(row?.acquired) === 1;
-    if (!locked) throw failure('UPLOAD_SESSION_BUSY', 409);
-    return await run(conn);
+    return await run(lock.connection);
   } finally {
-    if (locked) await conn.query('SELECT RELEASE_LOCK(?)', [name]).catch(() => null);
-    conn.release();
+    await lock.release();
   }
 }
 

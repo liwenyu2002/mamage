@@ -4,7 +4,7 @@ const locks = new Map(), jobs = new Map(), results = [];
 const job = id => ({ id, status: 'pending', prompt_text: 'test', options: {}, user_id: 7, organization_id: 2 });
 jobs.set(1, job(1));
 let modelCalls=0, allowModel, scanCalls=0, allowScan, resets=0;
-let contestedItem = false, itemReads = 0, itemClaims = 0;
+let contestedItem = false, itemReads = 0, itemClaims = 0, completeScanBeforeLock = false;
 const imported={id:3,project_id:9,organization_id:2,unit_id:1,provider:'photoplus',status:'queued',scan_status:'pending',source_url:'https://example.test/album'};
 async function query(sql,p=[]) {
   if(sql.startsWith('SELECT * FROM ai_jobs'))return [[structuredClone(jobs.get(p[0]))].filter(Boolean)];
@@ -23,10 +23,18 @@ async function query(sql,p=[]) {
   if(sql.startsWith('UPDATE ai_jobs SET status = ?')){jobs.get(p.at(-1)).status=p[0];return [{affectedRows:1}];}
   if(sql.startsWith('INSERT INTO ai_results')){results.push({job_id:p[0],title:p[1],placeholders:p[5]});return [{insertId:results.length}];}
   if(sql.startsWith('SELECT organization_id FROM users'))return [[{organization_id:2}]];
-  if(sql.startsWith('SELECT * FROM external_import_jobs'))return [['queued','running'].includes(imported.status)?[{...imported}]:[]];
-  if(sql.startsWith('SELECT status FROM external_import_jobs'))return [[{status:imported.status}]];
+  if (sql.includes('FROM external_import_jobs WHERE status IN')) {
+    if (!['queued', 'running'].includes(imported.status)) return [[]];
+    const listed = sql.startsWith('SELECT id ') ? { id: imported.id } : { ...imported };
+    if (completeScanBeforeLock) {
+      // The previous owner finished scanning and exited before finishing the job.
+      imported.scan_status = 'completed';
+      completeScanBeforeLock = false;
+    }
+    return [[listed]];
+  }
+  if(sql.includes('FROM external_import_jobs WHERE id = ?'))return [[{...imported}]];
   if(sql.startsWith('SELECT organization_id, unit_id FROM projects'))return [[{organization_id:2,unit_id:1}]];
-  if(sql.startsWith('SELECT status, cancel_requested, scan_status'))return [[{status:imported.status,cancel_requested:0,scan_status:imported.scan_status}]];
   if(sql.startsWith('SELECT * FROM external_import_items'))return [contestedItem && itemReads++ === 0 ? [{id:10,status:'pending'}] : []];
   if(sql.startsWith('SELECT SUM(status'))return [[{pending:0,failed:0}]];
   if(sql.includes("UPDATE external_import_items SET status = 'running'")){itemClaims++;return [{affectedRows:0}];}
@@ -37,9 +45,14 @@ async function query(sql,p=[]) {
   if(sql.includes("SET scan_status = 'running'")){imported.scan_status='running';return [{affectedRows:1}];}
   if(sql.includes("SET scan_status = 'completed'")){imported.scan_status='completed';return [{affectedRows:1}];}
   if(sql.includes("SET status = 'running', scan_error_code")){
-    if(imported.status!=='queued')return [{affectedRows:0}];imported.status='running';return [{affectedRows:1}];
+    if (imported.status !== 'queued' || (imported.cancel_requested && sql.includes('cancel_requested = 0'))) return [{affectedRows:0}];
+    imported.status='running';return [{affectedRows:1}];
   }
   if(sql.startsWith('UPDATE external_import_jobs SET status = ?')){imported.status=p[0];return [{affectedRows:1}];}
+  if(sql.startsWith("UPDATE external_import_jobs SET status = 'cancelled'")){
+    assert.equal(imported.cancel_requested,1);
+    imported.status='cancelled';return [{affectedRows:1}];
+  }
   if(sql.startsWith("UPDATE external_import_jobs SET status = 'queued', retry_after"))return [{affectedRows:0}];
   throw new Error(`Unexpected SQL ${sql}`);
 }
@@ -89,7 +102,9 @@ const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Pro
   mock('../lib/external_import_jobs',{updateImportMetadata:async()=>{},ingestBatch:async()=>{}});
   mock('../lib/external_gallery_alltuu',{parseAlltuuUrl:()=>null});mock('../lib/external_gallery_templates',{});
   mock('../lib/external_gallery_scan',{scanPhotoPlus:async()=>{
-    scanCalls++;await new Promise(resolve=>{allowScan=resolve;});return {title:'Album',quality:'original',reportedTotal:0};
+    scanCalls++;
+    if (scanCalls <= 2) await new Promise(resolve=>{allowScan=resolve;});
+    return {title:'Album',quality:'original',reportedTotal:0};
   }});
   const a=require('../lib/external_import_worker');a.start();await until(()=>scanCalls===1);
   delete require.cache[require.resolve('../lib/external_import_worker')];
@@ -104,5 +119,11 @@ const until=async check=>{for(let i=0;i<200;i++){if(check())return;await new Pro
   imported.id=5;imported.status='queued';imported.scan_status='completed';contestedItem=true;
   a.wake();await until(()=>imported.status==='completed');await until(()=>locks.size===0);
   assert.equal(itemClaims,1,'a lost item claim must be skipped before transferring media');
+  imported.id=6;imported.status='running';imported.scan_status='running';completeScanBeforeLock=true;
+  a.wake();await until(()=>imported.status==='completed'&&locks.size===0);
+  assert.equal(scanCalls,2,'recovery must use the scan result persisted before lock acquisition');
+  imported.id=7;imported.status='queued';imported.scan_status='pending';imported.cancel_requested=1;
+  a.wake();await until(()=>imported.status==='cancelled'&&locks.size===0);
+  assert.equal(scanCalls,2,'a queued cancellation must be finalized without starting another scan');
   console.log('PASS: orphan news/import recovery, result reuse, durable polling, overlapping workers and item claims');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -201,7 +201,8 @@ async function transcribeVideoAudio(input, duration = 0, options = {}) {
       '-hide_banner', '-loglevel', 'error', '-nostdin', '-y',
       '-i', input,
       '-t', String(rounded(coverageDuration)),
-      '-map', '0:a:0', '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le',
+      // WAV has no source timestamps. Preserve leading silence so cues match the clip clock.
+      '-map', '0:a:0', '-vn', '-af', 'aresample=16000:async=1:first_pts=0', '-ac', '1', '-c:a', 'pcm_s16le',
       audioPath,
     ], { label: '提取视频音轨', timeoutMs: transcriptionTimeoutMs(Math.min(coverageDuration, 900)) });
     let payload;

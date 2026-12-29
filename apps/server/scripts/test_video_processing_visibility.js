@@ -67,6 +67,25 @@ test('a failed processing task stays visible, but missing playback alone does no
   assert.ok(!album.photos.find(photo => photo.id === 13).processingStatus);
 });
 
+test('preview checks durable tasks for legacy video rows and ignores poster-only playback URLs', async () => {
+  const { attachVideoProcessingState } = require('../lib/video_processing_state');
+  const photos = [
+    { id: 21, type: 'video/quicktime' },
+    { id: 22, type: null, url: '/clip.MOV?v=2' },
+    { id: 23, type: 'video', playbackUrl: '/poster.jpg?v=3' },
+    { id: 24, type: 'image', url: '/still.jpg' },
+    { id: 25, type: 'video', playback_url: '/ready.mp4' },
+  ];
+  let queried;
+  const db = { query: async (_, [ids]) => {
+    queried = ids;
+    return [ids.map(dedupe_key => ({ dedupe_key, status: 'running' }))];
+  } };
+  const rows = await attachVideoProcessingState(photos, { db, enabled: true });
+  assert.deepEqual(queried, ['21', '22', '23']);
+  assert.deepEqual(rows.map(row => row.processingStatus), ['transcoding', 'transcoding', 'transcoding', undefined, null]);
+});
+
 test('own-only album details scope photos before serialization and omit the unfiltered stored ID list', async () => {
   const album = await albumSnapshot(true);
   assert.deepEqual(album.photos.map(photo => photo.id), [11]);

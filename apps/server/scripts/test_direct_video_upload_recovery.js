@@ -3,6 +3,8 @@ const fs = require('node:fs');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const { createSharedStore } = require('../lib/shared_runtime_state');
+const { registerDirectVideoMultipart } = require('../lib/direct_video_multipart');
+const { cleanupExpiredVideoUploads } = require('../lib/direct_video_cleanup');
 
 function response() {
   return { code: 200, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
@@ -91,8 +93,34 @@ test('a lost session-write acknowledgement leaves an already saved receipt intac
   assert.equal(fixture.completeCalls(), 1);
 });
 
+test('failed init retries an unconfirmed abort without deleting an object on NoSuchUpload', async () => {
+  const session = { id: 'init', originalKey: 'init.mp4', relPath: '/init.mp4', status: 'uploading', expiresAt: Date.now() + 60000 };
+  const sessions = createSharedStore('video-init-test', { enabled: false });
+  const set = sessions.set;
+  const failure = Error('registration failed');
+  sessions.set = async () => {
+    sessions.set = set;
+    throw failure;
+  };
+  const aborts = [];
+  const storage = {
+    async createMultipartUpload() { return { uploadId: 'parts' }; },
+    async abortMultipartUpload(key, id) {
+      aborts.push([key, id]);
+      if (aborts.length === 1) throw Error('lost abort reply');
+      // The first abort succeeded but its acknowledgement was lost.
+      throw Object.assign(Error('already aborted'), { code: 'NoSuchUpload' });
+    },
+    async deleteObjects() { assert.fail('init never exposed the upload for completion'); },
+  };
+  await assert.rejects(registerDirectVideoMultipart({ storage, sessions, session }), error => error === failure);
+  assert.equal((await sessions.get(session.id))?.status, 'cancelled');
+  await cleanupExpiredVideoUploads({ sessions, storage, db: { query: async () => [[]] } });
+  assert.deepEqual(aborts, [['init.mp4', 'parts'], ['init.mp4', 'parts']]);
+  assert.equal(await sessions.get(session.id), undefined);
+});
+
 test('multipart init checks scope and limits before allocating storage, and rolls back failed registration', async () => {
-  const { registerDirectVideoMultipart } = require('../lib/direct_video_multipart');
   const storageCalls = [], sessions = new Map();
   let handler, failSet;
   const context = {

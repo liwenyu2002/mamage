@@ -181,6 +181,18 @@ async function importItem(job, item) {
   return { needsThrottle: true };
 }
 
+function pauseForRetry(jobId, code, delay) {
+  // A cancel requested while running must not get stranded outside the retry queue.
+  return pool.query(
+    `UPDATE external_import_jobs SET status = IF(cancel_requested, 'cancelled', 'paused'),
+       finished_at = IF(cancel_requested, NOW(), finished_at),
+       retry_after = IF(cancel_requested, NULL, DATE_ADD(NOW(), INTERVAL ? SECOND)),
+       scan_status = IF(scan_status = 'running', 'pending', scan_status), scan_error_code = ?
+     WHERE id = ? AND status = 'running'`,
+    [delay, code, jobId]
+  );
+}
+
 async function scanJob(job, shouldStop, lock = null) {
   if (lock) await lock.assertOwned();
   await pool.query("UPDATE external_import_jobs SET scan_status = 'running', scan_error_code = NULL, scan_attempts = scan_attempts + 1 WHERE id = ?", [job.id]);
@@ -218,10 +230,7 @@ async function scanJob(job, shouldStop, lock = null) {
     if ((code === 'SOURCE_RATE_LIMIT' && Number(job.scan_attempts) < 8)
       || (code === 'SCAN_INCOMPLETE' && Number(job.scan_attempts) < 3)) {
       const delay = Math.min(300, 15 * (2 ** Math.min(Number(job.scan_attempts) || 0, 4)));
-      await pool.query(
-        "UPDATE external_import_jobs SET status = 'paused', scan_status = 'pending', scan_error_code = ?, retry_after = DATE_ADD(NOW(), INTERVAL ? SECOND) WHERE id = ?",
-        [code, delay, job.id]
-      );
+      await pauseForRetry(job.id, code, delay);
       return;
     }
     await pool.query("UPDATE external_import_jobs SET scan_status = 'failed', scan_error_code = ? WHERE id = ?", [code, job.id]);
@@ -300,7 +309,7 @@ async function runJob(job, lock = null) {
         console.warn('[external-import] item failed', { jobId: job.id, itemId: item.id, code });
         if (rateLimited) {
           stopScan = true;
-          await pool.query("UPDATE external_import_jobs SET status = 'paused', scan_error_code = 'SOURCE_RATE_LIMIT', retry_after = DATE_ADD(NOW(), INTERVAL 60 SECOND), scan_status = IF(scan_status = 'running', 'pending', scan_status) WHERE id = ?", [job.id]);
+          await pauseForRetry(job.id, code, 60);
           break;
         }
         if (retry) await sleep(1000 * item.attempt_count);
@@ -344,24 +353,29 @@ async function pump() {
   pumping = true;
   try {
     await pool.query("UPDATE external_import_jobs SET status = 'queued', retry_after = NULL WHERE status = 'paused' AND cancel_requested = 0 AND retry_after <= NOW()");
-    const [jobs] = await pool.query("SELECT * FROM external_import_jobs WHERE status IN ('queued', 'running') ORDER BY id LIMIT 100");
-    for (const job of jobs) {
+    const [jobs] = await pool.query("SELECT id FROM external_import_jobs WHERE status IN ('queued', 'running') ORDER BY id LIMIT 100");
+    for (const { id } of jobs) {
       if (!started) break;
       if (runningJobs.size >= MAX_ACTIVE_JOBS) break;
-      if (runningJobs.has(job.id)) continue;
-      const lock = await acquireJobLock(pool, `external-import:${job.id}`);
+      if (runningJobs.has(id)) continue;
+      const lock = await acquireJobLock(pool, `external-import:${id}`);
       if (!lock) continue;
       let claimed = false;
+      let job;
       try {
-        const [current] = await pool.query('SELECT status FROM external_import_jobs WHERE id = ?', [job.id]);
-        if (!current.length || !['queued', 'running'].includes(current[0].status)) continue;
-        if (current[0].status === 'running') {
+        // The previous owner may have completed the scan since the queue was listed.
+        [[job]] = await pool.query('SELECT * FROM external_import_jobs WHERE id = ?', [id]);
+        if (!job || !['queued', 'running'].includes(job.status)) continue;
+        if (job.status === 'running') {
           await pool.query("UPDATE external_import_items SET status = 'pending' WHERE job_id = ? AND status = 'running'", [job.id]);
           await pool.query("UPDATE external_import_jobs SET status = 'queued', scan_status = IF(scan_status = 'running', 'pending', scan_status) WHERE id = ? AND status = 'running'", [job.id]);
           if (job.scan_status === 'running') job.scan_status = 'pending';
         }
-        const [claim] = await pool.query("UPDATE external_import_jobs SET status = 'running', scan_error_code = IF(scan_status = 'completed', NULL, scan_error_code) WHERE id = ? AND status = 'queued'", [job.id]);
-        if (!claim.affectedRows) continue;
+        const [claim] = await pool.query("UPDATE external_import_jobs SET status = 'running', scan_error_code = IF(scan_status = 'completed', NULL, scan_error_code) WHERE id = ? AND status = 'queued' AND cancel_requested = 0", [job.id]);
+        if (!claim.affectedRows) {
+          await pool.query("UPDATE external_import_jobs SET status = 'cancelled', finished_at = NOW() WHERE id = ? AND status = 'queued' AND cancel_requested = 1", [job.id]);
+          continue;
+        }
         claimed = true;
       } finally { if (!claimed) await lock.release(); }
       runningJobs.add(job.id);
@@ -369,7 +383,7 @@ async function pump() {
         console.error('[external-import] job interrupted', { jobId: job.id, message: err?.message });
         await lock.assertOwned();
         await pool.query("UPDATE external_import_items SET status = 'pending' WHERE job_id = ? AND status = 'running'", [job.id]).catch(() => null);
-        await pool.query("UPDATE external_import_jobs SET status = 'paused', scan_status = IF(scan_status = 'running', 'pending', scan_status), scan_error_code = 'WORKER_INTERRUPTED', retry_after = DATE_ADD(NOW(), INTERVAL 30 SECOND) WHERE id = ? AND status = 'running'", [job.id]).catch(() => null);
+        await pauseForRetry(job.id, 'WORKER_INTERRUPTED', 30).catch(() => null);
       }).catch(err => console.error('[external-import] recovery failed', err.message))
         .finally(async () => { await lock.release(); runningJobs.delete(job.id); wake(); });
     }
