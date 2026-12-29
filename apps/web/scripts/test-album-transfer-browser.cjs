@@ -3,6 +3,7 @@ const fs = require('node:fs/promises');
 const http = require('node:http');
 const path = require('node:path');
 const { createRequire } = require('node:module');
+const { gzipSync } = require('node:zlib');
 
 const runtime = createRequire(path.resolve(__dirname, '../../server/package.json'));
 const { chromium } = runtime('playwright');
@@ -219,11 +220,35 @@ async function capture(page, dialog, stage, state, width) {
   return result;
 }
 
+async function measureAssets(paths, coldStartCount) {
+  const bytes = await Promise.all(paths.map(async pathname => {
+    const file = path.resolve(dist, pathname.slice(1));
+    assert.ok(file.startsWith(dist + path.sep));
+    return gzipSync(await fs.readFile(file), { level: 5 }).length;
+  }));
+  const total = requests => ({
+    requests, gzipBytes: bytes.slice(0, requests).reduce((sum, size) => sum + size, 0),
+  });
+  return { coldStart: total(coldStartCount), transferOpen: total(bytes.length) };
+}
+
 async function compare(browser, base, images, viewport) {
   const { context, page, state } = await fixture(browser, base, viewport, images);
   try {
-    const { dialog } = await openAlbum(page, base);
+    const paths = [];
+    const trackAsset = request => {
+      const { origin, pathname } = new URL(request.url());
+      if (origin === base && !pathname.startsWith('/api/') && /\.(js|css)$/.test(pathname)) paths.push(pathname);
+    };
+    page.on('request', trackAsset);
+    await page.goto(base + '/?projectId=1');
+    await page.waitForFunction(() => Array.from(document.querySelectorAll('.detail-photo-item img'))
+      .some(img => img.naturalWidth > 0));
+    await page.waitForLoadState('networkidle');
+    const coldStartCount = paths.length;
+    const { dialog } = await openAlbum(page);
     await sharedRow(dialog).waitFor();
+    page.off('request', trackAsset);
     await sharedRow(dialog).getByRole('radio').check();
     assert.equal(await sharedRow(dialog).getByRole('radio').isChecked(), true);
     const copy = await capture(page, dialog, before ? 'before' : 'after', 'copy', viewport.width);
@@ -239,7 +264,7 @@ async function compare(browser, base, images, viewport) {
       assert.match(await dialog.locator('.album-photo-transfer__destination').innerText(), /共同编辑.+党委宣传部/s);
     }
     assert.deepEqual(state.errors, []);
-    return { width: viewport.width, copy, move };
+    return { width: viewport.width, copy, move, assets: await measureAssets(paths, coldStartCount) };
   } finally {
     await context.close();
   }
