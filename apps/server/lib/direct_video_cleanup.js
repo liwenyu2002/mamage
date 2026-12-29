@@ -14,15 +14,23 @@ async function discardVideoObject(storage, session) {
   if (!result?.deleted?.includes(session.originalKey)) throw Error('VIDEO_DELETE_UNCONFIRMED');
 }
 
+function isCleanupDue(session, now) {
+  if (!session) return false;
+  // Abort can be deferred by an in-flight part or a storage failure. Keep
+  // signed POST sessions until expiry because their uploads can still arrive.
+  const cancelledMultipart = session.status === 'cancelled' && !!session.storageUploadId;
+  return session.expiresAt <= now || cancelledMultipart;
+}
+
 async function cleanupExpiredVideoUploads({ sessions, storage, db }) {
   const now = Date.now();
   let failures = 0;
   for (const [id, snapshot] of await sessions.entries()) {
-    if (!snapshot || snapshot.expiresAt > now) continue;
+    if (!isCleanupDue(snapshot, now)) continue;
     try {
       await sessions.withLock(id, async connection => {
         const session = await sessions.get(id);
-        if (!session || session.expiresAt > now || Object.values(session.partLeases || {}).some(expiry => expiry > now)) return;
+        if (!isCleanupDue(session, now) || Object.values(session.partLeases || {}).some(expiry => expiry > now)) return;
         if (session.status !== 'done' && !await findCommittedPhotoByUrl(connection || db, session.relPath)) {
           await discardVideoObject(storage, session);
         }

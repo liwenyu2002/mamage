@@ -5,7 +5,7 @@ function isMediaErrorDocument(contentType) {
   return !type.startsWith('image/') && /(?:\/html|[+/]json|[+/]xml)$/.test(type);
 }
 
-function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal }) {
+function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal, verifyFinalChunk = false }) {
   if (signal?.aborted || (length != null && Number(length) > maxBytes)) {
     body.destroy();
     signal?.throwIfAborted();
@@ -14,6 +14,7 @@ function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal }) {
   async function* chunks() {
     const iterator = body[Symbol.asyncIterator]();
     let received = 0;
+    let finalChunk;
     try {
       for (;;) {
         let deadline;
@@ -27,11 +28,16 @@ function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal }) {
         } finally { clearTimeout(deadline); }
         if (next.done) break;
         const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
+        if (!chunk.length) continue;
         received += chunk.length;
-        if (received > maxBytes) throw new Error('MEDIA_TOO_LARGE');
-        yield chunk;
+        if (received > maxBytes || (verifyFinalChunk && length != null && received > Number(length))) throw new Error('MEDIA_TOO_LARGE');
+        // A Content-Length reader considers the response complete on receipt
+        // of the last byte, even if the next read fails. Verify EOF first.
+        if (verifyFinalChunk && length != null && received === Number(length)) finalChunk = chunk;
+        else yield chunk;
       }
       if (length != null && received !== Number(length)) throw new Error('MEDIA_INCOMPLETE');
+      if (finalChunk) yield finalChunk;
     } finally { body.destroy(); }
   }
 

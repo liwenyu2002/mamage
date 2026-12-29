@@ -71,10 +71,12 @@ function createLibraryAudit(db) {
       // Record intent before opening the object. A pod crash leaves an
       // unresolved 'started' row instead of a false successful download.
       startDownload() { return save({ ...entry }); },
-      observe(body, length) {
+      expectBytes(length) {
         if (length != null && Number.isSafeInteger(Number(length)) && Number(length) >= 0) {
           entry.expected_bytes = Number(length);
         }
+      },
+      observe(body) {
         hash = createHash('sha256');
         body.once('error', () => { upstreamFailed = true; });
         body.on('data', chunk => {

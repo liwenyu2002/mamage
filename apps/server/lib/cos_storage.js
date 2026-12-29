@@ -1,4 +1,5 @@
 const fs = require('fs');
+const { once } = require('node:events');
 const https = require('https');
 const path = require('path');
 const { NodeHttpHandler } = require('@smithy/node-http-handler');
@@ -360,16 +361,24 @@ async function uploadFile(key, filePath, options = {}) {
   if (!isSafeKey(normalized)) throw new Error('Invalid object key');
 
   const stat = await fs.promises.stat(filePath);
-  const result = await s3.send(new PutObjectCommand({
-    Bucket: getBucket(),
-    Key: normalized,
-    Body: fs.createReadStream(filePath),
-    ContentLength: Number(options.contentLength) || stat.size,
-    ContentType: options.contentType || undefined,
-    CacheControl: options.cacheControl || process.env.UPLOAD_CACHE_CONTROL || 'public, max-age=31536000, immutable',
-  }));
-
-  return { key: normalized, url: objectUrlForKey(normalized), data: result };
+  const body = fs.createReadStream(filePath);
+  try {
+    // Observe open errors before handing the stream to an SDK that can
+    // reject without ever subscribing to it.
+    await once(body, 'open');
+    const result = await s3.send(new PutObjectCommand({
+      Bucket: getBucket(),
+      Key: normalized,
+      Body: body,
+      ContentLength: Number(options.contentLength) || stat.size,
+      ContentType: options.contentType || undefined,
+      CacheControl: options.cacheControl || process.env.UPLOAD_CACHE_CONTROL || 'public, max-age=31536000, immutable',
+    }));
+    return { key: normalized, url: objectUrlForKey(normalized), data: result };
+  } finally {
+    // The SDK can reject before it starts reading, so auto-close on EOF isn't enough.
+    body.destroy();
+  }
 }
 
 async function signedPutUrl(key, options = {}) {

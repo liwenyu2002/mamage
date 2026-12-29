@@ -1,4 +1,5 @@
 const express = require('express');
+const { once } = require('node:events');
 const { pipeline } = require('node:stream/promises');
 const { pool } = require('../db');
 const storage = require('../lib/cos_storage');
@@ -11,6 +12,7 @@ const { createRateLimit } = require('../lib/shared_rate_limit');
 const { boundedMediaStream, isMediaErrorDocument } = require('../lib/media_read_stream');
 const repo = require('../lib/queries/library');
 
+const MAX_ORIGINAL_BYTES = 512 * 1024 * 1024;
 const missing = res => res.status(404).json({ error:'NOT_FOUND' });
 const invalid = res => res.status(400).json({ error:'INVALID_PARAMETERS' });
 function paging(query, { photo = false, search = false } = {}) {
@@ -48,14 +50,27 @@ async function sendFile(res, store, file, photoId) {
       data.Body?.destroy();
       return missing(res);
     }
-    const body = boundedMediaStream(data.Body, { length:data.ContentLength, signal:abort.signal,
-      maxBytes:512 * 1024 * 1024, idleTimeoutMs:30000 });
+    const length = data.ContentLength == null ? null : Number(data.ContentLength);
+    if (length != null && (!Number.isSafeInteger(length) || length < 0)) {
+      data.Body.destroy();
+      throw new Error('MEDIA_INVALID_LENGTH');
+    }
+    audit.expectBytes(length);
+    const body = boundedMediaStream(data.Body, { length, signal:abort.signal,
+      maxBytes:MAX_ORIGINAL_BYTES, idleTimeoutMs:30000, verifyFinalChunk:true });
+    // pipeline destroys the response on read errors. Wait without consuming the
+    // first bytes so empty originals and early failures can still return a 502.
+    await once(body, 'readable');
+    if (!body.readableLength) {
+      body.destroy();
+      throw new Error('MEDIA_EMPTY');
+    }
     res.set('Content-Type', file.contentType);
     res.set('Content-Disposition', 'attachment; filename="photo-' + photoId + file.extension + '"');
-    if (data.ContentLength != null) res.set('Content-Length', String(data.ContentLength));
+    if (length != null) res.set('Content-Length', String(length));
     // The meter follows the bounded stream and shares the HTTP writer's
     // backpressure. Do not fetch, buffer, or decode a second copy.
-    audit.observe(body, data.ContentLength);
+    audit.observe(body);
     await pipeline(body,res);
   } catch (error) {
     if (res.headersSent || res.destroyed) return res.destroy();
