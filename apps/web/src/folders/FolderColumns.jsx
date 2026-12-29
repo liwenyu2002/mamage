@@ -34,6 +34,7 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
   canEditFolder = () => false, canEditAlbum = () => false, canReorderFolders = false, canDeleteAlbum = () => false, onDeleteAlbum, searchResults,
   creationInDock = false, selecting = false, selectedAlbumIds = [], selectedFolderIds = [], selectableAlbumIds = [], selectableFolderIds = [], onToggleAlbum, onToggleFolder }) {
   const railRef = React.useRef(null);
+  const railAligned = React.useRef(false);
   const panelRefs = React.useRef([]);
   const pendingFocus = React.useRef(null);
   const [albumChoice, setAlbumChoice] = useNavigationState('columnAlbum', null);
@@ -93,36 +94,41 @@ export default function FolderColumns({ groups, albums, sharedAlbums = [], share
     goBack(url);
   };
 
-  React.useEffect(() => {
-    let frame;
-    const align = (animate = true) => {
-      cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        const rail = railRef.current;
-        const last = panelRefs.current[chosenAlbum ? columns.length : columns.length - 1];
-        if (!rail || !last) return;
-        const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-        const left = Math.max(0, last.offsetLeft + last.offsetWidth - rail.clientWidth);
-        rail.scrollTo({ left, behavior: reduce || !animate ? 'instant' : 'smooth' });
-        if (pendingFocus.current) {
-          const { column, id } = pendingFocus.current;
-          const target = panelRefs.current[column === 'last' ? columns.length - 1 : column];
-          const rows = [...(target?.querySelectorAll('.acp-column-row-main') || [])];
-          (rows.find(row => row.dataset.entryId === id) || rows[0])?.focus({ preventScroll: true });
-          pendingFocus.current = null;
-        }
-      });
+  const showingResults = Boolean(searchResults);
+  const lastColumn = columns.length - 1;
+  const previewId = chosenAlbum?.id;
+  React.useLayoutEffect(() => {
+    const rail = railRef.current;
+    if (showingResults || !rail) {
+      railAligned.current = false;
+      return;
+    }
+    const align = animate => {
+      const last = panelRefs.current[previewId == null ? lastColumn : lastColumn + 1];
+      if (!last) return;
+      const smooth = animate && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const left = Math.max(0, last.offsetLeft + last.offsetWidth - rail.clientWidth);
+      rail.scrollTo({ left, behavior: smooth ? 'smooth' : 'instant' });
+      if (pendingFocus.current) {
+        const { column, id } = pendingFocus.current;
+        const target = panelRefs.current[column === 'last' ? lastColumn : column];
+        const rows = [...(target?.querySelectorAll('.acp-column-row-main') || [])];
+        (rows.find(row => row.dataset.entryId === id) || rows[0])?.focus({ preventScroll: true });
+        pendingFocus.current = null;
+      }
     };
-    let width = railRef.current?.clientWidth;
+    // A deep link must be in position before keyboard focus can open a menu.
+    // Any remaining animated scroll would immediately dismiss it.
+    align(railAligned.current);
+    railAligned.current = true;
+    let width = rail.clientWidth;
     const observer = new ResizeObserver(() => {
-      const nextWidth = railRef.current?.clientWidth;
+      const nextWidth = rail.clientWidth;
       if (nextWidth !== width) { width = nextWidth; align(false); }
     });
-    if (railRef.current) observer.observe(railRef.current);
-    align();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pathKey, chosenAlbum?.id]);
+    observer.observe(rail);
+    return () => observer.disconnect();
+  }, [pathKey, lastColumn, previewId, showingResults]);
 
   const onRowKeyDown = (event, entry, columnIndex, rowIndex, entries) => {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;

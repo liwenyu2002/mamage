@@ -53,6 +53,10 @@ async function fixture(t, { width = 1440, album = catalog, previewStatus = 200, 
     if (pathname === '/api/workspaces') return route.fulfill({ json: {
       enabled: true, activeUnitId: 2, units: [{ id: 2, name: '夹具小组', role: 'editor' }],
     } });
+    if (pathname === '/api/folder-shares/6') return route.fulfill({ json: {
+      share: { folderId: 'root', mode: 'view' }, albums: [],
+      groups: [{ id: 'root', name: '共享素材', parentId: null, projectIds: [] }],
+    } });
     if (pathname === '/api/album-desktop') {
       if (desktopStatus !== 200) return route.fulfill({ status: desktopStatus, json: { message: '无权查看桌面' } });
       return route.fulfill({ json: {
@@ -132,6 +136,39 @@ for (const status of [404, 403]) test(`旧桌面预览接口返回 ${status} 时
   assert.equal(calls.filter(url => url.pathname === '/api/projects/101/previews').length, 1);
   assert.equal(calls.filter(url => url.searchParams.get('random') === '1').length, status === 404 ? 1 : 0);
   assert.ok(calls.every(url => url.pathname !== '/api/projects/list'));
+});
+
+for (const ext of ['js', 'css']) test(`桌面 ${ext} 下载中断时只补取一次资源，目录仍只读一次`, async t => {
+  const { page, calls } = await fixture(t);
+  let attempts = 0;
+  await page.route(`**/bundle.album-desktop.*.${ext}`, route => {
+    if (++attempts === 1) return route.fulfill({ status: 503, body: '' });
+    return route.fallback();
+  });
+  await page.goto(origin + '/');
+  const card = page.getByRole('article', { name: catalog.name, exact: true });
+  await card.or(page.getByRole('alert').filter({ hasText: '相册桌面加载失败' })).waitFor();
+  assert.equal(attempts, 2);
+  assert.ok(await card.isVisible());
+  assert.equal(calls.filter(url => url.pathname === '/api/album-desktop').length, 1);
+});
+
+test('共享文件夹脚本连续失败后可手动重试，始终不读私人目录', async t => {
+  const { page, calls } = await fixture(t);
+  let attempts = 0;
+  await page.route('**/bundle.shared-folder-view.*.js', route => {
+    if (++attempts <= 2) return route.abort('failed');
+    return route.fallback();
+  });
+  await page.goto(origin + '/?sharedFolder=6');
+  const alert = page.getByRole('alert').filter({ hasText: '共享文件夹加载失败' });
+  await alert.waitFor();
+  assert.equal(attempts, 2);
+  await alert.getByRole('button', { name: '重新加载' }).click();
+  await page.getByRole('region', { name: '共享文件夹内容' }).waitFor();
+  assert.equal(attempts, 3);
+  assert.ok(calls.every(url => !['/api/album-desktop', '/api/projects/list'].includes(url.pathname)));
+  assert.equal(calls.filter(url => url.pathname === '/api/folder-shares/6').length, 1);
 });
 
 test('桌面接口拒绝访问时不从分页列表回退', async t => {

@@ -1,6 +1,7 @@
 import React from 'react';
 import { Button } from './ui';
 import AppLoadingState from './ui/AppLoadingState';
+import useDeferredComponent from './ui/useDeferredComponent';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { getFolderShare } from './services/workspaceService';
 import { loadAlbumDesktop } from './services/albumDesktopService';
@@ -10,24 +11,19 @@ import { albumLibraryLocation } from './utils/albumLibraryLocation';
 
 // Keep data fetching outside the lazy view. Shared links need neither the
 // private desktop catalog nor its editing tools.
-const loadDesktop = () => import(/* webpackChunkName: "album-desktop" */ './AlbumDesktop');
-const loadShared = () => import(/* webpackChunkName: "shared-folder-view" */ './SharedFolderView');
+const loadDesktop = desktopLoader(() => import(/* webpackChunkName: "album-desktop" */ './AlbumDesktop'));
+const loadShared = desktopLoader(() => import(/* webpackChunkName: "shared-folder-view" */ './SharedFolderView'));
 
-function useDesktopView(loadView) {
-  const [view, setView] = React.useState(null);
-  React.useEffect(() => {
-    let active = true;
-    loadView().then(
-      ({ default: View }) => { if (active) setView({ View }); },
-      () => { if (active) setView({ failed: true }); },
-    );
-    return () => { active = false; };
-  }, [loadView]);
-  return view;
+function desktopLoader(load) {
+  // Retry one interrupted chunk, never a module execution error or an API request.
+  return () => load().catch(error => {
+    if (error?.name === 'ChunkLoadError' || error?.code === 'CSS_CHUNK_LOAD_FAILED') return load();
+    throw error;
+  });
 }
 
 function SharedFolderRoute({ shareId, onOpen, onBack, folderStyle, previewScope }) {
-  const view = useDesktopView(loadShared);
+  const { Component: View, failed, retry } = useDeferredComponent(loadShared);
   const [data, setData] = React.useState(null);
   const [error, setError] = React.useState('');
   React.useEffect(() => {
@@ -58,11 +54,13 @@ function SharedFolderRoute({ shareId, onOpen, onBack, folderStyle, previewScope 
     };
   }, [shareId, previewScope.unitId]);
 
-  if (error || view?.failed) return <div className="desktop-load-state" role="alert">
-    <p>{error || '共享文件夹加载失败，请重试'}</p><Button onClick={onBack}>返回小组空间</Button>
+  if (error || failed) return <div className="desktop-load-state" role="alert">
+    <p>{error || '共享文件夹加载失败，请重试'}</p>
+    {!error && <Button onClick={retry}>重新加载</Button>}
+    <Button onClick={onBack}>返回小组空间</Button>
   </div>;
-  if (!data || !view) return <div className="desktop-load-state" role="status">正在加载共享文件夹…</div>;
-  return <view.View data={data} shareId={shareId} onOpen={onOpen} onBack={onBack} folderStyle={folderStyle} previewScope={previewScope} />;
+  if (!data || !View) return <div className="desktop-load-state" role="status">正在加载共享文件夹…</div>;
+  return <View data={data} shareId={shareId} onOpen={onOpen} onBack={onBack} folderStyle={folderStyle} previewScope={previewScope} />;
 }
 
 export default function AlbumDesktopRoute({ currentUser, workspaceInfo, workspaceId = workspaceInfo?.activeUnitId ?? currentUser?.activeUnitId,
@@ -93,7 +91,7 @@ export default function AlbumDesktopRoute({ currentUser, workspaceInfo, workspac
 }
 
 function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
-  const view = useDesktopView(loadDesktop);
+  const { Component: View, failed, retry } = useDeferredComponent(loadDesktop);
   const [initial, setInitial] = React.useState(null);
   const [error, setError] = React.useState('');
   const previousSharingOpen = React.useRef(sharingOpen);
@@ -150,7 +148,9 @@ function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
     };
   }, [load, ready, sharingOpen]);
 
-  if (error || view?.failed) return <div className="desktop-load-state" role="alert"><p>{error || '相册桌面加载失败，请重试'}</p><Button onClick={onReload}>重新加载</Button></div>;
-  if (!view) return <AppLoadingState title="正在加载我的桌面" compact />;
-  return <view.View {...contentProps} initial={initial} sharingOpen={sharingOpen} onReload={onReload} />;
+  if (error || failed) return <div className="desktop-load-state" role="alert">
+    <p>{error || '相册桌面加载失败，请重试'}</p><Button onClick={error ? onReload : retry}>重新加载</Button>
+  </div>;
+  if (!View) return <AppLoadingState title="正在加载我的桌面" compact />;
+  return <View {...contentProps} initial={initial} sharingOpen={sharingOpen} onReload={onReload} />;
 }

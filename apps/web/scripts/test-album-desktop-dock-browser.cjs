@@ -373,6 +373,15 @@ async function main() {
         state.sharedAlbums = state.sharedAlbums.filter(album => album.id !== receivedAlbum.id);
         state.canDeleteFolders = false;
         await go('other');
+        if (style === 'classic' && width === 390) {
+          // Enter focuses the button and can scroll it into view, masking a late initial alignment.
+          const inView = await albumActions.evaluate(button => {
+            const rail = button.closest('.acp-column-rail').getBoundingClientRect();
+            const rect = button.getBoundingClientRect();
+            return rect.left >= rail.left && rect.right <= rail.right;
+          });
+          assert.ok(inView, 'a deep-linked folder must be visible before keyboard focus');
+        }
         await albumActions.press('Enter');
         await albumMenu.waitFor();
         assert.equal(await deleteAlbum.count(), 0);
