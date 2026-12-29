@@ -94,6 +94,12 @@ async function verifyMigrationSchemaContracts() {
         FOREIGN KEY (asset_id) REFERENCES activity_article_archives(asset_id) ON DELETE CASCADE`,
       appliedError: /activity_article_archive_images\.fk_activity_archive_image/,
     },
+    {
+      filename: '20261229_018_library_transfer_audit.sql',
+      corrupt: 'ALTER TABLE library_transfer_audit DROP INDEX ix_library_org',
+      repair: 'ALTER TABLE library_transfer_audit ADD KEY ix_library_org (organization_id, operation, started_at)',
+      appliedError: /library_transfer_audit\.ix_library_org/,
+    },
   ];
   assert.match((await runMigrations('--verify-schema')).stdout, /verified: 009–012 and 014/);
   for (const { filename, corrupt, repair, appliedError, pendingError = appliedError } of cases) {

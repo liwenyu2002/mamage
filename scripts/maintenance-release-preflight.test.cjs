@@ -25,7 +25,7 @@ const activityWebFacts = {
 };
 const with014 = new Map([...baseline, [activityWebProgress014,'progress']]);
 
-for (const migration of [videoPublications015, '20261227_017_news_publications.sql']) {
+for (const migration of [videoPublications015, '20261227_017_news_publications.sql', '20261229_018_library_transfer_audit.sql']) {
   test(`${migration} requires a receipt, preserves 014 and allows code rollback`, () => {
     assert.ok(listMigrationFiles().includes(migration));
     const next = new Map([...with014, [migration, 'publications']]);

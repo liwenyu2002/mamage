@@ -52,7 +52,7 @@ async function request(path, options = {}) {
   if (options.redirect === 'error') fetchOpts.redirect = 'error';
 
   // GET 参数拼接
-  if (method === 'GET' && options.data && Object.keys(options.data).length) {
+  if (method === 'GET' && options.data) {
     const qs = new URLSearchParams(Object.entries(options.data).filter(([, value]) => value != null)).toString();
     if (qs) url += (path.includes('?') ? '&' : '?') + qs;
   } else if (options.data) {

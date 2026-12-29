@@ -28,4 +28,29 @@
 .operations-failures small { color: #a53638; margin-left: auto; white-space: nowrap; }
 .operations-failures a { display: flex; align-items: center; justify-content: center; flex-shrink: 0; width: 32px; height: 32px; border-radius: 4px; color: #445c54; }
 .operations-failures svg { width: 18px; height: 18px; }
+.operations-transfers { border-color: var(--app-line, #dbe4e2); line-height: 1.6; }
+.operations-transfers summary { cursor: pointer; }
+.operations-transfers > summary { font-size: 14px; font-weight: 600; }
+.operations-transfers form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.operations-transfers input { flex: 1 1 100px; max-width: 180px; min-height: 32px; padding-block: 5px; }
+.operations-transfers form button:last-child { margin-left: auto; }
+.operations-transfers ul { margin: 12px 0 0; padding: 0; list-style: none; }
+.operations-transfers li {
+  display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 4px 12px; align-items: center;
+  padding: 10px 0; border-top: 1px solid var(--app-line, #e5eae8);
+  font-size: 13px; font-variant-numeric: tabular-nums;
+}
+.operations-transfers li > * { min-width: 0; }
+.operations-transfers :is(strong, code) { overflow-wrap: anywhere; }
+.operations-transfers time { display: block; }
+.operations-transfers [data-outcome="completed"] { color: var(--app-success, #20674d); }
+.operations-transfers :is([data-outcome="denied"], [data-outcome="failed"], [data-outcome="interrupted"]) { color: var(--app-danger, #a53638); }
+.operations-transfers details { text-align: right; }
+.operations-transfers details summary { padding-block: 4px; }
+.operations-transfers code { user-select: all; }
+@media (max-width: 640px) {
+  .operations-transfers li { grid-template-columns: 1fr 1fr; align-items: start; }
+  .operations-transfers li > div + div { text-align: right; }
+  .operations-transfers details { grid-column: 1 / -1; text-align: left; }
+}
 @media (max-width: 560px) { .operations-panel { padding: 16px; } .operations-metrics, .operations-details { grid-template-columns: repeat(2, minmax(0, 1fr)); } .operations-header, .operations-subheader { flex-wrap: wrap; } }

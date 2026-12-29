@@ -3,6 +3,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 server_regressions=(
+  apps/server/scripts/migration_schema_checks.test.js
+  apps/server/scripts/test_library_audit_cli.js
+  apps/server/scripts/test_library_transfer_access.js
   apps/server/scripts/verify_container_runtime.test.js
   apps/server/scripts/test_account_merge.js
   apps/server/scripts/test_article_import.js

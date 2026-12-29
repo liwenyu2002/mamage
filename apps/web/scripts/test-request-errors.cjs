@@ -37,6 +37,13 @@ function fixture(handler, browser = { location: { hostname: 'localhost', host: '
 const response = (body, status = 200, contentType = 'application/json') =>
   new Response(body, { status, headers: { 'Content-Type': contentType } });
 
+test('GET with an empty filter never sends a request body', async () => {
+  const { request, calls } = fixture(() => response('{"items":[]}'));
+  await request('/api/operations/library-transfers', { data: {} });
+  assert.equal(calls[0].options.body, undefined);
+  assert.ok(calls[0].url.endsWith('/api/operations/library-transfers'));
+});
+
 test('native ZIP tickets and navigation use the same configured API base', async () => {
   const browser = { location: { hostname:'station', host:'station' }, __MAMAGE_API_BASE__: 'http://intranet.invalid/gallery/' };
   const transport = fixture(() => response(JSON.stringify({ ticket: 'synthetic / ticket' })), browser);

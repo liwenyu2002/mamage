@@ -28,7 +28,7 @@ test('only explicitly bound service accounts can use the library', () => {
 async function endpoint(t, oidc, settings = env) {
   const app = express();
   const charges = [];
-  app.use('/library',createLibraryRouter({env:settings,oidc,db:{},store:{},
+  app.use('/library',createLibraryRouter({env:settings,oidc,db:{query:async()=>[[]]},store:{},
     limiter:{ async take(name) { charges.push(name); return {allowed:true}; } }}));
   const server = app.listen(0,'127.0.0.1');
   t.after(() => server.close());

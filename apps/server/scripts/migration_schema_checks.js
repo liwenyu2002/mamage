@@ -9,11 +9,36 @@ const bigId = column('bigint unsigned', required);
 const intId = column('int unsigned');
 const hash = column('char(64)', asciiKey);
 const newsPublications017 = '20261227_017_news_publications.sql';
+const libraryAudit018 = '20261229_018_library_transfer_audit.sql';
+const optionalAscii = { collation: 'ascii_bin' };
 const publicationScope = ['organization_id', 'unit_scope_id', 'personal_scope_id'];
 const publicationText = { ...required, collation: 'utf8mb4_unicode_ci' };
 const storedScope = expression => ({ ...column('int unsigned', { extra: 'STORED GENERATED' }), expression });
 
 const contracts = {
+  [libraryAudit018]: [
+    { table: 'library_transfer_audit', columns: {
+      request_id: column('char(36)', asciiKey),
+      started_at: column('datetime(3)', required),
+      finished_at: column('datetime(3)'),
+      service_name: column('varchar(64)', optionalAscii),
+      client_id: column('varchar(128)', optionalAscii),
+      peer_ip: column('varchar(15)', optionalAscii),
+      operation: column('varchar(24)', asciiKey),
+      organization_id: intId, workspace_id: intId, album_id: intId, photo_id: intId,
+      http_status: column('smallint unsigned'),
+      outcome: column('varchar(16)', asciiKey),
+      reason: column('varchar(32)', optionalAscii),
+      bytes_sent: column('int unsigned', required),
+      expected_bytes: column('bigint unsigned'),
+      sha256: column('binary(32)'),
+    }, key: ['request_id'], indexes: {
+      ix_library_recent: ['started_at'],
+      ix_library_photo: ['photo_id', 'started_at'],
+      ix_library_service: ['service_name', 'started_at'],
+      ix_library_org: ['organization_id', 'operation', 'started_at'],
+    } },
+  ],
   '20261226_009_ai_news_receipts_and_scope.sql': [
     { table: 'ai_job_batches', legacy: true, columns: {
       organization_id: intId,
@@ -161,4 +186,4 @@ async function assertMigrationSchema(conn, filename, { before = false } = {}) {
   }
 }
 
-module.exports = { assertMigrationSchema, schemaCheckedMigrations: Object.keys(contracts), newsPublications017 };
+module.exports = { assertMigrationSchema, schemaCheckedMigrations: Object.keys(contracts), newsPublications017, libraryAudit018 };

@@ -1,18 +1,92 @@
 import { buildPhotoFocusUrl } from './utils/photoFocus';
+import { formatBytes } from './utils/formatBytes';
 import React from 'react';
 import { Button } from './ui';
 import { IconInfoEdit } from './ui/icons';
 import { request } from './services/request';
+import { getToken, subscribeSessionChange } from './services/sessionToken';
 import './operationsPanel.css';
 
 const KIND_NAMES = { semantic: '画面分析', face: '人物识别', 'person-visual': '人物观察',
   'public-download': '衍生图', 'image-similarity': '相似照片', 'video-postprocess': '视频处理', zip: '下载打包' };
 const STATE_NAMES = { queued: '等待', running: '处理中', done: '完成', failed: '失败' };
+const TRANSFER_OUTCOMES = { started: '已开始', completed: '发送完成', denied: '已拒绝', failed: '发送失败', interrupted: '已中断' };
 const bytes = value => Number.isFinite(value) ? `${(value / 1024 ** 3).toFixed(1)} GB` : '未知';
 const time = value => value ? new Date(value).toLocaleString('zh-CN', { hour12: false }) : '尚无记录';
 const percent = value => Number.isFinite(value) ? `${(value * 100).toFixed(1)}%` : '未测';
 
+function LibraryTransferLog({ onDenied }) {
+  const [draft, setDraft] = React.useState('');
+  // A null query closes the log. Each submitted filter or refresh starts one read.
+  const [query, setQuery] = React.useState(null);
+  const [result, setResult] = React.useState(null);
+  const photoId = draft.trim();
+  const invalid = photoId !== '' && (!/^[1-9]\d*$/.test(photoId) || Number(photoId) > 0xffffffff);
+
+  function load(id) {
+    setDraft(id);
+    setQuery(id ? { photoId: id } : {});
+    setResult(null);
+  }
+
+  React.useEffect(() => {
+    if (!query) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    request('/api/operations/library-transfers', { data: query, signal, timeoutMs: 15000, cache: 'no-store' })
+      .then(data => {
+        if (signal.aborted) return;
+        if (!Array.isArray(data?.items)) throw new Error('Invalid transfer log response');
+        setResult({ items: data.items });
+      })
+      .catch(error => {
+        if (signal.aborted) return;
+        if (error.status === 401 || error.status === 403) onDenied(error);
+        else setResult({ error: '图库传输日志加载失败，请刷新重试。' });
+      });
+    return () => controller.abort();
+  }, [query, onDenied]);
+
+  return <details className="operations-band operations-transfers" onToggle={event => {
+    if (event.target !== event.currentTarget) return;
+    if (event.currentTarget.open) load('');
+    else { setQuery(null); setResult(null); setDraft(''); }
+  }}>
+    <summary>图库传输日志</summary>
+    {query && <>
+      <p className="operations-muted">外部服务下载本组织原图的记录，显示近 90 天内最新 20 条。「发送完成」仅表示本方已发送全部数据，无法确认对方是否已保存。</p>
+      <form onSubmit={event => { event.preventDefault(); if (!invalid) load(photoId); }}>
+        <input className="mamage-input-wrapper" inputMode="numeric" autoComplete="off" placeholder="照片编号"
+          aria-label="照片编号" aria-invalid={invalid} value={draft} onChange={event => setDraft(event.target.value)} />
+        <Button size="small" htmlType="submit" disabled={invalid}>筛选</Button>
+        <Button size="small" theme="borderless" disabled={!draft && !query.photoId} onClick={() => load('')}>清空</Button>
+        <Button size="small" loading={!result} onClick={() => load(query.photoId || '')}>刷新日志</Button>
+      </form>
+      {invalid && <div className="operations-error" role="alert">照片编号须为正整数。</div>}
+      {!result && <p className="operations-muted" role="status">正在加载传输日志…</p>}
+      {result?.error && <div className="operations-error" role="alert">{result.error}</div>}
+      {result?.items?.length === 0 && <p className="operations-muted" role="status">暂无匹配的原图下载记录</p>}
+      {result?.items?.length > 0 && <ul>{result.items.map(item => <li key={item.requestId}>
+        <div><strong>{item.serviceName}</strong> · 照片 #{item.photoId}
+          <time className="operations-muted" dateTime={item.startedAt}>{time(item.startedAt)}</time></div>
+        <div><span data-outcome={item.outcome}>{TRANSFER_OUTCOMES[item.outcome]}</span>
+          {item.httpStatus != null && <span className="operations-muted"> · HTTP {item.httpStatus}</span>}
+          <div className="operations-muted">已发 {formatBytes(item.bytesSent)}{item.expectedBytes != null && <> / {formatBytes(item.expectedBytes)}</>}</div>
+        </div>
+        <details className="operations-muted"><summary>请求编号</summary><code>{item.requestId}</code></details>
+      </li>)}</ul>}
+    </>}
+  </details>;
+}
+
 export default function OperationsPanel() {
+  // AccountPage verifies permissions again when the next session mounts.
+  const session = React.useSyncExternalStore(subscribeSessionChange, getToken, () => null);
+  const [owner] = React.useState(session);
+  return session && session === owner ? <OperationsStatus /> : null;
+}
+
+function OperationsStatus() {
   const [status, setStatus] = React.useState(null);
   const [readError, setReadError] = React.useState('');
   const [evaluationError, setEvaluationError] = React.useState('');
@@ -21,6 +95,11 @@ export default function OperationsPanel() {
   const [busy, setBusy] = React.useState(false);
   const [importing, setImporting] = React.useState(false);
   const input = React.useRef(null);
+  const denyAccess = React.useCallback(error => {
+    statusRequest.current?.abort();
+    setBusy(false); setStatus(null);
+    setReadError(error.message || '没有操作权限');
+  }, []);
   const refresh = React.useCallback(async () => {
     statusRequest.current?.abort();
     const controller = new AbortController();
@@ -56,11 +135,8 @@ export default function OperationsPanel() {
       evaluationVersion.current++;
       setStatus(previous => previous && ({ ...previous, evaluation })); setEvaluationError('');
     } catch (error) {
-      if (error.status === 401 || error.status === 403) {
-        statusRequest.current?.abort();
-        setBusy(false); setStatus(null);
-        setReadError(error.message || '没有操作权限');
-      } else setEvaluationError(error.message || '评测文件无法导入');
+      if (error.status === 401 || error.status === 403) denyAccess(error);
+      else setEvaluationError(error.message || '评测文件无法导入');
     }
     finally { setImporting(false); }
   };
@@ -113,6 +189,7 @@ export default function OperationsPanel() {
         <div><dt>钉钉登录</dt><dd>{status.integrations.dingtalk ? '已配置' : '待学校应用凭证'}</dd></div>
         <div><dt>声音转写</dt><dd>{({ disabled: '已暂停', configured: '已配置', unavailable: '转写环境未就绪' }[status.integrations.transcriptionStatus] || (status.integrations.transcription ? '已配置' : '未启用'))}</dd></div>
       </dl></div>
+      <LibraryTransferLog onDenied={denyAccess} />
     </> : null}
   </section>;
 }

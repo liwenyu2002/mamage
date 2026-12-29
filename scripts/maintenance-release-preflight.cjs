@@ -6,7 +6,7 @@ const { createHash } = require('node:crypto');
 const { parseArgs } = require('node:util');
 const { listMigrationFiles, MIGRATIONS_DIR } = require('../apps/server/lib/migration_files');
 const { videoPublications015 } = require('../apps/server/scripts/video-publications-schema.cjs');
-const { newsPublications017 } = require('../apps/server/scripts/migration_schema_checks');
+const { newsPublications017, libraryAudit018 } = require('../apps/server/scripts/migration_schema_checks');
 
 const root = path.resolve(__dirname, '..');
 const migrations = 'apps/server/scripts/migrations/';
@@ -42,6 +42,7 @@ const migrationPolicies = new Map([
   [activityWebProgress014, 'maintenance-window'],
   [videoPublications015, 'additive-table'],
   [newsPublications017, 'additive-table'],
+  [libraryAudit018, 'additive-table'],
 ]);
 
 const activityWebContract = {

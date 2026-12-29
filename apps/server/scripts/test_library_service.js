@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { createHash, randomBytes } = require('node:crypto');
 const { once } = require('node:events');
-const { Readable } = require('node:stream');
+const { Readable, PassThrough } = require('node:stream');
 const express = require('express');
 
 if (process.env.NODE_ENV !== 'test' || !String(process.env.DB_NAME).endsWith('_workspace_test')) {
@@ -9,6 +9,8 @@ if (process.env.NODE_ENV !== 'test' || !String(process.env.DB_NAME).endsWith('_w
 }
 const { pool } = require('../db');
 const { createLibraryRouter } = require('../routes/library');
+const { recentDownloads, prune } = require('../lib/queries/library_audit');
+const { main:queryAudit } = require('./library_audit');
 const storage = require('../lib/cos_storage');
 const { issuer, service, serviceIssuerFixture } = require('./fixtures/service_issuer');
 
@@ -63,8 +65,27 @@ async function main() {
     const story = sign();
     const call = await serve([original,all,service],{oidc});
     const root = '/workspaces/' + w;
+    const audit = async (response, outcome) => {
+      const requestId = response.headers.get('x-mamage-request-id');
+      assert.match(requestId || '', /^[a-f0-9-]{36}$/);
+      for (let i=0; i<100; i++) {
+        const [rows] = await conn.query('SELECT * FROM library_transfer_audit WHERE request_id=?',[requestId]);
+        if (rows[0]?.outcome === outcome) {
+          assert.equal(rows.length,1);
+          assert.equal(rows[0].finished_at == null, outcome === 'started');
+          return rows[0];
+        }
+        await new Promise(resolve=>setTimeout(resolve,10));
+      }
+      assert.fail('Missing library audit outcome ' + outcome);
+    };
     const account = sign({aud:'account'});
-    assert.equal((await call('/identity',account)).status,401);
+    const rejected = await call('/identity',account);
+    assert.equal(rejected.status,401);
+    const rejectedAudit = await audit(rejected,'denied');
+    assert.equal(rejectedAudit.service_name,null);
+    assert.equal(rejectedAudit.http_status,401);
+    assert.equal(rejectedAudit.operation,'identity');
     const compatible = await serve([service],{oidc,env:{
       REQUEST_LOGS:'0', OIDC_ISSUER:issuer, MAMAGE_LIBRARY_GATEWAY:'127.0.0.1',
       MAMAGE_LIBRARY_SERVICES:JSON.stringify([service]), MAMAGE_LIBRARY_ACCOUNT_AZP:service.keycloak.azp
@@ -72,6 +93,14 @@ async function main() {
     const results = await compatible(root+'/search?q=社团%20对弈',account);
     assert.equal(results.status,200);
     assert.deepEqual((await results.json()).photos.map(x=>x.id),[p2]);
+    const searchAudit = await audit(results,'completed');
+    assert.equal(searchAudit.operation,'search');
+    assert.equal(searchAudit.service_name,service.name);
+    assert.equal(searchAudit.client_id,service.keycloak.azp);
+    assert.equal(searchAudit.peer_ip,'10.5.1.2');
+    assert.equal(searchAudit.bytes_sent,0);
+    assert.equal(searchAudit.sha256,null);
+    assert.doesNotMatch(JSON.stringify(searchAudit), /社团|对弈|Bearer|service-story/);
     assert.equal((await compatible(root+'/albums/'+personal,account)).status,404);
     assert.equal((await compatible(root+'/photos/'+p1,account,{method:'DELETE'})).status,405);
     const json = async (path, token) => {
@@ -135,23 +164,89 @@ async function main() {
       assert.equal((await compatible(root+'/photos/'+id+'/download',account)).status,404);
     }
     assert.equal(reads.length,0);
-    const downloaded = await call(payload.photos[0].downloadPath.replace('/api/integrations/library/v1',''));
+    const downloadPath = payload.photos[0].downloadPath.replace('/api/integrations/library/v1','');
+    const downloaded = await call(downloadPath,secret,{headers:{'X-MaMage-Request-Id':'spoof','X-Forwarded-For':'10.9.9.9'}});
     assert.equal(downloaded.status,200);
     assert.match(downloaded.headers.get('content-disposition'),/^attachment/);
     assert.equal(await downloaded.text(),'photo bytes');
+    const success = await audit(downloaded,'completed');
+    assert.deepEqual([success.service_name,success.operation,success.workspace_id,success.album_id,success.photo_id,
+      success.http_status,success.bytes_sent,success.expected_bytes,success.peer_ip],
+      ['reader','download',w,a,p1,200,11,11,'10.5.1.2']);
+    assert.deepEqual(success.sha256,createHash('sha256').update('photo bytes').digest());
+    assert(!JSON.stringify(success).includes(secret));
+    assert.doesNotMatch(JSON.stringify(success),/uploads\/|spoof|photo bytes/);
     assert.equal(reads.length,1);
     assert.equal(await (await call(root+'/photos/'+p1+'/download',story)).text(),'photo bytes');
     assert.equal(await (await compatible(root+'/photos/'+p1+'/download',account)).text(),'photo bytes');
+    // Verify against the real HTTP pipeline, including partially delivered 200s.
+    let source;
+    const live = await serve([service],{oidc,store:{...storage, async getObject(){
+      return {Body:source,ContentLength:11,ContentType:'image/jpeg'};
+    }}});
+    for (const outcome of ['interrupted','failed']) {
+      source = new PassThrough();
+      source.write('first');
+      const partial = await live(downloadPath,story);
+      const reader = partial.body.getReader();
+      assert.equal(Buffer.from((await reader.read()).value).toString(),'first');
+      assert.equal((await audit(partial,'started')).photo_id,p1);
+      if (outcome === 'interrupted') await reader.cancel();
+      else {
+        source.end();
+        await assert.rejects(reader.read());
+      }
+      const row = await audit(partial,outcome);
+      assert.equal(row.http_status,200);
+      assert.equal(row.bytes_sent,5);
+      assert.equal(row.expected_bytes,11);
+      assert.equal(row.sha256,null);
+      assert(source.destroyed);
+    }
+    const unavailable = await serve([service],{oidc,store:{...storage, async getObject(){
+      throw Error('private upstream details');
+    }}});
+    const failed = await unavailable(downloadPath,story);
+    assert.equal(failed.status,502);
+    assert.doesNotMatch(JSON.stringify(await audit(failed,'failed')),/private upstream/);
+    const absent = await serve([service],{oidc,store:{...storage, async getObject(){
+      throw Object.assign(Error(), { name:'NoSuchKey' });
+    }}});
+    const missingFile = await absent(downloadPath,story);
+    assert.equal(missingFile.status,404);
+    assert.equal((await audit(missingFile,'failed')).reason,'upstream');
     await conn.query('UPDATE photos SET tags=JSON_ARRAY(?) WHERE id=?',['保密',p1]);
-    assert.equal((await compatible(root+'/photos/'+p1+'/download',account)).status,404);
+    const revoked = await compatible(root+'/photos/'+p1+'/download',account);
+    assert.equal(revoked.status,404);
+    const noFile = await audit(revoked,'denied');
+    assert.deepEqual([noFile.photo_id,noFile.album_id,noFile.bytes_sent,noFile.sha256],[p1,null,0,null]);
     assert.equal((await call(root+'/photos/'+p1+'/download',story)).status,404);
     assert.equal((await call(root+'/photos/'+p1+'/download')).status,404);
     await conn.query('UPDATE photos SET url=? WHERE id=?',['uploads/units/'+other+'/file.jpg',p2]);
     assert.equal((await call(root+'/photos/'+p2+'/download')).status,404);
     assert.equal(reads.length,3);
+    const recent = await recentDownloads(conn,org,p1);
+    assert(recent.some(row=>row.requestId === success.request_id && row.outcome === 'completed'));
+    assert(recent.some(row=>row.outcome === 'interrupted'));
+    assert(recent.every(row=>row.photoId === p1 && row.workspaceId === w && row.startedAt.endsWith('Z')));
+    assert.doesNotMatch(JSON.stringify(recent),/sha256|10\.5\.1\.2|peer_ip|client_id|story-fixture/);
+    assert.deepEqual(await recentDownloads(conn,org2,null),[]);
+    let output = '';
+    const code = await queryAudit(['--request',success.request_id],
+      () => ({execute:conn.execute.bind(conn), end:async()=>{}}),
+      {stdout:{write:line=>{output+=line;}},stderr:process.stderr});
+    assert.equal(code,0);
+    const line = JSON.parse(output);
+    assert.equal(line.sha256,success.sha256.toString('hex'));
+    assert(Math.abs(Date.parse(line.started_at)-Date.now())<60000);
+    await conn.query('UPDATE library_transfer_audit SET started_at=UTC_TIMESTAMP()-INTERVAL 91 DAY WHERE request_id=?',[success.request_id]);
+    assert(!(await recentDownloads(conn,org,p1)).some(row=>row.requestId === success.request_id));
+    const [reset] = await prune(conn);
+    assert.equal(reset.affectedRows,1);
     const throttled = await serve([original],{ limiter:{ take:async()=>({allowed:false,retryAfterSec:5}) } });
     const response = await throttled('/workspaces');
     assert.equal(response.status,429);
+    assert.equal((await audit(response,'denied')).http_status,429);
     assert.equal(response.headers.get('retry-after'),'5');
     await conn.query('UPDATE organization_units SET archived_at=NOW() WHERE id=?',[w]);
     assert.equal((await call(root+'/photos',allSecret)).status,404);

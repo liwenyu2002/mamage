@@ -54,10 +54,15 @@ function libraryConfig(env) {
   return { gateway, clients, issuer:azps.size ? issuer : null, accountCaller };
 }
 
-async function libraryClient(config, req, verify, report) {
+function libraryPeer(config, req) {
   const peer = String(req.socket.remoteAddress || '').replace(/^::ffff:/, '');
   const address = req.get('X-MaMage-Client-IP');
-  if (peer !== config.gateway || !isIPv4(address) || !address.startsWith('10.')) {
+  return peer === config.gateway && isIPv4(address) && address.startsWith('10.') ? address : null;
+}
+
+async function libraryClient(config, req, verify, report) {
+  const address = libraryPeer(config, req);
+  if (!address) {
     report?.('gateway');
     return null;
   }
@@ -75,4 +80,4 @@ async function libraryClient(config, req, verify, report) {
   return client;
 }
 
-module.exports = { libraryConfig, libraryClient };
+module.exports = { libraryConfig, libraryClient, libraryPeer };

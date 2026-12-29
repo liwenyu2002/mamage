@@ -4,6 +4,8 @@ const { pool } = require('../db');
 const { requirePermission } = require('../lib/permissions');
 const { createOperationsStatus } = require('../lib/operations_status');
 const { evaluatePhotoSearch } = require('../lib/photo_search_evaluation');
+const { recentDownloads } = require('../lib/queries/library_audit');
+const { id } = require('../lib/college_window_policy');
 
 const router = express.Router();
 const status = createOperationsStatus({ pool });
@@ -13,6 +15,21 @@ router.get('/status', requirePermission('users.view_all'), async (_req, res) => 
   catch (error) {
     console.error('[operations.status]', error.code || 'STATUS_FAILED');
     res.status(503).json({ error: 'OPERATIONS_STATUS_UNAVAILABLE', message: '运行状态暂时不可用' });
+  }
+});
+
+router.get('/library-transfers', requirePermission('users.view_all'), async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const orgId = id(req.workspace?.orgId);
+  if (!orgId) return res.status(403).json({ error:'forbidden' });
+  const photoId = typeof req.query.photoId === 'string' ? id(req.query.photoId) : null;
+  if (Object.keys(req.query).some(key => key !== 'photoId' || !photoId)) {
+    return res.status(400).json({ error:'INVALID_PARAMETERS', message:'请填写有效的照片编号' });
+  }
+  try {
+    res.json({ items:await recentDownloads(pool, orgId, photoId) });
+  } catch {
+    res.status(503).json({ error:'AUDIT_UNAVAILABLE', message:'图库传输日志暂时不可用' });
   }
 });
 
