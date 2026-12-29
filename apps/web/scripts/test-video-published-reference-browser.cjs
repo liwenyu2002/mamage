@@ -107,6 +107,9 @@ async function cloudDuringAppend(page) {
   const append = button(page, '追加到文案');
   try {
     await page.locator('.ve-save-status.is-saved').waitFor();
+    // Keep slow picker interactions from consuming the cloud GET deadline while we hold its response.
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
     await button(page, '发布文案').click();
     await panel.getByText('正在读取云端文案…').waitFor();
     await button(panel, '参考已发稿').click();
@@ -116,6 +119,7 @@ async function cloudDuringAppend(page) {
       page.waitForRequest(origin + endpoint + '/' + item.id),
       append.click(),
     ]);
+    await page.clock.resume();
     cloud.resolve();
     await page.waitForFunction(body => document.querySelector('.ve-publication textarea[aria-label="正文"]')?.value === body, draft.body);
     assert.deepEqual(writes, [], '仅读取云稿不应触发回写');
