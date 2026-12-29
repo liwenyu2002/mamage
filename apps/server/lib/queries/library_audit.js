@@ -20,8 +20,9 @@ async function recentDownloads(db, organizationId, photoId) {
             http_status AS httpStatus, outcome, bytes_sent AS bytesSent, expected_bytes AS expectedBytes
        FROM library_transfer_audit WHERE organization_id=? AND operation='download'
         AND started_at >= UTC_TIMESTAMP(3) - INTERVAL 90 DAY
+        AND started_at < UTC_TIMESTAMP(3)
         ${photoId ? 'AND photo_id=?' : ''}
-      ORDER BY started_at DESC LIMIT 20`, photoId ? [organizationId, photoId] : [organizationId]);
+      ORDER BY started_at DESC, request_id DESC LIMIT 20`, photoId ? [organizationId, photoId] : [organizationId]);
   return rows;
 }
 
