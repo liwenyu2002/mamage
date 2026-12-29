@@ -67,10 +67,14 @@ const artifacts = process.env.MAMAGE_FOCUS_QA_DIR;
         const card = targetPage.locator(`[data-photo-id="${targetId}"]`);
         const focusedCard = targetPage.locator(`[data-photo-id="${targetId}"].is-photo-focused`);
         if (checkRemount) {
-          await card.waitFor({ state: 'attached' });
-          // Advance to the frame that starts focus, then hold time through the resize.
-          for (let frame = 0; frame < 60 && !await focusedCard.count(); frame++) {
+          // React can defer the lazy album commit on a timer. Waiting for a
+          // card with the popup clock frozen deadlocks when the chunk is late.
+          // Step through loading and stop exactly on the first highlighted frame.
+          const deadline = Date.now() + 30000;
+          while (!await focusedCard.count()) {
+            assert.ok(Date.now() < deadline, 'The linked photo must receive focus once the album loads');
             await targetPage.clock.fastForward(16);
+            await new Promise(resolve => setTimeout(resolve, 16));
           }
         }
         await focusedCard.waitFor();

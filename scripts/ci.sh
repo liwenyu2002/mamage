@@ -5,6 +5,11 @@ cd "$(dirname "$0")/.."
 server_regressions=(
   apps/server/scripts/migration_schema_checks.test.js
   apps/server/scripts/test_library_audit_cli.js
+  apps/server/scripts/test_library_download_stream.js
+  apps/server/scripts/test_cos_upload_file_stream.js
+  apps/server/scripts/test_direct_video_cancelled_cleanup.js
+  apps/server/scripts/test_photo_search_cancellation.js
+  apps/server/scripts/test_project_preview_projection.js
   apps/server/scripts/test_library_transfer_access.js
   apps/server/scripts/verify_container_runtime.test.js
   apps/server/scripts/test_account_merge.js

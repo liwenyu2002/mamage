@@ -219,7 +219,8 @@ async function main(signal) {
   const log = path.join(directory, 'mysql.log');
   let daemon; let conn; let exit; let socketDirectory; let passed = false;
   const env = { PATH: process.env.PATH, HOME: directory, TMPDIR: directory, TZ: 'UTC', NODE_ENV: 'test', MAMAGE_CONTAINER: '0',
-    ...(process.env.PLAYWRIGHT_BROWSERS_PATH ? { PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH } : {}),
+    // The isolated HOME has no browser cache. Use the same installation as CI and the web runner.
+    PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(root, '.local/playwright'),
     MAMAGE_DISTRIBUTED_RUNTIME: '0',
     DB_HOST: '127.0.0.1', DB_PORT: '1',
     JWT_SECRET: 'isolated-workspace-verification-only-not-production',
