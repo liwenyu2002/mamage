@@ -58,9 +58,9 @@ function LibraryTransferLog({ onDenied }) {
       <form onSubmit={event => { event.preventDefault(); if (!invalid) load(photoId); }}>
         <input className="mamage-input-wrapper" inputMode="numeric" autoComplete="off" placeholder="照片编号"
           aria-label="照片编号" aria-invalid={invalid} value={draft} onChange={event => setDraft(event.target.value)} />
-        <Button size="small" htmlType="submit" disabled={invalid}>筛选</Button>
+        <Button size="small" theme="borderless" htmlType="submit" disabled={invalid}>筛选</Button>
         <Button size="small" theme="borderless" disabled={!draft && !query.photoId} onClick={() => load('')}>清空</Button>
-        <Button size="small" loading={!result} onClick={() => load(query.photoId || '')}>刷新日志</Button>
+        <Button size="small" theme="borderless" loading={!result} onClick={() => load(query.photoId || '')}>刷新日志</Button>
       </form>
       {invalid && <div className="operations-error" role="alert">照片编号须为正整数。</div>}
       {!result && <p className="operations-muted" role="status">正在加载传输日志…</p>}
