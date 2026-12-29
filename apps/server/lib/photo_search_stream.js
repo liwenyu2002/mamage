@@ -1,19 +1,28 @@
 function createPhotoSearchStream(res) {
   const controller = new AbortController();
-  const abort = () => controller.abort();
+  let heartbeat;
+  const abort = () => {
+    clearInterval(heartbeat);
+    controller.abort();
+  };
+  function isClosed() {
+    if (res.destroyed || res.writableEnded) abort();
+    return controller.signal.aborted;
+  }
   res.on('close', abort);
   res.on('error', abort);
+  res.on('finish', abort);
   res.set({ 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
     'X-Accel-Buffering': 'no' });
   res.flushHeaders();
-  const heartbeat = setInterval(() => {
-    if (controller.signal.aborted || res.writableNeedDrain) return;
+  heartbeat = setInterval(() => {
+    if (isClosed() || res.writableNeedDrain) return;
     try { res.write('{"type":"heartbeat"}\n'); } catch { abort(); }
   }, 15000);
   heartbeat.unref?.();
 
   async function send(event) {
-    controller.signal.throwIfAborted();
+    if (isClosed()) throw controller.signal.reason;
     if (res.write(JSON.stringify(event) + '\n')) return;
     await new Promise((resolve, reject) => {
       const done = () => { cleanup(); resolve(); };
@@ -25,8 +34,14 @@ function createPhotoSearchStream(res) {
     });
   }
 
+  function end(data) {
+    if (isClosed()) return;
+    res.end(data);
+    abort();
+  }
+
   function endSnapshot({ list, ...metadata }) {
-    controller.signal.throwIfAborted();
+    if (isClosed()) throw controller.signal.reason;
     const frames = [];
     for (let start = 0; start < list.length;) {
       const end = start + (start ? 64 : 8);
@@ -35,12 +50,17 @@ function createPhotoSearchStream(res) {
     }
     frames.push(JSON.stringify({ type: 'complete', data: metadata }));
     // A refresh is consumed as a single page. No I/O or permission gap between frames.
-    res.end(frames.join('\n') + '\n');
+    end(frames.join('\n') + '\n');
   }
 
-  return { signal: controller.signal, send, endSnapshot, end: () => res.end(), dispose: () => {
-    clearInterval(heartbeat); res.off('close', abort); res.off('error', abort); abort();
-  } };
+  function dispose() {
+    res.off('close', abort);
+    res.off('error', abort);
+    res.off('finish', abort);
+    abort();
+  }
+
+  return { signal: controller.signal, send, endSnapshot, end, dispose };
 }
 
 module.exports = { createPhotoSearchStream };

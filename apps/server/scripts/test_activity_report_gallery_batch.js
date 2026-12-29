@@ -78,6 +78,28 @@ async function search(t, albums) {
   return { reads, hits: [...hits].map(([id, hit]) => [id, hit.photoId, hit.reviewed]) };
 }
 
+test('empty selections skip SQL and cannot expand into whole albums in a mixed batch', async t => {
+  const db = galleryDb(t);
+  assert.deepEqual(await reportGalleries(db, workspace, new Map()), new Map());
+  const empty = new Map([[1, []]]);
+  assert.deepEqual(await reportGalleries(db, workspace, empty), empty);
+  assert.deepEqual(db.reads, []);
+  db.insert.run(21, 2, null, 'unassigned', 1);
+  const galleries = await reportGalleries(db, workspace, new Map([[1, []], [2, [null]]]));
+  assert.deepEqual(db.reads, [[21]]);
+  assert.deepEqual(galleries.get(1), []);
+  assert.deepEqual(galleries.get(2).map(photo => photo.id), [21]);
+});
+
+test('overflow preserves a known empty section but leaves later albums for a full read', async t => {
+  const db = galleryDb(t);
+  for (let id = 100; id < 4200; id++) db.insert.run(id, 2, null, 'thumb', 1);
+  const scopes = new Map([[3, [null]], [2, [null]], [1, [101]]]);
+  const galleries = await reportGalleries(db, workspace, scopes);
+  assert.deepEqual(galleries, new Map([[1, []]]));
+  assert.deepEqual(db.reads.map(rows => rows.length), [4097]);
+});
+
 test('multiple sections and whole albums hash exactly like the individual reader queries', async t => {
   const db = galleryDb(t);
   db.insert.run(11, 1, 101, 'first', 1);

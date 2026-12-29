@@ -244,7 +244,7 @@ function cacheSet(key, value) {
   while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value);
 }
 
-async function callSearchModel(query, selection, config, signal) {
+async function callSearchModel(query, selection, config, signal, timeout) {
   const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
   const system = (selection ? [
     `你把高校展示照片的选图需求转成搜索条件。今天是北京时间 ${today}。仅输出精简 JSON，省略无条件的字段。`,
@@ -267,7 +267,6 @@ async function callSearchModel(query, selection, config, signal) {
     'mediaType 只能是 all/image/video；quality 只能是 any/recommended/medium/rejected；sort 只能是 relevance/newest/quality。',
     'dateFrom/dateTo 只能是 YYYY-MM-DD 或 null。没有信息的数组给 []，枚举字段使用默认 all/any/relevance。',
   ]).concat('姓名和活动主题是独立的必要条件。被摄者放 people，普通活动主题放 mustTerms。只有明确指定摄影者、相册或环节时才使用 photographers、projects 或 timelineSections。').join('\n');
-  const timeout = selection ? Math.max(REQUEST_TIMEOUT_MS, 25_000) : REQUEST_TIMEOUT_MS;
   const parsed = await requestTextObject(config, {
     messages: [
       { role: 'system', content: system },
@@ -276,6 +275,7 @@ async function callSearchModel(query, selection, config, signal) {
     temperature: 0.1,
     max_tokens: selection ? 1800 : 900,
   }, { signal, timeout, timeoutCode: 'AI_SEARCH_TIMEOUT', maxRetries: 0 });
+  signal.throwIfAborted();
   if (!parsed) throw new Error('AI_SEARCH_INVALID_JSON');
   return { plan: normalizePhotoSearchPlan(parsed, query), model: config.model };
 }
@@ -320,8 +320,19 @@ async function interpretPhotoSearch(query, options = {}) {
 
   const heuristic = heuristicPhotoSearchPlan(query);
   const task = { controller: new AbortController(), waiters: 0 };
+  const timeout = selection ? Math.max(REQUEST_TIMEOUT_MS, 25_000) : REQUEST_TIMEOUT_MS;
+  // A provider may ignore abort. Bound callers' wait but retain the slot until it settles.
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error('AI_SEARCH_TIMEOUT'));
+      task.controller.abort();
+    }, timeout);
+  });
   activeRequests++;
-  task.promise = callSearchModel(query, selection, cfg, task.controller.signal)
+  const request = callSearchModel(query, selection, cfg, task.controller.signal, timeout)
+    .finally(() => { activeRequests--; });
+  task.promise = Promise.race([request, deadline])
     .then(({ plan, model }) => {
       // “仅此人物”属于明确且高风险的排他条件，模型漏字段时保留规则解析结果。
       const mergedPlan = { ...plan, peopleOnly: Boolean(plan.peopleOnly || heuristic.peopleOnly),
@@ -342,7 +353,7 @@ async function interpretPhotoSearch(query, options = {}) {
       model: null,
     }))
     .finally(() => {
-      activeRequests--;
+      clearTimeout(timer);
       if (inflight.get(key) === task) inflight.delete(key);
     });
   inflight.set(key, task);

@@ -51,8 +51,10 @@ const MAX_BATCH_ROWS = 4096;
 async function reportGalleries(db, workspace, sectionsByProject) {
   const owner = photoOwnerFilter(workspace, 'p');
   const params = [workspace.orgId, workspace.unitId, ...owner.params];
-  const filters = [];
+  const filters = [], galleries = new Map();
   for (const [projectId, sections] of sectionsByProject) {
+    galleries.set(projectId, []);
+    if (!sections.length) continue;
     params.push(projectId);
     if (sections.includes(null)) filters.push('p.project_id=?');
     else {
@@ -60,23 +62,23 @@ async function reportGalleries(db, workspace, sectionsByProject) {
       params.push(sections);
     }
   }
+  if (!filters.length) return galleries;
   const [rows] = await db.query(`SELECT p.project_id AS projectId, p.id, p.thumb_url AS thumbUrl,
       p.timeline_section_id AS sectionId, CAST(p.activity_media_version AS CHAR) AS mediaRevision
     FROM photos p WHERE p.organization_id=? AND p.unit_id <=> ?${owner.sql}
       AND (${filters.join(' OR ')}) AND ${mediaTypeWhere('image')}
     ORDER BY p.project_id, p.id LIMIT ${MAX_BATCH_ROWS + 1}`, params);
-  // Rows are ordered by album. Only the album at the cutoff can be
-  // incomplete. Keep earlier albums to avoid reading their URLs twice.
-  const overflow = rows.length > MAX_BATCH_ROWS;
-  const cutoff = overflow ? rows[MAX_BATCH_ROWS].projectId : null;
-  const galleries = new Map();
-  for (const { projectId, ...photo } of rows) {
-    if (overflow && projectId === cutoff) break;
-    if (!galleries.has(projectId)) galleries.set(projectId, []);
-    galleries.get(projectId).push(photo);
+  // Every album before the cutoff is complete, including empty sections.
+  // Missing keys tell the caller which albums still need a full read.
+  const cutoff = rows[MAX_BATCH_ROWS]?.projectId;
+  if (cutoff != null) {
+    for (const [id, sections] of sectionsByProject) {
+      if (sections.length && id >= cutoff) galleries.delete(id);
+    }
   }
-  if (!overflow) {
-    for (const id of sectionsByProject.keys()) if (!galleries.has(id)) galleries.set(id, []);
+  for (const { projectId, ...photo } of rows) {
+    if (projectId === cutoff) break;
+    galleries.get(projectId).push(photo);
   }
   return galleries;
 }

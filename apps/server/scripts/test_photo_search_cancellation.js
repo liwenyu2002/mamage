@@ -11,6 +11,7 @@ function stub(name, exports) {
 process.env.AI_TEXT_API_KEY = 'offline-test';
 process.env.AI_TEXT_BASE_URL = 'https://search-fixture.invalid/v1';
 process.env.AI_SEARCH_MAX_INFLIGHT = '1';
+process.env.AI_SEARCH_TIMEOUT_MS = '1500';
 process.env.MAMAGE_DISTRIBUTED_RUNTIME = '0';
 const requests = [];
 const events = [];
@@ -30,6 +31,57 @@ stub('openai', { OpenAI: class {
   }
 } });
 const { interpretPhotoSearch } = require('../lib/ai_photo_search');
+const { createPhotoSearchStream } = require('../lib/photo_search_stream');
+
+test('a shared deadline releases callers even if the provider ignores abort, without freeing its slot early', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const query = '礼堂门前的毕业典礼';
+  const pending = Promise.all([interpretPhotoSearch(query), interpretPhotoSearch(query)]);
+  t.mock.timers.tick(1500);
+  assert.equal(requests[0].signal.aborted, true);
+  const results = await Promise.race([pending, nextTurn()]);
+  assert.deepEqual(results?.map(result => result.fallbackReason), ['timeout', 'timeout']);
+  assert.equal((await interpretPhotoSearch(query)).fallbackReason, 'busy');
+  requests[0].finish('迟到的结果');
+  await nextTurn();
+  const retry = interpretPhotoSearch(query);
+  assert.equal(requests.length, 2);
+  requests[1].finish('典礼');
+  assert.deepEqual((await retry).plan.mustTerms, ['典礼']);
+});
+
+test('response finish releases a backpressured send even without drain or close', async t => {
+  const res = new EventEmitter();
+  res.set = res.flushHeaders = () => {};
+  res.write = () => false;
+  const stream = createPhotoSearchStream(res);
+  t.after(stream.dispose);
+  const pending = assert.rejects(stream.send({ type: 'status' }), { name: 'AbortError' });
+  assert.equal(res.listenerCount('drain'), 1);
+  res.emit('finish');
+  assert.equal(stream.signal.aborted, true);
+  await pending;
+  assert.equal(res.listenerCount('drain'), 0);
+});
+
+test('snapshot ends once and stops heartbeats before the response emits finish', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const res = new EventEmitter();
+  const output = [];
+  res.set = res.flushHeaders = () => {};
+  res.write = res.end = data => output.push(data);
+  const stream = createPhotoSearchStream(res);
+  t.after(stream.dispose);
+  stream.endSnapshot({ list: [{ id: 1 }], total: 1 });
+  stream.end();
+  t.mock.timers.tick(15000);
+  assert.equal(output.length, 1);
+  assert.deepEqual(output[0].trim().split('\n').map(JSON.parse), [
+    { type: 'results', data: { list: [{ id: 1 }], total: null, hasMore: null } },
+    { type: 'complete', data: { total: 1 } },
+  ]);
+  await assert.rejects(stream.send({ type: 'status' }), { name: 'AbortError' });
+});
 
 test('cancelled model work counts against concurrency until settled, with no stale result on retry', async () => {
   const query = '舞台上正在排练节目';
@@ -95,6 +147,7 @@ test('stream and JSON callers disconnect independently without SQL, response or 
   for (const { res } of [stream, json]) {
     assert.equal(res.listenerCount('close'), 0);
     assert.equal(res.listenerCount('error'), 0);
+    assert.equal(res.listenerCount('finish'), 0);
     assert.equal(res.sent, undefined);
   }
   assert.deepEqual(sql, []);

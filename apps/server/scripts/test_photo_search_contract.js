@@ -419,6 +419,68 @@ test('registry lookup counts only name-matched people without materializing all 
   assert.deepEqual(registry.params, [2, 7, 47, 2, '红衣服的甲老师']);
 });
 
+async function personRankedPage(q, plan = {}, overrides = {}) {
+  reset(plan);
+  // Streaming requests issue the ranked query even when the filter cannot match.
+  streamPhotos = [];
+  await searchPhotos({ ...options, q, ...overrides, onProgress: async () => {} });
+  return queries.find(query => query.sql.includes('AS relevanceScore'));
+}
+
+test('required faces earn one ranking bonus per photo without a second face lookup', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(`CREATE TABLE photos(id, uuid, project_id, timeline_section_id, url, thumb_url, playback_url,
+      title, original_filename, description, adjustments, tags, description_source, tags_source, ocr_text,
+      ai_status, ai_error, ai_started_at, ai_finished_at, ai_score REAL, ai_quality, type, photographer_id,
+      capture_time, created_at, updated_at, organization_id, unit_id);
+      CREATE TABLE users(id, name, nickname);
+      CREATE TABLE projects(id, name, unit_id, restricted_to_user_id);
+      CREATE TABLE project_timeline_sections(id, name, section_time);
+      CREATE TABLE photo_faces(photo_id, organization_id, person_id, status);
+      INSERT INTO photos(id,organization_id,unit_id,ai_score) VALUES
+        (1,2,7,60),(2,2,7,80),(3,2,7,90),(4,2,7,100),(5,2,8,100);
+      INSERT INTO photo_faces VALUES
+        (1,2,11,'confirmed'),(1,2,11,'confirmed'),(1,2,12,'deleted'),
+        (2,2,11,'confirmed'),(2,2,12,'confirmed'),(3,2,12,'confirmed'),
+        (4,3,11,'confirmed'),(4,2,11,'rejected'),(4,2,11,'legacy_blocked'),(5,2,11,'confirmed');`);
+    async function ranked(q) {
+      const { sql, params } = await personRankedPage(q);
+      assert.doesNotMatch(sql.split('AS relevanceScore')[0], /photo_faces/);
+      return db.prepare(sql.replaceAll('<=>', 'IS')).all(...params.flat()).map(row => [row.id, row.relevanceScore]);
+    }
+    assert.deepEqual(await ranked('甲老师'), [[2, 52], [1, 51]]);
+    assert.deepEqual(await ranked('甲老师和乙老师同框'), [[2, 52]]);
+    assert.deepEqual(await ranked('甲老师不要乙老师'), [[1, 51]]);
+    assert.deepEqual(await ranked('只有甲老师'), [[1, 51]]);
+    assert.deepEqual(await ranked(''), [[4, 5], [3, 4.5], [2, 4], [1, 3]]);
+  } finally { db.close(); }
+});
+
+test('any-person ranking binds the union once and requires a positive face filter', async () => {
+  const any = await personRankedPage('甲老师或乙老师');
+  assert.deepEqual(any.params.filter(Array.isArray), [[11, 12]]);
+  assert.match(any.sql, /pf_person\.person_id IN \(\?\)/);
+  assert.match(any.sql.split('AS relevanceScore')[0], /\b48\b/);
+
+  const mixed = { people: ['甲老师', '不存在的人'] };
+  const partial = await personRankedPage('甲老师或不存在的人', mixed);
+  assert.deepEqual(partial.params.filter(Array.isArray), [[11]]);
+  assert.match(partial.sql, /pf_person\.person_id IN \(\?\)/);
+  assert.match(partial.sql.split('AS relevanceScore')[0], /\b48\b/);
+  assert.doesNotMatch(partial.sql, /1 = 0/);
+
+  const missing = await personRankedPage('甲老师和不存在的人', mixed);
+  const excluded = await personRankedPage('不要乙老师', { excludePeople: ['乙老师'] });
+  const denied = await personRankedPage('只有甲老师', { people: ['甲老师'] }, { faceSearchAllowed: false });
+  assert.match(missing.sql, /1 = 0/);
+  assert.match(excluded.sql, /pf_excluded\.person_id IN/);
+  assert.match(denied.sql, /1 = 0/);
+  for (const page of [missing, excluded, denied]) {
+    assert.doesNotMatch(page.sql, /pf_person|pf_score|\b48\b/);
+  }
+});
+
 test('query-bound registry names override model hallucinations and recover long sentences', () => {
   const q = '请帮我找一下活动现场里面穿着红色衣服的甲老师的照片';
   const plan = resolveSearchIntent(q, { people: ['乙老师'], mustTerms: ['红衣服'] }, people);

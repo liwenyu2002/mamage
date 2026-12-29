@@ -256,7 +256,7 @@ function stripMatchedPersonNames(term, people) {
   return result.replace(/^\s*的|的\s*$/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
-function buildScoreParts(terms, matchedPeople, includeTranscript) {
+function buildScoreParts(terms, includeTranscript) {
   const sql = [];
   const params = [];
   uniqueStrings(terms, 16).forEach((term, index) => {
@@ -275,18 +275,6 @@ function buildScoreParts(terms, matchedPeople, includeTranscript) {
       params.push(contain, contain);
     }
   });
-  if (matchedPeople.length) {
-    const ids = matchedPeople.map((row) => Number(row.id)).filter(Boolean);
-    if (ids.length) {
-      sql.push(`CASE WHEN EXISTS (
-        SELECT 1 FROM photo_faces pf_score
-        WHERE pf_score.photo_id = p.id AND pf_score.person_id IN (?)
-          AND pf_score.organization_id <=> p.organization_id
-          AND ${usableFaceSql('pf_score')}
-      ) THEN 48 ELSE 0 END`);
-      params.push(ids);
-    }
-  }
   sql.push('(COALESCE(p.ai_score, 50) / 20)');
   return { sql: sql.join(' + '), params };
 }
@@ -489,18 +477,20 @@ async function searchPhotos(options = {}) {
     where.push(textSubject.sql);
     whereParams.push(...textSubject.params);
   }
+
+  const scoreTerms = uniqueStrings([...mustTerms, ...shouldTerms, ...plan.termGroups.flat(), ...plan.projects, ...plan.timelineSections, ...plan.photographers], 18);
+  const score = buildScoreParts(scoreTerms.filter(term => term !== plan.photoTextTerm), includeTranscript);
   if (faceSearchAllowed && explicitPersonTerms.length) {
-    if (!matchedPeople.length || (plan.peopleMode === 'all' && personGroups.some((group) => group.length === 0))) {
+    const requiredGroups = plan.peopleMode === 'all' ? personGroups : [matchedPeople];
+    if (requiredGroups.some(group => !group.length)) {
       where.push('1 = 0');
-    } else if (plan.peopleMode === 'all') {
-      personGroups.forEach((group) => {
+    } else {
+      for (const group of requiredGroups) {
         where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.organization_id <=> p.organization_id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
         whereParams.push(group.map((row) => row.id));
-      });
-    } else {
-      const ids = matchedPeople.map((row) => row.id);
-      where.push(`EXISTS (SELECT 1 FROM photo_faces pf_person WHERE pf_person.photo_id = p.id AND pf_person.organization_id <=> p.organization_id AND pf_person.person_id IN (?) AND ${usableFaceSql('pf_person')})`);
-      whereParams.push(ids);
+      }
+      // The required EXISTS predicates guarantee a usable match. Award it once per photo.
+      score.sql += ' + 48';
     }
     if (plan.peopleOnly && matchedPeople.length) {
       where.push(`NOT EXISTS (
@@ -590,8 +580,6 @@ async function searchPhotos(options = {}) {
     return total;
   };
 
-  const scoreTerms = uniqueStrings([...mustTerms, ...shouldTerms, ...plan.termGroups.flat(), ...plan.projects, ...plan.timelineSections, ...plan.photographers], 18);
-  const score = buildScoreParts(scoreTerms.filter(term => term !== plan.photoTextTerm), matchedPeople, includeTranscript);
   const requestedSort = String(options.sort || '').toLowerCase();
   const sort = plan.sort !== 'relevance' ? plan.sort : (requestedSort === 'newest' ? 'newest' : 'relevance');
   const orderBy = sort === 'newest'
