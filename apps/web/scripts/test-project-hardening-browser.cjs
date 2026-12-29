@@ -48,7 +48,14 @@ async function verifyTransfers(page, panel, mock, width) {
     await page.evaluate(() => { document.documentElement.dataset.glassTheme = 'dark'; });
     assert.notEqual(await statusColor(), light);
   }
-  assert.ok(await log.evaluate(el => el.scrollWidth <= el.clientWidth + 1), 'Long names and request IDs fit the log');
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  const layout = await log.evaluate(el => ({
+    available: el.clientWidth, used: el.scrollWidth,
+    overflow: [...el.querySelectorAll('*')].filter(child =>
+      child.getBoundingClientRect().right > el.getBoundingClientRect().right + 1
+    ).map(child => child.tagName + '.' + child.className),
+  }));
+  assert.ok(layout.used <= layout.available + 1, 'Long names and request IDs fit the log ' + width + ' ' + JSON.stringify(layout));
 
   await Promise.all([page.waitForResponse(r => r.url().endsWith('/api/operations/status')), page.clock.fastForward(30000)]);
   await page.waitForFunction(() => !document.querySelector('.operations-header button:disabled'));

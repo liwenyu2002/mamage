@@ -284,7 +284,9 @@ async function verify(page, fixture, width) {
   await reader.getByRole('button', { name: '本册匹配 7 张', exact: true }).click();
   await strip.getByRole('button', { name: '在本册定位第 6 张配图：配图6' }).waitFor();
   await strip.getByText('1–6 / 7').waitFor();
-  await strip.locator('img').last().waitFor();
+  // The reader fills these slots independently. The last existing img can
+  // already be visible while the remaining slots are still loading.
+  await strip.locator('img').nth(5).waitFor();
   assert.equal(await strip.locator('img').count(), 6, '按照片去重，页内最多六张');
   assert.ok(await strip.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
   const across = strip.getByRole('button', { name: '下一页配图' });

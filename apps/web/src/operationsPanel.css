@@ -32,24 +32,24 @@
 .operations-transfers summary { cursor: pointer; }
 .operations-transfers > summary { font-size: 14px; font-weight: 600; }
 .operations-transfers form { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.operations-transfers input { flex: 1 1 100px; max-width: 180px; min-height: 32px; padding-block: 5px; }
+.operations-transfers input { flex: 1 1 100px; min-width: 0; max-width: 180px; min-height: 32px; padding-block: 5px; }
 .operations-transfers form button:last-child { margin-left: auto; }
 .operations-transfers ul { margin: 12px 0 0; padding: 0; list-style: none; }
 .operations-transfers li {
-  display: grid; grid-template-columns: 1.25fr 1fr 1fr; gap: 4px 12px; align-items: center;
+  display: grid; grid-template-columns: minmax(0, 1.25fr) repeat(2, minmax(0, 1fr)); gap: 4px 12px; align-items: center;
   padding: 10px 0; border-top: 1px solid var(--app-line, #e5eae8);
   font-size: 13px; font-variant-numeric: tabular-nums;
 }
-.operations-transfers li > * { min-width: 0; }
-.operations-transfers :is(strong, code) { overflow-wrap: anywhere; }
+.operations-transfers li > * { min-width: 0; overflow-wrap: anywhere; }
+.operations-transfers :is(strong, code) { white-space: normal; word-break: break-all; }
 .operations-transfers time { display: block; }
 .operations-transfers [data-outcome="completed"] { color: var(--app-success, #20674d); }
 .operations-transfers :is([data-outcome="denied"], [data-outcome="failed"], [data-outcome="interrupted"]) { color: var(--app-danger, #a53638); }
 .operations-transfers details { text-align: right; }
 .operations-transfers details summary { padding-block: 4px; }
-.operations-transfers code { user-select: all; }
+.operations-transfers code { display: block; user-select: all; }
 @media (max-width: 640px) {
-  .operations-transfers li { grid-template-columns: 1fr 1fr; align-items: start; }
+  .operations-transfers li { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
   .operations-transfers li > div + div { text-align: right; }
   .operations-transfers details { grid-column: 1 / -1; text-align: left; }
 }
