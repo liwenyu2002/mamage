@@ -44,6 +44,19 @@ test('只取第二段时，不能把未选的第一段作为自动标题带入�
   assert.equal(publicationManuscript(post.body, draft.publicationClips), null);
 });
 
+test('跳过首段后，小红书选段中的同名行在恢复草稿后仍属于正文', () => {
+  const body = '校园开放日\n下午场改在报告厅。';
+  const source = { ...post, platform: 'xiaohongshu', platformName: '小红书', body };
+  const draft = addPublicationClip({}, { ...source, omitTitle: true }, 'material');
+  const { sourceMaterial, publicationClips } = JSON.parse(JSON.stringify(draft));
+  assert.equal(sourceMaterial, body);
+  assert.equal(publicationClips[0].title, post.title);
+  assert.equal(publicationManuscript(sourceMaterial, publicationClips), null);
+  const full = addPublicationClip({}, source, 'material');
+  assert.deepEqual(publicationManuscript(full.sourceMaterial, full.publicationClips),
+    { title: post.title, body: '下午场改在报告厅。' });
+});
+
 test('失败后加入已发稿，重试和恢复都保留未改动的旧稿，不影响已交付渠道或空稿', () => {
   for (const [kind, origin] of [['material', { sourceJobId: 7 }], ['style', { manual: true }]]) {
     const article = { ...origin, title: '旧标题', markdownText: '上次核实的正文。' };

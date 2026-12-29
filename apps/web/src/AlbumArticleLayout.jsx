@@ -60,16 +60,19 @@ function prepareLayout(layout, blocks, validImage) {
   const content = template.content;
   if (!checkMarkup(content)) return null;
 
-  const allowed = new Map(blocks.filter(validImage).map(b => [b.key, b]));
-  const missing = new Set(allowed.keys());
+  // Require each occurrence from the text in order. A carousel may paint a
+  // previously consumed image again as a background or a looping frame.
+  const ordered = blocks.filter(validImage);
+  const seen = new Map();
+  let index = 0;
   const images = new Map();
   for (const node of content.querySelectorAll('img, [data-article-image], [data-article-bg]')) {
     const img = node.localName === 'img';
     if (img ? node.hasAttribute('data-article-bg') : node.hasAttribute('data-article-image')) return null;
     const key = img ? node.dataset.articleImage : node.dataset.articleBg;
-    if (!allowed.has(key) || (!img && !['section', 'svg'].includes(node.localName))) return null;
-    missing.delete(key);
-    const block = allowed.get(key);
+    const block = ordered[index]?.key === key ? ordered[index++] : seen.get(key);
+    if (!block || (!img && !['section', 'svg'].includes(node.localName))) return null;
+    seen.set(key, block);
     if (img) {
       node.alt ||= block.alt || '';
       node.decoding = 'async';
@@ -83,18 +86,23 @@ function prepareLayout(layout, blocks, validImage) {
     const header = img && key === blocks[0]?.key && !node.alt
       && node.style.width === '100%' && section === content.firstElementChild && section?.localName === 'section'
       && !section.textContent.trim() && section.childElementCount === 1 && !section.hasAttribute('data-article-bg');
-    function show(url, blob) {
+    function show(url, blob, ready) {
       if (img) {
         if (url) {
+          node.onload = ready;
+          node.onerror = () => { node.alt ||= '配图暂时无法显示'; };
           node.src = url;
           if (header) collapseBlankHeader(section, node, url, blob);
         } else node.alt ||= '配图暂时无法显示';
-      } else if (url) node.style.backgroundImage = `url("${url}")`;
+      } else if (url) {
+        node.style.backgroundImage = `url("${url}")`;
+        ready();
+      }
     }
     images.get(target).push({ key, frame, alt: block.alt || node.getAttribute('alt'), show });
   }
   // An incomplete layout must never hide the text or a known illustration.
-  if (missing.size || !content.textContent.trim()) return null;
+  if (index !== ordered.length || !content.textContent.trim()) return null;
 
   // Slotted buttons stay in the dialog's tab order. Keep the SVG and its SMIL
   // tree untouched, including templates that disable pointer events on the SVG.
@@ -122,7 +130,8 @@ function prepareLayout(layout, blocks, validImage) {
 
 function PhotoOverlay({ group, matchImage, onPreview }) {
   const { box, frames, slot } = group;
-  const [active, setActive] = React.useState(frames.at(-1));
+  const [visibleFrame, setVisibleFrame] = React.useState(frames.at(-1));
+  const active = frames.length === 1 ? frames[0] : visibleFrame;
   React.useEffect(() => {
     if (frames.length < 2) return;
     // Frames are painted in document order. The topmost frame covering the
@@ -133,12 +142,12 @@ function PhotoOverlay({ group, matchImage, onPreview }) {
         if (entry.intersectionRatio >= 0.5) visible.add(entry.target);
         else visible.delete(entry.target);
       }
-      setActive(frames.findLast(item => visible.has(item.frame)));
+      setVisibleFrame(frames.findLast(item => visible.has(item.frame)));
     }, { root: box, threshold: 0.5 });
     for (const item of frames) observer.observe(item.frame);
     return () => observer.disconnect();
   }, [box, frames]);
-  const match = active && matchImage(active.key);
+  const match = active && matchImage(active);
   if (!match) return null;
   return <button slot={slot} type="button" className="album-reader__photo" aria-haspopup={match.photoId ? undefined : 'dialog'}
     aria-label={active.alt ? `${match.label}：${active.alt}` : match.label}
@@ -160,18 +169,25 @@ export default function AlbumArticleLayout({
     const el = host.current;
     const shadow = el.shadowRoot || el.attachShadow({ mode: 'open' });
     shadow.replaceChildren(article.root);
+    let disposed = false;
     const images = new Map([...article.images].map(([target, frames]) => [target, frames.map(frame => ({
       ...frame,
       show(url, blob) {
-        frame.show(url, blob);
-        if (url) setLoaded(previous => {
-          const keys = previous?.article === article ? previous.keys : [];
-          if (previous?.article === article && keys.has(frame.key)) return previous;
-          return { article, keys: new Set(keys).add(frame.key) };
+        frame.show(url, blob, () => {
+          if (disposed) return;
+          setLoaded(previous => {
+            const frames = previous?.article === article ? previous.frames : new Set();
+            if (frames.has(frame)) return previous;
+            return { article, frames: new Set(frames).add(frame) };
+          });
         });
       },
     }))]));
-    return observeImages(el.closest('.mamage-modal-body'), images);
+    const stop = observeImages(el.closest('.mamage-modal-body'), images);
+    return () => {
+      disposed = true;
+      stop();
+    };
   }, [article, observeImages]);
   React.useLayoutEffect(() => {
     if (!previewing || !article) return;
@@ -182,7 +198,7 @@ export default function AlbumArticleLayout({
   if (!article) return children;
   return <div ref={host} className="album-reader__layout">
     {article.groups.map(group => <PhotoOverlay key={group.slot} group={group}
-      matchImage={key => loaded?.article === article && loaded.keys.has(key) ? matchImage(key) : null}
+      matchImage={frame => loaded?.article === article && loaded.frames.has(frame) ? matchImage(frame.key) : null}
       onPreview={onPreview} />)}
   </div>;
 }

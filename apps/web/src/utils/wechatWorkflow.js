@@ -184,15 +184,23 @@ export function writeLayoutToContent(article, layout, resolutions) {
     throw Error('这份排版稿缺少共同底稿，无法安全回写到现有内容稿');
   }
   const merged = hasContent ? mergeContentIntoLayout(freezeContent(article), layout, resolutions) : layout;
-  for (const [index, block] of merged.doc.entries()) {
-    if (!sharedBlock(block) || !isPhoto(block)) continue;
+  const records = hasContent || article?.photos?.length ? article.photos || [] : layout.sourceDocument?.photos || [];
+  const idFor = indexArticlePhotoReferences(records);
+  const photos = new Map(records.map(photo => [String(photo.id), photo]));
+  const writtenDescriptions = new Map();
+  const photoUrls = newsPhotoUrls(records);
+  // Older backups may only carry the URL. Resolve against the original records before writing any placement.
+  const doc = merged.doc.map((block, index) => {
+    if (!sharedBlock(block) || !isPhoto(block)) return block;
     const recovery = layoutPhotoCropRecovery(block);
     if (recovery) throw Error(`第 ${index + 1} 块的排版裁切版本无法回写。本次未更新内容稿，排版稿仍保留。${recovery}`);
-  }
-  const photos = new Map((article?.photos || []).map(photo => [String(photo.id), photo]));
-  const writtenDescriptions = new Map();
-  const photoUrls = newsPhotoUrls(article?.photos);
-  const markdown = layoutToMarkdown(merged.doc, block => {
+    const photoId = block.photoId || idFor(block.src);
+    if (!photoId) return block;
+    const altText = block.altText !== undefined || resolutions?.photos?.[block.uid] === 'layout'
+      ? block.altText : photos.get(String(photoId))?.altText;
+    return photoId === block.photoId && altText === block.altText ? block : { ...block, photoId, altText };
+  });
+  const markdown = layoutToMarkdown(doc, block => {
     const id = block.photoId;
     const key = String(id);
     const photo = photos.get(key);
@@ -201,23 +209,29 @@ export function writeLayoutToContent(article, layout, resolutions) {
     // The rich editor needs a renderable URL. A fragment distinguishes records sharing one URL.
     const href = id ? photoWritebackUrl(src, id) : src;
     if (id) {
-      // An explicit layout choice can also select an unset description. Older layouts may omit it.
-      const useAlt = block.altText !== undefined || resolutions?.photos?.[block.uid] === 'layout';
-      if (useAlt) {
-        if (writtenDescriptions.has(key) && writtenDescriptions.get(key) !== block.altText) {
-          throw Error('同一张照片在不同图位的替代文本不一致，内容稿只能保存一份。请统一替代文本后再回写');
-        }
-        writtenDescriptions.set(key, block.altText);
+      // Unset and explicitly empty descriptions are distinct in the editor.
+      if (writtenDescriptions.has(key) && writtenDescriptions.get(key) !== block.altText) {
+        throw Error('同一张照片在不同图位的替代文本不一致，内容稿只能保存一份。请统一替代文本后再回写');
       }
-      photos.set(key, { ...photo, id, url: src, src: href, ...(useAlt ? { altText: block.altText } : {}) });
+      writtenDescriptions.set(key, block.altText);
+      photos.set(key, { ...photo, id, url: src, src: href, altText: block.altText });
+    } else if (block.altText !== undefined) {
+      throw Error('无法确定图片对应的相册照片，回写会丢失替代文本。请先在排版稿中重新选择照片');
     }
     return changeArticleBlock({ ...block, type: 'image', href }, String(block.caption || '')).raw;
   });
   const title = hasContent ? merged.title : article?.title || layout.title || '';
   const snapshot = freezeContent({ ...article, title, markdown, photos: [...photos.values()] });
-  const shared = merged.doc.filter(sharedBlock);
+  const shared = doc.filter(sharedBlock);
+  // Different renditions of one ID can lose their association when the editor reopens the Markdown.
+  const reopened = snapshot.source.doc.filter(isPhoto);
+  shared.filter(isPhoto).forEach((block, index) => {
+    if (block.altText !== reopened[index]?.altText) {
+      throw Error(`第 ${index + 1} 张图片的替代文本无法完整回写，请核对照片及其裁切版本。两份原稿均已保留`);
+    }
+  });
   const contentOrder = matchContent(snapshot.source.doc, shared).map(index => shared[index]?.uid || null);
-  return { snapshot, layout: { ...merged, title,
+  return { snapshot, layout: { ...merged, title, doc,
     sourceDocument: { ...merged.sourceDocument, ...snapshot.article, contentOrder, confirmedAt: snapshot.confirmedAt } } };
 }
 

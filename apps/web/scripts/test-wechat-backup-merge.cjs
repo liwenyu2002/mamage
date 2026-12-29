@@ -130,6 +130,66 @@ test('同一照片复用时，后面的图位不能静默覆盖已选说明', ()
   assert.deepEqual(result.snapshot.source.doc.filter(b => b.photoId).map(b => b.altText), ['内容说明', '内容说明']);
 });
 
+test('复用原本没有说明的照片，单独填写或清空任一图位都不能改写另一处', () => {
+  const draft = article(undefined);
+  draft.markdown += '\n\n第二节\n\n![第二处](PHOTO:42)';
+  for (const index of [0, 2]) {
+    for (const text of ['仅此处的说明', '']) {
+      const { doc } = freezeContent(draft).source;
+      const canvas = { doc, sourceDocument: { ...draft, contentOrder: doc.map(block => block.uid) } };
+      doc[index].altText = text;
+      const before = structuredClone([draft, canvas]);
+      assert.throws(() => writeLayoutToContent(draft, canvas), /同一张照片.*替代文本/);
+      assert.deepEqual([draft, canvas], before);
+      doc[2 - index].altText = text;
+      const result = writeLayoutToContent(draft, canvas);
+      assert.deepEqual(result.snapshot.source.doc.filter(b => b.photoId).map(b => b.altText), [text, text]);
+    }
+  }
+});
+
+test('旧排版备份缺少照片编号和顺序时，按唯一地址找回照片并保留编辑后的说明', () => {
+  const draft = article('原说明');
+  const { doc } = freezeContent(draft).source;
+  delete doc[0].photoId;
+  delete doc[0].altText;
+  const canvas = { doc, sourceDocument: draft };
+  const restored = writeLayoutToContent(null, canvas);
+  assert.equal(restored.snapshot.source.doc[0].altText, '原说明');
+  for (const text of ['改过的说明', '']) {
+    doc[0].altText = text;
+    const { snapshot, layout } = writeLayoutToContent(draft, canvas);
+    assert.equal(snapshot.article.photos[0].altText, text);
+    assert.equal(snapshot.source.doc[0].photoId, 42);
+    assert.equal(snapshot.source.doc[0].altText, text);
+    assert.equal(layout.doc[0].uid, doc[0].uid);
+    assert.equal(writeLayoutToContent(snapshot.article, layout).snapshot.source.doc[0].altText, text);
+  }
+});
+
+test('没有匹配记录或同址多图时，不能静默丢弃或错配替代文本', () => {
+  for (const photos of [[], [{ id: 1, url: '/shared.jpg' }, { id: 2, url: '/shared.jpg' }]]) {
+    const draft = { markdown: '![现场](/shared.jpg)', photos };
+    const { doc } = freezeContent(draft).source;
+    const canvas = { doc, sourceDocument: draft };
+    assert.equal(writeLayoutToContent(draft, canvas).snapshot.article.markdown, draft.markdown);
+    doc[0].altText = '手工填写的画面说明';
+    assert.throws(() => writeLayoutToContent(draft, canvas), /替代文本/);
+  }
+});
+
+test('同一照片的不同版本回写后若有图位丢失说明，保留两份原稿', () => {
+  const draft = article('会场全景');
+  draft.markdown += '\n\n第二节\n\n![第二处](PHOTO:42)';
+  const { doc } = freezeContent(draft).source;
+  const canvas = { doc, sourceDocument: { ...draft, contentOrder: doc.map(block => block.uid) } };
+  doc[0].originalImageSrc = doc[0].src;
+  doc[0].src = '/img/crop.jpg';
+  const before = structuredClone([draft, canvas]);
+  assert.throws(() => writeLayoutToContent(draft, canvas), /替代文本/);
+  assert.deepEqual([draft, canvas], before);
+});
+
 test('长稿批量删段并调序时，保留幸存段落的节点与手工样式', () => {
   const paragraphs = Array.from({ length: 300 }, (_, i) => `第 ${i} 段`);
   const base = freezeContent({ markdown: paragraphs.join('\n\n') });

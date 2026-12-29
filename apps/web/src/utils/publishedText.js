@@ -80,10 +80,11 @@ function stripMarkers(value) {
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '');
 }
 
-// Preserve literal social copy (including hashtags and emoji sequences). Only
-// render pasted markup or Markdown, never regenerate topics from editor inputs.
-function visibleText(source, markdown = false) {
-  const render = markdown || markup.test(source) || /^ {0,3}#{1,6}\s|\*\*|__|~~|`|\]\(/m.test(source);
+// Literal social copy can use Markdown punctuation as decoration. Still
+// render pasted markup and links, and strip gallery references in every mode.
+function visibleText(source, format) {
+  const render = format === 'markdown' || markup.test(source) || source.includes('](') ||
+    (format !== 'plain' && /^ {0,3}#{1,6}\s|\*\*|__|~~|`/m.test(source));
   if (!render && !gallery.test(source)) return source.trim();
   const text = render ? newsPlainText(source) : source;
   return text.replace(hiddenCharacters, '')
@@ -103,14 +104,15 @@ export function publishedDraft(channel, content, note) {
       title = manuscript.title;
       body = withTopics(manuscript.body, xhsShareTopics(current.hashtags), channel);
     } else {
-      title = visibleText(stripMarkers(copy.title));
-      body = visibleText(stripMarkers(copy.body));
+      const format = content.extra?.plainBody === true ? 'plain' : 'auto';
+      title = visibleText(stripMarkers(copy.title), format);
+      body = visibleText(stripMarkers(copy.body), format);
     }
   } else {
     const markdown = stripMarkers(content.markdownText);
     const heading = splitArticleHeading(markdown);
-    title = visibleText(heading?.title || stripMarkers(content.title), true);
-    body = visibleText(heading?.markdownText ?? markdown, true);
+    title = visibleText(heading?.title || stripMarkers(content.title), 'markdown');
+    body = visibleText(heading?.markdownText ?? markdown, 'markdown');
   }
   if (!body || onlyLinks(body)) return null;
   // Weibo has one text field. Suggest a title without cutting it out of the post.

@@ -72,11 +72,14 @@ function setup(page, { html, files }) {
     3: { images: { saved: 0, missing: 1 }, partial: true, blocks: [text, missingBlock, caption] },
     6: { images: { saved: 0, missing: 1 }, partial: true, archiveRetry: { eventId: 10 },
       blocks: [text, { ...savedBlock, imageStatus: 'missing' }] },
+    19: { blocks: [text, savedBlock, caption, { ...savedBlock, alt: '再次出现' }],
+      layout: `<p>${text.text}</p><img data-article-image="${kept}"><p>${caption.text}</p>` },
   };
   detail[7] = detail[2];
   detail[8] = detail[2];
   detail[9] = detail[2];
   detail[10] = detail[2];
+  detail[20] = detail[2];
   const lookupStates = { 15: 'unavailable', 16: 'empty', 17: 'available', 18: 'partial' };
   for (const id of Object.keys(lookupStates)) detail[id] = detail[2];
   const banner = { type: 'image', key: headerKey, imageStatus: 'saved' };
@@ -139,6 +142,7 @@ function setup(page, { html, files }) {
       }
       if (id === '11') assert.ok(Object.hasOwn(photoIds, key));
       else assert.equal(key, kept, 'known missing images must not request bytes');
+      if (id === '20') return route.fulfill({ contentType: 'image/png', body: 'broken' });
       if (deniedImage) return route.fulfill({ status: 403, json: { error: 'revoked' } });
       return route.fulfill({ contentType: 'image/png', body: image });
     }
@@ -337,6 +341,19 @@ async function verify(page, fixture, width) {
   assert.equal(await untitled.getByRole('img').count(), 0);
   assert.equal(await untitled.locator('.album-reader__placeholder').count(), 0);
 
+  await page.evaluate(() => window.openReader(19, { local: true }));
+  await reader.locator('figure figcaption').waitFor();
+  await reader.locator('figure img').nth(1).waitFor();
+  assert.deepEqual(await reader.locator('figure img').evaluateAll(nodes => nodes.map(img => img.alt)),
+    ['开幕照片', '再次出现'], '排版漏掉重复配图时按正文顺序回退');
+  await page.evaluate(() => window.openReader(20, { local: true }));
+  const broken = reader.locator('.album-reader__layout img');
+  await broken.waitFor({ state: 'attached' });
+  await page.waitForFunction(() => {
+    const img = document.querySelector('.album-reader__layout')?.shadowRoot?.querySelector('img');
+    return img?.complete && img.hasAttribute('src') && !img.naturalWidth;
+  });
+  assert.equal(await reader.locator('.album-reader__layout button').count(), 0, '解码失败不能预览');
   api.denyImage(true);
   await page.evaluate(() => window.openReader(1, { local: true, link: 'javascript:window.bad = true' }));
   await reader.getByText('配图暂时无法显示').waitFor();

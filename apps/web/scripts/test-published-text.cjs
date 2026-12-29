@@ -195,9 +195,22 @@ test('只取当前平台交付文案，保留行内话题、正文断行和组�
   });
 });
 
+test('无图笔记和微博收录时保留纯文本分隔行、波浪号和已确认话题', t => {
+  useArticleDom(t);
+  const content = { title: '# 开放日', markdownText: '欢迎参加~~明天见~~\n\n***\n\n请带学生证',
+    photos: [], extra: { plainBody: true, deliveryPhotoIds: [], hashtags: ['校园'] } };
+  for (const platform of ['xiaohongshu', 'weibo']) {
+    const note = socialNote(content, platform);
+    const draft = publishedDraft(platform, content, note);
+    assert.equal(draft.body, note.body);
+    assert.equal(draft.title, platform === 'weibo' ? '欢迎参加~~明天见~~' : content.title);
+    assert.equal(validatePublication(draft), '');
+  }
+});
+
 // Only the browser DOM is absent in Node. Exercise the app's Markdown parser,
 // heading split and plain-text traversal with inert fixture nodes.
-test('文章以首标题为准，去除图片、图库链接和隐藏标记，保留相邻文字与普通参考链接', t => {
+function useArticleDom(t) {
   const { load } = createRequire(path.resolve(__dirname, '../../server/package.json'))('cheerio');
   purifier.sanitize = html => {
     const node = item => ({
@@ -207,6 +220,10 @@ test('文章以首标题为准，去除图片、图库链接和隐藏标记，�
     return node(load(html, null, false).root()[0]);
   };
   t.after(() => { delete purifier.sanitize; });
+}
+
+test('文章以首标题为准，去除图片、图库链接和隐藏标记，保留相邻文字与普通参考链接', t => {
+  useArticleDom(t);
   const markdownText = ['\u200b# **校园开放日**', '操场\u0007向**市民**开\u200b放。', '<!-- mamage-image-group {} -->',
     '![现场](PHOTO:1)', '前![现场](/api/image/1?ma=sample)后', 'https://example.org/api/image/2?ma=sample',
     '[通知](https://example.org/news)'].join('\n\n');
@@ -218,6 +235,7 @@ test('文章以首标题为准，去除图片、图库链接和隐藏标记，�
   }
   const note = { title: '现场', body: '正文\n\n![现场](PHOTO:2)\n\n<!-- 内部标记 -->\n\n#活动' };
   assert.deepEqual(publishedDraft('xiaohongshu', {}, note), { platform: 'xiaohongshu', title: '现场', body: '正文\n\n#活动' });
+  assert.equal(publishedDraft('xiaohongshu', { extra: { plainBody: true } }, note).body, '正文\n\n#活动');
 });
 
 test('小红书按终稿页序只收录可见文字，去重并保留一次已确认话题', () => {

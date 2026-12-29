@@ -11,6 +11,7 @@ export function publicationClip(source, kind) {
   const includeTitle = kind === 'material' && !source.omitTitle && title && !text.startsWith(title);
   return {
     kind, platform: source.platform, platformName: source.platformName, title,
+    ...(kind === 'material' && source.omitTitle && { omitTitle: true }),
     publishedOn: source.publishedOn || '', url: source.url || '',
     text: includeTitle ? appendExcerpt(title, text) : text,
   };
@@ -68,7 +69,7 @@ export function makePublishedWechatDraft(source) {
 // particular, never turn the first line of someone's interview notes into a title.
 export function publicationManuscript(material, clips) {
   const clip = clips.find(item => item.kind === 'material' && item.text === material);
-  if (!clip?.title || !material.startsWith(clip.title + '\n')) return null;
+  if (!clip?.title || clip.omitTitle || !material.startsWith(clip.title + '\n')) return null;
   const body = material.slice(clip.title.length).replace(/^\n+/, '');
   return body.trim() ? { title: clip.title, body } : null;
 }
