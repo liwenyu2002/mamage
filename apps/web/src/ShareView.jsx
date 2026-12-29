@@ -20,8 +20,8 @@ import { loadPublicShare, usePublicShare } from './usePublicShare';
 import useNavigation from './useNavigation';
 import useMediaViewerDialog from './useMediaViewerDialog';
 import { navigate, goBack, withoutParams, openMediaRoute, closeMediaRoute } from './utils/navigation';
+import { FindMeModal } from './albumDialogs';
 
-const FindMeModal = React.lazy(() => import('./FindMeModal'));
 const FolderShareBrowser = React.lazy(() => import('./SharedFolderView').then(module => ({ default: module.FolderShareBrowser })));
 const galleryLayouts = [
   { value: 'grid', label: '', 'aria-label': '宫格视图', icon: <IconGridView aria-hidden="true" /> },
@@ -714,14 +714,14 @@ function AlbumShareView({ share = {}, onBack, onRetry, backLabel = '返回图库
           );
         })() : null}
 
-        {findMeOpen && !isUnavailable && <React.Suspense fallback={<p role="status">正在打开拍照找我…</p>}><FindMeModal
+        {findMeOpen && !isUnavailable && <FindMeModal
           visible
           mode="share"
           shareCode={shareCode}
           projectId={share.projectId}
           onClose={() => setFindMeOpen(false)}
           onPickPhoto={handleFindMePick}
-        /></React.Suspense>}
+        />}
       </div>
     </main>
   );

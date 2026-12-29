@@ -245,6 +245,30 @@ async function compare(browser, base, images, viewport) {
   }
 }
 
+async function retryTransferTool(browser, base, images) {
+  const { context, page, state } = await fixture(browser, base, sizes[0], images);
+  const requested = [];
+  try {
+    await page.route(/\/bundle\.album-(transfer|find-me|timeline-editor|external-import|person-merge|person-review|person-activities|article-edit|similar-photos)\.[^.]+\.js$/, route => {
+      const name = new URL(route.request().url()).pathname.split('.')[1];
+      requested.push(name);
+      if (name === 'album-transfer' && requested.length === 1) return route.fulfill({ status: 503, body: '' });
+      return route.continue();
+    });
+    await page.goto(base + '/?projectId=1');
+    await page.locator('.detail-photo-item').first().waitFor();
+    assert.deepEqual(requested, [], 'Browsing photos must not load unopened album tools');
+    const { dialog } = await openAlbum(page);
+    await exact(page.getByRole('dialog'), '重试').click();
+    await sharedRow(dialog).waitFor();
+    assert.deepEqual(requested, ['album-transfer', 'album-transfer']);
+    assert.deepEqual(state.reads.map(read => read.ids), [[101, 102, 103, 104, 105, 106]]);
+    assert.deepEqual(state.writes, []);
+    assert.deepEqual(state.errors, []);
+    return { retryPreservedSelection: true };
+  } finally { await context.close(); }
+}
+
 async function keyboardAndMove(browser, base, images) {
   const { context, page, state } = await fixture(browser, base, sizes[0], images);
   try {
@@ -661,6 +685,7 @@ async function main() {
     const viewports = [];
     for (const viewport of sizes) viewports.push(await compare(browser, base, images, viewport));
     const flows = before ? [] : [
+      await retryTransferTool(browser, base, images),
       await revokedBetweenReads(browser, base, images, sizes[0], 403),
       await revokedBetweenReads(browser, base, images, sizes[1], 404),
       await keyboardAndMove(browser, base, images),

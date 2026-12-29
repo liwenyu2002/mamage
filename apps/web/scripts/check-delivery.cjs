@@ -7,9 +7,11 @@ const budgets = new Map([
   ['public-share-page', 240000],
   ['college-feed-page', 180000],
   ['album-desktop', 110000],
-  ['project-detail', 250000],
+  ['project-detail', 195000],
   ['ai-news-writer', 170000],
   ['news-article-editor', 85000],
+  ['news-word-export', 115000],
+  ['personal-pdf-engine', 185000],
   ['wechat-workspace', 12000],
   ['wechat-writing', 120000],
 ]);

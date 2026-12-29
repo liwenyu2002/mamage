@@ -6,11 +6,10 @@ import VideoTranscript from './VideoTranscript';
 import VideoTimeline from './VideoTimeline';
 import { formatVideoSemanticTime, seekMediaTime, seekToTranscriptEvidence } from './utils/videoTime';
 import { downloadBlob } from './utils/downloadBlob.js';
-import AlbumTimelineEditor from './AlbumTimelineEditor';
+import deferredDialog, { deferredPanel } from './ui/deferredDialog';
 import AlbumMasonry, { metadataAspectRatio } from './AlbumMasonry';
 import AlbumPhotoWindow from './AlbumPhotoWindow';
 import { prioritizeVisibleGalleryThumbnails, useGalleryImageRatios, useGalleryPreviewWarmup } from './useGalleryImages';
-import SimilarPhotoCard from './SimilarPhotoCard';
 import PhotoStationButton, { usePhotoStationTap } from './PhotoStationButton';
 import PhotoSelectionBadges from './PhotoSelectionBadges';
 import PhotoTagPreview from './PhotoTagPreview';
@@ -22,7 +21,7 @@ import { ViewerInfoButton, ViewerInfoPanel, ViewerOriginalButton } from './ui/Vi
 import { createPhotoFaceRead } from './services/photoFaceRead';
 import useAlbumSelection from './useAlbumSelection';
 import PhotoMetadataEditor, { usePhotoMetadataEditor } from './PhotoMetadataEditor';
-import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiQuality, getPhotoAiScore, rankSimilarPhotos } from './utils/photoQuality';
+import { AI_QUALITY_TAGS, formatAiQualityTooltip, getPhotoAiQuality, getPhotoAiScore } from './utils/photoQuality';
 import { readAlbumTags, readPhotoTags } from './utils/photoTags';
 import { albumEditPayload } from './utils/albumMetadata';
 import { eventDateKey, localMinute } from './utils/projectCalendar';
@@ -33,7 +32,7 @@ import { Newspaper } from 'lucide-react';
 import { parseRecordId } from './utils/recordId';
 import useMaxWidth from './useMaxWidth';
 import { createPortal } from 'react-dom';
-import { Button, Tag, Spin, Empty, Modal, Input, Toast, HexLoader, Typography } from './ui';
+import { Button, Tag, Empty, Modal, Input, Toast, HexLoader, Typography } from './ui';
 import AlbumDetailsFields from './AlbumDetailsFields';
 import AlbumFormModal from './AlbumFormModal';
 import AlbumActionBar from './AlbumActionBar';
@@ -44,7 +43,7 @@ import AlbumSelectionBar from './AlbumSelectionBar';
 import AlbumRecommendationReview from './AlbumRecommendationReview';
 import { albumRecommendationScope } from './utils/albumRecommendationReview';
 import storeTransferItems from './storeTransferItems';
-import AlbumPhotoTransferDialog from './AlbumPhotoTransferDialog';
+import { AlbumPhotoTransferDialog, FindMeModal } from './albumDialogs';
 import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 import { prepareAlbumPhotoSelection } from './services/photoAlbumTransferService';
 import PhotoDescription from './PhotoDescription';
@@ -68,8 +67,7 @@ import {
   IconFaceScan,
   IconStar,
   IconChevronLeft,
-  IconChevronRight,
-  IconGroupRescue } from
+  IconChevronRight } from
 './ui/icons';
 import './ProjectDetail.css';
 import './mediaViewer.css';
@@ -90,7 +88,7 @@ import useProjectDetailGallery, {
   albumPhotographerName, getPhotoOriginalCandidate, getPhotoThumbCandidate, getVideoPlaybackCandidate,
   getVideoUploadState, isVideoMeta, normalizeProjectImageMeta,
 } from './useProjectDetailGallery';
-import { isVideoFile, photoUploadScope, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, runGroupRescueJob, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
+import { isVideoFile, photoUploadScope, getPhotoById, getPhotoPersonObservations, updatePhoto, assignPhotosTimelineSection, getFacePersonInfo, getFaceAvatar, getFacePersonPhotos, labelFacePerson, renameFacePerson, warmUploadApiProbe, deletePhotos, getPhotoFaces, getPersonFaces, previewPersonSplit, splitPerson } from './services/photoService';
 import { resolveAssetUrl, BASE_URL, request } from './services/request';
 import { readSimilarityPhotos } from './services/similarityPhotos';
 import { findProjectPreviewIndex } from './utils/projectPreviewPhotos';
@@ -101,17 +99,11 @@ import useViewerDirectMedia from './useViewerDirectMedia';
 import useViewerPhotoDetails from './useViewerPhotoDetails';
 import { getBatchVideoDownload } from './services/batchVideoDownload';
 import { PHOTO_DRAG_TYPE, hasDragType, hasTransferableThumbnail, isExternalFileDrag, readDraggedPhotos, writeDraggedPhotos } from './utils/photoDrag';
-import FindMeModal from './FindMeModal';
 import { faceSplitSelection } from './utils/faceSplitSelection';
 import FaceThumbnail, { FaceSplitGroups, SplitFaceButton } from './FaceThumbnail';
-import PersonFaceReview from './PersonFaceReview';
-import PersonActivities from './PersonActivities';
 import useFocusAfterRender from './ui/useFocusAfterRender';
 import { thumbnailRegion } from '../../server/lib/editor_shared/faceAvatarRegion.mjs';
-import FacePersonMerge, { FaceLabelChoice } from './FacePersonMerge';
-import ExternalImportModal from './ExternalImportModal';
 import ExternalImportStatus from './ExternalImportStatus';
-import PermButton from './permissions/PermButton';
 import { canAll, canAny, getPermissions } from './permissions/permissionStore';
 import {
   DEFAULT_PHOTO_ADJUSTMENTS,
@@ -140,11 +132,24 @@ const NATIVE_GALLERY_LIMIT = GALLERY_INITIAL_RENDER_LIMIT * 3;
 const SEARCH_STATION_FOOTER_HEIGHT = 44;
 const NATIVE_TIMELINE_SECTION_LIMIT = 8;
 const GALLERY_RENDER_BATCH_SIZE = 96;
-const GROUP_RESCUE_VISIBLE = false;
 const EMPTY_REVIEW_PHOTOS = [];
 const TONE_SOURCE_CACHE_BYTES = 8 * 1024 * 1024;
 const loadActivityAssets = () => import(/* webpackChunkName: "viewer-activity-assets" */ './ActivityAssetsPanel');
 const loadToneControls = () => import(/* webpackChunkName: "viewer-tone-controls" */ './PhotoToneControls');
+const SimilarPhotosDialog = deferredDialog(
+  () => import(/* webpackChunkName: "album-similar-photos" */ './SimilarPhotosDialog'), '相似照片分组');
+const AlbumTimelineEditor = deferredDialog(
+  () => import(/* webpackChunkName: "album-timeline-editor" */ './AlbumTimelineEditor'), '编辑时间线');
+const ExternalImportModal = deferredDialog(
+  () => import(/* webpackChunkName: "album-external-import" */ './ExternalImportModal'), '链接转存');
+const loadPersonMerge = () => import(/* webpackChunkName: "album-person-merge" */ './FacePersonMerge');
+const FacePersonMerge = deferredPanel(loadPersonMerge, '合并人物');
+const FaceLabelChoice = deferredPanel(
+  async () => ({ default: (await loadPersonMerge()).FaceLabelChoice }), '同名人物');
+const PersonFaceReview = deferredPanel(
+  () => import(/* webpackChunkName: "album-person-review" */ './PersonFaceReview'), '拆分人物');
+const PersonActivities = deferredPanel(
+  () => import(/* webpackChunkName: "album-person-activities" */ './PersonActivities'), '人物活动');
 
 
 
@@ -887,18 +892,13 @@ function ProjectDetailInner({
   const [simGroups, setSimGroups] = React.useState(null);
   const [simPhotos, setSimPhotos] = React.useState({}); // id -> meta
   const [simError, setSimError] = React.useState(null);
-  const [simDeleteMode, setSimDeleteMode] = React.useState(false);
-  const [simSelectedMap, setSimSelectedMap] = React.useState({}); // id -> true
-  const simSelectedIds = React.useMemo(() => Object.keys(simSelectedMap), [simSelectedMap]);
   const [simDeleting, setSimDeleting] = React.useState(false);
   const simRequestRef = React.useRef(null);
   React.useLayoutEffect(() => {
     setSimGroups(null);setSimPhotos({});setSimError(null);setSimLoading(false);
-    setSimSelectedMap({});setSimModalVisible(false);setSimDeleteMode(false);
+    setSimModalVisible(false);
     return () => {simRequestRef.current?.controller.abort();simRequestRef.current = null;};
   }, [projectId, readOnly, currentUser?.id, currentUser?.organization_id, galleryUnitId, accessLost]);
-  // 合影救场（查看器入口）状态机：null | { phase: 'loading'|'pick'|'running'|'done'|'noop'|'failed'|'nogroup', ... }
-  const [viewerRescue, setViewerRescue] = React.useState(null);
   const isMobile = useMaxWidth(768);
   const showPhotoStationAction = usePhotoStationTap();
   const compactArticles = compactHeader || isMobile;
@@ -3499,25 +3499,9 @@ function ProjectDetailInner({
     loadSimGroups();
   }, [projectId, loadSimGroups]);
 
-  // 关闭时一并重置批量选择态：×/遮罩/Esc/跳查看器等任何关闭路径都不把选择模式泄漏到下次打开
-  const closeSimilarityModal = React.useCallback(() => {
-    setSimModalVisible(false);
-    setSimDeleteMode(false);
-    setSimSelectedMap({});
-  }, []);
-
-  const toggleSimSelect = React.useCallback((id) => {
-    if (!canDeleteItem(simPhotos[id])) return;
-    setSimSelectedMap((prev) => {
-      const next = Object.assign({}, prev || {});
-      if (next[id]) delete next[id];else next[id] = true;
-      return next;
-    });
-  }, [canDeleteItem, simPhotos]);
-
-  // 相似弹窗删除公共例程：批量与单张共用（同步剪除分组/元数据/主画廊/选中态）
+  // Keep the shared gallery and any in-flight deletion alive across dialog closes.
   const performSimDelete = React.useCallback(async (ids) => {
-    if (ids.some((id) => !canDeleteItem(simPhotos[id]))) {
+    if (!canDeletePhotos || ids.some((id) => !canDeleteItem(simPhotos[id]))) {
       Toast.warning('只能删除自己上传的照片和视频');
       return false;
     }
@@ -3533,15 +3517,11 @@ function ProjectDetailInner({
       if (notFound.length) Toast.warning(`${notFound.length} 张照片已不存在，已同步移除`);
       if (deleted.length) Toast.success(`已删除 ${deleted.length} 张照片`);else
       if (!notFound.length) Toast.success('删除成功');
-      setSimGroups((prev) => (prev || []).map((g) => g.filter((id) => !removed.includes(String(id)))).filter((g) => g.length > 1));
+      const removedIds = new Set(removed);
+      setSimGroups(prev => (prev || []).map(group => group.filter(id => !removedIds.has(String(id)))).filter(group => group.length > 1));
       setSimPhotos((prev) => {const next = Object.assign({}, prev || {});removed.forEach((id) => delete next[id]);return next;});
       reconcileGalleryRows(removed, () => null);
-      setSimSelectedMap((prev) => {
-        const next = Object.assign({}, prev || {});
-        removed.forEach((id) => delete next[id]);
-        return next;
-      });
-      return true;
+      return removed;
     } catch (e) {
       console.error('sim delete failed', e);
       Toast.error(getPhotoDeleteErrorMessage(e));
@@ -3549,145 +3529,7 @@ function ProjectDetailInner({
     } finally {
       setSimDeleting(false);
     }
-  }, [reconcileGalleryRows, canDeleteItem, simPhotos]);
-
-  const confirmSimDelete = React.useCallback(() => {
-    if (DISABLE_DELETE_FEATURE) {
-      Toast.warning('删除功能已禁用');
-      return;
-    }
-    const ids = simSelectedIds;
-    if (!ids.length) return Toast.warning('请先选择要删除的照片');
-    Modal.confirm({
-      title: '确认删除所选照片',
-      okText: '删除所选照片',
-      okButtonProps: { type: 'danger' },
-      content: `删除后不可恢复，确定要删除 ${ids.length} 张照片吗？`,
-      onOk: async () => {
-        const ok = await performSimDelete(ids);
-        if (ok) setSimDeleteMode(false);
-      }
-    });
-  }, [simSelectedIds, performSimDelete, DISABLE_DELETE_FEATURE]);
-
-  // 单张直删（缩略图角标垃圾桶）
-  const confirmSimDeleteOne = React.useCallback((id, titleText) => {
-    if (DISABLE_DELETE_FEATURE) {
-      Toast.warning('删除功能已禁用');
-      return;
-    }
-    Modal.confirm({
-      title: '确认删除照片',
-      okText: '删除照片',
-      okButtonProps: { type: 'danger' },
-      content: `删除后不可恢复，确定要删除「${titleText || `#${id}`}」吗？`,
-      onOk: () => performSimDelete([String(id)])
-    });
-  }, [performSimDelete, DISABLE_DELETE_FEATURE]);
-
-  const selectLowerScoredPhotos = React.useCallback((group, lowerIds) => {
-    setSimSelectedMap((previous) => {
-      const next = { ...previous };
-      for (const id of group) {
-        if (lowerIds.has(String(id)) && canDeleteItem(simPhotos[id])) next[id] = true;
-        else delete next[id];
-      }
-      return next;
-    });
-  }, [canDeleteItem, simPhotos]);
-
-  // 一键合影救场（查看器入口）：AI 语义识别为"合影"的照片才在 dock 浮现入口，
-  // 打开确认层后自动定位这张照片所在的连拍相似组；关层不打断后台任务
-  const isGroupPhotoMeta = React.useCallback((meta) => {
-    if (!meta) return false;
-    if (readPhotoTags(meta.tags).some(tag => tag.includes('合影'))) return true;
-    return String(meta.description || meta.desc || '').includes('合影');
-  }, []);
-
-  // 合成产物追加到主画廊末尾（不动已有索引，避免查看器错位；下次进页面按服务端排序归位）
-  const appendRescuedPhoto = React.useCallback(async (photoId) => {
-    try {
-      const p = await albumReads.photo(photoId);
-      if (!p || !p.id) return;
-      const thumbSrc = resolveAssetUrl(getPhotoThumbCandidate(p)) || resolveAssetUrl(p.thumbUrl || p.url);
-      const originalSrc = resolveAssetUrl(getPhotoOriginalCandidate(p)) || resolveAssetUrl(p.url);
-      if (!thumbSrc) return;
-      editGalleryRows(current => current.some(meta => getPhotoRecordId(meta) === getPhotoRecordId(p))
-        ? current : [...current, { ...p, thumbSrc, originalSrc }]);
-    } catch (e) {
-      console.warn('append rescued photo failed', e);
-    }
-  }, [albumReads, editGalleryRows]);
-
-  const openViewerRescue = React.useCallback(async (meta) => {
-    const photoId = meta && (meta.id || meta.photoId || meta.photo_id);
-    if (!photoId) return;
-    const sid = String(photoId);
-    setViewerRescue({ phase: 'loading', photoId: sid });
-    // 当前照片就是基底；连拍相似组的其他照片作为默认参考（可取消）。
-    // 没有连拍也能开始 —— 后端会自动从人脸库找同一人的其他脸。
-    const { groups } = await loadSimGroups();
-    const group = (groups || []).find((g) => (g || []).map(String).includes(sid));
-    const refIds = (group || []).map(String).filter((id) => id !== sid).slice(0, 4);
-    const picked = {};
-    refIds.forEach((id) => {picked[id] = true;});
-    setViewerRescue({ phase: 'pick', photoId: sid, refIds, pickedMap: picked });
-  }, [loadSimGroups]);
-
-  const toggleViewerRescuePick = React.useCallback((id) => {
-    setViewerRescue((prev) => {
-      if (!prev || prev.phase !== 'pick') return prev;
-      const next = Object.assign({}, prev.pickedMap || {});
-      if (next[id]) delete next[id];else next[id] = true;
-      return { ...prev, pickedMap: next };
-    });
-  }, []);
-
-  const startViewerRescue = React.useCallback(async () => {
-    if (!viewerRescue || viewerRescue.phase !== 'pick') return;
-    const refs = Object.keys(viewerRescue.pickedMap || {});
-    if (refs.length > 4) {Toast.warning('参考照片最多 4 张');return;}
-    setViewerRescue({ ...viewerRescue, phase: 'running', step: '排队中' });
-    try {
-      const job = await runGroupRescueJob({ basePhotoId: viewerRescue.photoId, referencePhotoIds: refs }, (step) => {
-        setViewerRescue((prev) => prev && prev.phase === 'running' ? { ...prev, step } : prev);
-      });
-      if (job.status === 'done') {
-        if (job.resultPhotoId) appendRescuedPhoto(job.resultPhotoId);
-        Toast.success(`合影救场完成：替换了 ${job.replacedCount} 张人脸，新照片已加入相册`);
-        setViewerRescue((prev) => prev ? { ...prev, phase: 'done', replacedCount: job.replacedCount, resultPhotoId: job.resultPhotoId } : prev);
-      } else if (job.status === 'done_noop') {
-        setViewerRescue((prev) => prev ? { ...prev, phase: 'noop', step: job.step || '这张合影里每个人已是最佳状态' } : prev);
-      } else {
-        setViewerRescue((prev) => prev ? { ...prev, phase: 'failed', error: job.error || '未知错误' } : prev);
-      }
-    } catch (e) {
-      console.error('viewer rescue failed', e);
-      setViewerRescue((prev) => prev ? { ...prev, phase: 'failed', error: '任务提交或进度查询失败' } : prev);
-    }
-  }, [viewerRescue, appendRescuedPhoto]);
-
-  const closeViewerRescue = React.useCallback(() => {
-    setViewerRescue((prev) => {
-      if (prev && prev.phase === 'running') {
-        Toast.info('合成继续在后台进行，完成后会提示');
-        return { ...prev, hidden: true }; // 保留任务态，完成 Toast 仍会触发
-      }
-      return null;
-    });
-  }, []);
-
-  // 选择模式下按组全选/取消全选
-  const toggleSimSelectGroup = React.useCallback((group) => {
-    setSimSelectedMap((prev) => {
-      const next = Object.assign({}, prev || {});
-      const ids = (group || []).map((id) => String(id)).filter((id) => canDeleteItem(simPhotos[id]));
-      const allSelected = ids.length > 0 && ids.every((id) => next[id]);
-      if (allSelected) ids.forEach((id) => delete next[id]);else
-      ids.forEach((id) => {next[id] = true;});
-      return next;
-    });
-  }, [canDeleteItem, simPhotos]);
+  }, [reconcileGalleryRows, canDeleteItem, canDeletePhotos, simPhotos]);
 
   const buildTransferItem = React.useCallback(index => {
     const meta = photoMetas[index];
@@ -4349,103 +4191,21 @@ function ProjectDetailInner({
           </div>
         </Modal>
 
-        {/* 相似分组弹窗 */}
-        <Modal
-          title="相似照片分组"
-          className="detail-sim-modal"
-          visible={canBrowse && simModalVisible}
-          onCancel={closeSimilarityModal}
-          footer={null}
-          size="large"
-          width={isMobile ? 'calc(100vw - 16px)' : undefined}
-          bodyStyle={isMobile ? { maxHeight: '72vh', overflowY: 'auto', padding: '10px 12px 12px' } : undefined}>
-          
-          <div className="similarity-modal-body">
-            {canDeletePhotos ?
-            <div className="similarity-toolbar">
-                {!simDeleteMode ?
-              <Button onClick={() => setSimDeleteMode(true)} type="tertiary">批量选择</Button> :
-
-              <>
-                    <Button onClick={() => {setSimDeleteMode(false);setSimSelectedMap({});}} type="tertiary">取消选择</Button>
-                    <PermButton perms={['photos.delete']} onClick={confirmSimDelete} type="danger" loading={simDeleting}
-                disabled={simDeleting || !simSelectedIds.length || simSelectedIds.some((id) => !canDeleteItem(simPhotos[id]))}>
-                      {ownPhotosOnly ? '删除我的' : '删除'} ({simSelectedIds.length})
-                    </PermButton>
-                  </>
-              }
-              </div> :
-            null}
-            {simLoading ?
-            <div className="similarity-state">
-                <Spin tip="正在加载相似照片" />
-              </div> :
-            simError ?
-            <div className="similarity-state">
-                <Text type="danger">{simError}</Text>
-                <Button onClick={loadSimGroups}>重试</Button>
-              </div> :
-            simGroups && simGroups.length ?
-            <div className="similarity-list">
-                {simGroups.map((g, gi) => {
-                const deletableGroup = g.filter((id) => canDeleteItem(simPhotos[id]));
-                // The batch preview doesn't carry scores or quality labels.
-                const rankedMembers = g.some(id => simPhotos[id]?.previewOnly) ? [] : g;
-                const { topIds, lowerIds } = rankSimilarPhotos(rankedMembers, simPhotos);
-                return (
-                  <div key={gi} className="similarity-group">
-                    <div className="similarity-group-head">
-                      <span>相似组 {gi + 1}</span>
-                      <span className="similarity-group-head-side">
-                        <span className="similarity-group-count">{g.length} 张照片</span>
-                        {canDeletePhotos && simDeleteMode && deletableGroup.some(id => lowerIds.has(String(id))) ?
-                        <button
-                          type="button"
-                          className="similarity-group-selectall similarity-group-keepbest"
-                          title="选择本组中评分较低、尚未加推荐标记且有权删除的照片"
-                          onClick={() => selectLowerScoredPhotos(g, lowerIds)}>
-                          
-                            选择较低分
-                          </button> :
-                        null}
-                        {canDeletePhotos && simDeleteMode && deletableGroup.length > 0 ?
-                        <button
-                          type="button"
-                          className="similarity-group-selectall"
-                          onClick={() => toggleSimSelectGroup(deletableGroup)}>
-                          
-                            {deletableGroup.every((id) => simSelectedMap[String(id)]) ? '取消全选' : ownPhotosOnly ? '全选我的' : '全选本组'}
-                          </button> :
-                        null}
-                      </span>
-                    </div>
-                    <div className="similarity-group-images">
-                      {g.map(id => <SimilarPhotoCard key={id} id={id} photo={simPhotos[id]}
-                        projectId={projectId} projectTitle={title} workspaceId={galleryUnitId} showStationAction={showPhotoStationAction} demo={readOnly}
-                        best={topIds.has(String(id))} tied={topIds.size > 1}
-                        selectable={canDeletePhotos && canDeleteItem(simPhotos[id])} selecting={simDeleteMode}
-                        selected={Boolean(simSelectedMap[String(id)])} deleting={simDeleting}
-                        onToggle={toggleSimSelect} onDelete={confirmSimDeleteOne}
-                        onOpen={event => {
-                          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-                          const index = photoMetas.findIndex(photo => getPhotoRecordId(photo) === String(id));
-                          if (index < 0) return;
-                          event.preventDefault();
-                          closeSimilarityModal();
-                          openViewerAt(index);
-                        }} />)}
-                    </div>
-                  </div>);
-
-              })}
-              </div> :
-
-            <div className="similarity-state">
-                <Empty description="未发现相似分组" />
-              </div>
-            }
-          </div>
-        </Modal>
+        {canBrowse && simModalVisible && <SimilarPhotosDialog
+          projectId={projectId} title={title} workspaceId={galleryUnitId}
+          showStationAction={showPhotoStationAction} readOnly={readOnly} isMobile={isMobile}
+          canDeletePhotos={canDeletePhotos} ownPhotosOnly={ownPhotosOnly} canDeleteItem={canDeleteItem}
+          groups={simGroups} photos={simPhotos} loading={simLoading} error={simError}
+          onRetry={loadSimGroups} deleting={simDeleting} onDelete={performSimDelete}
+          onClose={() => setSimModalVisible(false)}
+          onOpen={(event, id) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            const index = photoMetas.findIndex(photo => getPhotoRecordId(photo) === String(id));
+            if (index < 0) return;
+            event.preventDefault();
+            setSimModalVisible(false);
+            openViewerAt(index);
+          }} />}
 
         <ExternalImportModal
           visible={albumReady && externalImportVisible}
@@ -4604,7 +4364,7 @@ function ProjectDetailInner({
                 null}
 
                   {faceSplitMode === 'select' ?
-                <PersonFaceReview stage="select" name={facePersonData.displayName} referenceFace={referenceFace}>
+                <PersonFaceReview stage="select" onCancel={resetFaceSplitState} name={facePersonData.displayName} referenceFace={referenceFace}>
                     {inspect => <>
                       {faceSplitError ?
                   <div className="person-split-error" role="alert"><Text type="danger">{faceSplitError}</Text></div> :
@@ -4652,7 +4412,7 @@ function ProjectDetailInner({
                   {faceSplitMode === 'preview' && splitSelection ? (() => {
                   const {moveList, totalFaces, visibleTotal} = splitSelection;
                   return (
-                    <PersonFaceReview stage="preview" name={facePersonData.displayName} referenceFace={referenceFace}>
+                    <PersonFaceReview stage="preview" onCancel={resetFaceSplitState} name={facePersonData.displayName} referenceFace={referenceFace}>
                       {inspect => <>
                         {faceSplitError ?
                       <div className="person-split-error" role="alert"><Text type="danger">{faceSplitError}</Text></div> :
@@ -5098,17 +4858,6 @@ function ProjectDetailInner({
                       onClick={event => { event.stopPropagation(); photoEditor.setRecommended(!viewerRecommended); }}>
                       <IconStar filled={viewerRecommended} /><span>推荐</span>
                     </button>}
-                  {!viewerAccessDenied && GROUP_RESCUE_VISIBLE && !readOnly && !currentViewerIsVideo && canEditPhotos && isGroupPhotoMeta(photoMetas?.[viewerIndex]) ?
-                  <button
-                    type="button"
-                    className="viewer-dock-btn"
-                    title="AI 从连拍中为每个人挑最佳表情，合成一张新合影"
-                    onClick={(e) => {e.stopPropagation();openViewerRescue(photoMetas?.[viewerIndex]);}}>
-                    
-                      <IconGroupRescue />
-                      <span>合影救场</span>
-                    </button> :
-                  null}
                   <button
                     type="button"
                     className="viewer-dock-btn viewer-dock-btn--primary"
@@ -5132,87 +4881,6 @@ function ProjectDetailInner({
             </div>
           </div>,
           document.body) : null}
-
-        {/* Inline viewer edit 鈥?replaced modal with inline editor under the photo */}
-
-        {/* 合影救场确认层：查看器语义入口打开，自动圈出连拍组 */}
-        {GROUP_RESCUE_VISIBLE && viewerRescue && !viewerRescue.hidden ?
-        <Modal
-          title="合影救场"
-          className="viewer-rescue-modal"
-          visible
-          onCancel={closeViewerRescue}
-          footer={null}
-          width={isMobile ? 'calc(100vw - 16px)' : 560}>
-          
-            <div className="viewer-rescue-body">
-              {viewerRescue.phase === 'loading' ?
-            <div className="viewer-rescue-state"><Spin tip="正在寻找这张照片的连拍参考" /></div> :
-            viewerRescue.phase === 'pick' ?
-            <>
-                  <div className="viewer-rescue-hint">
-                    以<b>当前照片为基底</b>，AI 会为里面的每个人检查表情：闭眼或状态不佳的，从参考照片
-                    {viewerRescue.refIds && viewerRescue.refIds.length ? '和人脸库' : '（这张没有连拍参考）或人脸库'}
-                    里找同一人的最佳瞬间换上。原照片不受影响。
-                  </div>
-                  {viewerRescue.refIds && viewerRescue.refIds.length ?
-              <>
-                      <div className="viewer-rescue-subtitle">连拍参考（可取消勾选）</div>
-                      <div className="viewer-rescue-grid">
-                        {viewerRescue.refIds.map((id) => {
-                    const p = simPhotos[id];
-                    const thumb = p ? p.thumbUrl || p.url || p.thumbSrc : null;
-                    const picked = !!(viewerRescue.pickedMap && viewerRescue.pickedMap[id]);
-                    return (
-                      <button
-                        key={id}
-                        type="button"
-                        className={`viewer-rescue-thumb${picked ? ' is-picked' : ''}`}
-                        aria-pressed={picked}
-                        onClick={() => toggleViewerRescuePick(id)}
-                        title={picked ? '点击取消选择' : '点击选择'}>
-                        
-                              {thumb ? <img src={thumb} alt={`#${id}`} loading="lazy" /> : <span className="viewer-rescue-thumb-fallback">#{id}</span>}
-                              <span className={`mamage-photo-checkmark viewer-rescue-thumb-check${picked ? ' is-on' : ''}`} aria-hidden="true" />
-                            </button>);
-
-                  })}
-                      </div>
-                    </> :
-
-              <div className="viewer-rescue-subtitle">没有找到连拍，将直接从人脸库为每个人寻找替补脸。</div>
-              }
-                  <div className="viewer-rescue-actions">
-                    <Button onClick={closeViewerRescue} type="tertiary">取消</Button>
-                    <Button type="primary" onClick={startViewerRescue}>
-                      开始修复{Object.keys(viewerRescue.pickedMap || {}).length ? `（${Object.keys(viewerRescue.pickedMap || {}).length} 张参考）` : '（用人脸库）'}
-                    </Button>
-                  </div>
-                </> :
-            viewerRescue.phase === 'running' ?
-            <div className="viewer-rescue-state">
-                  <Spin tip={viewerRescue.step || '合成中'} />
-                  <Text type="secondary">大约需要 1-2 分钟。可以关闭此窗口，完成后会提示。</Text>
-                </div> :
-            viewerRescue.phase === 'done' ?
-            <div className="viewer-rescue-state">
-                  <Text>合成完成：替换了 {viewerRescue.replacedCount} 张人脸，新照片已加入相册末尾。</Text>
-                  <Button type="primary" onClick={() => setViewerRescue(null)}>好的</Button>
-                </div> :
-            viewerRescue.phase === 'noop' ?
-            <div className="viewer-rescue-state">
-                  <Text>{viewerRescue.step || '这张合影里每个人已是最佳状态，无需合成。'}</Text>
-                  <Button onClick={() => setViewerRescue(null)} type="tertiary">知道了</Button>
-                </div> :
-
-            <div className="viewer-rescue-state">
-                  <Text type="danger">合成失败：{viewerRescue.error || '未知错误'}</Text>
-                  <Button onClick={() => setViewerRescue(null)} type="tertiary">关闭</Button>
-                </div>
-            }
-            </div>
-          </Modal> :
-        null}
 
         <FindMeModal
           visible={albumReady && findMeOpen}

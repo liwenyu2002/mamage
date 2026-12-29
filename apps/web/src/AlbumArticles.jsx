@@ -7,7 +7,7 @@ import { Button } from './ui';
 import { AlbumArticleReader } from './activityDialogs';
 import { PhotoPublications } from './AlbumArticleUsage';
 import { searchReports, ReportSnippet } from './ReportSearch';
-import AlbumArticleEdit, { ArticleUndo } from './AlbumArticleEdit';
+import deferredDialog, { deferredPanel } from './ui/deferredDialog';
 import ArticleAlbumSuggestions, { useArticleAlbums } from './ArticleAlbumSuggestions';
 import { activityRequest, isArticleAccessDenied } from './activityAssetsApi';
 import { pollWhileVisible } from './services/visiblePolling';
@@ -15,6 +15,10 @@ import { publicArticleUrl, xiaohongshuTitleSearch } from './utils/activityIntelI
 import { xiaohongshuNoteUrl } from '../../server/lib/editor_shared/xiaohongshu.mjs';
 import { getMediaKind, getPhotoRecordId } from './utils/photoMedia';
 import './AlbumArticles.css';
+
+const loadArticleEdit = () => import(/* webpackChunkName: "album-article-edit" */ './AlbumArticleEdit');
+const AlbumArticleEdit = deferredDialog(loadArticleEdit, '关联文章');
+const ArticleUndo = deferredPanel(async () => ({ default: (await loadArticleEdit()).ArticleUndo }), '撤销关联');
 
 function matchText(result) {
   const count = result.matched.length;

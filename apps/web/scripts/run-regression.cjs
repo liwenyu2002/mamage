@@ -10,7 +10,7 @@ const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
   'report-search': { files: ['related-albums-browser', 'related-reports-browser', 'search-video-cover-browser'] },
   'node': { files: [
-    'album-page-continuation', 'article-album-refresh', 'news-original-history',
+    'album-page-continuation', 'article-album-refresh', 'deferred-component', 'news-original-history',
     'photo-search-snapshots', 'upload-staging-section', 'wechat-backup-merge',
     'activity-intel-import', 'album-organization', 'news-preview-server', 'personal-annotations', 'personal-image-layout', 'manuscript-handoff', 'media-delivery', 'news-draft-codec', 'news-history-photos', 'published-text', 'publication-clips', 'news-station-photos', 'photo-upload-intent', 'project-gallery-service', 'related-news-drafts', 'similarity-photos', 'social-note', 'xhs-canvas', 'xhs-export', 'xhs-page-edits.mjs', 'transfer-store', 'video-delivery-version.mjs', 'video-preview-audio.mjs', 'video-publication.mjs', 'video-publication-platforms.mjs', 'wechat-doc-model', 'wechat-placeholders', 'wechat-template-history'], node: true },
   'workspace-fixtures': { files: ['membership-refresh-browser', 'album-desktop-workspace-browser', 'external-import-polling-browser', 'gallery-image-loading-browser', 'glass-color-browser', 'mobile-viewer-controls-browser', 'project-gallery-browser', 'public-share-selection-browser', 'station-drag-scope-browser', 'station-shared-preview-workspace-browser'] },

@@ -40,6 +40,7 @@ import useNavigation, { useNavigationLayer, useNavigationScroll } from './useNav
 import { getNavigation, navigate, goBack, navigatePhotoSearch, openMediaRoute, closeMediaRoute } from './utils/navigation';
 import AppLoadingState from './ui/AppLoadingState';
 import AlbumHeaderInfo from './ui/AlbumHeaderInfo';
+import { AlbumPhotoTransferDialog } from './albumDialogs';
 import { albumHeaderLocationKey, storeHeaderLocation } from './ui/albumHeaderLocation';
 import useMembershipNotifications from './useMembershipNotifications';
 import AiNewsWriter from './LazyAiNewsWriter';
@@ -61,7 +62,6 @@ const AuthPage = lazyWithPreload(() => import(/* webpackChunkName: "auth-page" *
 const PrivacyPage = lazyWithPreload(() => import(/* webpackChunkName: "privacy-page" */'./PrivacyPage'));
 const CreateAlbumModal = lazyWithPreload(() => import(/* webpackChunkName: "create-album" */'./CreateAlbumModal'));
 const TransferStation = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./TransferStation'));
-const AlbumPhotoTransferDialog = React.lazy(() => import('./AlbumPhotoTransferDialog'));
 const BatchVideoDownload = lazyWithPreload(() => import(/* webpackChunkName: "transfer-station" */'./BatchVideoDownload'));
 const PhotoPreviewOverlay = lazyWithPreload(() => import(/* webpackChunkName: "photo-preview" */'./PhotoPreviewOverlay.jsx'));
 const Scenery = lazyWithPreload(() => import(/* webpackChunkName: "scenery" */'./Scenery'));
@@ -1460,9 +1460,9 @@ function AppSession() {
         }} />
         </LazySilent> :
       null}
-      {stationAlbumCopy && <LazySilent><AlbumPhotoTransferDialog {...stationAlbumCopy}
+      {stationAlbumCopy && <AlbumPhotoTransferDialog {...stationAlbumCopy}
         onClose={() => setStationAlbumCopy(null)}
-        onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} /></LazySilent>}
+        onComplete={receipt => setAlbumCopyReceipt({ ...receipt, userId: currentUser?.id })} />}
       {openReportLookup && reportLookup &&
         <LazyPanel title="正在打开活动检索">
           <ActivityLookup initialQuery={reportLookup.query} scope={previewScope} onWrite={openWriting}
