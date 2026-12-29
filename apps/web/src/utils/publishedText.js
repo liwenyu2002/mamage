@@ -1,3 +1,4 @@
+import { marked } from 'marked';
 import {
   articleLink, articleUrl, checkPublication, gallery, hidden, isPublishedPlatform, markup, onlyLinks, publishedPlatforms,
 } from '../../../server/lib/editor_shared/publication.mjs';
@@ -80,13 +81,30 @@ function stripMarkers(value) {
     .replace(/<!--[\s\S]*?(?:-->|$)/g, '');
 }
 
-// Literal social copy can use Markdown punctuation as decoration. Still
-// render pasted markup and links, and strip gallery references in every mode.
+// Social delivery is already plain text. Handle pasted images and links in
+// place so a single reference cannot reformat the surrounding paragraphs.
+function socialReferences(source) {
+  let text = '', afterImage = false;
+  for (const token of marked.Lexer.lexInline(source)) {
+    if (token.type === 'image') {
+      // Reuse the paragraph break before a removed picture.
+      afterImage = text.endsWith('\n\n');
+      continue;
+    }
+    if (token.type === 'link' && token.raw.startsWith('[') && /^(?:https?:|mailto:|\/)/i.test(token.href)) {
+      text += newsPlainText(token.raw);
+    } else {
+      text += afterImage ? token.raw.replace(/^\n+/, '') : token.raw;
+    }
+    afterImage = false;
+  }
+  return text;
+}
+
 function visibleText(source, format) {
-  const render = format === 'markdown' || markup.test(source) || source.includes('](') ||
-    (format !== 'plain' && /^ {0,3}#{1,6}\s|\*\*|__|~~|`/m.test(source));
-  if (!render && !gallery.test(source)) return source.trim();
-  const text = render ? newsPlainText(source) : source;
+  let text = format === 'plain' && source.includes('](') ? socialReferences(source) : source;
+  if (format === 'markdown' || markup.test(text)) text = newsPlainText(text);
+  else if (!gallery.test(text)) return text.replace(hiddenCharacters, '').trim();
   return text.replace(hiddenCharacters, '')
     .replace(/\(?(?:(?:(?:https?:)?\/\/[^/\s]+)?\/(?:api\/image|uploads)\/|data:image\/)[^\s，。！？、；）】)]*\)?|\bPHOTO:[\w-]+/gi, '')
     .replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
@@ -104,9 +122,8 @@ export function publishedDraft(channel, content, note) {
       title = manuscript.title;
       body = withTopics(manuscript.body, xhsShareTopics(current.hashtags), channel);
     } else {
-      const format = content.extra?.plainBody === true ? 'plain' : 'auto';
-      title = visibleText(stripMarkers(copy.title), format);
-      body = visibleText(stripMarkers(copy.body), format);
+      title = visibleText(stripMarkers(copy.title), 'plain');
+      body = visibleText(stripMarkers(copy.body), 'plain');
     }
   } else {
     const markdown = stripMarkers(content.markdownText);

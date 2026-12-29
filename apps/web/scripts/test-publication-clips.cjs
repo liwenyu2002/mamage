@@ -57,6 +57,17 @@ test('跳过首段后，小红书选段中的同名行在恢复草稿后仍属�
     { title: post.title, body: '下午场改在报告厅。' });
 });
 
+test('空标题或跳过首段的微博选段转公众号，保留重复行、空行和原顺序', () => {
+  const body = '第二段\n\n***\n\n第二段\n第三段';
+  for (const fields of [{ title: '' }, { title: '第一段', omitTitle: true }]) {
+    const source = { platform: 'weibo', platformName: '微博', ...fields, body };
+    const { formValues, publicationClips } = makePublishedWechatDraft(source);
+    assert.equal(formValues.sourceMaterial, body);
+    assert.equal(publicationManuscript(body, publicationClips), null);
+    assert.equal(addPublicationClip({}, source, 'style').referenceArticle, body);
+  }
+});
+
 test('失败后加入已发稿，重试和恢复都保留未改动的旧稿，不影响已交付渠道或空稿', () => {
   for (const [kind, origin] of [['material', { sourceJobId: 7 }], ['style', { manual: true }]]) {
     const article = { ...origin, title: '旧标题', markdownText: '上次核实的正文。' };

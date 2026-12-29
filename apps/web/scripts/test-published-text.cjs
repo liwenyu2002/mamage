@@ -12,6 +12,7 @@ const { checkPublication, publishedDraft, publishedLink, publishedName, publishe
   validatePublication } = require('../src/utils/publishedText.js');
 const { publicArticleUrl, reportLink } = require('../src/utils/activityIntelImport.js');
 const { socialNote } = require('../src/utils/socialNote.js');
+const { makePublishedWechatDraft } = require('../src/utils/publicationClips.js');
 const { xhsCardText, xhsManuscriptText, xhsNoteText } = require('../src/utils/xhsCardText.mjs');
 const { normalizeXhsPages } = require('../src/utils/xhsPages.mjs');
 const purifier = require('../src/utils/articlePurifier.js').default;
@@ -204,6 +205,37 @@ test('无图笔记和微博收录时保留纯文本分隔行、波浪号和已�
     const draft = publishedDraft(platform, content, note);
     assert.equal(draft.body, note.body);
     assert.equal(draft.title, platform === 'weibo' ? '欢迎参加~~明天见~~' : content.title);
+    assert.equal(validatePublication(draft), '');
+  }
+});
+
+test('无标题微博转公众号时，已交付的转义文字不再解析一次', t => {
+  useArticleDom(t);
+  const content = { title: '', markdownText: '\\# 第一行\n\n\\*\\*原样\\*\\*\n\n\\~\\~保留\\~\\~' };
+  const note = socialNote(content, 'weibo');
+  assert.equal(note.body, '# 第一行\n\n**原样**\n\n~~保留~~');
+  const draft = publishedDraft('weibo', content, note);
+  assert.deepEqual(draft, { platform: 'weibo', title: '# 第一行', body: note.body });
+  assert.equal(makePublishedWechatDraft(checkPublication(draft).value).formValues.sourceMaterial, note.body);
+});
+
+test('无图文案中的括注不触发整篇 Markdown 转换', t => {
+  useArticleDom(t);
+  const markdownText = '# 现场\n\n~~待定~~\n\n***\n\n[周五](下午场)';
+  const content = { title: '', markdownText, extra: { plainBody: true, deliveryPhotoIds: [] } };
+  assert.equal(publishedDraft('xiaohongshu', content).body, markdownText);
+  const linked = { ...content, markdownText: markdownText + '\n\n[通知](https://example.org/a)' };
+  assert.equal(publishedDraft('xiaohongshu', linked).body, markdownText + '\n\n通知 (https://example.org/a)');
+});
+
+test('同一配图出现两次时只移除标记，保留原文的分隔行、重复文字和顺序', t => {
+  useArticleDom(t);
+  const marker = '![现场](PHOTO:3)';
+  const markdownText = '# 现场\n\n\n甲' + marker + '乙\n\n***\n\n~~中场~~\n\n甲' + marker + '乙';
+  const content = { title: '', markdownText, extra: { plainBody: true } };
+  for (const platform of ['weibo', 'xiaohongshu']) {
+    const draft = publishedDraft(platform, content);
+    assert.equal(draft.body, '# 现场\n\n\n甲乙\n\n***\n\n~~中场~~\n\n甲乙');
     assert.equal(validatePublication(draft), '');
   }
 });
