@@ -9,7 +9,7 @@ const { libraryConfig, libraryClient, libraryPeer } = require('../lib/library_po
 const { createLibraryAudit } = require('../lib/library_audit');
 const { createServiceVerifier } = require('../lib/keycloak_service');
 const { createRateLimit } = require('../lib/shared_rate_limit');
-const { boundedMediaStream, isMediaErrorDocument } = require('../lib/media_read_stream');
+const { boundedMediaStream, discardMediaBody, isMediaErrorDocument } = require('../lib/media_read_stream');
 const repo = require('../lib/queries/library');
 
 const MAX_ORIGINAL_BYTES = 512 * 1024 * 1024;
@@ -45,14 +45,21 @@ async function sendFile(res, store, file, photoId) {
   try {
     const data = await store.getObject(file.key, {signal:abort.signal});
     clearTimeout(timeout);
+    // This endpoint always requests a complete raster original. A 206 can
+    // have a perfectly consistent Content-Length for just its first slice.
+    const type = String(data.ContentType || '').split(';', 1)[0].trim().toLowerCase();
+    if (data.ContentRange || data.$metadata?.httpStatusCode === 206 || type === 'image/svg+xml') {
+      if (data.Body) discardMediaBody(data.Body);
+      throw new Error('MEDIA_INVALID_ORIGINAL');
+    }
     if (!data.Body || isMediaErrorDocument(data.ContentType)) {
       audit.upstreamFailure();
-      data.Body?.destroy();
+      if (data.Body) discardMediaBody(data.Body);
       return missing(res);
     }
     const length = data.ContentLength == null ? null : Number(data.ContentLength);
     if (length != null && (!Number.isSafeInteger(length) || length < 0)) {
-      data.Body.destroy();
+      discardMediaBody(data.Body);
       throw new Error('MEDIA_INVALID_LENGTH');
     }
     audit.expectBytes(length);

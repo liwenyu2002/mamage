@@ -43,7 +43,8 @@ function createLibraryAudit(db) {
       if (upstreamFailed || res.statusCode >= 500) {
         entry.outcome = 'failed';
         entry.reason ||= upstreamFailed ? 'upstream' : 'unavailable';
-      } else if (!res.writableFinished) {
+      } else if (!res.writableFinished || req.socket?.errored) {
+        // A failed final write can still emit 'finish' after Node detaches res.socket.
         entry.outcome = 'interrupted';
         entry.reason = 'disconnected';
       } else if (res.statusCode >= 400) {

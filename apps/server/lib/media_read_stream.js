@@ -5,12 +5,21 @@ function isMediaErrorDocument(contentType) {
   return !type.startsWith('image/') && /(?:\/html|[+/]json|[+/]xml)$/.test(type);
 }
 
+// A rejected object has no reader to handle errors from asynchronous teardown.
+function discardMediaBody(body) {
+  const ignore = () => {};
+  body.once('error', ignore);
+  body.once('close', () => body.off('error', ignore));
+  body.destroy();
+}
+
 function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal, verifyFinalChunk = false }) {
   if (signal?.aborted || (length != null && Number(length) > maxBytes)) {
-    body.destroy();
+    discardMediaBody(body);
     signal?.throwIfAborted();
     throw new Error('MEDIA_TOO_LARGE');
   }
+  let cancelRead;
   async function* chunks() {
     const iterator = body[Symbol.asyncIterator]();
     let received = 0;
@@ -21,11 +30,18 @@ function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal, ver
         let next;
         try {
           // Start the clock only when the consumer asks the upstream for more bytes.
-          next = await Promise.race([iterator.next(), new Promise((_, reject) => {
+          // The upstream may cancel synchronously from its first read.
+          const interrupted = new Promise((resolve, reject) => {
+            cancelRead = resolve;
             deadline = setTimeout(() => reject(new Error('MEDIA_READ_TIMEOUT')), idleTimeoutMs);
             deadline.unref?.();
-          })]);
-        } finally { clearTimeout(deadline); }
+          });
+          next = await Promise.race([iterator.next(), interrupted]);
+        } finally {
+          clearTimeout(deadline);
+          cancelRead = undefined;
+        }
+        if (result.destroyed) return;
         if (next.done) break;
         const chunk = Buffer.isBuffer(next.value) ? next.value : Buffer.from(next.value);
         if (!chunk.length) continue;
@@ -41,7 +57,17 @@ function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal, ver
     } finally { body.destroy(); }
   }
 
-  const result = Readable.from(chunks(), { objectMode: false, signal });
+  // An async generator queues return() behind its pending next(). Wake that
+  // read first, even when the upstream never completes its own destroy().
+  const reader = chunks();
+  const result = Readable.from({
+    [Symbol.asyncIterator]() { return this; },
+    next: () => reader.next(),
+    return() {
+      cancelRead?.();
+      return reader.return();
+    },
+  }, { objectMode: false, signal });
   const stopBody = () => body.destroy();
   const fail = error => result.destroy(error);
   body.once('error', fail);
@@ -49,9 +75,9 @@ function boundedMediaStream(body, { length, maxBytes, idleTimeoutMs, signal, ver
   result.once('close', () => {
     signal?.removeEventListener('abort', stopBody);
     body.off('error', fail);
-    stopBody();
+    if (!body.closed) discardMediaBody(body);
   });
   return result;
 }
 
-module.exports = { boundedMediaStream, isMediaErrorDocument };
+module.exports = { boundedMediaStream, discardMediaBody, isMediaErrorDocument };

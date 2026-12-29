@@ -1,11 +1,49 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
+const { IncomingMessage, ServerResponse } = require('node:http');
+const { Duplex, Readable } = require('node:stream');
 const express = require('express');
-const { pool } = require('../db');
-const operations = require('../routes/operations');
+const { createLibraryAudit } = require('../lib/library_audit');
+
+test('a failed last socket write retains the photo reference without recording success', async () => {
+  const rows = [];
+  const track = createLibraryAudit({ async query({ sql }, params) {
+    if (sql.startsWith('INSERT INTO library_transfer_audit')) rows.push(params[0]);
+  } });
+  const socket = new Duplex({
+    read() {},
+    write(_chunk, _encoding, done) { setImmediate(done, new Error('write EPIPE')); },
+  });
+  const req = new IncomingMessage(socket);
+  req.params = { workspaceId:'12', photoId:'101' };
+  const res = new ServerResponse(req);
+  res.assignSocket(socket);
+  res.set = res.setHeader;
+  const audit = track(req, res, '10.1.2.3', 'download');
+  audit.identify({ name:'photostory' });
+  audit.scope({ organizationId:77 }, 42);
+  await audit.startDownload();
+  audit.expectBytes(3);
+  res.setHeader('Content-Length', '3');
+  const body = Readable.from([Buffer.from('abc')]);
+  audit.observe(body);
+  const closed = Promise.all([once(socket, 'error'), once(res, 'close')]);
+  body.pipe(res);
+  await closed;
+
+  assert.deepEqual(rows.map(row => row.outcome), ['started', 'interrupted']);
+  const row = rows[1];
+  assert.equal(row.request_id, rows[0].request_id);
+  assert.deepEqual([row.service_name, row.workspace_id, row.album_id, row.photo_id], ['photostory', 12, 42, 101]);
+  assert.equal(row.http_status, 200);
+  assert.equal(row.reason, 'disconnected');
+  assert.equal(row.sha256, null);
+});
 
 test('download history uses the authorized organization and never accepts a scope override', async t => {
+  const { pool } = require('../db');
+  const operations = require('../routes/operations');
   const app = express();
   const workspace = { enabled:true, userId:1, orgId:77, userRole:'superadmin', collegeAdmin:true };
   let permitted = true;
