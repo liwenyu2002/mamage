@@ -37,10 +37,13 @@ test('a shared deadline releases callers even if the provider ignores abort, wit
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const query = '礼堂门前的毕业典礼';
   const pending = Promise.all([interpretPhotoSearch(query), interpretPhotoSearch(query)]);
+  let retryOnAbort;
+  requests[0].signal.addEventListener('abort', () => { retryOnAbort = interpretPhotoSearch(query); });
   t.mock.timers.tick(1500);
   assert.equal(requests[0].signal.aborted, true);
   const results = await Promise.race([pending, nextTurn()]);
   assert.deepEqual(results?.map(result => result.fallbackReason), ['timeout', 'timeout']);
+  assert.equal((await retryOnAbort).fallbackReason, 'busy');
   assert.equal((await interpretPhotoSearch(query)).fallbackReason, 'busy');
   requests[0].finish('迟到的结果');
   await nextTurn();
@@ -48,6 +51,29 @@ test('a shared deadline releases callers even if the provider ignores abort, wit
   assert.equal(requests.length, 2);
   requests[1].finish('典礼');
   assert.deepEqual((await retry).plan.mustTerms, ['典礼']);
+});
+
+test('disposing a backpressured stream works even when another listener stops abort propagation', async () => {
+  const res = new EventEmitter();
+  res.set = res.flushHeaders = () => {};
+  res.write = () => false;
+  const stream = createPhotoSearchStream(res);
+  stream.signal.addEventListener('abort', event => event.stopImmediatePropagation());
+  const pending = stream.send({ type: 'status' }).catch(error => error.name);
+  stream.dispose();
+  assert.equal(await Promise.race([pending, nextTurn('pending')]), 'AbortError');
+  assert.equal(res.listenerCount('drain'), 0);
+});
+
+test('a response destroyed by write cannot drain', async t => {
+  const res = new EventEmitter();
+  res.set = res.flushHeaders = () => {};
+  res.write = () => { res.destroyed = true; return false; };
+  const stream = createPhotoSearchStream(res);
+  t.after(stream.dispose);
+  const pending = stream.send({ type: 'status' }).catch(error => error.name);
+  assert.equal(await Promise.race([pending, nextTurn('pending')]), 'AbortError');
+  assert.equal(res.listenerCount('drain'), 0);
 });
 
 test('response finish releases a backpressured send even without drain or close', async t => {
@@ -81,6 +107,19 @@ test('snapshot ends once and stops heartbeats before the response emits finish',
     { type: 'complete', data: { total: 1 } },
   ]);
   await assert.rejects(stream.send({ type: 'status' }), { name: 'AbortError' });
+});
+
+test('an earlier abort listener cannot keep a cancelled search joined to a live caller', async () => {
+  const query = '校园音乐节合照';
+  const controller = new AbortController();
+  controller.signal.addEventListener('abort', event => event.stopImmediatePropagation());
+  const cancelled = interpretPhotoSearch(query, { signal: controller.signal }).catch(error => error.name);
+  const shared = interpretPhotoSearch(query);
+  controller.abort();
+  assert.equal(await Promise.race([cancelled, nextTurn('pending')]), 'AbortError');
+  assert.equal(requests[0].signal.aborted, false);
+  requests[0].finish('音乐节');
+  assert.deepEqual((await shared).plan.mustTerms, ['音乐节']);
 });
 
 test('cancelled model work counts against concurrency until settled, with no stale result on retry', async () => {
@@ -128,6 +167,40 @@ function runSearch(q, stream) {
   const done = search(req, res).then(() => { res.done = true; });
   return { res, done };
 }
+
+for (const mode of ['1', '0']) test(`${mode === '1' ? 'stream' : 'JSON'} route skips work if the response ends during async setup`, async () => {
+  for (const state of ['writableEnded', 'closed']) {
+    const { res, done } = runSearch('教学楼前的毕业留影', mode);
+    let headers = 0;
+    res.set = res.flushHeaders = () => { headers++; };
+    res[state] = true;
+    res.emit(state === 'closed' ? 'close' : 'finish');
+    await nextTurn();
+    assert.equal(headers, 0, state);
+    assert.equal(res.done, true);
+    await done;
+    assert.deepEqual(res.eventNames(), []);
+    assert.equal(res.sent, undefined);
+  }
+  assert.equal(requests.length, 0);
+  assert.deepEqual(sql, []);
+  assert.deepEqual(events, []);
+});
+
+test('JSON response finishing during model work cancels the last caller without another write', async () => {
+  const { res, done } = runSearch('秋季运动会跳高比赛', '0');
+  await nextTurn();
+  assert.equal(requests.length, 1);
+  res.writableEnded = true;
+  res.emit('finish');
+  await nextTurn();
+  assert.ok(requests[0].signal.aborted);
+  await done;
+  assert.deepEqual(res.eventNames(), []);
+  assert.equal(res.sent, undefined);
+  assert.deepEqual(sql, []);
+  assert.deepEqual(events, []);
+});
 
 test('stream and JSON callers disconnect independently without SQL, response or telemetry after close', async () => {
   const q = '展会现场的灯光秀';

@@ -20,7 +20,7 @@ const { skipLocalFileCheck, localUploadPath, cleanupPhotoFiles } = require('../l
 const { requirePermission, hasPermissionForUserId } = require('../lib/permissions');
 const { searchPhotos: runPhotoSearch } = require('../lib/photo_search');
 const { recordSearchTelemetry } = require('../lib/search_telemetry');
-const { createPhotoSearchStream } = require('../lib/photo_search_stream');
+const { createPhotoSearchStream, responseEnded } = require('../lib/photo_search_stream');
 const { revalidateSearchScope, readAlbumAnalysisProgress, resolveFolderSearchScope, resolveWorkspaceSearchScope } = require('../lib/photo_search_scope');
 const photosDao = require('../lib/queries/photos');
 const { listTimelineSectionsByProjects } = require('../lib/queries/projects');
@@ -598,9 +598,11 @@ router.get('/search', async (req, res) => {
   const cancelJson = () => jsonController.abort();
   try {
     await populateReqUserFromAuthIfPresent(req);
+    if (responseEnded(res)) return;
     const userId = req && req.user && req.user.id ? Number(req.user.id) : null;
     if (userId) {
       const ok = await hasPermissionForUserId(userId, 'photos.view');
+      if (responseEnded(res)) return;
       if (!ok) return res.status(403).json({ error: 'forbidden' });
     } else if (!isDemoRequest(req)) {
       return res.status(401).json({ error: 'Missing Authorization Bearer token' });
@@ -621,13 +623,16 @@ router.get('/search', async (req, res) => {
 
     const orgId = getScopedOrgIdFromReq(req);
     const workspace = await resolveWorkspace(req);
+    if (responseEnded(res)) return;
     const hasFolderIdParam = req.query.folderId !== undefined;
     if (hasFolderIdParam && hasProjectIdParam) return res.status(400).json({ error: 'SEARCH_SCOPE_CONFLICT' });
     const searchScope = hasFolderIdParam ? await resolveFolderSearchScope(workspace, req.query.folderId)
       : !hasProjectIdParam ? resolveWorkspaceSearchScope(workspace) : null;
     const scopedProject = projectId && workspace.enabled
       ? await requireProjectAccess(req, projectId, 'read') : null;
+    if (responseEnded(res)) return;
     const faceSearchAllowed = (await require('../lib/face_access').getFacePermissions(workspace)).search;
+    if (responseEnded(res)) return;
     const smartRaw = String(req.query.smart || req.query.mode || '').trim().toLowerCase();
     const smart = smartRaw === '1' || smartRaw === 'true' || smartRaw === 'smart' || smartRaw === 'ai';
     const snapshot = req.query.snapshot === '1';
@@ -636,7 +641,6 @@ router.get('/search', async (req, res) => {
     if (pollId !== undefined && (typeof pollId !== 'string' || !Number.isSafeInteger(visualPollPersonId) || visualPollPersonId <= 0)) {
       return res.status(400).json({ error: 'invalid visualPollPersonId' });
     }
-    if (res.destroyed) return;
     telemetryContext = { authorized: true, demo: isDemoRequest(req), q: req.query.q, page: req.query.page,
       orgId, userId, unitId: scopedProject ? scopedProject.unit_id : workspace.unitId, projectId, smart };
     if (req.query.stream === '1') {
@@ -646,6 +650,7 @@ router.get('/search', async (req, res) => {
       jsonController = new AbortController();
       res.once('close', cancelJson);
       res.once('error', cancelJson);
+      res.once('finish', cancelJson);
     }
     const signal = stream?.signal ?? jsonController.signal;
     const result = await runPhotoSearch({
@@ -677,7 +682,7 @@ router.get('/search', async (req, res) => {
         }),
       } : {}),
     });
-    if (signal.aborted) return;
+    if (signal.aborted || responseEnded(res)) return;
     if (stream && visualPollPersonId) {
       stream.endSnapshot(result);
     } else if (stream) {
@@ -687,7 +692,7 @@ router.get('/search', async (req, res) => {
     } else res.json(result);
     recordSearchTelemetry({ ...telemetryContext, result, durationMs: performance.now() - startedAt });
   } catch (err) {
-    if (res.destroyed || stream?.signal.aborted || jsonController?.signal.aborted) return;
+    if (responseEnded(res) || stream?.signal.aborted || jsonController?.signal.aborted) return;
     if (!stream && sendWorkspaceError(res, err)) return;
     if (telemetryContext) recordSearchTelemetry({ ...telemetryContext,
       errorCode: /TIMEOUT|TIMEDOUT/.test(String(err?.code || '')) ? 'SEARCH_TIMEOUT' : 'SEARCH_FAILED',
@@ -705,6 +710,7 @@ router.get('/search', async (req, res) => {
     if (jsonController) {
       res.off('close', cancelJson);
       res.off('error', cancelJson);
+      res.off('finish', cancelJson);
     }
   }
 });

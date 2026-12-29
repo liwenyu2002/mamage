@@ -1,3 +1,9 @@
+const { once } = require('node:events');
+
+function responseEnded(res) {
+  return res.closed || res.destroyed || res.writableEnded;
+}
+
 function createPhotoSearchStream(res) {
   const controller = new AbortController();
   let heartbeat;
@@ -6,15 +12,18 @@ function createPhotoSearchStream(res) {
     controller.abort();
   };
   function isClosed() {
-    if (res.destroyed || res.writableEnded) abort();
+    if (responseEnded(res)) abort();
     return controller.signal.aborted;
   }
+  const stream = { signal: controller.signal, send, endSnapshot, end, dispose };
+  if (isClosed()) return stream;
   res.on('close', abort);
   res.on('error', abort);
   res.on('finish', abort);
   res.set({ 'Content-Type': 'application/x-ndjson; charset=utf-8', 'Cache-Control': 'no-store, no-transform',
     'X-Accel-Buffering': 'no' });
   res.flushHeaders();
+  if (isClosed()) return stream;
   heartbeat = setInterval(() => {
     if (isClosed() || res.writableNeedDrain) return;
     try { res.write('{"type":"heartbeat"}\n'); } catch { abort(); }
@@ -23,15 +32,9 @@ function createPhotoSearchStream(res) {
 
   async function send(event) {
     if (isClosed()) throw controller.signal.reason;
-    if (res.write(JSON.stringify(event) + '\n')) return;
-    await new Promise((resolve, reject) => {
-      const done = () => { cleanup(); resolve(); };
-      const cancelled = () => { cleanup(); reject(controller.signal.reason); };
-      const cleanup = () => { res.off('drain', done); controller.signal.removeEventListener('abort', cancelled); };
-      res.once('drain', done);
-      controller.signal.addEventListener('abort', cancelled, { once: true });
-      if (controller.signal.aborted) cancelled();
-    });
+    const writable = res.write(JSON.stringify(event) + '\n');
+    if (isClosed()) throw controller.signal.reason;
+    if (!writable) await once(res, 'drain', { signal: controller.signal });
   }
 
   function end(data) {
@@ -60,7 +63,7 @@ function createPhotoSearchStream(res) {
     abort();
   }
 
-  return { signal: controller.signal, send, endSnapshot, end, dispose };
+  return stream;
 }
 
-module.exports = { createPhotoSearchStream };
+module.exports = { createPhotoSearchStream, responseEnded };

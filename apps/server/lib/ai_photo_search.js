@@ -1,3 +1,4 @@
+const { addAbortListener } = require('node:events');
 const { textModelConfig, requestTextObject } = require('./structured_text_model');
 
 const CACHE_TTL_MS = Math.max(60 * 1000, Number(process.env.AI_SEARCH_CACHE_TTL_MS || 10 * 60 * 1000));
@@ -292,9 +293,8 @@ function joinSearch(key, task, signal) {
       }
       reject(signal.reason);
     };
-    signal.addEventListener('abort', cancel, { once: true });
-    task.promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
-    if (signal.aborted) cancel();
+    const subscription = addAbortListener(signal, cancel);
+    task.promise.then(resolve, reject).finally(() => subscription[Symbol.dispose]());
   });
 }
 
@@ -325,6 +325,8 @@ async function interpretPhotoSearch(query, options = {}) {
   let timer;
   const deadline = new Promise((_, reject) => {
     timer = setTimeout(() => {
+      // Abort listeners can retry synchronously. Never let them join the expired task.
+      if (inflight.get(key) === task) inflight.delete(key);
       reject(new Error('AI_SEARCH_TIMEOUT'));
       task.controller.abort();
     }, timeout);
