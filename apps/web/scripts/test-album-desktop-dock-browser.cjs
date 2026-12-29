@@ -133,7 +133,27 @@ async function main() {
           const item = page.getByRole(role, { name: `选择${kind} ${name}`, exact: true });
           if (role === 'checkbox') await item.check(); else await item.click();
         };
-        await go(); await page.waitForTimeout(450); assert.deepEqual(writes, []);
+        // Block only the lazy view. Catalog I/O must not wait for JS parsing or rendering.
+        const release = Promise.withResolvers();
+        let reads = 0;
+        const watch = req => { if (new URL(req.url()).pathname === '/api/album-desktop') reads++; };
+        page.on('request', watch);
+        await page.route('**/bundle.album-desktop.*.js', async route => {
+          await release.promise;
+          await route.continue();
+        }, { times: 1 });
+        const catalog = page.waitForRequest(req => new URL(req.url()).pathname === '/api/album-desktop', { timeout: 5000 });
+        try {
+          const [, , req] = await Promise.all([page.goto(base, { waitUntil: 'domcontentloaded' }),
+            page.waitForRequest('**/bundle.album-desktop.*.js'), catalog]);
+          assert.equal(req.headers()['x-mamage-unit-id'], '1');
+        } finally {
+          release.resolve();
+        }
+        await dock().waitFor();
+        page.off('request', watch);
+        assert.equal(reads, 1, 'the view must reuse the first catalog request');
+        assert.deepEqual(writes, []);
         assert.equal(await dock().getByRole('button').count(), 2);
         assert.equal(await page.locator('.acp-page-heading, .acp-column-toolbar').getByRole('button', { name: /新建/ }).count(), 0);
         let modal = await openCreate();

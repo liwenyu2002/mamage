@@ -59,7 +59,7 @@ before(async () => {
           import React from 'react';
           import { createAppRoot } from './createAppRoot';
           import WechatComposer from './WechatComposer';
-          import AlbumDesktop from './AlbumDesktop';
+          import AlbumDesktop from './AlbumDesktopRoute';
           import { addMany, setStationUser } from './services/transferStore';
           import { bindTabWorkspace, setToken } from './services/sessionToken';
           import { fetchProjectPreviews } from './services/projectPreviewService';

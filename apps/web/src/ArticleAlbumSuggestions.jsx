@@ -17,7 +17,7 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
   const workspace = React.useSyncExternalStore(subscribeStation, getStationScopeKey, () => null);
   const owner = React.useMemo(() => ({ token, workspace }), [token, workspace]);
   const [result, setResult] = React.useState(null);
-  const [revision, refresh] = React.useReducer(n => n + 1, 0);
+  const [attempt, refresh] = React.useReducer(n => n + 1, 0);
 
   React.useEffect(() => {
     if (!ids) {
@@ -31,8 +31,10 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
     let delay = 3000;
     let deferredUntil = 0;
     const stop = () => {
+      // A failed refresh ends this attempt without validating the old suggestions.
+      // Keep their revision so a stale write still requires a successful refresh.
       setResult(previous => previous?.owner === owner && previous.projectId === projectId &&
-        previous.ids === ids && previous.revision === revision ? { ...previous, refreshable: true } : previous);
+        previous.ids === ids ? { ...previous, attempt, refreshable: true } : previous);
       return null;
     };
     return pollWhileVisible(async signal => {
@@ -59,17 +61,18 @@ export function useArticleAlbums(projectId, canSuggestAlbums, articles) {
         deferredUntil = receivedAt + next;
         until = deferredUntil + POLL_WINDOW_MS;
       }
-      setResult({ owner, scope, projectId, ids, revision, byAsset, headers, isCurrent, refreshable: next === null });
+      setResult({ owner, scope, projectId, ids, attempt, revision: attempt, byAsset, headers, isCurrent, refreshable: next === null });
       return next;
     }, null, error => {
       if (!isCurrent()) return;
       if ([401, 403, 404].includes(error.status)) setResult(null);
       else stop();
     });
-  }, [projectId, ids, revision, owner]);
+  }, [projectId, ids, attempt, owner]);
 
-  return ids && result?.owner === owner && result.projectId === projectId && result.ids === ids && result.isCurrent()
-    ? { ...result, refresh, refreshable: result.refreshable && result.revision === revision } : null;
+  if (!ids || result?.owner !== owner || result.projectId !== projectId || result.ids !== ids || !result.isCurrent()) return null;
+  const refreshing = result.attempt !== attempt;
+  return { ...result, refresh, refreshing, refreshable: result.refreshable && !refreshing };
 }
 
 function AlbumMatch({ item, albums, disabled, onHandled }) {
@@ -151,7 +154,7 @@ function AlbumMatch({ item, albums, disabled, onHandled }) {
       {error === 'stale' ? '建议已过期，请重新核对。' : '操作失败，请重试。'}
     </span>}
     <div className="article-albums__actions" aria-busy={saving}>
-      {error === 'stale' ? <Button size="small" disabled={disabled} onClick={albums.refresh}>刷新建议</Button> : <>
+      {error === 'stale' ? <Button size="small" disabled={disabled || albums.refreshing} onClick={albums.refresh}>刷新建议</Button> : <>
         <Button size="small" type={confirming ? 'primary' : 'default'} onDemand disabled={disabled || saving}
           aria-describedby={confirming ? description : undefined}
           onClick={() => confirming ? save('link') : confirm(true)}>{confirming ? '确认关联' : '关联'}</Button>

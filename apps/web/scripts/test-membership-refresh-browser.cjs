@@ -29,8 +29,8 @@ async function run() {
     await page.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'fixture'));
     await page.clock.install();
 
-    let approved = false;
-    let accountReads = 0;
+    let approved = false, stallNextSummary = false;
+    let accountReads = 0, summaryReads = 0;
     const retry = Promise.withResolvers();
     const visitor = { id: 7, username: '申请人', needsAssignment: true, activeUnitId: null, permissions: [] };
     const member = { ...visitor, needsAssignment: false, activeUnitId: 11, permissions: ['projects.view', 'photos.view'] };
@@ -43,9 +43,16 @@ async function run() {
       if (file) return route.fulfill({
         contentType: url.pathname.endsWith('.css') ? 'text/css' : 'text/javascript', body: file.code ?? file.source,
       });
-      if (url.pathname === summaryPath) return route.fulfill({
-        json: { hasMembership: approved, total: approved ? 1 : 0, unreadCount: approved ? 1 : 0 },
-      });
+      if (url.pathname === summaryPath) {
+        summaryReads++;
+        if (stallNextSummary) {
+          stallNextSummary = false;
+          return; // No response. Only the client's deadline can release this request.
+        }
+        return route.fulfill({
+          json: { hasMembership: approved, total: approved ? 1 : 0, unreadCount: approved ? 1 : 0 },
+        });
+      }
       if (url.pathname === accountPath) {
         accountReads += 1;
         if (accountReads === 1) return route.fulfill({ json: visitor });
@@ -74,6 +81,14 @@ async function run() {
     assert.equal(await switchWorkspace.count(), 0, '获批前仍为来访状态');
     assert.equal(accountReads, 1);
 
+    const beforeFocus = summaryReads;
+    await Promise.all([waitForResponse(summaryPath), page.evaluate(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+      window.dispatchEvent(new Event('focus'));
+    })]);
+    await nextFrame();
+    assert.equal(summaryReads - beforeFocus, 1, '切回标签页的可见和聚焦通知只拉取一次摘要');
+
     approved = true;
     await Promise.all([waitForResponse(accountPath, 503), refreshSummary()]);
     await nextFrame();
@@ -94,6 +109,14 @@ async function run() {
     await refreshSummary();
     await nextFrame();
     assert.equal(accountReads, 3, '账号已确认组织权限后无需再请求账号资料');
+    stallNextSummary = true;
+    await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === summaryPath),
+      page.evaluate(event => window.dispatchEvent(new Event(event)), summaryEvent),
+    ]);
+    await page.clock.fastForward(20001);
+    await refreshSummary();
+    assert.equal(accountReads, 3, '摘要读取超时后后续刷新仍能完成，且不重复读取账号');
     assert.deepEqual(errors, []);
     console.log('PASS membership approval retries account refresh after 503 without duplicate reads');
   } finally {

@@ -11,6 +11,7 @@ import { flushSync } from 'react-dom';
 import useMaxWidth from './useMaxWidth';
 import { Typography, Button, Empty, Card, Modal, Toast } from './ui';
 import { normalizeProjectCards } from './utils/projectPreviewPhotos';
+import AlbumDesktopRoute from './AlbumDesktopRoute';
 import AlbumSharingStatus from './AlbumSharingStatus';
 import { PhotoSearchResults, SearchFailure, SearchSkeleton } from './SearchStatus';
 import FolderStyleMenu, { useFolderStyle } from './folders/FolderStyleMenu';
@@ -50,7 +51,6 @@ const lazyWithPreload = (loader) => {
   return Component;
 };
 
-const AlbumDesktop = lazyWithPreload(() => import(/* webpackChunkName: "album-desktop" */'./AlbumDesktop'));
 const ActivityLookup = lazyWithPreload(() => import(/* webpackChunkName: "activity-lookup" */'./ActivityLookup'));
 const ProjectCards = lazyWithPreload(() => import(/* webpackChunkName: "project-cards" */'./ProjectCards'));
 const RelatedAlbums = lazyWithPreload(() => import(/* webpackChunkName: "related-albums" */'./RelatedAlbums'));
@@ -983,9 +983,6 @@ function AppSession() {
   }, []);
 
 
-  const projectToolbar = <ProjectLibraryToolbar sort={projectSort} dateFilter={projectDateFilter}
-  onSortChange={handleProjectSortSelect} onDateFilterChange={handleProjectDateFilterChange} />;
-
   const uploadWorkspacePending = Boolean(albumUploadIntent?.unitId &&
   Number(workspaceInfo?.activeUnitId) !== Number(albumUploadIntent.unitId));
   const galleryOpening = React.useRef(null);
@@ -1306,13 +1303,14 @@ function AppSession() {
             </section>}
           </section> :
           currentUser && !isDemoPath ?
-          <LazyPanel title="正在加载我的桌面"><AlbumDesktop folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo} workspaceId={pageWorkspaceId}
+          <AlbumDesktopRoute folderStyle={folderStyle} footer={appFooter} currentUser={currentUser} workspaceInfo={workspaceInfo} workspaceId={pageWorkspaceId}
             onOpen={handleSelectProject} onShare={canShareWorkspace ? openAlbumShare : undefined} sharingOpen={workspacePanelOpen}
             sort={projectSort}
-            onSearchScopeChange={setFolderSearchScope} searchRequest={folderSearchRequest} /></LazyPanel> :
+            onSearchScopeChange={setFolderSearchScope} searchRequest={folderSearchRequest} /> :
 
           <>
-                  {projectToolbar}
+                  <ProjectLibraryToolbar sort={projectSort} dateFilter={projectDateFilter}
+                    onSortChange={handleProjectSortSelect} onDateFilterChange={handleProjectDateFilterChange} />
                   {projectGrid}
                 </> :
 

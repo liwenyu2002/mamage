@@ -1,5 +1,5 @@
 import React from 'react';
-import { getMembershipSummary, MEMBERSHIP_EVENT } from './services/workspaceJoinService';
+import { getMembershipSummary, watchMembership } from './services/workspaceJoinService';
 
 export default function useMembershipNotifications(userId) {
   const [snapshot, setSnapshot] = React.useState(null);
@@ -19,15 +19,11 @@ export default function useMembershipNotifications(userId) {
       finally { running = false; if (refreshAgain && live) { refreshAgain = false; void refresh(); } }
     };
     void refresh();
-    const timer = setInterval(refresh, 30000);
-    window.addEventListener('focus', refresh);
-    window.addEventListener(MEMBERSHIP_EVENT, refresh);
-    document.addEventListener('visibilitychange', refresh);
+    const stop = watchMembership(refresh);
     return () => {
-      live = false; controller.abort(); clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener(MEMBERSHIP_EVENT, refresh);
-      document.removeEventListener('visibilitychange', refresh);
+      live = false;
+      controller.abort();
+      stop();
     };
   }, [userId]);
   return snapshot && snapshot.userId === userId ? snapshot.value : null;

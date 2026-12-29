@@ -21,7 +21,7 @@ async function buildFixture() {
           import { createAppRoot } from './createAppRoot';
           import { bindTabWorkspace } from './services/sessionToken';
           import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
-          import AlbumDesktop from './AlbumDesktop';
+          import AlbumDesktop from './AlbumDesktopRoute';
           import './global.css';
 
           function Fixture() {
@@ -337,7 +337,18 @@ async function checkDesktopScope(browser, fixture) {
     return next.response.promise;
   };
   await withDesktopFixture(browser, fixture, getDesktop, async page => {
-    await page.addInitScript(() => localStorage.setItem('mamage_jwt_token', 'fixture-token'));
+    await page.addInitScript(() => {
+      localStorage.setItem('mamage_jwt_token', 'fixture-token');
+      // Model a transport that delivers late responses despite cancellation.
+      const fetch = window.fetch;
+      window.abortedCatalogs = [];
+      window.fetch = (url, options) => {
+        if (new URL(url, location.href).pathname !== '/api/album-desktop') return fetch(url, options);
+        const { signal, ...rest } = options;
+        signal.addEventListener('abort', () => window.abortedCatalogs.push(rest.headers['x-mamage-unit-id']));
+        return fetch(url, rest);
+      };
+    });
     const refresh = () => page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
     const waitForResponse = status => page.waitForResponse(response =>
       new URL(response.url()).pathname === '/api/album-desktop' && response.status() === status);
@@ -365,6 +376,7 @@ async function checkDesktopScope(browser, fixture) {
     next.respond({ json: desktopSnapshot(3, [albumB]) });
     const cardB = page.getByText(albumB.name, { exact: true });
     await cardB.waitFor();
+    assert.deepEqual(await page.evaluate(() => window.abortedCatalogs), ['2']);
     await settleResponse(staleA, { json: desktopSnapshot(2, [albumA]) });
     assert.equal(await cardB.count(), 1);
     assert.equal(await page.getByText(albumA.name, { exact: true }).count(), 0);
@@ -395,6 +407,7 @@ async function checkDesktopScope(browser, fixture) {
     revoked.respond({ status: 403, json: { message: '测试工作区权限已撤销' } });
     const alert = page.getByRole('alert');
     await alert.getByText('测试工作区权限已撤销').waitFor();
+    assert.deepEqual(await page.evaluate(() => window.abortedCatalogs), ['2', '3']);
     await settleResponse(staleB, { json: desktopSnapshot(3, [albumB]) });
     assert.equal(await cardB.count(), 0, 'a delayed success cannot restore revoked data');
     assert.equal(await selection.count(), 0);

@@ -47,7 +47,10 @@ export default function WechatDraftBackups({ headers, onClose, draftName, curren
     return () => { active = false; };
   }, [epoch, headers]);
   const confirmRestore = (full, signal) => {
-    const isContent = full.draftKind === 'content';
+    // Older backups identify their type by name. Keep the clicked row's type if details omit it.
+    const detailKind = compositionBackupKind(full) ?? full.draftKind;
+    if (full.isBackup === false || (detailKind && detailKind !== kind)) throw Error('备份类型已变化，请刷新列表后重试');
+    const isContent = kind === 'content';
     const current = isContent ? currentArticle() : currentLayout();
     const label = isContent ? '内容稿' : '排版稿';
     if (isContent && isBusy()) { Toast.info('内容稿仍在后台生成，请完成后再恢复'); return; }

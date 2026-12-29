@@ -6,8 +6,10 @@ const desktopPreferences = ({ pins, recentItems, colors, sharedFolderLocations =
   pins, recentItems, colors, sharedFolderLocations, sharedRootAlbums, sharedRootFolders,
 });
 
-export const loadAlbumDesktop = async () => {
-  const data = await request('/api/album-desktop', { timeoutMs: 20000 });
+export const loadAlbumDesktop = async (scope, signal) => {
+  const data = await request('/api/album-desktop', {
+    timeoutMs: 20000, signal, headers: scope ? workspaceHeaders(scope.unitId) : undefined,
+  });
   const groups = data.groups.map(group => ({ ...group,
     projectIds: [...new Set((Array.isArray(group.projectIds) ? group.projectIds : []).map(parseRecordId).filter(Boolean))],
   }));

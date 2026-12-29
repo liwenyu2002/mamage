@@ -32,14 +32,18 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
     const explicit = start;
     let pending = false;
     let delay = 2000;
+    let nextReadAt = 0;
     const deadline = Date.now() + 21 * 60_000;
     const show = state => setResult({ detail, ...state });
     if (start) show({ label: '正在查找本册照片…' });
     return pollWhileVisible(async signal => {
-      if (Date.now() >= deadline) {
+      const now = Date.now();
+      if (now >= deadline) {
         show({ label: '查找超时', retry: true });
         return null;
       }
+      // The visibility poller wakes immediately when the tab becomes visible.
+      if (now < nextReadAt) return nextReadAt - now;
       const path = articlePhotoPath(projectId, articleId, !start);
       requestedFor.current = null;
       start = false;
@@ -50,6 +54,7 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
         if (!pending) show(explicit ? { label: '正在查找本册照片…' } : { preparing: true });
         pending = true;
         const wait = Math.max(delay, Math.min(15000, Number(data.retryAfterMs) || 0));
+        nextReadAt = Date.now() + wait;
         delay = Math.min(delay + 1000, 8000);
         return wait;
       }

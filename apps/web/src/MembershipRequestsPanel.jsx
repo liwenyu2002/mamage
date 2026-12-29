@@ -1,43 +1,37 @@
 import React from 'react';
 import { Check, X, RefreshCw, Inbox } from 'lucide-react';
 import { Button } from './ui';
-import { getMembershipInbox, reviewOrganizationRequest, MEMBERSHIP_EVENT } from './services/workspaceJoinService';
+import { getMembershipInbox, reviewOrganizationRequest, watchMembership } from './services/workspaceJoinService';
 import './WorkspaceJoin.css';
 
 export default function MembershipRequestsPanel({ unitId, onUpdated }) {
   const [history, setHistory] = React.useState(false);
-  const [data, setData] = React.useState(null);
+  const [snapshot, setSnapshot] = React.useState(null);
+  const data = snapshot?.unitId === unitId && snapshot?.history === history ? snapshot.data : null;
   const [error, setError] = React.useState('');
   const [loading, setLoading] = React.useState(false);
   const [editing, setEditing] = React.useState(null);
   const [note, setNote] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [revision, reload] = React.useReducer(n => n + 1, 0);
-  React.useEffect(() => {
-    const refresh = () => { if (!document.hidden) reload(); };
-    const timer = setInterval(refresh, 30000);
-    window.addEventListener(MEMBERSHIP_EVENT, refresh);
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      clearInterval(timer);
-      window.removeEventListener(MEMBERSHIP_EVENT, refresh);
-      window.removeEventListener('focus', refresh);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, []);
+  React.useEffect(() => watchMembership(reload), []);
   React.useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError('');
     getMembershipInbox({ ...(unitId ? { unitId } : {}), status: history ? 'history' : 'pending' }, controller.signal)
-      .then(value => { if (!controller.signal.aborted) setData(Array.isArray(value?.requests) ? value : { requests: [], total: 0 }); })
-      .catch(e => { if (!controller.signal.aborted) setError(e.message); })
+      .then(value => { if (!controller.signal.aborted) setSnapshot({ unitId, history, data: Array.isArray(value?.requests) ? value : { requests: [], total: 0 } }); })
+      .catch(e => {
+        if (!controller.signal.aborted) {
+          setSnapshot(null);
+          setError(e.message);
+        }
+      })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
   }, [unitId, history, revision]);
   const review = async () => {
     setBusy(true); setError('');
-    try { await reviewOrganizationRequest(editing.id, { decision: editing.decision, note }); setEditing(null); setNote(''); onUpdated?.(); reload(); }
+    try { await reviewOrganizationRequest(editing.id, { decision: editing.decision, note }); setEditing(null); setNote(''); onUpdated?.(); }
     catch (e) { setError(e.message); reload(); }
     finally { setBusy(false); }
   };

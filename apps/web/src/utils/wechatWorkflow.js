@@ -190,16 +190,27 @@ export function writeLayoutToContent(article, layout, resolutions) {
     if (recovery) throw Error(`第 ${index + 1} 块的排版裁切版本无法回写。本次未更新内容稿，排版稿仍保留。${recovery}`);
   }
   const photos = new Map((article?.photos || []).map(photo => [String(photo.id), photo]));
+  const writtenDescriptions = new Map();
   const photoUrls = newsPhotoUrls(article?.photos);
   const markdown = layoutToMarkdown(merged.doc, block => {
     const id = block.photoId;
-    const photo = photos.get(String(id));
-    const src = [block.src, block.originalImageSrc, photoUrls.get(String(id))].find(stablePhotoUrl);
+    const key = String(id);
+    const photo = photos.get(key);
+    const src = [block.src, block.originalImageSrc, photoUrls.get(key)].find(stablePhotoUrl);
     if (!src) throw Error('排版稿有图片缺少可复用的原图地址，请先换成相册图片再回写');
     // The rich editor needs a renderable URL. A fragment distinguishes records sharing one URL.
     const href = id ? photoWritebackUrl(src, id) : src;
-    if (id) photos.set(String(id), { ...photo, id, url: src, src: href,
-      ...(block.altText !== undefined ? { altText: block.altText } : {}) });
+    if (id) {
+      // An explicit layout choice can also select an unset description. Older layouts may omit it.
+      const useAlt = block.altText !== undefined || resolutions?.photos?.[block.uid] === 'layout';
+      if (useAlt) {
+        if (writtenDescriptions.has(key) && writtenDescriptions.get(key) !== block.altText) {
+          throw Error('同一张照片在不同图位的替代文本不一致，内容稿只能保存一份。请统一替代文本后再回写');
+        }
+        writtenDescriptions.set(key, block.altText);
+      }
+      photos.set(key, { ...photo, id, url: src, src: href, ...(useAlt ? { altText: block.altText } : {}) });
+    }
     return changeArticleBlock({ ...block, type: 'image', href }, String(block.caption || '')).raw;
   });
   const title = hasContent ? merged.title : article?.title || layout.title || '';
@@ -329,7 +340,8 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
   const byUid = new Map(layout.doc.map(block => [block.uid, block]));
   const matches = matchContent(incoming, previous.doc);
   const ids = matches.map(index => index >= 0 ? previous.order[index] : null);
-  const deleted = new Set(previous.order.filter(id => id && !ids.includes(id)));
+  const deleted = new Set(previous.order.filter(Boolean));
+  for (const id of ids) deleted.delete(id);
   const conflicts = [];
   const chooseContent = (uid, content, canvas) => {
     const choice = resolutions.text?.[uid];
@@ -353,7 +365,9 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
       if (!block) return null;
       const src = block.src || '';
       const file = /^(?:data:|blob:)/i.test(src) ? '' : src.split(/[?#]/, 1)[0].split('/').at(-1);
-      return [block.caption || '（无图题）', file && file.slice(-80), block.linkHref].filter(Boolean).join(' · ');
+      const description = next?.altText !== existing?.altText && (block.altText == null
+        ? '未设置替代文本' : `替代文本「${block.altText}」`);
+      return [block.caption || '（无图题）', file && file.slice(-80), block.linkHref, description].filter(Boolean).join(' · ');
     };
     photoConflicts.push({ uid, content: label(next), layout: label(existing) });
     return null;
@@ -415,25 +429,29 @@ export function mergeContentIntoLayout(snapshot, layout, resolutions = {}) {
       const cropped = existing.originalImageSrc && existing.src !== existing.originalImageSrc;
       const layoutReplaced = !samePhoto(existing, prior);
       const differentPhotos = !samePhoto(existing, block);
-      // When one side changed the photo and the other edited its caption, keep the chosen pair together.
+      // Keep a replacement photo together with its own caption, link and description.
       const linkChanged = prior.linkHref !== block.linkHref;
+      const altChanged = prior.altText !== block.altText;
+      const layoutAltChanged = prior.altText !== existing.altText;
       const sourceConflict = differentPhotos && (
-        (replaced && (layoutReplaced || cropped || existing.caption !== prior.caption || existing.linkHref !== prior.linkHref)) ||
-        (layoutReplaced && (recaptioned || linkChanged)));
+        (replaced && (layoutReplaced || cropped || existing.caption !== prior.caption || existing.linkHref !== prior.linkHref || layoutAltChanged)) ||
+        (layoutReplaced && (recaptioned || linkChanged || altChanged)));
       const captionConflict = recaptioned && existing.caption !== prior.caption && existing.caption !== block.caption;
       const linkConflict = linkChanged && existing.linkHref !== prior.linkHref && existing.linkHref !== block.linkHref;
-      const choice = sourceConflict || captionConflict || linkConflict ? photoChoice(existing.uid, block, existing) : 'content';
+      const altConflict = altChanged && layoutAltChanged && existing.altText !== block.altText;
+      const choice = sourceConflict || captionConflict || linkConflict || altConflict ? photoChoice(existing.uid, block, existing) : 'content';
       const takePhoto = sourceConflict ? choice === 'content' : replaced;
       const takeCaption = sourceConflict || captionConflict ? choice === 'content' : recaptioned;
       const takeLink = sourceConflict || linkConflict ? choice === 'content' : linkChanged;
+      const takeAlt = sourceConflict || altConflict ? choice === 'content' : altChanged;
       const regrouped = prior.galleryId !== block.galleryId || prior.galleryColumns !== block.galleryColumns;
       updates.set(existing.uid, { ...existing,
         ...(takeCaption ? { caption: block.caption } : {}),
         ...(regrouped ? { galleryId: block.galleryId, galleryColumns: block.galleryColumns,
           galleryColumnsAutomatic: block.galleryColumnsAutomatic } : {}),
         ...(takeLink ? { linkHref: block.linkHref } : {}),
-        ...(takePhoto ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined, altText: block.altText }
-          : !differentPhotos && block.altText !== prior.altText && existing.altText === prior.altText ? { altText: block.altText } : {}) });
+        ...(takePhoto ? { src: block.src, photoId: block.photoId, originalImageSrc: undefined } : {}),
+        ...(takeAlt ? { altText: block.altText } : {}) });
     } else if (textUpdates.has(index)) {
       updates.set(existing.uid, { ...existing, ...(existing.kind === 'para' ? { html: block.html }
         : { content: block.content ?? blockText(block), html: block.html }) });

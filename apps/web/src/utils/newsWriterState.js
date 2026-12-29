@@ -192,9 +192,13 @@ export function archiveNewsContent(content, now = Date.now(), next) {
 
 export function recordNewsEdit(base, next, { group = null, now = Date.now(), record = true, replacingPhotos } = {}) {
   if (base === next) return base;
+  // A new source can match the edited text. Save the old original here so
+  // earlier sameOriginal entries still resolve to it after a reload.
+  const originalChanged = base.original !== next.original &&
+    ['label', 'title', 'body'].some(field => base.original?.[field] !== next.original?.[field]);
   // Shared page arrays can contain 60k characters. Skip them on copy-only edits.
   const comparePages = base.extra?.xhsPages !== next.extra?.xhsPages;
-  const changed = base.title !== next.title || base.markdownText !== next.markdownText ||
+  const changed = originalChanged || base.title !== next.title || base.markdownText !== next.markdownText ||
     deliveryVersion(base, comparePages) !== deliveryVersion(next, comparePages);
   if (base.sourceJobId && base.sourceJobId === next.sourceJobId && changed) {
     next = { ...next, editedByUser: true };
@@ -209,7 +213,7 @@ export function recordNewsEdit(base, next, { group = null, now = Date.now(), rec
   if (!changed) return { ...next,
     history: base.history || [], redoHistory: base.redoHistory || [], editGroup: base.editGroup, editAt: base.editAt };
   if (!record) return { ...next, history: base.history || [], redoHistory: base.redoHistory || [], editGroup: null, editAt: 0 };
-  const joined = group && group === base.editGroup && now - base.editAt >= 0 && now - base.editAt < 750;
+  const joined = !originalChanged && group && group === base.editGroup && now - base.editAt >= 0 && now - base.editAt < 750;
   return { ...next, history: joined ? (base.history || []).slice(0, NEWS_EDIT_LIMIT) : archiveNewsContent(base, now, next),
     redoHistory: [], editGroup: group, editAt: now };
 }

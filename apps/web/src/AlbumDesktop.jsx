@@ -19,7 +19,7 @@ IconClose, IconStar, IconSimilarStack, IconSliders, IconEditStroked, IconShare, 
 import ProjectCard from './ProjectCard';
 import { pickProjectPreviewSrc } from './utils/projectPreviewPhotos';
 import { resolveAssetUrl } from './services/request';
-import { loadAlbumDesktop, createDesktopSaver } from './services/albumDesktopService';
+import { createDesktopSaver } from './services/albumDesktopService';
 import { createProject, deleteProject } from './services/projectService';
 import { canAny } from './permissions/permissionStore';
 import AlbumActionBar from './AlbumActionBar';
@@ -29,12 +29,11 @@ import useNavigation, { useNavigationState } from './useNavigation';
 import useMaxWidth from './useMaxWidth';
 import NewShares from './NewShares';
 import { sentRecords, ShareRecordStatus, useShareRecords } from './ShareRecords';
-import { navigate, goBack, withoutParams } from './utils/navigation';
+import { navigate } from './utils/navigation';
 import { albumLibraryLocation } from './utils/albumLibraryLocation';
 import ScopedPhotoSearch from './ScopedPhotoSearch';
 
 import AlbumSharingStatus from './AlbumSharingStatus';
-import { getFolderShare } from './services/workspaceService';
 import { receivedFolderSharing, shareStatusLabel } from './utils/sharingStatus';
 import { workspaceShares, folderById, childFolders, folderPath, folderBranchHeight, folderMoveIssue, groupsWithAlbumIds, directFolderAlbums, groupAlbums as treeAlbums, folderLatestEventTime, MAX_FOLDER_DEPTH, FOLDER_DEPTH_LIMIT_MESSAGE, ROOT_DROP_ID } from './folders/folderTree';
 import './AlbumDesktop.css';
@@ -1559,133 +1558,6 @@ function OrderDialogStatus({ failed }) {
   return failed ? <p role="alert">管理工具加载失败，请关闭后重试</p> : <p role="status">正在加载管理工具…</p>;
 }
 
-function SharedFolderRoute({ shareId, onOpen, onBack, folderStyle, previewScope }) {
-  const [view, setView] = React.useState(null);
-  const [data, setData] = React.useState(null);
-  const [error, setError] = React.useState('');
-  React.useEffect(() => {
-    let active = true, pending;
-    const headers = workspaceHeaders(previewScope.unitId);
-    const load = async () => {
-      pending?.abort();
-      pending = new AbortController();
-      const { signal } = pending;
-      try {
-        const result = await getFolderShare(shareId, { headers, signal });
-        if (!signal.aborted) { setData(result); setError(''); }
-      } catch (err) {
-        if (!signal.aborted) {
-          setData(null);
-          setError(err.status === 404 ? '共享已失效，或你没有访问权限' : '共享文件夹加载失败，请重试');
-        }
-      }
-    };
-    const visible = () => { if (!document.hidden) void load(); };
-    void load();
-    import(/* webpackChunkName: "shared-folder-view" */ './SharedFolderView').then(
-      ({ default: View }) => { if (active) setView({ View }); },
-      () => { if (active) setView({ failed: true }); },
-    );
-    const timer = setInterval(visible, 30000);
-    document.addEventListener('visibilitychange', visible);
-    return () => {
-      active = false;
-      pending?.abort();
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', visible);
-    };
-  }, [shareId, previewScope.unitId]);
-
-  if (error || view?.failed) return <div className="desktop-load-state" role="alert">
-    <p>{error || '共享文件夹加载失败，请重试'}</p><Button onClick={onBack}>返回小组空间</Button>
-  </div>;
-  if (!data || !view) return <div className="desktop-load-state" role="status">正在加载共享文件夹…</div>;
-  return <view.View data={data} shareId={shareId} onOpen={onOpen} onBack={onBack} folderStyle={folderStyle} previewScope={previewScope} />;
-}
-
-export default function AlbumDesktop({ currentUser, workspaceInfo, workspaceId = workspaceInfo?.activeUnitId ?? currentUser?.activeUnitId,
-  onOpen, onShare, sharingOpen, sort, folderStyle = 'glass', footer, onSearchScopeChange, searchRequest }) {
-  const route = useNavigation();
-  const unitId = workspaceId === undefined ? undefined : Number(workspaceId) || null;
-  const [reload, setReload] = React.useState(0);
-  const sharedFolderId = new URL(route.url, window.location.origin).searchParams.get('sharedFolder');
-  const userId = currentUser?.id;
-  const organizationId = currentUser?.organization_id ?? currentUser?.organizationId;
-  const scope = React.useMemo(() => ({ userId, organizationId, unitId }), [userId, organizationId, unitId]);
-  const openSharedFolder = (id) => navigate(albumLibraryLocation(window.location.href, { shareId: id }));
-  const closeSharedFolder = () => {
-    goBack(withoutParams(window.location.href, ['sharedFolder', 'sharedPath']));
-  };
-
-  if (unitId === undefined || !userId) return <DesktopSkeleton />;
-  if (sharedFolderId) return <SharedFolderRoute key={JSON.stringify([sharedFolderId, scope])} shareId={sharedFolderId}
-    onOpen={onOpen} onBack={closeSharedFolder} folderStyle={folderStyle} previewScope={scope} />;
-
-  const workspaceName = workspaceInfo?.units?.find((unit) => Number(unit.id) === unitId)?.name || '历史相册';
-  // Discard the old snapshot in the same render that changes the workspace.
-  return <WorkspaceDesktop key={JSON.stringify([scope, reload])} scope={scope} footer={footer} userId={String(userId)}
-    workspaceName={workspaceName} organizationName={currentUser.organizationName || currentUser.organization_name || '当前组织'}
-    onOpen={onOpen} onShare={onShare} sharingOpen={sharingOpen} onOpenSharedFolder={openSharedFolder}
-    onReload={() => setReload((n) => n + 1)} sort={sort} folderStyle={folderStyle}
-    onSearchScopeChange={onSearchScopeChange} searchRequest={searchRequest} />;
-}
-
-function WorkspaceDesktop({ scope, sharingOpen, onReload, ...contentProps }) {
-  const [initial, setInitial] = React.useState(null);
-  const [error, setError] = React.useState('');
-  const previousSharingOpen = React.useRef(sharingOpen);
-  const load = React.useCallback(async () => {
-    const data = await loadAlbumDesktop();
-    const actual = data.scope;
-    if (!actual || Number(actual.userId) !== Number(scope.userId) ||
-      (scope.organizationId != null && Number(actual.organizationId) !== Number(scope.organizationId)) ||
-      actual.unitId === undefined || Number(actual.unitId) !== Number(scope.unitId)) {
-      throw Object.assign(new Error('相册桌面与当前工作区不一致，请重新加载'), { code: 'DESKTOP_SCOPE_CHANGED' });
-    }
-    return data;
-  }, [scope]);
-  React.useEffect(() => {
-    let active = true;
-    load().then(data => {
-      if (active) setInitial(data);
-    }).catch(err => {
-      if (active) setError(err?.message || '桌面加载失败');
-    });
-    return () => { active = false; };
-  }, [load]);
-
-  const ready = Boolean(initial);
-  React.useEffect(() => {
-    const sharingClosed = previousSharingOpen.current && !sharingOpen;
-    previousSharingOpen.current = sharingOpen;
-    if (!ready) return undefined;
-    let refreshSequence = 0;
-    const refresh = async () => {
-      if (sharingOpen || document.hidden) return;
-      const requestId = ++refreshSequence;
-      try {
-        const data = await load();
-        if (requestId === refreshSequence) {
-          setInitial(old => old && { ...old, albums: data.albums, sharingStatuses: data.sharingStatuses,
-            sharedFolders: data.sharedFolders, sharedAlbums: data.sharedAlbums });
-        }
-      } catch (err) {
-        if (requestId !== refreshSequence) return;
-        if (err.status === 401 || err.status === 403 || err.code === 'AUTH_SESSION_CHANGED' || err.code === 'DESKTOP_SCOPE_CHANGED') {
-          setInitial(null);
-          setError(err.message || '无法访问当前工作区');
-        }
-      }
-    };
-    if (sharingClosed) void refresh();
-    document.addEventListener('visibilitychange', refresh);
-    return () => {
-      refreshSequence++;
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [load, ready, sharingOpen]);
-
-  if (error) return <div className="desktop-load-state" role="alert"><p>{error}</p><Button onClick={onReload}>重新加载</Button></div>;
-  if (!initial) return <DesktopSkeleton />;
-  return <DesktopContent {...contentProps} initial={initial} sharingOpen={sharingOpen} onReload={onReload} />;
+export default function AlbumDesktop(props) {
+  return props.initial ? <DesktopContent {...props} /> : <DesktopSkeleton />;
 }

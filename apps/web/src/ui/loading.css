@@ -45,3 +45,5 @@
     font-weight: 650;
     line-height: 1.4;
 }
+
+.desktop-load-state { min-height: 45vh; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; }

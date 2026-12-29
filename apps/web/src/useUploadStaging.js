@@ -96,12 +96,12 @@ export default function useUploadStaging() {
       setRows(next);
     }
     async function add(files, sectionId, newSelection = true, recovery) {
-      if (!newSelection) return addFiles(files, sectionId, newSelection, recovery);
-      const selection = {};
+      const selection = { sectionId: String(sectionId || ''), newSelection, recovery };
+      if (!newSelection) return addFiles(files, selection);
       pendingSelections.current.add(selection);
       setCheckingFiles(true);
       try {
-        return await addFiles(files, sectionId, newSelection, recovery);
+        return await addFiles(files, selection);
       } finally {
         if (pendingSelections.current.delete(selection) && !isCheckingFiles()) setCheckingFiles(false);
       }
@@ -109,7 +109,8 @@ export default function useUploadStaging() {
     function isCheckingFiles() {
       return pendingSelections.current.size > 0;
     }
-    async function addFiles(files, sectionId, newSelection, recovery) {
+    async function addFiles(files, selection) {
+      const { newSelection, recovery } = selection;
       const started = generation.current;
       const isCurrent = () => started === generation.current;
       while (isCurrent()) {
@@ -140,7 +141,7 @@ export default function useUploadStaging() {
           // Returning a failed direct drop to staging keeps its ordinary upload intent.
           if (newSelection) resetPhotoUploadIntent(file);
           const previewable = !isVideoFile(file) && !isNeverBrowserPreviewable(file);
-          return { key: getUploadFileKey(file), file, previewable, sectionId: String(sectionId || ''),
+          return { key: getUploadFileKey(file), file, previewable, sectionId: selection.sectionId,
             ...(recovery && { recovery, needsReceipt: true }) };
         });
         const skipped = files.length - fresh.length;
@@ -172,9 +173,14 @@ export default function useUploadStaging() {
       }));
     }
     function unassignSection(sectionId) {
-      if (current.current.some(row => row.sectionId === String(sectionId))) {
+      const id = String(sectionId);
+      // A draft section can be removed while its files are still being compared.
+      for (const selection of pendingSelections.current) {
+        if (selection.sectionId === id) selection.sectionId = '';
+      }
+      if (current.current.some(row => row.sectionId === id)) {
         publish(current.current.map(row => {
-          if (row.sectionId !== String(sectionId) || row.needsReceipt) return row;
+          if (row.sectionId !== id || row.needsReceipt) return row;
           resetPhotoUploadIntent(row.file);
           return {...row, sectionId:''};
         }));
