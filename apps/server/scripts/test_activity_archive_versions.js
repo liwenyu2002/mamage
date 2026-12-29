@@ -2,7 +2,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { createHash, randomBytes } = require('node:crypto');
 const sharp = require('sharp');
-const { createArchiveCapture, encodeArchiveImage } = require('../lib/activity_article_images');
+const { archiveImagePlan, createArchiveCapture, encodeArchiveImage } = require('../lib/activity_article_images');
 const { loadArchives, legacySearchText } = require('../lib/activity_article_archive');
 const { createMatcher } = require('../lib/activity_article_photos');
 const { forReader } = require('../lib/activity_article_content');
@@ -426,6 +426,12 @@ test('对象存储拒绝写入不触发微信冷却', async () => {
     external: () => true, storage: { async uploadBuffer() { uploads++; throw Object.assign(Error(), { status: 403 }); } } });
   assert.deepEqual(await capture(null, scope, article), { saved: 0, missing: 1, reason: 'incomplete', retryable: true });
   assert.equal(uploads, 1);
+});
+
+test('archive planning skips empty image addresses before hashing and counting unique downloads', () => {
+  const blocks = [a, { type: 'image' }, { type: 'image', url: '' }, { type: 'image', url: '  ' }, b, a, b];
+  const { saved, missing, pending } = archiveImagePlan({ blocks, imageKeys: [hash(a.url)] });
+  assert.deepEqual({ saved, missing, pending }, { saved: 1, missing: 1, pending: [b.url] });
 });
 
 test('a 21-image article archives the closing photo and reports missing unique positions', async () => {

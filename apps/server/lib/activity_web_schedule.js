@@ -15,7 +15,10 @@ function pollState(row, fingerprint, now) {
   const inherited = !row.fingerprint && fingerprint === row.baseFingerprint;
   const same = fingerprint === row.fingerprint;
   const sameBase = fingerprint === row.baseFingerprint;
-  const baseNewer = sameBase && (inherited || Number(row.baseSuccess) > Number(row.lastSuccess));
+  // A failed retry while detached advances the deadline without advancing last_success.
+  const laterBaseRetry = same && Number(row.baseSuccess) === Number(row.lastSuccess) &&
+    row.baseFailures > 0 && row.baseFailures < ATTEMPT_PENDING && Number(row.baseNext) > Number(row.nextRun);
+  const baseNewer = sameBase && (inherited || laterBaseRetry || Number(row.baseSuccess) > Number(row.lastSuccess));
   const flags = Number(baseNewer ? row.baseFailures : same ? row.failures : 0);
   const lastSuccess = Number(baseNewer ? row.baseSuccess : same ? row.lastSuccess : 0);
   const lastNovelAt = Math.max(Number(sameBase ? row.baseNovel : 0), Number(same ? row.lastNovelAt : 0));

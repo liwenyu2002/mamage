@@ -103,7 +103,7 @@ function noteBlocks(root, desc, excerpt, page, meta) {
   }
   function addImage(node, src) {
     const attrs = node?.attribs || {};
-    if ([attrs.width, attrs.height].some(d => d && Number(d) <= 2)) return;
+    if ([attrs.width, attrs.height].some(d => d && Number(d.trim().replace(/px$/i, '')) <= 2)) return;
     let url;
     try { url = node?.name === 'img' ? lazySrc(node, source) : source(src); }
     catch { partial = true; return; }
@@ -111,6 +111,7 @@ function noteBlocks(root, desc, excerpt, page, meta) {
     if (seen.has(url)) return;
     if (seen.size >= 60) { partial = true; return; }
     seen.add(url);
+    flush();
     blocks.push({ type: 'image', url, ...imageDimensions(attrs) });
   }
   let buffer = excerpt || '';
@@ -126,7 +127,6 @@ function noteBlocks(root, desc, excerpt, page, meta) {
   function read(node) {
     if (node.type === 'text') { buffer += node.data; return; }
     if (node.name === 'img' || node.name === 'video') {
-      flush();
       addImage(node, node.attribs.poster);
       return;
     }

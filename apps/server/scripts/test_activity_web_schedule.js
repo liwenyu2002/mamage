@@ -2,7 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { setImmediate: flush } = require('node:timers/promises');
 const { acquireJobLock } = require('../lib/job_lock');
-const { nextPoll, createScheduler } = require('../lib/activity_web_schedule');
+const { nextPoll, pollState, createScheduler } = require('../lib/activity_web_schedule');
 
 const HOUR = 3600000, DAY = 24 * HOUR, WEEK = 7 * DAY;
 const createdAt = Date.UTC(2026, 0, 1);
@@ -55,6 +55,20 @@ test('failures double the current interval from the first failure and never acce
   near(delay(120 * DAY, { failures: 1 }), WEEK);
   near(delay(120 * DAY, { lastNovelAt: createdAt + 119 * DAY, failures: 2 }), 2 * DAY);
   assert.equal(delay(DAY, { failures: 0 }), 12 * HOUR);
+});
+
+test('reattaching a matching event keeps a later whole-album retry even before the first success', () => {
+  const firstRetry = createdAt + DAY, secondRetry = firstRetry + 2 * DAY;
+  const row = {
+    fingerprint: 'album', lastSuccess: 0, lastNovelAt: 0, roundNo: 0, failures: 1, nextRun: firstRetry,
+    baseFingerprint: 'album', baseSuccess: 0, baseNovel: 0, baseRound: 0, baseFailures: 2, baseNext: secondRetry,
+  };
+  assert.equal(pollState(row, 'album', secondRetry - 1).due, false);
+  const retry = pollState(row, 'album', secondRetry);
+  assert.equal(retry.due, true);
+  assert.equal(retry.failures, 2);
+  assert.equal(pollState({ ...row, baseFingerprint: 'other' }, 'album', firstRetry).due, true);
+  assert.equal(pollState({ ...row, nextRun: secondRetry + DAY }, 'album', secondRetry).due, false);
 });
 
 test('stable seeds spread slower polls and retries, including capped retries', () => {

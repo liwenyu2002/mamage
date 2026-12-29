@@ -36,7 +36,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
   const active = () => !stopped && isLeader();
   const warn = error => console.warn('[activity-photo-worker]', error.code || error.name);
 
-  async function sweep() {
+  async function runSweep() {
     if (active() && archiveStorage.enabled()) await archiveStorage.offloadEditions(db, active).catch(warn);
     if (active() && replenish) await replenish(active).catch(warn);
     // Keep only IDs from the existing pass. A hot album or a failing article
@@ -54,10 +54,11 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
         try {
           await lookup.prepare({ scope, projectId }, withPhotos => withTransaction(db, async conn => {
             const input = await articles(conn, ctx, projectId, withPhotos);
-            if (unitId && projectId >= after.projectId && candidates.length < RELATED_CHECKS) {
+            // One extra ID distinguishes a full final group from a page with more work.
+            if (unitId && projectId >= after.projectId && candidates.length <= RELATED_CHECKS) {
               const ids = input.articles.filter(a => !a.unavailable &&
                 (projectId > after.projectId || a.id > after.assetId)).map(a => a.id).sort((a, b) => a - b);
-              for (const assetId of ids.slice(0, RELATED_CHECKS - candidates.length)) {
+              for (const assetId of ids.slice(0, RELATED_CHECKS + 1 - candidates.length)) {
                 candidates.push({ projectId, assetId, orgId, unitId, reports: ctx.reports });
               }
             }
@@ -69,10 +70,10 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
       }
       if (page.length < PAGE) break;
     }
-    if (active()) await prepared.pruneExpired(128);
-    for (const candidate of candidates) {
+    if (active()) await prepared.pruneExpired(128).catch(warn);
+    for (const candidate of candidates.slice(0, RELATED_CHECKS)) {
       if (!active()) return;
-      after = candidates.length < RELATED_CHECKS && candidate === candidates.at(-1)
+      after = candidate === candidates.at(-1)
         ? START : { projectId: candidate.projectId, assetId: candidate.assetId };
       try {
         if (await related.prepare(candidate, active)) return;
@@ -80,9 +81,13 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
     }
     if (!candidates.length) after = START;
   }
+  function sweep() {
+    running ??= runSweep().finally(() => { running = null; });
+    return running;
+  }
   function wake() {
     if (stopped || running) return;
-    running = sweep().catch(warn).finally(() => { running = null; });
+    sweep().catch(warn);
   }
   return {
     sweep,
@@ -95,7 +100,7 @@ function createWorker({ db, isLeader = () => true, matcher = matchArticlePhotos,
     async stop() {
       stopped = true;
       clearInterval(timer);
-      await running;
+      await running?.catch(() => {});
     },
   };
 }

@@ -82,6 +82,30 @@ function inlineEditions(count) {
   };
 }
 
+test('offloaded feed text keeps numbered sections without fetching a layoutless object', async () => {
+  const db = inlineEditions(1), storage = fixture();
+  const row = Object.assign(db.rows[0], { layout: null, partial: 1, blocks: [
+    { type: 'paragraph', text: '01 开幕式2026年1月1日开幕。02 闭幕式2026年1月2日闭幕。' },
+  ] });
+  const read = async () => {
+    const article = { id: row.id, url: 'https://example.org/news' };
+    await loadArchives({ async query(sql) {
+      assert.match(sql, /FROM activity_assets a/);
+      return [[{ ...row, blocks: JSON.stringify(row.blocks) }]];
+    } }, { scope }, [article], { includeLayout: true });
+    return resolveEdition(scope, forReader(article.archive), storage);
+  };
+  const inline = await read();
+  assert.equal(inline.blocks.filter(block => block.type === 'heading').length, 2);
+  await offloadEditions(db, () => true, storage);
+  assert.match(row.layout, /^cos:v1:/);
+  let reads = 0;
+  storage.getObject = async () => { reads++; throw Error('MISSING_OBJECT'); };
+  const migrated = await read();
+  assert.equal(reads, 0);
+  assert.deepEqual(migrated, inline);
+});
+
 const locked = { id: 1, revisionId: 19, title: '迎新赛回顾', url: 'https://mp.weixin.qq.com/s/offline' };
 const photo = id => ({ type: 'image', url: 'https://mmbiz.qpic.cn/album/' + id + '/640' });
 const manifest = [photo('a'), photo('b'), photo('a')];
@@ -261,6 +285,44 @@ test('unknown or damaged references cannot authorize replacing the saved edition
     assert.equal(row.layout, layout);
     assert.deepEqual(reads, []);
   }
+});
+
+test('a batch uploads and verifies identical editions once per workspace', async () => {
+  const db = inlineEditions(3), storage = fixture();
+  const [first, copy, other] = db.rows;
+  copy.layout = other.layout = first.layout;
+  other.scope = '10:22';
+  const uploads = [], reads = [];
+  await offloadEditions(db, () => true, {
+    ...storage,
+    uploadBuffer(key, ...args) { uploads.push(key); return storage.uploadBuffer(key, ...args); },
+    getObject(key) { reads.push(key); return storage.getObject(key); },
+  });
+  assert.equal(uploads.length, 2);
+  assert.notEqual(uploads[0], uploads[1]);
+  assert.deepEqual(reads, uploads);
+  assert.match(first.layout, /^cos:v1:/);
+  assert.equal(copy.layout, first.layout);
+  assert.equal(other.layout, first.layout);
+});
+
+test('an identical copy retries a failed verification and a later batch verifies again', async () => {
+  const db = inlineEditions(2), storage = fixture();
+  const [first, copy] = db.rows;
+  copy.layout = first.layout;
+  const { getObject } = storage;
+  let reads = 0;
+  storage.getObject = async key => {
+    if (++reads === 1) throw Error('MISSING_OBJECT');
+    return getObject(key);
+  };
+  await assert.rejects(offloadEditions(db, () => true, storage), /MISSING_OBJECT/);
+  assert.equal(first.layout, '<p>报道 1</p>');
+  assert.match(copy.layout, /^cos:v1:/);
+  assert.equal(reads, 2);
+  await offloadEditions(db, () => true, storage);
+  assert.equal(first.layout, copy.layout);
+  assert.equal(reads, 3);
 });
 
 test('a failed read-back leaves the inline edition intact and lets the next workspace migrate', async () => {

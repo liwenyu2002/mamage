@@ -113,7 +113,11 @@ async function encode(source, limit = maxImageBytes, signal) {
 }
 
 function archiveImageUrls(blocks) {
-  return [...new Set(blocks.filter(block => block.type === 'image').map(block => block.url))];
+  const urls = new Set();
+  for (const block of blocks) {
+    if (block?.type === 'image' && typeof block.url === 'string' && block.url.trim()) urls.add(block.url);
+  }
+  return [...urls];
 }
 
 function sampleUrls(urls) {

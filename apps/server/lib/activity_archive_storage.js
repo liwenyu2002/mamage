@@ -24,15 +24,17 @@ async function read(scope, kind, sha, signal, storage) {
   return bytes;
 }
 
-async function put(scope, kind, bytes, signal, storage = require('./cos_storage')) {
+async function put(scope, kind, bytes, signal, storage = require('./cos_storage'), verified) {
   const sha = digest(bytes);
   const key = objectKey(scope, kind, sha);
+  if (verified?.has(key)) return sha;
   await storage.uploadBuffer(key, bytes, {
     contentType: kind === 'webp' ? 'image/webp' : 'application/json',
     cacheControl: 'private, no-store', signal,
   });
   // An accepted PUT alone does not establish that the object is readable.
   await read(scope, kind, sha, signal, storage);
+  verified?.add(key);
   return sha;
 }
 
@@ -59,10 +61,10 @@ function isLayoutlessEdition({ blocks, partial, layout }) {
   return layout?.startsWith(prefix) && layout === prefix + digest(editionJSON({ blocks, partial }));
 }
 
-async function saveEdition(scope, edition, storage) {
+async function saveEdition(scope, edition, storage, verified) {
   const bytes = Buffer.from(editionJSON(edition));
   if (bytes.length > 8 * 1024 * 1024) throw Error('INVALID_ARCHIVE_SIZE');
-  return prefix + await put(scope, 'json', bytes, AbortSignal.timeout(10000), storage);
+  return prefix + await put(scope, 'json', bytes, AbortSignal.timeout(10000), storage, verified);
 }
 
 // Called after the reader transaction. Keep the searchable block index as a
@@ -135,12 +137,15 @@ async function offloadEditions(db, active, storage, persistCursor = storage === 
     [rows] = await pendingEditions(db, cursor, deferred);
   }
   const failed = [];
+  // Album copies can share an object, but each row still needs its own
+  // conditional update. Never carry verification across batches.
+  const verified = new Set();
   let firstError;
   for (const row of rows) {
     if (!active()) return;
     try {
       const blocks = typeof row.blocks === 'string' ? JSON.parse(row.blocks) : row.blocks;
-      const ref = await saveEdition(row.scope, { ...row, blocks }, storage);
+      const ref = await saveEdition(row.scope, { ...row, blocks }, storage, verified);
       if (!active()) return;
       await db.query(`UPDATE activity_article_archives c JOIN activity_assets a ON a.id=c.asset_id
         JOIN activity_events e ON e.id=a.event_id SET c.wechat_layout=?

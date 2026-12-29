@@ -91,6 +91,22 @@ test('a short title and inline public media keep their positions alongside liter
   assert.deepEqual(page.blocks.map(b => b.url || b.text), [intro, '一起去操场吧！', cover, '记得带相机。']);
 });
 
+test('tiny and repeated inline images do not split a sentence or displace a real slide', async () => {
+  const html = head + note(`<div class="note-images"><img src="${cover}"></div>` +
+    `<div id="detail-desc">第一<img width="1" src="${cdn}/dot.png">场<img height="2px" src="${cdn}/strip.png">雪` +
+    `<img src="//sns-webpic-qc.xhscdn.com/cover.jpg">到了。<img data-src="${cdn}/group.jpg" src="">大家在窗前合影。</div>`);
+  const page = await fetchUntitledContent(url, open(html));
+  assert.equal(page.partial, false);
+  assert.deepEqual(page.blocks.map(b => b.url || b.text), [cover, '第一场雪到了。', cdn + '/group.jpg', '大家在窗前合影。']);
+});
+
+test('unresolved inline images keep the note partial without creating paragraph breaks', async () => {
+  const html = head + note(`<div id="detail-desc">第一场<img src="">雪到了，<img src="../photo.jpg">大家围坐在窗前。</div>`);
+  const page = await fetchUntitledContent(url, open(html));
+  assert.equal(page.partial, true);
+  assert.deepEqual(page.blocks, [{ type: 'paragraph', text: intro }]);
+});
+
 test('public DOM takes precedence over OG excerpts and only a video poster can enter image blocks', async () => {
   const html = preview + `<div class="note-detail"><h1>${title}</h1>
     <video src="${cdn}/movie.mp4" poster="//sns-webpic-qc.xhscdn.com/poster.webp"></video>

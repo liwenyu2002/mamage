@@ -482,6 +482,70 @@ test('background rechecks native unrestricted sources, skips broken bindings and
     assert.deepEqual((await db.query('SELECT asset_id FROM activity_article_archives'))[0], []);
   }));
 
+function photoWorkerFixture(t, ids, prune = async () => [{ affectedRows: 0 }]) {
+  const { createWorker } = require('../lib/activity_photo_worker');
+  const assets = require('../lib/queries/activity_assets');
+  const checks = [];
+  t.mock.method(require('../lib/activity_archive_storage'), 'enabled', () => false);
+  t.mock.method(assets, 'project', async () => ({ id: 1, organization_id: 10, unit_id: 20, albumDate: day }));
+  t.mock.method(assets, 'eventRows', async () => [{ id: 1, eventId: 5, bindingCount: 1 }]);
+  t.mock.method(assets, 'counts', async () => new Map());
+  t.mock.method(assets, 'linkedArticles', async (_, scope, events, assetId) => {
+    if (assetId) { checks.push(assetId); return []; }
+    return ids.map(id => ({ id, eventId: 5, blocks: '[]' }));
+  });
+  t.mock.method(assets, 'albumPhotoRevision', async () => ({ count: 0 }));
+  t.mock.method(assets, 'albumThumbnails', async () => []);
+  const db = {
+    async getConnection() {
+      return { async beginTransaction() {}, async commit() {}, async rollback() {}, release() {}, async query() { return [[]]; } };
+    },
+    async query(sql) {
+      if (sql.startsWith('DELETE FROM runtime_state')) return prune();
+      if (sql.includes('FROM projects p')) return [[{ projectId: 1, orgId: 10, unitId: 20 }]];
+      return [[]];
+    },
+  };
+  const worker = createWorker({ db, reports: new Map(), matcher: async () => ({ matches: [] }) });
+  t.after(() => worker.stop());
+  return { worker, checks };
+}
+
+test('photo worker wraps immediately after a full final group of idle checks', async t => {
+  const ids = Array.from({ length: 16 }, (_, i) => i + 1);
+  const { worker, checks } = photoWorkerFixture(t, ids);
+  for (const start of [0, 8, 0]) {
+    await worker.sweep();
+    assert.deepEqual(checks.splice(0), ids.slice(start, start + 8));
+  }
+});
+
+test('photo worker still checks related albums if expired cache cleanup fails', async t => {
+  const warning = t.mock.method(console, 'warn', () => {});
+  const { worker, checks } = photoWorkerFixture(t, [1], async () => { throw Error('cleanup failed'); });
+  await worker.sweep();
+  assert.deepEqual(checks, [1]);
+  assert.equal(warning.mock.callCount(), 1);
+});
+
+test('photo worker shares concurrent sweeps and drains the active one before stopping', async t => {
+  const { createWorker } = require('../lib/activity_photo_worker');
+  t.mock.method(require('../lib/activity_archive_storage'), 'enabled', () => false);
+  const release = Promise.withResolvers(), events = [];
+  const db = { async query() {
+    events.push('start');
+    await release.promise;
+    events.push('finish');
+    return [[]];
+  } };
+  const worker = createWorker({ db, reports: new Map() });
+  const jobs = [worker.sweep(), worker.sweep(), worker.stop().then(() => events.push('stop'))];
+  await new Promise(resolve => setImmediate(resolve));
+  release.resolve();
+  await Promise.all(jobs);
+  assert.deepEqual(events, ['start', 'finish', 'stop']);
+});
+
 test('worker uses a null-user reader, shares the page lock and advances past a failed full batch', async t => {
   const { createRelatedAlbums } = require('../lib/activity_related_albums');
   const activities = require('../lib/activity_assets');

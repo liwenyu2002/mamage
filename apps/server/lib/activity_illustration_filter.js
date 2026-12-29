@@ -6,6 +6,8 @@ function excludedLabel(value) {
 }
 
 function excludedByCaption(block, next) {
+  // A whitespace-only relative reference resolves to the article itself.
+  if (typeof block.url === 'string' && !block.url.trim()) return true;
   return excludedLabel(block.alt) || excludedLabel(block.caption) || excludedLabel(block.text) ||
     (next?.type === 'caption' && excludedLabel(next.text));
 }

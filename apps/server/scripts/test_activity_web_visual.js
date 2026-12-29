@@ -103,6 +103,16 @@ test('shares sixteen slots across four publishers', async () => {
   for (const i of range(4, 0)) assert.deepEqual(hits.get(pages[i].url), [1, 4, 7, 10].map(j => i * 10 + j));
 });
 
+test('blank image addresses never resolve to the article itself or consume a sample slot', () => {
+  const { articlesFor } = require('../lib/activity_web_illustrations');
+  const blocks = ['', '  ', './logo.png', '../group.jpg', site + 'group.jpg', './end.jpg']
+    .map(url => ({ type: 'image', url }));
+  const [article] = articlesFor([{ url: site + 'events/report', blocks }], null, 2);
+  assert.deepEqual(article.archive.blocks, [
+    { ...image('group'), index: 0 }, { ...image('events/end'), index: 1 },
+  ]);
+});
+
 test('long articles keep the lead and group shot and sweep every interior slot on repeat visits', () => {
   const { articlesFor } = require('../lib/activity_web_illustrations');
   for (const [length, count] of [[29, 4], [29, 16], [6, 5], [10, 4], [60, 3], [3, 3]]) {

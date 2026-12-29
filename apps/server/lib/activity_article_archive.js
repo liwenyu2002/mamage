@@ -22,8 +22,15 @@ function archiveBlocks(blocks) {
   return result;
 }
 
-async function storedContent(db, article, row, includeLayout, persist) {
-  const original = parsed(row.blocks, []);
+function prepareStored(row, includeLayout) {
+  row.blocks = parsed(row.blocks, []);
+  // Keep the exact reference for conditional updates. A proven layoutless
+  // object must not suppress the reader's plain-text formatting.
+  row.readerLayout = includeLayout && row.layout && !isLayoutlessEdition(row) ? row.layout : undefined;
+}
+
+async function storedContent(db, article, row, persist) {
+  const original = row.blocks;
   // The review can cascade away with its candidate while the archive survives.
   const blocks = archiveBlocks(original);
   // Album copies read the saved JSON directly. Only repair the exact linked
@@ -35,7 +42,7 @@ async function storedContent(db, article, row, includeLayout, persist) {
     [JSON.stringify(blocks), article.id, article.eventId, article.url, JSON.stringify(original)]);
   }
   return { blocks, partial: Boolean(row.partial),
-    ...(includeLayout && row.layout && !row.needsLayout && { layout: row.layout }) };
+    ...(row.readerLayout && { layout: row.readerLayout }) };
 }
 
 // A concurrent first reader can already have committed a different edition.
@@ -55,7 +62,9 @@ async function saveFirstEdition(db, article, content, columns, includeLayout) {
     // A locking read sees the winner even inside a repeatable-read transaction.
     const [[winner]] = await db.query(`SELECT ${columns} FROM activity_assets a
       JOIN activity_article_archives c ON c.asset_id=a.id WHERE ${binding} FOR SHARE`, params);
-    return winner && { content: await storedContent(db, article, winner, includeLayout, true),
+    if (!winner) return;
+    prepareStored(winner, includeLayout);
+    return { content: await storedContent(db, article, winner, true),
       imageKeys: winner.imageKeys, imageBytes: winner.imageBytes };
   }
 }
@@ -208,10 +217,9 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
   for (const article of articles) {
     const row = stored.get(article.id);
     if (!row) continue;
-    if (row.blocks) row.blocks = parsed(row.blocks, []);
+    if (row.blocks) prepareStored(row, includeLayout);
     if (!article.revisionId) continue;
-    row.needsLayout = includeLayout && !!row.blocks && article.url.startsWith('https://mp.weixin.qq.com/s') &&
-      (!row.layout || isLayoutlessEdition(row));
+    row.needsLayout = includeLayout && !!row.blocks && !row.readerLayout && article.url.startsWith('https://mp.weixin.qq.com/s');
     if (!row.blocks || row.needsLayout) requested.push(article);
   }
   const snapshots = await dao.articleSnapshots(db, ctx.scope, requested);
@@ -232,7 +240,7 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
       }
     }
     let content;
-    if (row.blocks) content = await storedContent(db, article, row, includeLayout, persist);
+    if (row.blocks) content = await storedContent(db, article, row, persist);
     else if (row.webBlocks) content = { blocks: archiveBlocks(parsed(row.webBlocks, [])), partial: !!row.webPartial,
       ...(row.webLayout && { layout: row.webLayout }) };
     else if (snapshot) content = fromRevision(article, snapshot);
