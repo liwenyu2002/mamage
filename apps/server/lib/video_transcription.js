@@ -124,7 +124,7 @@ function parseWhisperTimestamp(value) {
 function cleanTranscriptText(value) {
   return String(value || '')
     .replace(/\s+/g, ' ')
-    .replace(/^\s*[[（(](?:blank[_\s-]*audio|music|silence|静音)[\]）)]\s*$/i, '')
+    .replace(/^(?:[\s\u200B]|[[（(](?:blank[_\s-]*audio|music|silence|静音)[\]）)])+$/i, '')
     .trim();
 }
 
@@ -136,13 +136,16 @@ function whisperResult(payload, duration, fullDuration) {
     const fullText = cleanTranscriptText(item?.text);
     if (!fullText) continue;
     const start = rounded(parseOffset(item.offsets?.from) ?? parseWhisperTimestamp(item.timestamps?.from) ?? 0);
-    if (start > duration) continue;
-    const end = rounded(Math.min(duration, Math.max(start, parseOffset(item.offsets?.to) ?? parseWhisperTimestamp(item.timestamps?.to) ?? start)));
+    if (start >= duration) continue;
+    const to = parseOffset(item.offsets?.to) ?? parseWhisperTimestamp(item.timestamps?.to);
+    const end = rounded(Math.min(duration, to ?? start));
+    // Keep untimed text for search, but skip explicitly empty intervals.
+    if (to !== null && end <= start) continue;
     const text = fullText.slice(0, 1000).replace(/[\uD800-\uDBFF]$/, '');
+    if (text.length < fullText.length) truncated = true;
     const key = `${start}|${end}|${text}`;
     if (seen.has(key)) continue;
     if (segments.length >= 4000) { truncated = true; break; }
-    if (text.length < fullText.length) truncated = true;
     segments.push({ start, end, text });
     seen.add(key);
   }

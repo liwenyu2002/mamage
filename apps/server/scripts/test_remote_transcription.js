@@ -80,6 +80,44 @@ test('remote transcription streams private audio, bounds responses and cleans up
   }
 });
 
+test('marker-only and invisible transcript segments do not count as speech', () => {
+  const transcription = ['\u200B　\u200B', '[BLANK_AUDIO] [BLANK_AUDIO]', '（静音）（静音）', '[Music] [silence]']
+    .map(text => ({ text, offsets: { from: 0, to: 500 } }));
+  const empty = whisperResult({ transcription }, 1, 1);
+  assert.equal(empty.status, 'no-speech');
+  assert.deepEqual(empty.segments, []);
+  assert.equal(empty.text, '');
+  transcription.push({ text: '（静音）这里有发言。', offsets: { from: 500, to: 900 } });
+  assert.equal(whisperResult({ transcription }, 1, 1).text, '（静音）这里有发言。');
+});
+
+test('empty time ranges do not create speech at the coverage boundary', () => {
+  const transcription = [
+    { text: '零时长', offsets: { from: 300, to: 300 } },
+    { text: '倒序', offsets: { from: 800, to: 600 } },
+    { text: '下个片段', offsets: { from: 1000, to: 1200 } },
+  ];
+  assert.equal(whisperResult({ transcription }, 1, 1).status, 'no-speech');
+  transcription.push({ text: '片尾', offsets: { from: 999, to: 1100 } });
+  const result = whisperResult({ transcription }, 1, 2);
+  assert.equal(result.status, 'partial');
+  assert.deepEqual(result.segments, [{ start: 0.999, end: 1, text: '片尾' }]);
+  assert.equal(whisperResult({ transcription: [{ text: '无时间戳的正文' }] }, 1, 1).text, '无时间戳的正文');
+});
+
+test('deduplication cannot hide truncation of final punctuation at the segment limit', () => {
+  const prefix = '现场，采访'.repeat(200);
+  const first = { text: prefix, offsets: { from: 0, to: 1500 } };
+  const longer = { ...first, text: prefix + '。' };
+  assert.equal(whisperResult({ transcription: [first, first] }, 2, 2).status, 'done');
+  for (const transcription of [[first, longer], [longer, first]]) {
+    const result = whisperResult({ transcription }, 2, 2);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.coverage.truncated, true);
+    assert.equal(result.text, prefix);
+  }
+});
+
 test('timed speech preserves real repetitions, timestamp fallbacks and partial coverage', () => {
   const first = { text: '好', offsets: { from: null, to: '' }, timestamps: { from: '00:00:00,120', to: '00:00:00,260' } };
   const second = { text: '好', offsets: { from: 330, to: 420 } };
