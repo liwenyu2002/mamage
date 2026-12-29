@@ -203,6 +203,51 @@ test('memory-only edits retain their bucket and still report storage failures', 
   assert.deepEqual(stored(storage, groupA), [12, 13]);
 });
 
+test('a recovered tab does not replay edits already saved and later reversed in another tab', async () => {
+  const storage = memoryStorage();
+  storage.setItem(groupA, '[{"id":11},{"id":20}]');
+  const first = tab(storage);
+  const second = tab(storage);
+  first.store.setStationUser(7, scopeA);
+  second.store.setStationUser(7, scopeA);
+  const write = storage.setItem;
+  storage.setItem = () => { throw new Error('quota'); };
+  assert.equal((await first.store.addMany([{ id: 12 }, { id: 13 }])).memoryOnly, true);
+  assert.equal(await first.store.removeById(11), false);
+  storage.setItem = write;
+
+  await second.store.addMany([{ id: 12 }]);
+  await second.store.removeById(11);
+  first.storageEvent(groupA);
+  assert.deepEqual(ids(first.store), [20, 12, 13]);
+  await second.store.removeById(12);
+  await second.store.addMany([{ id: 11 }]);
+  first.storageEvent(groupA);
+  assert.deepEqual(ids(first.store), [20, 11, 13]);
+  assert.deepEqual(await first.store.addMany([{ id: 13 }]), { added: 0, duplicates: 1, full: 0, invalid: 0 });
+  assert.deepEqual(stored(storage, groupA), [20, 11, 13]);
+});
+
+test('a failed bucket read keeps edits in memory until a retry can merge concurrent additions', async () => {
+  const storage = memoryStorage();
+  storage.setItem(groupA, '[{"id":11}]');
+  const { store } = tab(storage);
+  store.setStationUser(7, scopeA);
+  storage.setItem(groupA, '[{"id":11},{"id":12}]');
+  const read = storage.getItem;
+  storage.getItem = key => {
+    if (key === groupA) throw new Error('storage unavailable');
+    return read(key);
+  };
+  const saved = await store.removeById(11);
+  storage.getItem = read;
+  assert.deepEqual(stored(storage, groupA), [11, 12]);
+  assert.equal(saved, false);
+  assert.deepEqual(ids(store), []);
+  assert.equal(await store.removeById(11), true);
+  assert.deepEqual(stored(storage, groupA), [12]);
+});
+
 test('sign out clears all buckets for the current account even while the workspace is pending', () => {
   const storage = memoryStorage();
   const buckets = [account, groupA, groupB, account + ':unknown:legacy', account + ':8:21'];

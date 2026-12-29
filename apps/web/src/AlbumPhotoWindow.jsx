@@ -89,6 +89,16 @@ export default function AlbumPhotoWindow({ items, renderItem, keyForIndex, class
   const layout = React.useMemo(() => tracks && placeItems(items, tracks, ratioFor, footerHeight), [items, tracks, ratioFor, footerHeight]);
 
   React.useLayoutEffect(() => {
+    const node = root.current;
+    const gallery = node.closest('.detail-gallery') || node;
+    return () => {
+      // A refresh or unmount can cancel resize restoration before it updates
+      // the viewport key. Don't let that old key block future anchor samples.
+      if (galleryAnchors.get(gallery)?.node === node) galleryAnchors.delete(gallery);
+    };
+  }, [items]);
+
+  React.useLayoutEffect(() => {
     const previous = previousLayout.current;
     previousLayout.current = { items, layout, tracks };
     if (!layout || !previous?.layout || previous.items !== items || previous.layout === layout || focusIndex != null) return;

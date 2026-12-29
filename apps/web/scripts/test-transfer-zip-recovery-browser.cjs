@@ -150,6 +150,17 @@ for (const protocol of ['http', 'https']) {
   });
 }
 
+test('HTTP 旧任务首次查询失败后自动重试，就绪后恢复联网不重复查询', async t => {
+  const { page, tray, listCount } = await fixture(t, { onList: attempt => attempt === 1
+    ? { status: 503, error: 'temporarily unavailable' }
+    : { jobs: [{ ...pending, status: 'ready' }] },
+  });
+  await tray.getByRole('button', { name: '下载', exact: true }).waitFor();
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await page.waitForTimeout(1450);
+  assert.equal(listCount(), 2);
+});
+
 test('HTTP 旧任务不在后台轮询，恢复可见后重试并用新签名下载', async t => {
   const { page, calls, listCount, tray } = await fixture(t, { onList: attempt => {
     if (attempt === 1) return { jobs: [pending] };
@@ -177,6 +188,35 @@ test('HTTP 旧任务不在后台轮询，恢复可见后重试并用新签名下
   assert.ok(calls.includes('GET ' + zip + '/legacy'));
   assert.ok(calls.includes('GET /legacy.zip?signature=fresh'));
   assert.equal(calls.some(call => call.includes('signature=expired')), false);
+});
+
+test('重复中断同一旧任务只提交一次，失败后可重试', async t => {
+  const release = Promise.withResolvers();
+  let attempts = 0;
+  const { tray } = await fixture(t, {
+    onList: () => ({ jobs: [pending] }),
+    async onRequest(route, pathname) {
+      if (pathname !== zip + '/legacy/cancel') return false;
+      assert.equal(route.request().method(), 'POST');
+      if (++attempts > 1) return false;
+      await release.promise;
+      await route.fulfill({ status: 503, json: { error: 'temporarily unavailable' } });
+      return true;
+    },
+  });
+  try {
+    const cancel = tray.getByRole('button', { name: '中断', exact: true });
+    await cancel.evaluate(element => { element.click(); element.click(); });
+    const busy = tray.getByRole('button', { name: '中断中…', exact: true });
+    await busy.waitFor();
+    assert.equal(await busy.isDisabled(), true);
+    release.resolve();
+    await cancel.waitFor();
+    assert.equal(attempts, 1);
+    await cancel.click();
+    await tray.waitFor({ state: 'hidden' });
+    assert.equal(attempts, 2);
+  } finally { release.resolve(); }
 });
 
 test('取消旧任务后，迟到的轮询响应不会恢复任务或继续轮询', async t => {

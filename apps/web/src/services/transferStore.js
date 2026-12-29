@@ -24,9 +24,11 @@ const itemKey = item => String(item.id || item.url);
 
 function load() {
   if (!storageKey) return false;
+  // A failed read differs from an unchanged bucket: the cached selection may be stale.
+  let raw;
+  try { raw = localStorage.getItem(storageKey) ?? null; } catch { return null; }
+  if (raw === lastStored) return false;
   try {
-    const raw = localStorage.getItem(storageKey) ?? null;
-    if (raw === lastStored) return false;
     const parsed = raw ? JSON.parse(raw) : [];
     if (!Array.isArray(parsed)) return false;
     const current = new Map();
@@ -35,10 +37,12 @@ function load() {
       if (id) current.set(String(id), { ...item, id });
     }
     for (const [key, item] of unsaved) {
-      if (item === null) current.delete(key);
+      // Once another tab persisted the same edit, its later undo must also win.
+      if (current.has(key) === (item !== null)) unsaved.delete(key);
+      else if (item === null) current.delete(key);
     }
     for (const [key, item] of unsaved) {
-      if (item && (current.has(key) || current.size < MAX_COUNT)) current.set(key, item);
+      if (item && current.size < MAX_COUNT) current.set(key, item);
     }
     selection = [...current.values()];
     lastStored = raw;
@@ -108,7 +112,7 @@ function changeSelection(change) {
     const refreshed = load();
     const result = change();
     const changed = unsaved.size > 0;
-    const saved = !changed || persist();
+    const saved = !changed || (refreshed !== null && persist());
     if (changed || refreshed) notify();
     return { result, saved };
   });

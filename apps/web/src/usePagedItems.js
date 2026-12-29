@@ -32,9 +32,9 @@ export default function usePagedItems(loadPage, { enabled = true, delay = 0, key
 
   React.useEffect(() => {
     if (!enabled) { setResult(EMPTY); return undefined; }
-    currentQuery.current = load;
-    if (!delay) load(1);
     const timer = delay ? setTimeout(() => load(1), delay) : undefined;
+    currentQuery.current = { load, timer };
+    if (!delay) load(1);
     return () => { clearTimeout(timer); currentQuery.current = null; active.current?.abort(); };
   }, [enabled, delay, load]);
 
@@ -48,6 +48,10 @@ export default function usePagedItems(loadPage, { enabled = true, delay = 0, key
     ? { ...previous, items: transform(previous.items),
       ...(previous.busy ? { edits: [...previous.edits, transform] } : {}) } : previous), [loadPage]);
   // Async edits may finish after the user has already switched albums.
-  const refresh = () => { if (currentQuery.current === load) return load(1); };
+  const refresh = () => {
+    if (currentQuery.current?.load !== load) return;
+    clearTimeout(currentQuery.current.timer);
+    return load(1);
+  };
   return { ...current, updateItems, refresh, loadNext };
 }

@@ -59,29 +59,36 @@ function useResumedDirectZipJobs(scope) {
     const poll = async () => {
       if (signal.aborted || !scope.isCurrent() || document.hidden || inFlight || (discovered && !hasPending())) return;
       inFlight = true;
+      let retryDiscovery = false;
       try {
         const list = await listActiveDirectZipJobs({ signal, headers: scope.headers });
         if (signal.aborted || !scope.isCurrent()) return;
         publish(list);
         discovered = true;
         delay = ZIP_POLL_MS;
-      } catch {
+      } catch (error) {
+        // The first failed list has no pending jobs yet. Avoid polling unsupported endpoints.
+        retryDiscovery = !discovered && (!error?.status || [408, 429, 500, 502, 503, 504].includes(error.status));
         delay = Math.min(delay * 2, MAX_ZIP_RETRY_MS);
       } finally {
         inFlight = false;
-        if (!signal.aborted && scope.isCurrent() && !document.hidden && hasPending()) timer = window.setTimeout(poll, delay);
+        if (!signal.aborted && scope.isCurrent() && !document.hidden && (retryDiscovery || hasPending())) {
+          timer = window.setTimeout(poll, delay);
+        }
       }
     };
-    const onVisibilityChange = () => {
+    const resumePolling = () => {
       window.clearTimeout(timer);
       if (!document.hidden) void poll();
     };
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('visibilitychange', resumePolling);
+    window.addEventListener('online', resumePolling);
     void poll();
     return () => {
       controller.abort();
       window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      document.removeEventListener('visibilitychange', resumePolling);
+      window.removeEventListener('online', resumePolling);
     };
   }, [publish, scope]);
 
@@ -275,7 +282,7 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
 
   React.useLayoutEffect(() => {
     const requests = resumeRequests.current;
-    const abort = () => requests.forEach(controller => controller.abort());
+    const abort = () => requests.forEach(controller => controller?.abort());
     window.addEventListener('pagehide', abort);
     return () => {
       abort();
@@ -311,7 +318,11 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
   }, [dismissResumedZip, scope]);
 
   const handleResumeDirectZipCancel = React.useCallback(async (jobId) => {
-    if (!scope.isCurrent()) return;
+    const requests = resumeRequests.current;
+    if (!scope.isCurrent() || requests.has(jobId)) return;
+    // The cancel POST cannot be aborted. Reserve the job even if a poll marks it ready.
+    requests.set(jobId, null);
+    setResumingIds(new Set(requests.keys()));
     try {
       const result = await cancelDirectZipJob(jobId, { headers: scope.headers });
       if (!scope.isCurrent()) return;
@@ -322,6 +333,11 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
       if (!scope.isCurrent()) return;
       console.error('cancel resumed direct ZIP failed', err);
       Toast.error('中断任务失败，请稍后重试');
+    } finally {
+      if (scope.isCurrent() && requests.get(jobId) === null) {
+        requests.delete(jobId);
+        setResumingIds(new Set(requests.keys()));
+      }
     }
   }, [dismissResumedZip, scope]);
 
@@ -567,7 +583,8 @@ function ScopedTransferStation({ workspaceId, scopeKey, token, stationSelectionR
               style={{ border: 0, borderRadius: 7, padding: '4px 7px', background: '#111827', color: '#fff', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>
               {resumingIds.has(job.id) ? '准备中…' : '下载'}</button> :
 
-            <button className="transfer-action--danger" type="button" onClick={() => handleResumeDirectZipCancel(job.id)} style={{ border: '1px solid var(--app-line, rgba(185,28,28,0.2))', borderRadius: 7, padding: '3px 6px', background: 'var(--app-danger-fill, #fff5f5)', color: 'var(--app-danger, #b91c1c)', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>中断</button>
+            <button className="transfer-action--danger" type="button" disabled={resumingIds.has(job.id)} onClick={() => handleResumeDirectZipCancel(job.id)} style={{ border: '1px solid var(--app-line, rgba(185,28,28,0.2))', borderRadius: 7, padding: '3px 6px', background: 'var(--app-danger-fill, #fff5f5)', color: 'var(--app-danger, #b91c1c)', fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>
+              {resumingIds.has(job.id) ? '中断中…' : '中断'}</button>
             }
             </div>
             {!ready && !queued ?

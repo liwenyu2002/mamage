@@ -81,14 +81,14 @@ test('switching modes discards late frames and completion from the cancelled req
   assert.deepEqual(normalized, [1]);
 });
 
-test('rapid pagination and stale refreshes cannot cancel another photo search', async t => {
+function photoSearch(t) {
   const root = hookRoot(t);
   const requests = [];
   const { default: useResults } = loadSource('usePhotoSearchResults.js', {
     react: React,
     './services/searchFailure': failure,
     './services/photoQueryService': {
-      searchPhotos: options => new Promise(resolve => requests.push({ ...options, resolve })),
+      searchPhotos: options => new Promise((resolve, reject) => requests.push({ ...options, resolve, reject })),
       mergePhotoSearchPage: mergePage, normalizeSearchPhoto: row => row,
     },
   });
@@ -98,9 +98,15 @@ test('rapid pagination and stale refreshes cannot cancel another photo search', 
     return null;
   }
   const open = q => React.act(async () => root.render(React.createElement(Probe, { options: { q } })));
+  return { requests, open, get results() { return results; } };
+}
+
+test('rapid pagination and stale refreshes cannot cancel another photo search', async t => {
+  const search = photoSearch(t);
+  const { requests, open } = search;
   await open('A');
   await React.act(async () => requests[0].resolve({ list: [{ id: 5 }], hasMore: true }));
-  const stale = results;
+  const stale = search.results;
   await React.act(async () => { stale.loadMore(); stale.loadMore(); });
   assert.equal(requests.length, 2);
   await open('B');
@@ -110,5 +116,95 @@ test('rapid pagination and stale refreshes cannot cancel another photo search', 
   assert.deepEqual(requests.map(r => [r.q, r.page]), [['A', 1], ['A', 2], ['B', 1]]);
   await React.act(async () => requests[2].resolve({ list: [{ id: 8 }] }));
   await React.act(async () => requests[1].resolve({ list: [{ id: 9 }] }));
-  assert.deepEqual(results.list, [{ id: 8 }]);
+  assert.deepEqual(search.results.list, [{ id: 8 }]);
+});
+
+test('a second refresh during page one retains the original pagination target', async t => {
+  const search = photoSearch(t);
+  const { requests } = search;
+  await search.open('A');
+  await React.act(async () => requests[0].resolve({ list: [{ id: 1 }], hasMore: true }));
+  await React.act(async () => { search.results.loadMore(); });
+  await React.act(async () => requests[1].resolve({ list: [{ id: 2 }], hasMore: true }));
+  const refresh = () => React.act(async () => { void search.results.refresh({ keepLoadedPages: true }); });
+  await refresh();
+  await refresh();
+  assert.equal(requests[2].signal.aborted, true);
+  await React.act(async () => requests[2].resolve({ list: [{ id: 3 }], hasMore: true }));
+  await React.act(async () => requests[3].resolve({ list: [{ id: 4 }], hasMore: true }));
+  assert.deepEqual(requests.map(r => r.page), [1, 2, 1, 1, 2]);
+  await React.act(async () => requests[4].resolve({ list: [{ id: 5 }], hasMore: true }));
+  assert.deepEqual(search.results.list, [{ id: 4 }, { id: 5 }]);
+  assert.equal(requests.length, 5);
+
+  // Once the result shrinks to one page, a later refresh must not resurrect the old target.
+  await refresh();
+  await React.act(async () => requests[5].resolve({ list: [{ id: 6 }], hasMore: false }));
+  await refresh();
+  await React.act(async () => requests[6].resolve({ list: [{ id: 7 }], hasMore: true }));
+  assert.deepEqual(requests.slice(5).map(r => r.page), [1, 1]);
+  assert.deepEqual(search.results.list, [{ id: 7 }]);
+});
+
+test('retry resumes a multi-page refresh from the failed page through the original target', async t => {
+  const search = photoSearch(t);
+  const { requests } = search;
+  const finishPage = id => React.act(async () => requests.at(-1).resolve({ list: [{ id }], hasMore: true }));
+  await search.open('A');
+  await finishPage(1);
+  for (const id of [2, 3]) {
+    await React.act(async () => { search.results.loadMore(); });
+    await finishPage(id);
+  }
+
+  await React.act(async () => { void search.results.refresh({ keepLoadedPages: true }); });
+  for (const page of [1, 2]) {
+    await React.act(async () => requests.at(-1).reject(new Error('temporary failure')));
+    await React.act(async () => { void search.results.retry(); });
+    await finishPage(page + 3);
+    assert.equal(requests.at(-1).page, page + 1);
+  }
+  await finishPage(6);
+  assert.deepEqual(requests.map(r => r.page), [1, 2, 3, 1, 1, 2, 2, 3]);
+  assert.deepEqual(search.results.list, [{ id: 4 }, { id: 5 }, { id: 6 }]);
+  assert.equal(search.results.error, null);
+});
+
+test('switching mode during pagination invalidates the old refresh and ignores late pages', async t => {
+  const search = photoSearch(t);
+  const { requests } = search;
+  await search.open('A');
+  await React.act(async () => requests[0].resolve({ list: [{ id: 1 }], hasMore: true }));
+  await React.act(async () => { search.results.loadMore(); });
+  const previous = search.results;
+  await React.act(async () => { void previous.setRelated(true); });
+  await React.act(async () => { void previous.refresh({ keepLoadedPages: true }); });
+  assert.equal(requests[1].signal.aborted, true);
+  assert.equal(requests[2].signal.aborted, false);
+  assert.deepEqual(requests.map(r => [r.page, r.related]), [[1, false], [2, false], [1, true]]);
+  await React.act(async () => requests[2].resolve({ list: [{ id: 3 }], hasMore: true }));
+  await React.act(async () => requests[1].resolve({ list: [{ id: 2 }], hasMore: true }));
+  assert.deepEqual(search.results.list, [{ id: 3 }]);
+  assert.equal(search.results.mode, 'related');
+});
+
+test('retrying a failed continuation cannot restore a previous mode', async t => {
+  const search = photoSearch(t);
+  const { requests } = search;
+  await search.open('A');
+  await React.act(async () => requests[0].resolve({ list: [{ id: 1 }], hasMore: true }));
+  await React.act(async () => { search.results.loadMore(); });
+  await React.act(async () => requests[1].reject(new Error('page failed')));
+  const { retry } = search.results;
+  await React.act(async () => { void search.results.setUnconfirmed(true); void retry(); });
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].unconfirmed, true);
+  assert.equal(requests[2].signal.aborted, false);
+  await React.act(async () => requests[2].resolve({ list: [{ id: 3 }] }));
+  assert.deepEqual(search.results.list, [{ id: 3 }]);
+  await React.act(async () => { void search.results.refresh({ keepLoadedPages: true }); });
+  assert.equal(requests[3].unconfirmed, true);
+  await React.act(async () => requests[3].resolve({ list: [{ id: 4 }], hasMore: true }));
+  assert.equal(requests.length, 4);
+  assert.deepEqual(search.results.list, [{ id: 4 }]);
 });

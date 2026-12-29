@@ -606,6 +606,29 @@ for (const [size, timeline] of [[4000, false], [10000, true]]) {
   });
 }
 
+test('相册窗口缩放时刷新列表，继续滚动后调整列宽仍保留阅读位置', async t => {
+  const { page, open } = await fixture(t);
+  await open(projectId, { windowProbe: 1 });
+  const first = page.locator('[data-photo-id="1"]');
+  await first.waitFor();
+  await page.getByText('刷新列表').evaluate(button => {
+    document.documentElement.style.zoom = '1.2';
+    window.dispatchEvent(new Event('resize'));
+    button.click();
+  });
+  await first.filter({ hasText: '已刷新' }).waitFor();
+  await page.evaluate(() => window.scrollTo(0, 18000));
+  const anchor = await page.waitForFunction(() => {
+    const card = document.elementFromPoint(80, 130)?.closest('[data-window-photo]');
+    return card && { id: card.dataset.photoId, top: card.getBoundingClientRect().top };
+  });
+  const { id, top } = await anchor.jsonValue();
+  await page.locator('.album-photo-window').evaluate(node => { node.parentElement.style.maxWidth = '680px'; });
+  await page.waitForFunction(() => document.querySelector('[data-window-photo]')?.offsetWidth < 180);
+  const after = await page.locator('[data-photo-id="' + id + '"]').evaluateAll(cards => cards[0]?.getBoundingClientRect().top);
+  assert.ok(Math.abs(after - top) < 2, `照片 ${id} 从 ${top} 移至 ${after}`);
+});
+
 test('相册窗口滚动只构建新卡片，选择和刷新后保留正确的焦点与拖动源', async t => {
   const { page, open } = await fixture(t);
   await page.addInitScript(() => { window.cardCalls = 0; });

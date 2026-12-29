@@ -7,7 +7,7 @@ const usePagedItems = loadSource('usePagedItems.js', {
   react: React, './utils/mergePage': require('../src/utils/mergePage.js'),
 }).default;
 
-function albumPicker(t) {
+function albumPicker(t, delay = 0) {
   const root = hookRoot(t);
   let pages;
   const reads = [];
@@ -17,7 +17,7 @@ function albumPicker(t) {
       reads.push({ album, page, signal, cursor, resolve, reject });
       return promise;
     }, [album]);
-    pages = usePagedItems(load);
+    pages = usePagedItems(load, { delay });
     return null;
   }
   return {
@@ -25,6 +25,24 @@ function albumPicker(t) {
     open: album => React.act(async () => root.render(React.createElement(Picker, { album }))),
   };
 }
+
+test('延迟首屏前主动刷新只读取一次，不会被原定时器清空结果', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const picker = albumPicker(t, 250);
+  const { reads } = picker;
+  await picker.open('A');
+  assert.equal(reads.length, 0);
+  await React.act(async () => { picker.pages.refresh(); });
+  await React.act(async () => reads[0].resolve({ list: [{ id: 8 }], hasMore: true, nextCursor: '8' }));
+  await React.act(async () => { t.mock.timers.tick(250); });
+  assert.equal(reads.length, 1);
+  assert.deepEqual(picker.pages.items, [{ id: 8 }]);
+  await picker.open('B');
+  await React.act(async () => { t.mock.timers.tick(249); });
+  assert.equal(reads.length, 1);
+  await React.act(async () => { t.mock.timers.tick(1); });
+  assert.deepEqual(reads.map(r => r.album), ['A', 'B']);
+});
 
 test('同一游标只发一次续页请求，合并重叠记录后到末页即停止', async t => {
   const picker = albumPicker(t);
