@@ -435,8 +435,20 @@ const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(
         } else {
           await media.focus(); await page.keyboard.press('ArrowRight');
           assert.match(await page.locator('.viewer-topbar-title').innerText(), /视频/, 'Native video keys must not advance the album');
-          const center = await media.boundingBox(); await page.mouse.move(center.x + center.width * 0.2, center.y + center.height - 20); await page.mouse.down();
-          await page.mouse.move(center.x + center.width * 0.8, center.y + center.height - 20); await page.mouse.up();
+          // The info panel moves the player vertically on phones and horizontally on desktop.
+          // A drag at the old coordinates is a legitimate swipe on the album background.
+          const scrub = await media.evaluate(async video => {
+            const layout = video.closest('.viewer-wrap');
+            await Promise.all(layout.getAnimations().map(animation => animation.finished));
+            const rect = video.getBoundingClientRect();
+            const y = rect.bottom - 20, from = rect.left + rect.width * 0.2, to = rect.left + rect.width * 0.8;
+            if (![from, to].every(x => document.elementFromPoint(x, y) === video)) {
+              throw Error('Video controls must be reachable after opening the info panel');
+            }
+            return { from, to, y };
+          });
+          await page.mouse.move(scrub.from, scrub.y); await page.mouse.down();
+          await page.mouse.move(scrub.to, scrub.y); await page.mouse.up();
           assert.match(await page.locator('.viewer-topbar-title').innerText(), /视频/, 'Scrubbing must not trigger album swipes');
           if (largeAlbum) {
             const player = await media.elementHandle();

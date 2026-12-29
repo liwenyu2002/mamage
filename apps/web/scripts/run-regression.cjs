@@ -5,7 +5,8 @@ const { createRequire } = require('node:module');
 const path = require('node:path');
 
 const web = path.resolve(__dirname, '..');
-const sharedDist = names => Object.fromEntries(names.map(name => [name, 'MAMAGE_WEB_DIST']));
+const sharedDist = (names, variable = 'MAMAGE_WEB_DIST') => Object.fromEntries(names.map(name => [name, variable]));
+const studioDist = names => sharedDist(names, 'MAMAGE_STUDIO_DIST');
 const test = name => 'test-' + name + (path.extname(name) ? '' : '.cjs');
 const suites = {
   'report-search': { files: ['related-albums-browser', 'related-reports-browser', 'search-video-cover-browser'] },
@@ -22,10 +23,18 @@ const suites = {
   'news-desk': { files: ['editor-keyboard-viewport-browser', 'studio-deferred-loading-browser', 'news-plain-text-browser', 'editor-job-polling-browser', 'news-rejected-submission-browser', 'news-usability-browser', 'news-task-recovery-hooks-browser'] },
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
-  'studio-budget': { dist: { 'studio-entry-budget': 'MAMAGE_STUDIO_DIST', 'news-excerpt-browser': 'MAMAGE_STUDIO_DIST', 'studio-headline-browser': 'MAMAGE_STUDIO_DIST', 'studio-platforms-browser': 'MAMAGE_STUDIO_DIST',
-    'xhs-pages-browser': 'MAMAGE_STUDIO_DIST', 'xhs-mixed-browser': 'MAMAGE_STUDIO_DIST',
-    'xhs-reference-browser': 'MAMAGE_STUDIO_DIST', 'xhs-recover-browser': 'MAMAGE_STUDIO_DIST',
-    'studio-related-drafts-browser': 'MAMAGE_STUDIO_DIST', 'studio-published-browser': 'MAMAGE_STUDIO_DIST', 'studio-publication-cycle-browser': 'MAMAGE_STUDIO_DIST', 'studio-publication-destinations-browser': 'MAMAGE_STUDIO_DIST', 'studio-published-wechat-batch-browser': 'MAMAGE_STUDIO_DIST', 'video-published-reference-browser': 'MAMAGE_STUDIO_DIST', 'wechat-published-reference-browser': 'MAMAGE_STUDIO_DIST', 'studio-video-routes-browser': 'MAMAGE_STUDIO_DIST', 'studio-navigation-browser': 'MAMAGE_STUDIO_DIST', 'studio-interactions-browser': 'MAMAGE_STUDIO_DIST' } },
+  'studio-entry': { dist: studioDist([
+    'studio-entry-budget', 'news-excerpt-browser', 'studio-headline-browser', 'studio-platforms-browser',
+    'studio-navigation-browser', 'studio-interactions-browser',
+  ]) },
+  'studio-publication': { dist: studioDist([
+    'studio-related-drafts-browser', 'studio-published-browser', 'studio-publication-cycle-browser',
+    'studio-publication-destinations-browser', 'studio-published-wechat-batch-browser', 'wechat-published-reference-browser',
+  ]) },
+  'studio-social-video': { dist: studioDist([
+    'xhs-pages-browser', 'xhs-mixed-browser', 'xhs-reference-browser', 'xhs-recover-browser',
+    'video-published-reference-browser', 'studio-video-routes-browser',
+  ]) },
   'navigation': { cssGlass: true, dist: { 'navigation-browser': 'NAV_DIST' } },
   'people': { dist: sharedDist(['user-name-browser', 'account-password', 'personal-documents-browser', 'personal-workspace-browser']),
     outputs: ['MAMAGE_PERSONAL_DOCUMENTS_QA_DIR', 'MAMAGE_PERSONAL_WORKSPACE_QA_DIR'] },
@@ -228,7 +237,10 @@ if (require.main !== module) {
     if (command === '--check') console.log(`Classified ${count} web tests.`);
     else if (command === '--list') console.log(Object.keys(suites).join('\n'));
     else if (command === '--matrix' && ['dist', 'fixtures'].includes(kind)) console.log(JSON.stringify(matrix(kind)));
-    else run(command);
+    else if (command === 'studio-budget') {
+      // Keep the original one-command local replay while CI schedules smaller jobs.
+      for (const suite of Object.keys(suites).filter(name => name.startsWith('studio-'))) run(suite);
+    } else run(command);
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;
