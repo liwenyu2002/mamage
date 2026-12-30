@@ -1044,7 +1044,7 @@ test('pre-upload space probes combine actual device identities and check split a
   fs.mkdirSync(archive,{recursive:true});
   fs.mkdirSync(stage);
   const target = targetOptions({});
-  const docker = '/fixture/docker';
+  const docker = "/fixture/docker's data";
   const snapshots = '/fixture/containerd/io.containerd.snapshotter.v1.overlayfs';
   const content = '/fixture/containerd/io.containerd.content.v1.content';
   const probe = path.join(home,'sudo');
@@ -1077,26 +1077,34 @@ test('pre-upload space probes combine actual device identities and check split a
       assert.ok(Object.hasOwn(fixture.bases, ref));
       console.log(args.includes('{{.Id}}') ? ref : fixture.bases[ref]);
     } else {
-      const file = args.at(-1);
-      assert.ok(Object.hasOwn(fixture.disks,file), file);
-      const [device, free] = fixture.disks[file];
+      const end = args.indexOf('--') + 1;
+      const disks = args.slice(end).map(file => {
+        assert.ok(Object.hasOwn(fixture.disks,file), file);
+        return fixture.disks[file];
+      });
       if (bin === 'df') {
-        assert.deepEqual(args.slice(0,-1), ['-B1','--output=avail','--']);
-        console.log('Avail\\n' + free);
+        assert.deepEqual(args.slice(0,end), ['-B1','--output=avail','--']);
+        console.log('Avail\\n' + disks.map(([,free]) => '  ' + free).join('\\n'));
       } else {
         assert.equal(bin,'stat');
-        assert.deepEqual(args.slice(0,-1), args[0] === '-f' ? ['-f','-c','%S','--'] : ['-Lc','%d','--']);
-        console.log(args[0] === '-f' ? 4096 : device);
+        assert.deepEqual(args.slice(0,end), args[0] === '-f' ? ['-f','-c','%S','--'] : ['-Lc','%d','--']);
+        console.log(disks.map(([device]) => args[0] === '-f' ? 4096 : device).join('\\n'));
       }
     }
   `,{mode:0o700});
-  const run = (disks, { db = 0, webBytes = 1024 } = {}) => releaseSpacePreflight(target, command =>
-    execFileSync('sh',['-ec',command],{encoding:'utf8',env:{...process.env,HOME:home,PATH:home+path.delimiter+process.env.PATH,
-      RELEASE_SPACE_FIXTURE:JSON.stringify({db,docker,snapshots,disks,bases:{[target.base]:4*GiB,[target.webBase]:GiB/2}})}}),
-  {sourceBytes:1024,webBytes,compressedWebBytes:512,upload:{payload:1536+webBytes,entries:5}});
+  const run = (disks, { db = 0, webBytes = 1024, reads = [] } = {}) => releaseSpacePreflight(target, command => {
+    reads.push(command);
+    return execFileSync('sh',['-ec',command],{encoding:'utf8',env:{...process.env,HOME:home,PATH:home+path.delimiter+process.env.PATH,
+      RELEASE_SPACE_FIXTURE:JSON.stringify({db,docker,snapshots,disks,bases:{[target.base]:4*GiB,[target.webBase]:GiB/2}})}});
+  }, {sourceBytes:1024,webBytes,compressedWebBytes:512,upload:{payload:1536+webBytes,entries:5}});
   const shared = free => Object.fromEntries([docker,snapshots,content,archive,stage].map(dir => [dir,['1',free]]));
   assert.throws(() => run(shared(12*GiB)), /Docker refresh build.*K3s image content.*unpacked layers.*release archive.*staged source and Web/);
-  const common = run(shared(17*GiB));
+  const reads = [];
+  const common = run(shared(17*GiB), {reads});
+  assert.equal(reads.length, 13);
+  for (const probe of ["'stat' '-Lc' '%d'", "'df' '-B1' '--output=avail'"]) {
+    assert.ok(reads.includes("sudo -n " + probe + " '--' " + [docker,content,snapshots,archive].map(quote).join(' ')));
+  }
   assert.equal(common.devices.length,1);
   assert.ok(common.devices[0].need > 16.5*GiB && common.devices[0].need < 17*GiB);
 
@@ -1106,6 +1114,8 @@ test('pre-upload space probes combine actual device identities and check split a
   const separate = run(split);
   assert.equal(separate.devices.length,3);
   assert.equal(separate.devices.find(d => d.device === '3').need,2*GiB);
+  assert.throws(() => run({...split,[content]:['2\n2',11*GiB]}), /Unexpected stat row count/);
+  assert.throws(() => run({...split,[archive]:['3','']}), /Unexpected df row count/);
   assert.throws(() => run(split,{db:GiB}), /release archive.*need 3221225472 bytes, have 2147483648/);
   assert.throws(() => run(split,{webBytes:96*1024**2}), /Source and Web staging/);
   fs.rmdirSync(stage);

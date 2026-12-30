@@ -31,10 +31,25 @@ function preflightBuildSpace(run, { target, archive, stage, sourceBytes, webByte
   const retained = stagingPeak - stagingReserve - compressedWebBytes;
   assertStorageBudget([{...staging, need:stagingPeak}]);
 
+  // GNU stat and df return one row per explicit operand. Keep repeated paths
+  // in reservation order so storageBudget still checks every measurement.
+  const directories = [dockerRoot, ...storage.content, ...storage.snapshots, archive];
+  assert.ok(directories.every(path.isAbsolute), 'Cannot identify storage path');
+  const probes = new Map();
   // No checkout is staged yet. Supply the candidate byte estimates in place of du.
   const budget = planBuildBudget((bin, ...args) => {
     if (bin === 'du') return String(args.at(-1) === 'api' ? sourceBytes : webBytes);
-    return run(bin, ...args);
+    if (bin !== 'stat' && bin !== 'df') return run(bin, ...args);
+    const directory = args.pop();
+    if (!probes.has(bin)) {
+      const rows = run(bin, ...args, ...directories).trimEnd().split('\n');
+      if (bin === 'df') rows.shift(); // Column heading
+      assert.equal(rows.length, directories.length, 'Unexpected ' + bin + ' row count');
+      probes.set(bin, rows);
+    }
+    const rows = probes.get(bin);
+    assert.equal(directory, directories[directories.length - rows.length], 'Unexpected storage probe order');
+    return rows.shift();
   }, {
     dockerRoot, storage, archive, sources:{api:'api', web:'web'}, snapshotBytes,
     apiBase:resolveBuildBase(run, target.base), webBase:resolveBuildBase(run, target.webBase),
