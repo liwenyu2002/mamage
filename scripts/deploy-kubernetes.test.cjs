@@ -1013,8 +1013,9 @@ test('standalone preflight rejects a serving guard, a lingering EndpointSlice, a
   const target = {namespace:'fixture',release:'school'};
   const pod = {metadata:{name:apiGuard,labels:{'app.kubernetes.io/instance':'school'}}};
   const endpoint = {targetRef:{name:apiGuard,uid:'guard'},addresses:['192.0.2.1'],conditions:{ready:true}};
-  const run = obstruction => releasePreflight(target, command => assert.match(command,/get deployment/), command => {
-    assert.match(command, /^sudo -n k3s kubectl -n 'fixture' 'get'/);
+  const run = obstruction => releasePreflight(target, assert.fail, command => {
+    if (command.includes('get deployment')) return 'no-node';
+    assert.match(command, /^sudo -n 'k3s' 'kubectl' '-n' 'fixture' 'get'/);
     if (command.includes("'pods'")) return JSON.stringify({items:obstruction === 'pod' ? [pod] : []});
     if (command.includes("'endpointslice'")) {
       assert.match(command,/kubernetes.io\/service-name in \(school-mamage-api,school-mamage-web\)/);
@@ -1028,22 +1029,23 @@ test('standalone preflight rejects a serving guard, a lingering EndpointSlice, a
   assert.throws(() => run('pod'), /Unresolved transition guards/);
   assert.throws(() => run('endpoint'), /Unresolved transition guards/);
   assert.throws(() => releasePreflight({namespace:'fixture',release:'school'}, () => {}, command =>
-    command.includes("'service'") ? JSON.stringify({spec:{selector:{[verifiedApiLabel]:'old'}}}) : JSON.stringify({items:[]})),
+    command.includes('get deployment') ? 'no-node' :
+      command.includes("'service'") ? JSON.stringify({spec:{selector:{[verifiedApiLabel]:'old'}}}) : JSON.stringify({items:[]})),
   /Unresolved transition Service selector/);
   assert.throws(() => run('selector'), /Unresolved transition Service selector/);
   assert.deepEqual(run('replicas'), {api:{replicas:2,guards:2},web:{replicas:2,guards:2}});
   assert.deepEqual(run(), {api:{replicas:1,guards:1},web:{replicas:1,guards:1}});
 });
 
-test('pre-upload space probes combine actual device identities and check split archives independently', t => {
+function preflightFixture(t) {
   const { GiB } = require('./release-capacity.cjs');
-  const home = fs.mkdtempSync(path.join(os.tmpdir(),'mamage-space-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'mamage-space-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   const archive = path.join(home,'mamage-deploy','releases');
   const stage = path.join(home,'mamage-releases');
   fs.mkdirSync(archive,{recursive:true});
   fs.mkdirSync(stage);
-  const target = targetOptions({});
+  const target = targetOptions({MAMAGE_DEPLOY_HOST:'offline-fixture'});
   const docker = "/fixture/docker's data";
   const snapshots = '/fixture/containerd/io.containerd.snapshotter.v1.overlayfs';
   const content = '/fixture/containerd/io.containerd.content.v1.content';
@@ -1057,8 +1059,12 @@ test('pre-upload space probes combine actual device identities and check split a
     const fixture = JSON.parse(process.env.RELEASE_SPACE_FIXTURE);
     if (bin === 'k3s' && args[0] === 'kubectl') {
       if (args[3] === 'get') {
-        assert.equal(args[2], 'fixture');
-        console.log(JSON.stringify({items:[],spec:{replicas:1,selector:{app:'fixture'}}}));
+        assert.equal(args[2], fixture.cli ? 'fixture' : 'mamage');
+        if (fixture.failPods && args[4] === 'pods') { console.error('pod-environment'); process.exit(1); }
+        const hpa = {spec:{scaleTargetRef:{kind:'Deployment',name:'school-mamage-api'},maxReplicas:4}};
+        const pod = {metadata:{name:fixture.guard?'school-mamage-api-release-old':'serving'},env:'pod-environment'};
+        const items = args[4] === 'hpa' ? [hpa] : args[4] === 'pods' ? [pod] : [];
+        console.log(JSON.stringify({items,spec:{replicas:1,selector:{app:'fixture'}}}));
       } else {
         const namespace = fixture.cli ? 'fixture' : 'mamage';
         assert.deepEqual(args, ['kubectl','-n',namespace,'exec','-i','deployment/school-mamage-api','-c','api','--','node']);
@@ -1075,7 +1081,12 @@ test('pre-upload space probes combine actual device identities and check split a
       assert.equal(args[1], 'inspect');
       const ref = args[2] === '--format' ? args[4] : args[2];
       assert.ok(Object.hasOwn(fixture.bases, ref));
-      console.log(args.includes('{{.Id}}') ? ref : fixture.bases[ref]);
+      if (args[3].startsWith('{{json')) {
+        for (const value of [ref,'linux','amd64','a'.repeat(40)]) console.log(JSON.stringify(value));
+      } else console.log(args.includes('{{.Id}}') ? fixture.wrongId ? 'sha256:'+'f'.repeat(64) : ref : fixture.bases[ref]);
+    } else if (bin === 'docker' && args[0] === 'run') {
+      const hash = fixture.hash;
+      console.log(JSON.stringify({compatible:true,lockSHA256:hash,recipes:{'Dockerfile.api':hash,'Dockerfile.api.compat':hash}}));
     } else {
       const end = args.indexOf('--') + 1;
       const disks = args.slice(end).map(file => {
@@ -1092,12 +1103,94 @@ test('pre-upload space probes combine actual device identities and check split a
       }
     }
   `,{mode:0o700});
+  const shared = free => Object.fromEntries([docker,snapshots,content,archive,stage].map(dir => [dir,['1',free]]));
+  const execute = (command, data) => {
+    const result = require('node:child_process').spawnSync('sh',['-ec',command],{encoding:'utf8',
+      env:{HOME:home,PATH:home+path.delimiter+process.env.PATH,RELEASE_SPACE_FIXTURE:JSON.stringify({
+        docker,snapshots,db:0,bases:{[target.base]:4*GiB,[target.webBase]:GiB/2},...data})}});
+    if (result.status !== 0) throw Error(result.stderr || 'Probe failed');
+    return result.stdout;
+  };
+  return {GiB,home,archive,stage,target,docker,snapshots,content,shared,execute};
+}
+
+test('school preflight over a jump uses four SSH requests and checks fresh evidence on every run', t => {
+  const {GiB,home,stage,target,shared,execute} = preflightFixture(t);
+  const {createReleaseSSH} = require('./release-ssh.cjs');
+  const {verifySchoolApiBase} = require('./deploy-api-base.cjs');
+  const node = path.join(home,'.local/bin/node');
+  const data = {disks:shared(20*GiB),hash:createHash('sha256').update('fixture').digest('hex')};
+  const input = {sourceBytes:1024,webBytes:1024,compressedWebBytes:512,upload:{payload:2560,entries:5}};
+  let calls = 0;
+  const session = createReleaseSSH(target.host, (file,args) => {
+    assert.equal(file,'ssh');
+    if (args.includes('-G')) return ''; // Local client capability probe.
+    assert.ok(args.some(arg => arg.endsWith(' -W %h:%p jump.example')));
+    calls++;
+    const command = args.at(-1);
+    assert.doesNotMatch(command,/private-input/);
+    const output = execute(command,data);
+    if (fs.existsSync(node)) assert.doesNotMatch(output,/pod-environment/);
+    return output;
+  }, 'jump.example');
+  t.after(session.close);
+  const guards = () => releasePreflight(target,session.ssh,session.read);
+  const space = (base = target.base) => releaseSpacePreflight({...target,base},session.read,input);
+  const check = () => {
+    calls = 0;
+    const capacity = guards();
+    const base = verifySchoolApiBase({reference:target.base,readCandidate:()=>'fixture',
+      run:(...args)=>session.read('sudo -n ' + args.map(quote).join(' '))});
+    return {capacity,space:space(base)};
+  };
+  const legacy = check();
+  assert.equal(calls,23);
+  assert.deepEqual(legacy.capacity,{api:{replicas:1,guards:4},web:{replicas:1,guards:1}});
+  fs.mkdirSync(path.dirname(node),{recursive:true});
+  fs.symlinkSync(process.execPath,node);
+  target.extra = input.extra = input.upload.extra = 'private-input';
+  assert.deepEqual(check(),legacy);
+  assert.equal(calls,4);
+
+  const blocked = (probe, pattern) => {
+    calls = 0;
+    assert.throws(probe,pattern);
+    assert.equal(calls,1,'no retry through the legacy path');
+  };
+  data.guard = true;
+  blocked(guards,/Unresolved transition guards/);
+  data.guard = false;
+  data.failPods = true;
+  blocked(guards,/^Error: Preflight command failed: k3s kubectl\s*$/);
+  data.failPods = false;
+  data.db = 4*GiB;
+  blocked(space,/release archive.*need/);
+  data.db = 0;
+  data.wrongId = true;
+  blocked(space,/strictly equal/);
+  fs.chmodSync(stage,0o770);
+  blocked(guards,/Unsafe release staging directory/);
+  fs.chmodSync(stage,0o700);
+  const lock = path.join(home,'mamage-deploy/kubernetes-release.lock');
+  fs.writeFileSync(lock,'');
+  blocked(guards,/Release lock present/);
+  fs.unlinkSync(lock);
+  fs.unlinkSync(node);
+  fs.writeFileSync(node,'#!/bin/sh\nexit 42\n',{mode:0o700});
+  blocked(guards,/Probe failed/);
+  blocked(space,/Probe failed/);
+  fs.writeFileSync(node,'#!/bin/sh\necho no-node\n');
+  blocked(space,/JSON/);
+  fs.chmodSync(node,0o600);
+  blocked(space,/Probe failed/);
+});
+
+test('pre-upload space probes combine actual device identities and check split archives independently', t => {
+  const {GiB,home,archive,stage,target,docker,snapshots,content,shared,execute} = preflightFixture(t);
   const run = (disks, { db = 0, webBytes = 1024, reads = [] } = {}) => releaseSpacePreflight(target, command => {
     reads.push(command);
-    return execFileSync('sh',['-ec',command],{encoding:'utf8',env:{...process.env,HOME:home,PATH:home+path.delimiter+process.env.PATH,
-      RELEASE_SPACE_FIXTURE:JSON.stringify({db,docker,snapshots,disks,bases:{[target.base]:4*GiB,[target.webBase]:GiB/2}})}});
+    return execute(command,{db,disks});
   }, {sourceBytes:1024,webBytes,compressedWebBytes:512,upload:{payload:1536+webBytes,entries:5}});
-  const shared = free => Object.fromEntries([docker,snapshots,content,archive,stage].map(dir => [dir,['1',free]]));
   assert.throws(() => run(shared(12*GiB)), /Docker refresh build.*K3s image content.*unpacked layers.*release archive.*staged source and Web/);
   const reads = [];
   const common = run(shared(17*GiB), {reads});

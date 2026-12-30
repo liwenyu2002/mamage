@@ -34,6 +34,7 @@ test('one private master covers the actual release guards, JSON reads and binary
   const {ssh, read, close, calls} = fixture(t, ({args, socket}) => {
     if (args.includes('-O')) return;
     if (!fs.existsSync(socket)) listen(t, socket);
+    if (args.at(-1).includes('get deployment')) return 'no-node';
     if (args.at(-1).includes('kubectl')) return JSON.stringify({items:[], spec:{replicas:2, selector:{}}});
   });
   assert.deepEqual(releasePreflight(target, ssh, read), {api:{replicas:2, guards:2}, web:{replicas:2, guards:2}});
@@ -63,8 +64,7 @@ test('one private master covers the actual release guards, JSON reads and binary
     assert.ok(args.includes('-oConnectTimeout=10'));
     assert.ok(args.includes('-oStrictHostKeyChecking=yes'));
   }
-  assert.deepEqual(commands[0].opts, {});
-  for (const {opts} of commands.slice(1, 8)) {
+  for (const {opts} of commands.slice(0, 8)) {
     assert.deepEqual(opts, {encoding:'utf8', stdio:['ignore','pipe','inherit'], maxBuffer:32*1024**2, timeout:60000});
   }
   assert.deepEqual(commands[8].opts, {});

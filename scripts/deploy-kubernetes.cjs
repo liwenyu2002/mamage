@@ -187,35 +187,113 @@ function webArtifact(sha, runId) {
   } finally { fs.rmSync(temp,{recursive:true,force:true}); }
 }
 
-function releasePreflight(target, ssh, read) {
-  const { releaseDirectories } = require('./release-attempts.cjs');
-  ssh(`set -eu
-    test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
-    if test -x ~/.local/bin/node; then
-      ~/.local/bin/node -e ${quote('(' + releaseDirectories.toString() + ')(require("node:os").homedir())')}
+// Only the selected local functions and inputs travel to the private runtime.
+// Keep kubectl JSON (including Pod environments) and failed command output there.
+function preflightProbe(check) {
+  const run = (args, stdin) => {
+    try {
+      return require('node:child_process').execFileSync('sudo', ['-n', ...args],
+        {input:stdin, encoding:'utf8', stdio:'pipe', maxBuffer:32*1024**2});
+    } catch { throw Error('Preflight command failed: ' + args.slice(0,2).join(' ')); }
+  };
+  try {
+    const result = check(run, JSON.parse(process.argv[1]), ...process.argv.slice(2));
+    console.log(JSON.stringify(result));
+  } catch (error) {
+    console.error(error instanceof SyntaxError ? 'Invalid preflight JSON' : error.message);
+    process.exitCode = 1;
+  }
+}
+
+function readPreflight(read, setup, source, input, pathCount = 0) {
+  const script = [preflightProbe, ...source].join('\n');
+  const command = `set -eu
+    node="$HOME/.local/bin/node"
+    if ! test -x "$node"; then
+      test ! -e "$node" && test ! -L "$node" || exit 1
+      node=''
     fi
-    sudo -n k3s kubectl -n ${target.namespace} get deployment ${releaseName(target.release)}-api ${releaseName(target.release)}-web
-    ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
-  `);
-  const json = (...args) => JSON.parse(read('sudo -n k3s kubectl -n ' +
-    [target.namespace, ...args, '-o', 'json'].map(quote).join(' ')));
-  assertNoTransitionGuards(json, target.release);
-  return releaseCapacity(json, target.release);
+    set --
+    ${setup}
+    if test -z "$node"; then printf '%s\\n' no-node "$@"; exit 0; fi
+    printf 'node\\n'
+    exec "$node" -e ${quote(script)} ${quote(JSON.stringify(input))} "$@"`;
+  let response;
+  try { response = read(command).trimEnd(); }
+  catch (error) {
+    if (error.message?.includes(command)) throw Error('Release preflight failed. See SSH diagnostics.', {cause:error});
+    throw error;
+  }
+  // Only the shell can select the legacy path, before starting Node.
+  const [mode, ...lines] = response.split('\n');
+  if (mode === 'no-node' && lines.length === pathCount && lines.every(path.isAbsolute)) return {paths:lines};
+  if (mode !== 'node' || lines.length !== 1) throw Error('Invalid preflight response');
+  return {result:JSON.parse(lines[0])};
+}
+
+function guardCheck(run, {namespace, release}) {
+  const json = (...args) => JSON.parse(run(['k3s','kubectl','-n',namespace,...args,'-o','json']));
+  assertNoTransitionGuards(json, release);
+  return releaseCapacity(json, release);
+}
+
+function releasePreflight(target, _ssh, read) {
+  const { releaseDirectories } = require('./release-attempts.cjs');
+  const {namespace, release} = target;
+  const setup = `test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present" >&2; exit 1; }
+    if test -n "$node"; then
+      "$node" -e ${quote('(' + releaseDirectories.toString() + ')(require("node:os").homedir())')}
+    fi
+    sudo -n k3s kubectl -n ${namespace} get deployment ${releaseName(release)}-api ${releaseName(release)}-web >/dev/null
+    ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)+' >/dev/null').join('\n')}`;
+  const source = [`const releaseName = ${releaseName}, {trafficLabel,verifiedApiLabel} = ${JSON.stringify({trafficLabel,verifiedApiLabel})};`,
+    assertNoTransitionGuards, releaseCapacity, `preflightProbe(${guardCheck});`];
+  const {result, paths} = readPreflight(read, setup, source, {namespace,release});
+  if (paths) return guardCheck(args => read('sudo -n ' + args.map(quote).join(' ')), target);
+  for (const key of ['api','web']) {
+    const {replicas, guards} = result?.[key] || {};
+    if (!Number.isSafeInteger(replicas) || replicas < 1 || !Number.isSafeInteger(guards) || guards < replicas)
+      throw Error('Invalid guard preflight response');
+  }
+  return result;
+}
+
+// Load exactly the same capacity modules without a remote checkout or temporary files.
+function capacitySource() {
+  const files = ['./release-capacity.cjs','./release-build-budget.cjs','./deploy-kubernetes-capacity.cjs'];
+  return ['const modules = {};', ...files.map(file => `
+    modules['${file}'] = ((module, require) => {
+      ${fs.readFileSync(require.resolve(file),'utf8')}
+      return module.exports;
+    })({}, id => id.startsWith('node:') ? require(id) : modules[id]);`)];
+}
+
+function spaceCheck(capacity, run, {kubeNode, ...input}, archive, stage) {
+  const snapshotBytes = capacity.snapshotReservation(source => run(kubeNode, source));
+  return capacity.preflightBuildSpace((...args) => run(args), {...input, archive, stage, snapshotBytes});
 }
 
 function releaseSpacePreflight(target, read, input) {
-  const { snapshotReservation, preflightBuildSpace } = require('./deploy-kubernetes-capacity.cjs');
-  const [archive, stage] = read(`set -eu
-    for dir in "$HOME/mamage-deploy/releases" "$HOME/mamage-releases"; do
+  const setup = `for dir in "$HOME/mamage-deploy/releases" "$HOME/mamage-releases"; do
       while [ ! -d "$dir" ]; do dir=$(dirname -- "$dir"); done
-      printf '%s\n' "$dir"
-    done`).trimEnd().split('\n');
-  const run = (...args) => read('sudo -n ' + args.map(quote).join(' '));
+      set -- "$@" "$dir"
+    done`;
   const kubeNode = ['k3s','kubectl','-n',target.namespace,'exec','-i',
     'deployment/' + releaseName(target.release) + '-api','-c','api','--','node'];
-  const snapshotBytes = snapshotReservation(source => read('printf %s ' + quote(source) +
-    ' | sudo -n ' + kubeNode.map(quote).join(' ')));
-  return preflightBuildSpace(run, {...input, target, archive, stage, snapshotBytes});
+  const {base,webBase,compatibility} = target;
+  const {sourceBytes,webBytes,compressedWebBytes,upload:{payload,entries}} = input;
+  const values = {kubeNode,target:{base,webBase,compatibility},sourceBytes,webBytes,compressedWebBytes,upload:{payload,entries}};
+  const source = [...capacitySource(), spaceCheck,
+    "preflightProbe(spaceCheck.bind(null, modules['./deploy-kubernetes-capacity.cjs']));"];
+  const {result,paths} = readPreflight(read, setup, source, values, 2);
+  if (paths) {
+    const run = (args, stdin) => read((stdin ? 'printf %s ' + quote(stdin) + ' | ' : '') +
+      'sudo -n ' + args.map(quote).join(' '));
+    return spaceCheck(require('./deploy-kubernetes-capacity.cjs'), run, values, ...paths);
+  }
+  if (!result?.devices?.length || !result.staging || !Object.hasOwn(result,'apiBaseId') ||
+      !Object.hasOwn(result,'webBaseId')) throw Error('Invalid space preflight response');
+  return result;
 }
 
 // Sent to the bootstrapped Node runtime. Validate the exact Git tar in

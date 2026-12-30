@@ -71,9 +71,9 @@ test('automatic release rehearses school offline, interrupted, new and current b
       if (command.includes('test ! -e ~/.mamage-release-window')) return '';
       if (command.includes('auto-open')) calls.push('open');
       else if (command.includes('auto-close')) calls.push('close');
-      else if (command.includes('get deployment')) calls.push('preflight');
-      else if (command.startsWith('sudo -n k3s kubectl')) return JSON.stringify({items:[],spec:{replicas:1,selector:{}}});
-      else if (command.includes('for dir in')) return '/home/archive\n/home/stage';
+      else if (command.includes('get deployment')) { calls.push('preflight'); return 'no-node'; }
+      else if (command.startsWith("sudo -n 'k3s' 'kubectl'")) return JSON.stringify({items:[],spec:{replicas:1,selector:{}}});
+      else if (command.includes('for dir in')) return 'no-node\n/home/archive\n/home/stage';
       else if (command.startsWith('printf %s')) return '0';
       else if (command.includes('registerUploadStage')) calls.push('register');
       else if (command.includes('unpackSource')) {
