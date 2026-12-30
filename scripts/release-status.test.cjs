@@ -4,7 +4,8 @@ const { collect, activitySummary, readStatus, describe, exitCode } = require('./
 
 const sha = 'a'.repeat(40);
 const activity = { sha, web:true, intel:true, wechat:true, cos:true,
-  linked:33, archived:33, illustrated:25, partial:8, blocked:4, noJob:4, cooldownMinutes:75, searched24h:19 };
+  linked:33, archived:33, illustrated:25, partial:8, noImage:5, missingImages:9,
+  blocked:4, noJob:4, cooldownMinutes:75, searched24h:19 };
 function probe({ready = 2, locked = false, window = false, config = sha, api = 'ready', data = activity} = {}) {
   const calls = [];
   const execute = (file,args,opts) => {
@@ -42,11 +43,16 @@ test('one read reports live replicas, origin and aggregate activity only; a cool
 
 test('a changing version, unready service or missing metrics must not print a clean result', () => {
   for (const options of [{config:'b'.repeat(40)}, {ready:1}, {api:'starting'}, {data:null},
-    {data:{...activity,linked:'private'}}, {data:{...activity,archived:-1}}]) {
+    {data:{...activity,linked:'private'}}, {data:{...activity,archived:-1}},
+    {data:{...activity,linked:[33]}}, {data:{...activity,archived:24}}, {data:{...activity,noJob:9}},
+    {data:{...activity,noImage:9}}, {data:{...activity,missingImages:-1}}]) {
     const {status} = probe(options);
     assert.equal(exitCode(status),1);
     assert.doesNotMatch(describe(status),/private/);
   }
+  const unknown = probe({config:''}).status;
+  assert.equal(exitCode(unknown),1);
+  assert.doesNotMatch(describe(unknown),/版本不一致/);
   for (const options of [{locked:true},{window:true}]) assert.equal(exitCode(probe(options).status),2);
 });
 
@@ -63,8 +69,8 @@ test('querying the API pod uses a read-only transaction with rollback even on fa
       release() { sql.push('RELEASE'); },
     };
     const pool = {async getConnection(){return db;},async end(){sql.push('END');}};
-    if (fail) await assert.rejects(activitySummary(pool), /fixture/);
-    else await activitySummary(pool);
+    if (fail) await assert.rejects(activitySummary(pool, {}), /fixture/);
+    else await activitySummary(pool, {});
     assert.equal(sql[0],'START TRANSACTION READ ONLY');
     assert.deepEqual(sql.slice(-3),['ROLLBACK','RELEASE','END']);
     for (const statement of sql.slice(1,-3)) assert.match(statement.trim(),/^SELECT\b/i);
@@ -72,7 +78,9 @@ test('querying the API pod uses a read-only transaction with rollback even on fa
 });
 
 test('status transport is read-only and closed on malformed or failed probes', () => {
-  for (const result of ['bad', null, JSON.stringify(probe().status)]) {
+  const valid = JSON.stringify(probe().status);
+  const invalid = JSON.stringify({...probe().status, api:{settled:'false'}});
+  for (const result of ['bad', null, 'null', invalid, valid]) {
     let calls = 0;
     let closed = false;
     const session = {
@@ -81,9 +89,108 @@ test('status transport is read-only and closed on malformed or failed probes', (
         return result; },
       close() { closed = true; },
     };
-    if (result?.startsWith('{')) assert.equal(exitCode(readStatus(session)),0);
+    if (result === valid) assert.equal(exitCode(readStatus(session)),0);
     else assert.throws(() => readStatus(session), e => !e.message.includes('private'));
     assert.equal(calls,1);
     assert.equal(closed,true);
   }
+});
+
+test('only the current approval counts, while old blocks still cool the whole queue', async t => {
+  const { DatabaseSync } = require('node:sqlite');
+  const { createHash } = require('node:crypto');
+  const now = 1700000000000;
+  t.mock.timers.enable({apis:['Date'],now});
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  db.function('SHA2', (url,bits) => url && createHash('sha'+bits).update(url).digest('hex'));
+  db.function('GREATEST', {varargs:true}, (...args) => Math.max(...args));
+  db.exec(`
+    CREATE TABLE activity_assets(id, event_id, state);
+    CREATE TABLE activity_history(id, event_id, asset_id, action);
+    CREATE TABLE activity_article_archives(asset_id, partial, blocks);
+    CREATE TABLE activity_article_archive_images(asset_id, image_key);
+    CREATE TABLE activity_wechat_archive_jobs(asset_id, approval_id, state, next_run);
+    CREATE TABLE runtime_state(namespace, state_key, expires_at);
+    CREATE TABLE activity_web_polls(project_id, last_success);
+    INSERT INTO activity_assets VALUES (1,1,'linked'),(2,1,'linked'),(3,1,'linked'),(4,1,'linked'),
+      (5,1,'linked'),(6,1,'linked'),(7,1,'linked'),(8,1,'excluded'),(9,1,'linked'),(10,1,'linked');
+    INSERT INTO activity_history VALUES (1,1,1,'linked'),(2,1,1,'pending'),(3,1,1,'linked'),
+      (4,1,2,'linked'),(5,1,3,'linked'),(6,1,3,'edited'),(7,1,8,'linked'),(8,1,8,'excluded');
+    INSERT INTO activity_wechat_archive_jobs VALUES (1,1,'blocked',${now+120001}),
+      (2,4,'blocked',${now}),(3,5,'blocked',${now+60000}),(8,7,'blocked',${now+240000});
+    INSERT INTO activity_article_archives VALUES
+      (1,1,'[]'),(2,1,'[]'),(3,1,'[]'),
+      (4,0,'[{"type":"paragraph","text":"body"},{"type":"image","url":"a"},{"type":"image","url":"b"},{"type":"image","url":"b"}]'),
+      (5,0,'[{"type":"paragraph","text":"body"},{"type":"image","url":"a"},{"type":"image","url":"a"}]'),
+      (6,0,'[{"type":"paragraph","text":"body"},{"type":"image","url":"new"}]'),
+      (9,0,'[{"type":"image","url":"a"}]'),(10,0,'[{"type":"paragraph","text":"body"}]');
+    INSERT INTO activity_article_archive_images VALUES
+      (4,SHA2('a',256)),(5,SHA2('a',256)),(6,SHA2('old',256)),(9,SHA2('a',256));
+    INSERT INTO activity_web_polls VALUES (1,${now}),(1,${now-1}),(2,${now-86400000}),(3,${now-86400001}),(4,${now+1});
+  `);
+  const connection = {
+    async query(sql, params) {
+      if (sql === 'START TRANSACTION READ ONLY') return;
+      // Execute the report with SQLite's equivalent JSON table and binary comparison.
+      const query = sql.replace(/JSON_TABLE\(COALESCE\(c.blocks,JSON_ARRAY\(\)\),[\s\S]*?\)\) AS image/, 'json_each(c.blocks) AS image')
+        .replace(/image\.(kind|url|alt)\b/g, (_,key) => "json_extract(image.value,'$."+(key === 'kind' ? 'type' : key)+"')")
+        .replaceAll(' AS BINARY)',' AS TEXT)');
+      return [[db.prepare(query).get(...params)]];
+    },
+    async rollback(){}, release(){},
+  };
+  const summary = () => activitySummary({async getConnection(){return connection;},async end(){}}, {});
+  const row = await summary();
+  const {linked,archived,illustrated,partial,noJob,blocked,cooldownMinutes,searched24h} = row;
+  assert.deepEqual({linked,archived,illustrated,partial,noJob,blocked,cooldownMinutes,searched24h},
+    {linked:9,archived:8,illustrated:3,partial:6,noJob:4,blocked:1,cooldownMinutes:4,searched24h:2});
+  const {status} = probe({data:{...row,sha}});
+  assert.equal(exitCode(status),0);
+  assert.match(describe(status), /未归档 1 篇.*归档不完整 6 篇/);
+  assert.equal(row.noImage,4);
+  assert.equal(row.missingImages,2);
+  assert.match(describe(status), /未存图 4 篇.*已有配图 2 篇.*缺少 2 张/);
+  assert.match(describe(status), /仍受限 1 篇.*无公众号补图任务 4 篇.*冷却剩余 4 分钟/);
+  db.exec('DELETE FROM activity_wechat_archive_jobs WHERE asset_id=8');
+  assert.equal((await summary()).cooldownMinutes,3);
+  db.exec(`INSERT INTO runtime_state VALUES ('activity-wechat-archive','restricted',${now+300000})`);
+  assert.equal((await summary()).cooldownMinutes,5);
+  t.mock.timers.tick(300000);
+  const expired = await summary();
+  assert.equal(expired.cooldownMinutes,0);
+  assert.equal(expired.blocked,0);
+  assert.equal(expired.noJob,4);
+});
+
+test('configuration reflects valid scopes, subscriptions and the offline worker guards', async () => {
+  const db = {async query(){return [[{}]];},async rollback(){},release(){}};
+  const pool = {async getConnection(){return db;},async end(){}};
+  const env = {ACTIVITY_WEB_ENABLED:'1',ACTIVITY_INTEL_ENABLED:'1',ACTIVITY_WECHAT_ARCHIVE_ENABLED:'1',
+    ACTIVITY_ARCHIVE_STORAGE:'cos'};
+  const scopes = new Map(), feeds = new Map();
+  const config = {
+    './lib/activity_web_config':{configuredWebScopes:() => scopes},
+    './lib/activity_intel_config':{configuredFeeds:() => feeds},
+  };
+  const flags = async (extra = {}) => {
+    const {web,intel,wechat,cos} = await activitySummary(pool, {...env,...extra}, path => config[path]);
+    return {web,intel,wechat,cos};
+  };
+  assert.deepEqual(await flags(), {web:false,intel:false,wechat:false,cos:true});
+  scopes.set('1:2', {});
+  feeds.set('1:2', new Map([['one',{kind:'official'}]]));
+  assert.deepEqual(await flags(), {web:true,intel:true,wechat:false,cos:true});
+  feeds.get('1:2').set('two',{kind:'wechat'});
+  assert.deepEqual(await flags(), {web:true,intel:true,wechat:true,cos:true});
+  assert.deepEqual(await flags({ACTIVITY_INTEL_ENABLED:'0'}), {web:true,intel:false,wechat:false,cos:true});
+  assert.deepEqual(await flags({MAMAGE_DEV_SOCKET:'fixture'}), {web:true,intel:true,wechat:false,cos:false});
+  assert.equal((await flags({ACTIVITY_INTEL_INTERVAL_MINUTES:'14'})).intel,false);
+});
+
+test('a failed pool checkout still closes the probe pool', async () => {
+  let closed = false;
+  await assert.rejects(activitySummary({async getConnection(){throw Error('fixture');},
+    async end(){closed = true;}}, {}), /fixture/);
+  assert.equal(closed,true);
 });
