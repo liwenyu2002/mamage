@@ -118,6 +118,15 @@ test('空白、重复或超长段落不会污染已有材料', () => {
   assert.equal(once.publicationClips.length, 1);
 });
 
+test('恢复 Windows 换行的材料和文风后，重复摘用不会再次追加或改写旧文本', () => {
+  const source = { ...post, body: '第一段。\n第二段。' };
+  const draft = { sourceMaterial: '采访笔记\r\n' + post.title + '\r\n\r\n第一段。\r\n第二段。\r\n后文',
+    referenceArticle: '第一段。\r\n第二段。' };
+  for (const kind of ['material', 'style']) assert.throws(() => addPublicationClip(draft, source, kind), /已有/);
+  const next = addPublicationClip(draft, { ...source, body: '另一段。' }, 'material');
+  assert.equal(dropPublicationClip(next, next.publicationClips[0]).sourceMaterial, draft.sourceMaterial);
+});
+
 test('移除摘录只清理为它追加的换行，保留用户手写的布局和后文', () => {
   for (const before of ['', '前文', '前文\n', '前文\n\n', '前文\n\n\n', '前文\r\n\r\n', '前文\n   ']) {
     const draft = addPublicationClip({ sourceMaterial: before }, post, 'material');

@@ -14,6 +14,12 @@ const endpoint = '/api/ai/news/publications';
 const initialFilter = { page: 1, q: '', platform: '' };
 const blank = { platform: 'wechat_article', title: '', publishedOn: '', url: '', body: '' };
 
+function publicationError(error, fallback) {
+  // Workspace and permission middleware can return only an internal error code.
+  if (error.status === 403 && !error.details?.message) return '当前账号无权读取此工作空间的已发稿';
+  return error.message || fallback;
+}
+
 function PlatformSelect({ value, onChange, search = false }) {
   return <select value={value} aria-label={search ? '筛选发布平台' : undefined} onChange={event => onChange(event.target.value)}>
     {search && <option value="">全部平台</option>}
@@ -40,7 +46,7 @@ function PublicationList({ active, filter, onFilter, headers, onRead, onPaste, o
     request(endpoint, { headers, signal, data: filter, cache: 'no-store' }).then(result => {
       if (!signal.aborted) setState({ filter, items: result.items, hasMore: result.hasMore });
     }).catch(error => {
-      if (!signal.aborted) setState({ filter, error: error.message || '暂时无法读取已发稿' });
+      if (!signal.aborted) setState({ filter, error: publicationError(error, '暂时无法读取已发稿') });
     });
     return () => controller.abort();
   }, [headers, filter]);
@@ -254,7 +260,7 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
     try {
       await task(call);
     } catch (failure) {
-      if (!controller.signal.aborted) setError(failure.message || '操作没有完成，请重试');
+      if (!controller.signal.aborted) setError(publicationError(failure, '操作没有完成，请重试'));
     } finally {
       if (!controller.signal.aborted) setBusy(false);
       flight.current = null;
@@ -281,7 +287,7 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
       if (source.id !== initialId || headers !== tabWorkspaceHeaders(getToken())) throw Error('当前工作空间无法读取该稿件');
       showSource(source, 'review', handoff?.paragraphs);
     }).catch(failure => {
-      if (!signal.aborted) setError(failure.message || '未能读取已发稿，请从列表重新选取');
+      if (!signal.aborted) setError(publicationError(failure, '未能读取已发稿，请从列表重新选取'));
     });
     return () => controller.abort();
   }, [initialId, view, headers, showSource, handoff?.paragraphs]);
@@ -324,7 +330,9 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
     // The target may have received a server draft during the verification request.
     const apply = typeof action === 'function' ? action : actions.current[action];
     const selection = view === 'review' && selected;
-    const text = selection ? parts.filter((_, i) => selection.has(i)).join('\n\n') : source.body;
+    // Checking every paragraph must preserve the same line breaks as taking the full text.
+    const picked = selection && parts.filter((_, i) => selection.has(i));
+    const text = picked && picked.length !== parts.length ? picked.join('\n\n') : source.body;
     if (!apply || !text) throw Error('请重新选择要取用的段落');
     // A suggested title can be the beginning of a paragraph the editor excluded.
     const omitTitle = Boolean(selection && !selection.has(0) && parts[0].startsWith(source.title));
@@ -426,7 +434,7 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
       {(view === 'library' || draft) && <PublicationList active={view === 'library'} filter={filter} onFilter={setFilter} headers={headers} busy={busy}
         onRead={row => run(async call => showSource(await call('/' + row.id)))}
         onPaste={link => {
-          const key = JSON.stringify(['paste', link.platform, link.url, link.url ? '' : link.text]);
+          const key = JSON.stringify(['paste', link.platform, link.url, link.text]);
           editDraft(key, { platform: link.platform || blank.platform, url: link.url, body: link.url ? link.text : '' });
         }}
         onCurrent={current && (() => run(async () => {

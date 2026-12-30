@@ -20,13 +20,22 @@ async function listPublications(db, workspace, { q, platform, page }) {
       conditions.push('url_hash = ?');
       params.push(urlHash(q));
     } else {
-      conditions.push('(INSTR(title, ?) > 0 OR INSTR(body, ?) > 0)');
+      // utf8mb4_unicode_ci treats distinct supplementary characters as equal.
+      const collate = /[\u{10000}-\u{10ffff}]/u.test(q) ? ' COLLATE utf8mb4_0900_ai_ci' : '';
+      conditions.push(`(INSTR(title${collate}, ?) > 0 OR INSTR(body${collate}, ?) > 0)`);
       params.push(q, q);
     }
   }
+  let selection = `WHERE ${conditions.join(' AND ')} ORDER BY id DESC LIMIT ? OFFSET ?`;
+  if (!q && page > 1) {
+    // Skip on the covering index. For a common platform MySQL can otherwise sort the whole workspace.
+    const index = platform ? 'ix_news_publication_platform' : 'ix_news_publication_recent';
+    selection = `JOIN (
+       SELECT /*+ INDEX(news_publications ${index}) */ id FROM news_publications ${selection}
+     ) AS page_ids USING (id) ORDER BY id DESC`;
+  }
   const [rows] = await db.query(
-    `SELECT ${columns}, SUBSTRING(body, 1, 120) AS excerpt FROM news_publications
-     WHERE ${conditions.join(' AND ')} ORDER BY id DESC LIMIT ? OFFSET ?`,
+    `SELECT ${columns}, SUBSTRING(body, 1, 120) AS excerpt FROM news_publications ${selection}`,
     [...params, PAGE_SIZE + 1, (page - 1) * PAGE_SIZE]);
   return { items: rows.slice(0, PAGE_SIZE), hasMore: rows.length > PAGE_SIZE };
 }
@@ -52,16 +61,14 @@ async function insertPublication(db, { orgId, unitId, userId }, { platform, titl
 // in this workspace. Prefer the actual public link if two different rows match.
 async function findExistingPublicationId(db, workspace, publication) {
   const keys = scopeValues(workspace);
-  if (publication.url) {
-    const [rows] = await db.query(
-      `SELECT id FROM news_publications WHERE ${scope} AND url_hash = ? LIMIT 1`,
-      [...keys, urlHash(publication.url)]);
-    if (rows.length) return Number(rows[0].id);
-  }
-  const [rows] = await db.query(
-    `SELECT id FROM news_publications WHERE ${scope} AND content_hash = ? LIMIT 1`,
-    [...keys, contentHash(publication)]);
-  return rows.length ? Number(rows[0].id) : null;
+  const byContent = `SELECT id FROM news_publications WHERE ${scope} AND content_hash = ?`;
+  const params = [...keys, contentHash(publication)];
+  const [rows] = publication.url
+    ? await db.query(
+      `SELECT COALESCE((SELECT id FROM news_publications WHERE ${scope} AND url_hash = ?), (${byContent})) AS id`,
+      [...keys, urlHash(publication.url), ...params])
+    : await db.query(byContent, params);
+  return rows[0]?.id == null ? null : Number(rows[0].id);
 }
 
 async function deletePublication(db, workspace, id) {

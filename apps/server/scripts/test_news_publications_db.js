@@ -196,11 +196,27 @@ test('published news through the real news router and migrated MySQL fixture', a
     assert.deepEqual(await owner.list({ q: '校园开放日', page: 1 }), { items: rows.slice(0, 12), hasMore: true });
     const last = { items: rows.slice(12), hasMore: false };
     assert.deepEqual(await owner.list({ q: '校园开放日', page: 2 }), last);
+    assert.deepEqual(await owner.list({ page: 2 }), last);
+    assert.deepEqual(await owner.list({ platform: article.platform, page: 2 }), empty);
     assert.deepEqual(await owner.list({ q: '远端观测站' }), last);
     assert.deepEqual(await owner.list({ q: article.url }), last);
     assert.deepEqual(await owner.list({ q: article.url.split('&')[0] }), empty);
     assert.deepEqual(await owner.list({ q: '校园开放日', platform: article.platform }), last);
     assert.deepEqual(await owner.list({ q: '远端观测站', platform: 'weibo' }), empty);
     assert.deepEqual(await owner.get(oldest.id), oldest);
+  });
+
+  await t.test('same-title originals stay distinct when matching platform, URL and supplementary characters', async () => {
+    const first = await other.create({ ...article, title: '星空📷', body: '甲🌟' });
+    const second = await other.create({ ...article, title: first.title, body: '乙🎉', url: article.url + '&edition=2' });
+    const third = await other.create({ platform: 'weibo', title: '星空🎓', body: '丙𠮷' });
+    const ids = async query => (await other.list(query)).items.map(item => item.id);
+    assert.deepEqual(await ids({ q: first.title }), [second.id, first.id]);
+    assert.deepEqual(await ids({ q: '🌟' }), [first.id]);
+    assert.deepEqual(await ids({ q: '𠮷' }), [third.id]);
+    assert.deepEqual(await ids({ q: '星空', platform: 'weibo' }), [third.id]);
+    assert.deepEqual(await ids({ q: second.url, platform: 'weibo' }), []);
+    assert.deepEqual(await ids({ q: second.url, platform: second.platform }), [second.id]);
+    assert.equal((await other.create({ ...article, title: first.title, body: first.body, url: second.url }, 409)).existingId, second.id);
   });
 });

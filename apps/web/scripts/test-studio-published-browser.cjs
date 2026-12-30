@@ -68,9 +68,8 @@ for (const [name, route, channel, status] of [
       if (path === endpoint) return intercepted.fulfill({ json: { items: [item], hasMore: false } });
       if (path !== detail) return intercepted.abort();
       if (confirming && status === 200) return intercepted.fulfill({ json: { ...item, body: body + '修订版' } });
-      if (confirming && status) return intercepted.fulfill({ status, json: {
-        message: status === 404 ? '已发稿已删除' : '无权读取此稿件',
-      } });
+      if (confirming && status) return intercepted.fulfill({ status, json: status === 403
+        ? { error: 'forbidden' } : { message: '已发稿已删除' } });
       return intercepted.fulfill({ json: { ...item, body } });
     });
     const expectReads = (...paths) => assert.deepEqual(calls, paths.map(path => ['GET', path, '11']));
@@ -115,6 +114,7 @@ for (const [name, route, channel, status] of [
     await response.finished();
     if (status) {
       await preview.getByRole('alert').waitFor();
+      if (status === 403) assert.match(await preview.getByRole('alert').innerText(), /无权读取/);
       if (status === 200) assert.match(await preview.getByRole('alert').innerText(), /原文有变化/);
       await unchanged();
       expectReads(endpoint, detail, detail);
@@ -277,6 +277,56 @@ cases.push({
     }
     await check('linkBack', 'materials', 'writer');
     assert.equal(reads, 2, '只读取初始列表和提交过的一次链接搜索');
+  },
+});
+
+cases.push({
+  name: 'publishedLinkRevised', route: 'news', seed: { [pasteKey]: draft('press_release') },
+  async run(p, check) {
+    const dialog = await openEmptyLibrary(p);
+    const query = dialog.getByRole('searchbox'), input = dialog.getByLabel('已发正文');
+    const paste = async text => {
+      await query.fill(text + ' ' + item.url);
+      await button(dialog, '粘贴原稿').click();
+    };
+    await paste('上午集合');
+    await input.fill('原稿手记');
+    await button(dialog, '返回').click();
+    await paste('改为下午集合');
+    assert.equal(await input.inputValue(), '改为下午集合', '同一链接的新文案不能被旧手记替换');
+    await button(dialog, '返回').click();
+    await paste('上午集合');
+    assert.equal(await input.inputValue(), '原稿手记', '回到原文案仍能找回手记');
+    await check('revised', 'materials', 'writer');
+  },
+});
+
+cases.push({
+  name: 'publishedLinkAll', route: 'news', seed: { [pasteKey]: draft('press_release') },
+  async run(p, check) {
+    const origin = new URL(p.url()).origin, original = body.replace('\n\n', '\n');
+    await p.route(url => url.origin === origin && url.pathname.startsWith(endpoint), route =>
+      route.fulfill({ json: new URL(route.request().url()).pathname === detail
+        ? { ...item, body: original } : { items: [item], hasMore: false } }));
+    const dialog = p.getByRole('dialog'), source = p.locator('#news-source-material');
+    const take = async all => {
+      await button(p, '参考已发稿').click();
+      await button(dialog, '粘贴原稿').click();
+      await dialog.getByLabel('已发正文').fill(item.url);
+      await button(dialog, '按链接查已发稿').click();
+      const boxes = dialog.getByRole('checkbox');
+      await boxes.last().waitFor();
+      if (all) for (const box of await boxes.all()) await box.check();
+      await button(dialog, '加入写作材料').click();
+    };
+    await take(false);
+    await dialog.waitFor({ state: 'hidden' });
+    await check('full', 'materials', 'writer', { restart: true });
+    await p.reload();
+    await take(true);
+    await dialog.getByRole('alert').filter({ hasText: /已有这段文字/ }).waitFor();
+    assert.equal(await source.inputValue(), [material, item.title, original].join('\n\n'));
+    await check('all', 'materials', 'writer');
   },
 });
 

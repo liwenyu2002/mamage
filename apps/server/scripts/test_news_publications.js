@@ -138,6 +138,20 @@ test('concurrent adds use both the original URL and the platform snapshot as uni
   assert.equal((await save({ url: '', title: '另一篇' })).status, 201);
 });
 
+test('one scoped lookup resolves duplicate copies, preferring the URL over a different content match', async t => {
+  const first = (await save()).data;
+  const second = (await save({ body: '同题的另一篇', url: article.url + '&edition=2' })).data;
+  const query = t.mock.method(pool, 'query');
+  for (const [url, expected] of [[article.url + '&edition=3', first.id], [second.url, second.id], ['', first.id]]) {
+    query.mock.resetCalls();
+    const duplicate = await save({ url }, { actor: 2 });
+    assert.equal(duplicate.status, 409);
+    assert.equal(duplicate.data.existingId, expected);
+    const reads = query.mock.calls.filter(({ arguments: [sql] }) => sql.includes('FROM news_publications'));
+    assert.equal(reads.length, 1);
+  }
+});
+
 test('tracked originals share one public URL for storage, duplicate checks and exact lookup', async () => {
   const note = '0123456789abcdef01234567';
   const cases = [
@@ -217,6 +231,8 @@ test('newest first, 12 per page, literal search across full text or exact origin
   assert.equal((await list('q=news.invalid')).items.length, 0);
   assert.equal((await list('q=' + encodeURIComponent(article.url.split('&')[0]))).items.length, 0);
   assert.equal((await list('q=' + encodeURIComponent(article.url))).items[0].id, first.id);
+  await save({ platform: 'other', title: '稿件0', body: '同题的另一篇', url: '' });
+  assert.deepEqual((await list('platform=other&page=2')).items.map(row => row.id), [recent.at(-1)]);
 });
 
 test('reject invalid fields, non-text inputs, credentials, calendar rollovers and ambiguous selectors', async () => {

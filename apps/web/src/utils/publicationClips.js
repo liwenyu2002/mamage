@@ -30,7 +30,9 @@ export function addPublicationClip(draft, source, kind) {
   const key = field(kind);
   const clip = publicationClip(source, kind);
   const before = draft[key] || '';
-  if (('\n' + before + '\n').includes('\n' + clip.text + '\n')) {
+  // Compare restored drafts using the same line endings as stored publications.
+  const lines = text => '\n' + text.replace(/\r\n?/g, '\n') + '\n';
+  if (lines(before).includes(lines(clip.text))) {
     throw Error(kind === 'style' ? '文风范文中已有这段文字' : '写作材料中已有这段文字');
   }
   const value = appendExcerpt(before, clip.text);
