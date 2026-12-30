@@ -40,11 +40,13 @@ function createLibraryAudit(db) {
       res.off('close', finish);
       entry.finished_at = utc();
       entry.http_status = res.headersSent ? res.statusCode : null;
+      const socket = req.socket;
       if (upstreamFailed || res.statusCode >= 500) {
         entry.outcome = 'failed';
         entry.reason ||= upstreamFailed ? 'upstream' : 'unavailable';
-      } else if (!res.writableFinished || req.socket?.errored) {
-        // A failed final write can still emit 'finish' after Node detaches res.socket.
+      } else if (!res.writableFinished || socket?.errored || (socket?.destroyed && !socket.writableFinished)) {
+        // Node can emit 'finish' after dropping queued writes on a silent disconnect.
+        // res.socket may already be detached, so check the request socket.
         entry.outcome = 'interrupted';
         entry.reason = 'disconnected';
       } else if (res.statusCode >= 400) {

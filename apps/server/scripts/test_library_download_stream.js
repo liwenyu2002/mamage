@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { IncomingMessage, ServerResponse } = require('node:http');
-const { PassThrough, Readable } = require('node:stream');
+const { Duplex, PassThrough, Readable } = require('node:stream');
 const express = require('express');
 const { boundedMediaStream } = require('../lib/media_read_stream');
 
@@ -27,12 +27,11 @@ stub('../lib/college_window_media', {
 });
 const { createLibraryRouter } = require('../routes/library');
 
-async function download(chunks, length, metadata = {}) {
+async function download(chunks, length, metadata = {}, socket = new PassThrough()) {
   const rows = [];
   const db = { async query({ sql }, params) {
     if (sql.startsWith('INSERT INTO library_transfer_audit')) rows.push(params[0]);
   } };
-  const socket = new PassThrough();
   const source = typeof chunks === 'function' ? chunks(socket) : Readable.from(chunks);
   const store = { getObject:async () => ({ Body:source, ContentLength:length, ...metadata }) };
   const app = express();
@@ -224,5 +223,28 @@ test('disconnect after a partial response retains only the sent bytes and no dig
   assert.equal(row.http_status, 200);
   assert.equal(row.bytes_sent, 5);
   assert.equal(row.expected_bytes, 11);
+  assert.equal(row.sha256, null);
+});
+
+test('silent disconnect with the last chunk queued records an interrupted 200', async () => {
+  const source = new PassThrough();
+  source.write('photo');
+  const socket = new Duplex({
+    read() {},
+    writev(chunks, done) {
+      for (const { chunk } of chunks) this.push(chunk);
+      // Queue the rest behind the first write, then close without a socket error.
+      source.end(' bytes');
+      setImmediate(() => { this.destroy(); done(); });
+    },
+  });
+  const { wire, row } = await download(() => source, 11, {}, socket);
+  assert.equal(socket.errored, null);
+  assert.ok(wire.endsWith('\r\n\r\nphoto'));
+  assert.equal(row.http_status, 200);
+  assert.equal(row.expected_bytes, 11);
+  assert.equal(row.bytes_sent, 11); // The meter processed both chunks before the socket dropped the last one.
+  assert.equal(row.outcome, 'interrupted');
+  assert.equal(row.reason, 'disconnected');
   assert.equal(row.sha256, null);
 });
