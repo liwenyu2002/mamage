@@ -74,7 +74,9 @@ function offlineJob(page = html, imageKeys = [], partial = 0) {
         if (code === state.stopOnCode) state.leader = false;
         return [{}];
       }
-      if (sql.includes('JSON_ARRAYAGG')) return [[{ id: job.id, blocks: structuredClone(state.blocks), imageKeys, partial }]];
+      if (sql.includes('JSON_ARRAYAGG')) {
+        return [[{ id: job.id, blocks: structuredClone(state.blocks), imageKeys: [...imageKeys], partial }]];
+      }
       if (sql.includes('SELECT c.asset_id FROM activity_article_archives c')) {
         assert.match(sql, /c.blocks=CAST\(\? AS JSON\) FOR UPDATE/);
         return [params.at(-1) === JSON.stringify(state.blocks) ? [{ asset_id: job.id }] : []];
@@ -203,6 +205,40 @@ test('限流冷却期间配图已补齐，期满只核对本地进度，不多�
     assert.deepEqual(await run(), { state: 'done', code: 'complete' });
     assert.equal(reads, 1);
     assert.equal(job.records.at(-1).attempts, 1);
+  }
+});
+
+test('冷却后最后一次下载失败时，同版已被并发补齐则记为完成', async () => {
+  const keys = [], job = offlineJob(html, keys);
+  let downloads = 0;
+  const run = () => job.run({ download: async src => {
+    downloads++;
+    if (downloads === 3) keys.push(hash(src));
+    throw Object.assign(Error(), { httpStatus: downloads === 2 ? 429 : 503 });
+  } });
+  assert.equal((await run()).state, 'retry');
+  job.now += 3600000;
+  assert.equal((await run()).state, 'blocked');
+  job.now += 86400000;
+  assert.deepEqual(await run(), { state: 'done', code: 'complete' });
+  assert.deepEqual(job.records.at(-1), { attempts: 3, state: 'done', code: 'complete', next: 0 });
+  assert.deepEqual(job.inserted, []);
+  assert.deepEqual(job.writes, []);
+});
+
+test('并发补齐不能取消限流冷却，也不能用改版后的库存确认旧版', async () => {
+  for (const httpStatus of [429, 503]) {
+    const keys = [], job = offlineJob(html, keys);
+    const result = await job.run({ download: async src => {
+      keys.push(hash(src));
+      if (httpStatus === 503) job.blocks[0].text = '编辑已校订正文';
+      throw Object.assign(Error(), { httpStatus });
+    } });
+    if (httpStatus === 429) {
+      assert.deepEqual(result, { state: 'blocked', code: 'restricted' });
+      assert.equal(job.blockedUntil, job.now + 86400000);
+    } else assert.notEqual(result.state, 'done');
+    assert.deepEqual(job.writes, []);
   }
 });
 
@@ -372,6 +408,23 @@ test('后台补图需同工作空间、有效订阅及当前版本，失败后�
     (SELECT COUNT(*) FROM activity_article_archive_images WHERE asset_id=101) AS n FROM activity_article_archives WHERE asset_id=101`);
   assert.deepEqual(info, { partial: 0, styled: 1, n: 1 });
 }));
+
+test('纯文字稿升级后，后台下载失败不会让已由人工补齐的图文再次排队', activityDbTest, () => sandbox(async (db, base) => {
+  await seed(db);
+  let now = 1000, manual;
+  const run = createReplenisher({ db, feeds, clock: () => now, read: async () => ({ html }), download: async () => {
+    const response = await fetch(base + '/api/activity-assets/events/101/assets/101', {
+      method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'retryArchiveImages' }),
+    });
+    manual = await response.json();
+    throw Error('connection lost');
+  } });
+  const result = await run();
+  assert.deepEqual(manual?.images, { saved: 1, missing: 0 });
+  assert.deepEqual(result, { state: 'done', code: 'complete' });
+  now += 3600000;
+  assert.equal(await run(), undefined);
+}, feeds, undefined, new Map(), photo));
 
 test('验证页跨进程冷却，正文变化和审批撤回均不允许写入', activityDbTest, () => sandbox(async db => {
   await seed(db);

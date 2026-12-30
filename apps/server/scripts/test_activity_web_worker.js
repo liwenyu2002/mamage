@@ -726,6 +726,47 @@ test('a charged interruption survives a restart and new photos until the 12h flo
   }
 });
 
+test('reattached albums in backoff leave a batch slot for a due 12h poll', async t => {
+  const { db, sqlite } = pollDatabase();
+  t.after(() => sqlite.close());
+  const settings = { organization: config.organization, dailyLimit: 10 };
+  const scopes = new Map([['10:20', settings]]);
+  const first = Date.parse('2026-06-04T01:00:00Z');
+  const fail = async () => { throw Error('offline'); };
+  const run = (now, search) => runBatch({ db, scopes, clock: () => now, provider: { search }, logger: { error() {} } });
+  sqlite.exec(`
+    INSERT INTO projects VALUES (2,'海洋考察交流日','2026-06-03','','2026-06-01',10,20,NULL),
+      (3,'深海科技交流日','2026-06-03','','2026-06-01',10,20,NULL);
+    INSERT INTO photos(id,project_id) VALUES (2,2),(3,3);
+  `);
+  assert.equal((await run(first, fail)).failed, 3);
+  sqlite.exec(`
+    INSERT INTO activity_events SELECT id,'10:20',name,event_date FROM projects;
+    INSERT INTO activity_albums SELECT id,id,0,NULL FROM projects;
+  `);
+  assert.equal((await run(first + 5 * 60000, fail)).searched, 0);
+  sqlite.exec('UPDATE activity_albums SET detached=1');
+  const retry = sqlite.prepare('SELECT MAX(next_run) AS due FROM activity_web_polls').get().due;
+  assert.equal((await run(retry, fail)).failed, 3);
+  sqlite.exec(`
+    INSERT INTO projects VALUES (4,'蓝鲸保护交流日','2026-06-04','','2026-06-01',10,20,NULL);
+    INSERT INTO photos(id,project_id) VALUES (4,4);
+  `);
+  const search = t.mock.fn(async () => []);
+  assert.equal((await run(retry, search)).searched, 1);
+  sqlite.exec('UPDATE activity_albums SET detached=0');
+  assert.equal((await run(retry + 12 * hour - 1, search)).searched, 0);
+  assert.equal((await run(retry + 12 * hour, search)).searched, 1);
+  assert.match(search.mock.calls[1].arguments[0], /蓝鲸保护交流日/);
+
+  const { due } = sqlite.prepare('SELECT next_run AS due FROM activity_web_polls WHERE project_id=1 AND event_id=0').get();
+  const jobs = now => targets(db, '10:20', settings, { projectId: 1, now, limit: 3 });
+  assert.deepEqual(await jobs(due - 1), []);
+  const [resumed] = await jobs(due);
+  assert.equal(resumed.due, true);
+  assert.equal(resumed.failures, 2);
+});
+
 test('new albums run immediately, then wait at least 12h even with legacy deadlines', activityDbTest, async () => {
   const scopes = scopesFor(config);
   await sandbox(async pool => {

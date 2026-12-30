@@ -72,7 +72,10 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
     WHERE ${photoScope} ORDER BY p.id DESC LIMIT 1`;
   const baseApplies = '(w.fingerprint IS NULL OR w.fingerprint=base.fingerprint)';
   const latestSuccess = `GREATEST(COALESCE(w.last_success,0),COALESCE(CASE WHEN ${baseApplies} THEN base.last_success END,0))`;
-  const baseNewer = `(${baseApplies} AND (w.fingerprint IS NULL OR base.last_success>w.last_success))`;
+  // Match pollState before LIMIT so a retry deferred while detached cannot crowd out due jobs.
+  const laterBaseRetry = `(base.last_success=w.last_success AND base.failures>0
+    AND base.failures<${ATTEMPT_PENDING} AND base.next_run>w.next_run)`;
+  const baseNewer = `(${baseApplies} AND (w.fingerprint IS NULL OR base.last_success>w.last_success OR ${laterBaseRetry}))`;
   const paidCursor = `COALESCE(CASE WHEN ${baseNewer} THEN base.last_photo END,w.last_photo,base.last_photo,0)`;
   // Scan only eligible photos of the indexed project and optional section.
   // The signature is order-independent and needs neither sorting nor image reads.
