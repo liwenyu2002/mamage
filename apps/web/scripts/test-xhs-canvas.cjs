@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { readFileSync } = require('node:fs');
+const { registerHooks } = require('node:module');
 const { join } = require('node:path');
 
 const source = readFileSync(join(__dirname, '../src/utils/xhsCardCanvas.js'), 'utf8');
@@ -231,6 +232,73 @@ test('混排长稿自动分页后可原样回填，重编辑续页加入标题�
     const [edited] = paginateXhsCard({ ...pages[1], ...change });
     assert.equal(Object.hasOwn(edited, 'continuationOf'), false);
     assert.equal(pages[1].continuationOf, pages[0].id);
+  }
+});
+
+test('无照片长图卡转稿时，笔记已有上午场仍保留续页下午场的相同地点', async () => {
+  const { paginateXhsCard } = await engine;
+  const { xhsManuscriptText } = await import('../src/utils/xhsCardText.mjs');
+  const morning = ['上午场', '地点：报告厅', ...Array.from({ length: 20 }, (_, i) => '第' + (i + 1) + '组签到')].join('\n');
+  const body = morning + '\n\n下午场\n地点：报告厅';
+  const pages = paginateXhsCard(card({ body }));
+  assert.ok(pages.length > 1);
+  assert.equal(xhsManuscriptText(pages, pages[0].title, morning).body, body);
+  assert.equal(xhsManuscriptText(pages, pages[0].title, body).body, body);
+});
+
+test('三张独立文字卡共用地点，笔记已写前两场时只补第三场', async () => {
+  const { xhsManuscriptText } = await import('../src/utils/xhsCardText.mjs');
+  const pages = ['上午场', '下午场', '晚场'].map((title, i) => card({ id: 'session-' + i, title, body: '地点：报告厅' }));
+  const note = '上午场\n地点：报告厅\n\n下午场\n地点：报告厅';
+  assert.equal(xhsManuscriptText(pages, '开放日', note).body, note + '\n\n晚场\n地点：报告厅');
+});
+
+test('长图卡中只摘中间一场，跨页拼回后按连续文字去重，前后场次不串行', async () => {
+  const { paginateXhsCard } = await engine;
+  const { xhsManuscriptText } = await import('../src/utils/xhsCardText.mjs');
+  const morning = '上午场\n地点：报告厅\n' + '请按组签到。'.repeat(100);
+  const afternoon = '下午场\n地点：报告厅';
+  const evening = '晚场\n地点：操场';
+  const pages = paginateXhsCard(card({ body: [morning, afternoon, evening].join('\r\n\r\n') }));
+  assert.ok(pages.length > 1);
+  assert.equal(xhsManuscriptText(pages, pages[0].title, afternoon).body, [afternoon, morning, evening].join('\n\n'));
+  const selected = [morning, evening].join('\n\n');
+  assert.equal(xhsManuscriptText(pages, pages[0].title, selected).body, selected + '\n\n' + afternoon);
+});
+
+test('只摘场次名称或只摘地点时，不拆散独立场次的标题和地点', async () => {
+  const { xhsManuscriptText } = await import('../src/utils/xhsCardText.mjs');
+  const pages = ['上午场', '晚场'].map((title, i) => card({ id: 's' + i, title, body: '地点：报告厅' }));
+  const schedule = '上午场\n地点：报告厅\n\n晚场\n地点：报告厅';
+  for (const note of ['晚场', '地点：报告厅']) {
+    assert.equal(xhsManuscriptText(pages, '开放日', note).body, note + '\n\n' + schedule);
+  }
+  assert.equal(xhsManuscriptText(pages, '晚场', '').body, schedule);
+  assert.equal(xhsManuscriptText(pages, '晚场', '地点：报告厅').body, '地点：报告厅\n\n上午场\n地点：报告厅');
+});
+
+test('笔记只摘晚场时，文章、社交稿和视频转稿都保留上午场与下午场各自的地点', async t => {
+  const hooks = registerHooks({
+    resolve(name, context, next) {
+      return next(context.parentURL?.includes('/src/') && /^\.\.?\/[\w/]+$/.test(name) ? name + '.js' : name, context);
+    },
+  });
+  t.after(() => hooks.deregister());
+  const { prepareTransfer } = require('../src/utils/manuscriptHandoff.js');
+  const { socialNote } = require('../src/utils/socialNote.js');
+  const source = 'xiaohongshu';
+  const xhsPages = ['上午场', '下午场', '晚场'].map((title, i) => card({
+    id: 'session-' + i, title, body: i === 1 ? '地点：操场' : '地点：报告厅',
+  }));
+  const content = { title: '开放日', markdownText: '晚场\n地点：报告厅', extra: { plainBody: true, xhsPages } };
+  const note = socialNote(content, source, []);
+  const result = prepareTransfer({ source, content, note, photos: [], open: true });
+  const expected = '晚场\n地点：报告厅\n\n上午场\n地点：报告厅\n\n下午场\n地点：操场';
+  for (const target of ['article', 'social', 'video']) {
+    await t.test(target, () => {
+      assert.equal(result[target].draft.text, expected);
+      if (target !== 'video') assert.equal(result[target].draft.markdown, expected);
+    });
   }
 });
 

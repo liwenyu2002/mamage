@@ -72,20 +72,69 @@ export function xhsNoteText(pages) {
   return { title, text };
 }
 
+// Match complete consecutive lines. Keep the two sides separate so removing
+// a session cannot create a new match between previously unrelated lines.
+function splitAround(text, excerpt) {
+  const at = ('\n' + text + '\n').indexOf('\n' + excerpt + '\n');
+  if (at < 0) return null;
+  return [text.slice(0, at).trim(), text.slice(at + excerpt.length).trim()].filter(Boolean);
+}
+
+function takeBlock(excerpts, block) {
+  for (const [i, excerpt] of excerpts.entries()) {
+    const rest = splitAround(excerpt, block);
+    if (!rest) continue;
+    excerpts.splice(i, 1, ...rest);
+    return true;
+  }
+  return false;
+}
+
 function cardBlocks(pages, title, body) {
   const cards = cardRuns(pages).map(card => ({ title: plain(card.title), body: plain(card.body) }));
-  const copy = new Set([title, ...body.split('\n').map(line => line.trim())]);
-  // Automatic pagination can split a paragraph in the middle of a sentence.
+  // Older drafts can split a sentence across unlinked, untitled continuations.
   const compact = text => text.replace(/\s+/g, '');
-  const repeatsBody = body && compact(cards.map(card => card.body).join('')) === compact(body);
-  const blocks = [];
+  const repeatsBody = body && cards.length > 1 && cards.slice(1).every(card => !card.title) &&
+    compact(cards.map(card => card.body).join('')) === compact(body);
+  const excerpts = body ? [body] : [];
+  const pending = [];
   for (const card of cards) {
-    const heading = copy.has(card.title) ? '' : card.title;
-    // Keep shared details such as a venue on two different activity cards.
-    const text = repeatsBody ? '' : card.body.split('\n')
-      .filter(line => !line.trim() || (!copy.has(line.trim()) && line.trim() !== card.title))
-      .join('\n').trim();
-    const block = [heading, text].filter(Boolean).join('\n');
+    let text = card.body;
+    if (repeatsBody || text === card.title) text = '';
+    else if (text.startsWith(card.title + '\n')) text = text.slice(card.title.length).trimStart();
+    const block = [card.title, text].filter(Boolean).join('\n');
+    if (!block) continue;
+
+    // Match the heading and details together before considering excerpts
+    // inside longer cards. Two sessions can have exactly the same venue.
+    if (!takeBlock(excerpts, block)) pending.push({ heading: card.title, text, first: card === cards[0] });
+  }
+
+  const blocks = [];
+  for (let { heading, text, first } of pending) {
+    // The cover can share the note's opening lines. A later heading needs
+    // its own matching details before it can stand on the note title alone.
+    const sharedTitle = heading && heading === title && (first || !text || excerpts.includes(text));
+    if (sharedTitle) title = '';
+    for (const [i, excerpt] of excerpts.entries()) {
+      if (!excerpt.includes('\n') && !(sharedTitle && text.startsWith(excerpt))) continue;
+      const rest = splitAround(text, excerpt);
+      if (!rest || (!rest.length && heading && !sharedTitle)) continue;
+      text = rest.join('\n\n');
+      excerpts.splice(i, 1);
+      break;
+    }
+    // A note may quote nonadjacent sessions from the same long card.
+    // Keep the author's paragraph breaks between the remaining sessions.
+    if (excerpts.length && text.includes('\n\n')) {
+      const parts = text.split(/(\n{2,})/);
+      text = '';
+      for (let i = 0; i < parts.length; i += 2) {
+        if (parts[i].includes('\n') && takeBlock(excerpts, parts[i])) continue;
+        text += (text ? parts[i - 1] : '') + parts[i];
+      }
+    }
+    const block = [sharedTitle ? '' : heading, text].filter(Boolean).join('\n');
     if (block) blocks.push(block);
   }
   return blocks.join('\n\n');

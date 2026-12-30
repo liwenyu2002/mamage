@@ -17,7 +17,8 @@ const EMPTY_MANUSCRIPTS = [];
 const statusLabels = { pending: '等待生成', running: '生成中', failed: '生成失败' };
 
 function isWechatContentDraft({ draft }) {
-  if (!hasNewsDraft(draft)) return false;
+  // A failed photo check leaves a photo-only draft with just its retry references.
+  if (!hasNewsDraft(draft) && !recoveryPhotoReferences(draft?.photoRecovery?.retry).length) return false;
   // Keep other channels out of the WeChat library and its delete actions.
   const channel = draft.selectedChannels?.[0] || draft.activeChannelKey;
   return channel ? channel === WECHAT : !Object.keys(draft.channelContent || {}).length || !!draft.channelContent?.[WECHAT];

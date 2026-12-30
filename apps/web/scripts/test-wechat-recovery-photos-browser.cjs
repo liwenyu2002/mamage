@@ -44,11 +44,44 @@ async function bundle() {
     files: new Map(output.map(file => ['/' + file.fileName, file])) };
 }
 
+async function verifyPhotoOnlyDraft(page) {
+  const key = 'wechat-recovery-fixture:article:photos';
+  const photos = [12, 10].map(id => ({ id, projectId: 71, url: `/old/${id}.jpg` }));
+  const checks = [];
+  await page.route(origin + '/api/photos/station-items', route => {
+    checks.push(route.request().postDataJSON().photoIds);
+    if (checks.length === 1) return route.fulfill({ status: 503, json: {} });
+    return route.fulfill({ json: { items: [10, 12].map(id => ({ id, projectId: 71, url: `/fresh/${id}.jpg` })) } });
+  });
+  await page.evaluate(({ key, photos }) => {
+    localStorage.setItem(key, JSON.stringify({ selectedChannels: ['wechat_article'], selectedPhotos: photos }));
+  }, { key, photos });
+  await page.reload();
+  const local = page.getByRole('button', { name: '无标题推文' });
+  await local.click();
+  await page.waitForFunction(() => window.recovered);
+  assert.deepEqual(await page.evaluate(() => window.recovered.selectedPhotos), []);
+  // Persist the recovery handoff and reopen the library before retrying.
+  await page.evaluate(key => {
+    localStorage.setItem(key, JSON.stringify(window.recovered));
+    localStorage.setItem(key + '-empty', JSON.stringify({ ...window.recovered, photoRecovery: { retry: [] } }));
+    localStorage.setItem(key + '-news', JSON.stringify({ ...window.recovered, selectedChannels: ['press_release'] }));
+  }, key);
+  await page.reload();
+  await page.getByRole('button', { name: '恢复照片测试' }).waitFor();
+  assert.equal(await local.count(), 1, '核对暂时失败后应保留纯配图稿，排除空稿和其他渠道');
+  await local.click();
+  await page.waitForFunction(() => window.recovered);
+  assert.deepEqual(checks, [[12, 10], [12, 10]]);
+  assert.deepEqual(await page.evaluate(() => window.recovered.selectedPhotos.map(photo => photo.url)),
+    ['/fresh/12.jpg', '/fresh/10.jpg']);
+}
+
 async function main() {
   const app = await bundle();
   const browser = await chromium.launch();
   try {
-    for (const scenario of ['partial', 'forbidden', 'retry']) {
+    for (const scenario of ['local', 'partial', 'forbidden', 'retry']) {
       const page = await browser.newPage();
       page.setDefaultTimeout(8000);
       const calls = [];
@@ -76,6 +109,11 @@ async function main() {
         return route.abort();
       });
       await page.goto(origin);
+      if (scenario === 'local') {
+        await verifyPhotoOnlyDraft(page);
+        await page.close();
+        continue;
+      }
       const recover = page.getByRole('button', { name: '恢复照片测试' });
       const warning = page.getByRole('status').getByText('部分照片暂不可读，稿件文字仍可恢复');
       if (scenario === 'retry') {
@@ -100,7 +138,7 @@ async function main() {
       assert.ok(draft.selectedPhotos.every(photo => photo.createdAt === createdAt && photo.captureTime === '2026-09-09 10:11:12'));
       await page.close();
     }
-    console.log('通过：30 张照片单次请求、原序与时间、部分或整批不可读、交接写失败后可重试');
+    console.log('通过：纯配图草稿重开重试、30 张照片单次请求、原序与时间、部分或整批不可读、交接写失败后可重试');
   } finally {
     await browser.close();
   }
