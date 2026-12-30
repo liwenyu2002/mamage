@@ -66,7 +66,7 @@ function targetOptions(env = process.env) {
   if (!/^[a-zA-Z0-9_.@-]+$/.test(host) || ![namespace, release].every(s => /^[a-z][a-z0-9-]{0,45}$/.test(s))) throw Error('Invalid deployment target');
   const school = isSchoolTarget({profile});
   const base = env.MAMAGE_COMPAT_BASE_IMAGE || (school && env.MAMAGE_COMPAT_BUILD !== '0'
-    ? 'sha256:a7012ccef69858d6673ac4aea60dc9875a9977feb19fb1f266708d4552520961' : '');
+    ? 'sha256:eaf8ba597699feb710a2464f7bee9de4ae89821288814067ee9acc8123b0e301' : '');
   const webBase = env.MAMAGE_WEB_BASE_IMAGE || (school
     ? 'sha256:8540b614e2762c815863424829d8b1953e19f5ad68647e946ed3cf7c2150752f' : '');
   if ([base, webBase].some(value => value && !pinnedImage.test(value))) throw Error('Build base must be digest-pinned');
@@ -137,8 +137,12 @@ function webArtifact(sha, runId) {
 }
 
 function releasePreflight(target, ssh, read) {
+  const { releaseDirectories } = require('./release-attempts.cjs');
   ssh(`set -eu
     test ! -e ~/mamage-deploy/kubernetes-release.lock || { echo "Release lock present"; exit 1; }
+    if test -x ~/.local/bin/node; then
+      ~/.local/bin/node -e ${quote('(' + releaseDirectories.toString() + ')(require("node:os").homedir())')}
+    fi
     sudo -n k3s kubectl -n ${target.namespace} get deployment ${releaseName(target.release)}-api ${releaseName(target.release)}-web
     ${[target.base,target.webBase].filter(Boolean).map(id=>'sudo -n docker image inspect --format \'{{.Id}}\' '+quote(id)).join('\n')}
   `);
@@ -164,19 +168,24 @@ function releaseSpacePreflight(target, read, input) {
 }
 
 function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
-  const { registerUploadStage } = require('./release-attempts.cjs');
+  const { registerUploadStage, releaseDirectories } = require('./release-attempts.cjs');
   const { stagingReserve } = require('./deploy-kubernetes-capacity.cjs');
   if (!/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/.test(stageId) || !/^[a-f0-9]{64}$/.test(web.hash) ||
       ![budget.payload, budget.entries].every(n => Number.isSafeInteger(n) && n > 0)) throw Error('Invalid source upload');
   const location = `stage="$HOME/mamage-releases/${stageId}"; source="$stage/source"`;
   try {
-    ssh(`set -eu; umask 077; ~/.local/bin/node -e ${quote('(' + registerUploadStage.toString() + ')(process.argv[1])')} ${quote(stageId)}
+    const bootstrap = releaseDirectories.toString() + '\n(' + registerUploadStage.toString() + ')(process.argv[1])';
+    ssh(`set -eu; umask 077; ~/.local/bin/node -e ${quote(bootstrap)} ${quote(stageId)}
       ${location}
+      if command -v setfacl >/dev/null; then setfacl -k "$stage" "$source"; fi
       block=$(stat -f -c '%S' -- "$source")
       free=$(df -B1 --output=avail -- "$source" | tail -1)
       need=$((${budget.payload} + 2 * block * ${budget.entries} + ${stagingReserve}))
       test "$free" -ge "$need" || { echo "Source and Web staging peak: need $need bytes, have $free" >&2; exit 1; }`);
-    ssh(`set -eu; umask 077; ${location}; tar -xf - -C "$source"`,archive);
+    // Keep both parents private, but allow non-root Docker build steps to read
+    // the source after COPY. The storage budget still uses uncompressed bytes.
+    ssh(`set -eu; umask 022; ${location}; tar --no-same-owner --no-same-permissions -xzf - -C "$source"`,
+      require('node:zlib').gzipSync(archive, {level:3}));
     ssh(`set -eu; umask 077; ${location}; cd "$source"; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
     if (values) ssh(`set -eu; umask 077; ${location}; dd of="$stage/release-values.private.json" status=none`,values);
   } catch {

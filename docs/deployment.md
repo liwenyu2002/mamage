@@ -18,6 +18,21 @@
 - `npm run release:preflight` 通过 SSH 只读检查发布锁、空间、部署状态和固定基础镜像，并列出 API、Web 的现有副本数与所需 guard 数。旧 worker 兼容性在正式发布的远端阶段检查。
 - `npm run deploy` 从干净主线发布整个版本。需要 Git、可访问仓库及 Actions 的 gh、SSH 和 Node.js。已推送两端时可用 `-- --skip-push`，仍会检查远端和 CI。`-- --verify-only` 验证已推送的版本与构建产物，也会通过 SSH 做主机预检。
 
+### 学校发布目录权限
+
+已装发布用 Node 的主机会在预检时检查账号主目录及三个发布目录的属主、链接和写权限。上传登记及服务端认领会复查。源码压缩传输，按解压后大小预留空间，仅在本次私有目录内按普通源码权限解包，私有覆盖文件保持 `0600`。异常上传可用 `npm run release:plan-failed` 查看，命令不清理文件。
+
+若三个目录均因共享 ACL 呈现 `0770`，经授权可在发布前临时收紧这三个目录的 ACL 掩码。此操作会暂停其他账号对目录顶层的写入。先完成 CI 再开窗口。正常独占目录无需此步骤。可在独立临时目录运行 `bash scripts/test-school-release-window.sh` 演练，要求 Linux 支持 POSIX ACL。
+
+```bash
+ssh ubuntu@10.1.131.37 'bash -s -- open' < scripts/school-release-window.sh
+npm run release:preflight && npm run deploy -- --skip-push
+# 发布成功或失败后均需关闭，连接中断时先核对服务端锁和发布回执。
+ssh ubuntu@10.1.131.37 'bash -s -- close' < scripts/school-release-window.sh
+```
+
+窗口仅改变三个目录本身的访问掩码，不修改历史文件、默认 ACL 和主目录权限。关闭时复核设备号、目录编号和完整 ACL。若锁仍存在或权限被其他人修改，保留 `~/.mamage-release-window` 内的原始记录供核对，先处理冲突再恢复。不要删除正在使用的锁。
+
 首次跨越 009、011 时按[维护窗口流程](maintenance-release-preflight.md#从候选构建到恢复流量)操作。先验证整包候选和备份，暂停写入，排空并挡住旧 worker 重启；在停写状态验证切换备份后才执行迁移。复核完成后用同一对镜像摘要启动新 API/Web，再恢复写入。
 
 首次跨越 010 或 012 时按同一预检页完成对应写入交接。只涉及 010 或 012 时可限定在照片上传或阅读副本写入范围。013 是在线索引，可单独执行并核验后走普通全量发布。

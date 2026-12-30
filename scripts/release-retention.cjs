@@ -328,6 +328,7 @@ function maintain(options, apply = false) {
 }
 if (require.main === module) {
   const options = require('./deploy-kubernetes.cjs').targetOptions();
+  require('./release-attempts.cjs').releaseDirectories(os.homedir());
   const lock = path.join(os.homedir(),'mamage-deploy/kubernetes-release.lock');
   const apply = process.argv[2]==='--apply';
   const drill = process.argv[2]==='--restore';

@@ -11,7 +11,7 @@ const { containerdTargets, dockerConfig, verifyContainerdConfig } = require('./r
 const { imageStorage, checkImageImport, checkWebAssets, storageBudget, assertStorageBudget } = require('./release-capacity.cjs');
 const { planBuildBudget, assertBuildBudget } = require('./release-build-budget.cjs');
 const { resolveBuildBase, snapshotReservation } = require('./deploy-kubernetes-capacity.cjs');
-const { buildOutput, recordImportStart, failedAttempts, claimUploadStage } = require('./release-attempts.cjs');
+const { buildOutput, recordImportStart, failedAttempts, claimUploadStage, releaseDirectories } = require('./release-attempts.cjs');
 const { assertNoTransitionGuards, releaseCapacity, trafficLabel, verifiedApiLabel, releaseName,
   isSchoolTarget, assertSchoolBases } = require('./deploy-kubernetes.cjs');
 
@@ -700,6 +700,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
   if (offline) assert.match(options.base, /^sha256:[a-f0-9]{64}$/, 'School API base must be the preflight Docker config ID');
   const root = path.resolve(__dirname, '..'), home = os.homedir();
   const stageId = options.stageId;
+  releaseDirectories(home);
   const valuesDirectory = stageId === undefined ? root : stagedSourceParent({ root, home, sha, stageId });
   let archive = path.join(home, 'mamage-deploy/releases', sha + '-' + Date.now());
   const lock = path.join(home, 'mamage-deploy/kubernetes-release.lock');

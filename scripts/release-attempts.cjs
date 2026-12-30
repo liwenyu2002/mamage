@@ -20,22 +20,35 @@ function marker(file) {
   catch { return null; }
 }
 
-// Executed by the remote Node bootstrap before either archive is transferred.
-function registerUploadStage(stageId) {
+// Also sent to the remote Node bootstrap. Keep both functions self-contained.
+function releaseDirectories(home, create = false) {
   const assert = require('node:assert/strict');
   const fs = require('node:fs');
   const path = require('node:path');
-  const home = require('node:os').homedir();
-  assert.match(stageId, /^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/);
   const deploy = path.join(home, 'mamage-deploy');
   const releases = path.join(deploy, 'releases');
   const stages = path.join(home, 'mamage-releases');
   for (const dir of [home, deploy, releases, stages]) {
-    if (dir !== home) fs.mkdirSync(dir, {recursive:true, mode:0o700});
-    const stat = fs.lstatSync(dir);
+    let stat = fs.lstatSync(dir, {throwIfNoEntry:false});
+    if (!stat && dir !== home) {
+      if (!create) continue;
+      fs.mkdirSync(dir, {mode:0o700});
+      stat = fs.lstatSync(dir);
+    }
+    assert.ok(stat, 'Missing release home');
     assert.ok(stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o022) &&
-      fs.realpathSync(dir) === dir, 'Unsafe release staging directory');
+      fs.realpathSync(dir) === dir, 'Unsafe release staging directory ' + dir +
+        ' (uid=' + stat.uid + ', mode=0' + (stat.mode & 0o777).toString(8) + '). Check owner, links and ACL mask.');
   }
+  return {releases, stages};
+}
+
+function registerUploadStage(stageId) {
+  const assert = require('node:assert/strict');
+  const fs = require('node:fs');
+  const path = require('node:path');
+  assert.match(stageId, /^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/);
+  const {releases, stages} = releaseDirectories(require('node:os').homedir(), true);
   const archive = path.join(releases, stageId.slice(0, 54));
   const parent = path.join(stages, stageId);
   const source = path.join(parent, 'source');
@@ -59,6 +72,7 @@ function registerUploadStage(stageId) {
 
 function claimUploadStage(home, stageId, source) {
   assert.match(stageId, stagePattern);
+  releaseDirectories(home);
   const archive = path.join(home, 'mamage-deploy', 'releases', stageId.slice(0, 54));
   assert.ok(owned(archive,true) && fs.realpathSync(archive) === archive, 'Unsafe upload archive');
   const attempt = {archive, sha:stageId.slice(0,40)};
@@ -239,4 +253,4 @@ function failedBuildPlan(root, home, run) {
   return report;
 }
 
-module.exports = { registerUploadStage, claimUploadStage, buildOutput, recordImportStart, failedAttempts, failedBuildPlan };
+module.exports = { releaseDirectories, registerUploadStage, claimUploadStage, buildOutput, recordImportStart, failedAttempts, failedBuildPlan };

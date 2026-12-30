@@ -435,6 +435,33 @@ test('source cleanup refuses a mismatched stage, marker or symlinked source dire
   assert.ok(fs.existsSync(path.join(unrelated, 'release-web/index.html')));
 });
 
+test('school window restores the exact Linux ACL and refuses concurrent edits', t => {
+  if (process.platform !== 'linux' || require('node:child_process').spawnSync('setfacl', ['--version']).status !== 0)
+    return t.skip('Requires Linux POSIX ACL tools');
+  execFileSync('bash', [path.join(__dirname, 'test-school-release-window.sh')]);
+});
+
+test('release paths are checked before transfer without provisioning or changing permissions', t => {
+  const { releaseDirectories } = require('./release-attempts.cjs');
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-roots-'));
+  t.after(() => fs.rmSync(home, {recursive:true,force:true}));
+  releaseDirectories(home);
+  assert.deepEqual(fs.readdirSync(home), []);
+  const roots = [home, path.join(home,'mamage-deploy'), path.join(home,'mamage-deploy/releases'), path.join(home,'mamage-releases')];
+  releaseDirectories(home, true);
+  for (const dir of roots) {
+    fs.chmodSync(dir, 0o770);
+    assert.throws(() => releaseDirectories(home), e => e.message.includes(dir) && e.message.includes('0770'));
+    assert.equal(fs.statSync(dir).mode & 0o777, 0o770);
+    fs.chmodSync(dir, 0o750);
+  }
+  releaseDirectories(home);
+  fs.rmdirSync(roots[3]);
+  fs.symlinkSync(roots[1], roots[3]);
+  assert.throws(() => releaseDirectories(home), /Unsafe release/);
+  assert.equal(require('../package.json').scripts['release:plan-failed'], 'node scripts/release-admin.cjs plan-failed');
+});
+
 test('upload failures record verified remnants before any build and check peak space before transfer', async t => {
   const { uploadReleaseStage } = require('./deploy-kubernetes.cjs');
   const { uploadBudget } = require('./release-build-budget.cjs');
@@ -451,6 +478,7 @@ test('upload failures record verified remnants before any build and check peak s
   const fixture = path.join(home,'fixture');
   fs.mkdirSync(fixture);
   fs.writeFileSync(path.join(fixture,'index.html'), 'test homepage');
+  fs.chmodSync(path.join(fixture,'index.html'), 0o644);
   const archive = execFileSync('tar', ['-C',fixture,'-cf','-','index.html']);
   const compressed = execFileSync('tar', ['-C',fixture,'-czf','-','index.html']);
   const web = {bytes:compressed, hash:createHash('sha256').update(compressed).digest('hex')};
@@ -479,6 +507,9 @@ test('upload failures record verified remnants before any build and check peak s
     const upload = () => uploadReleaseStage(ssh,{stageId,archive,web,values,budget});
     if (scenario === 'ready') {
       upload();
+      assert.equal(fs.statSync(source).mode & 0o777, 0o700);
+      assert.equal(fs.statSync(path.join(source,'index.html')).mode & 0o777, 0o644);
+      assert.equal(fs.statSync(path.join(stage,'release-values.private.json')).mode & 0o777, 0o600);
       assert.equal(claimUploadStage(home,stageId,source),registered);
       assert.throws(() => claimUploadStage(home,stageId,source), {code:'EEXIST'});
       assert.equal(inventory().manualReview.find(row => row.archive === registered).reason,'release stopped before build');
@@ -806,7 +837,7 @@ function rolloutFixture(replicaCounts = {api:1,web:1}, {apiMax, nodes = ['fixtur
 const apiGuard = 'school-mamage-api-release-aaaaaaaa';
 const webGuard = 'school-mamage-web-release-aaaaaaaa';
 test('release preflight blocks a previous guard already labeled for traffic before any build or switch', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-preflight-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-preflight-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   t.mock.method(os, 'homedir', () => home);
   const oldGuard = {
@@ -824,7 +855,7 @@ test('release preflight blocks a previous guard already labeled for traffic befo
 });
 
 test('remote main blocks a pre-014 worker before ledger, Docker, Helm or guard changes', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-worker-gate-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-worker-gate-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   t.mock.method(os, 'homedir', () => home);
   const {deployment,pods} = runningApiFixture();
@@ -852,7 +883,7 @@ test('remote main blocks a pre-014 worker before ledger, Docker, Helm or guard c
 });
 
 test('remote main rejects a redirected candidate database before building or starting guards', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-db-gate-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-db-gate-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   t.mock.method(os, 'homedir', () => home);
   const {deployment,pods} = runningApiFixture();
@@ -1127,13 +1158,13 @@ test('same-commit retries use different image and intermediate tags even in the 
 });
 
 test('an archive timestamp collision preserves the prior evidence and releases the lock', async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-release-collision-'));
+  const home = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'mamage-release-collision-'));
   t.after(() => fs.rmSync(home,{recursive:true,force:true}));
   t.mock.method(os, 'homedir', () => home);
   t.mock.method(Date, 'now', () => 1700000000000);
   const sha = 'a'.repeat(40);
   const archive = path.join(home,'mamage-deploy','releases',sha+'-1700000000000');
-  fs.mkdirSync(archive,{recursive:true});
+  fs.mkdirSync(archive,{recursive:true,mode:0o700});
   fs.writeFileSync(path.join(archive,'receipt.json'),'prior-receipt');
   const execute = t.mock.method(require('node:child_process'), 'execFileSync', () => assert.fail('No external commands expected'));
   await assert.rejects(main(sha,{profile:'custom',namespace:'fixture',release:'school',runId:1,webSHA256:'0'.repeat(64)}), {code:'EEXIST'});
