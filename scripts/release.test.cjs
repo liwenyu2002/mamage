@@ -179,3 +179,28 @@ test('a failure to restore a window must retain the original failure', async () 
   const {run} = schoolFixture('close',false,{upload(){throw Error('interrupted upload');}});
   await assert.rejects(run(),/interrupted upload[\s\S]*fixture close[\s\S]*mamage-release-window/);
 });
+
+test('hangup cancels the next operation and still closes the owned window', async () => {
+  const count = process.listenerCount('SIGHUP');
+  const {run,calls} = schoolFixture(null,false,{
+    preflight() {process.emit('SIGHUP','SIGHUP');return {};},
+  });
+  await assert.rejects(run(),/SIGHUP/);
+  assert.deepEqual(calls,['ci','open','close']);
+  assert.equal(process.listenerCount('SIGHUP'),count);
+});
+
+test('a late signal cannot turn into a successful release after cleanup', async () => {
+  for (const phase of ['current','proof','close']) {
+    const signal = phase === 'close' ? 'SIGINT' : 'SIGTERM';
+    const {run,calls} = schoolFixture(null,phase === 'current',{
+      log(line) {
+        // Like an OS signal queued during a synchronous subprocess.
+        if (line === '[release] ' + phase) setImmediate(()=>process.emit(signal,signal));
+      },
+    });
+    await assert.rejects(run(),new RegExp(signal));
+    assert.equal(calls.filter(x=>x==='close').length,1);
+    assert.equal(calls.filter(x=>x==='rollout').length,phase === 'current' ? 0 : 1);
+  }
+});

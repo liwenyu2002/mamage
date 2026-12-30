@@ -1,4 +1,5 @@
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawn } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -35,8 +36,40 @@ function mainWorktree(root) {
   }
 }
 
-async function release(root, argv, publish = (cwd,sha) =>
-  require(path.join(cwd,'scripts/deploy-kubernetes.cjs')).deploy([],sha)) {
+// CI polling blocks the event loop. Keep the owner of a temporary main
+// responsive to signals, and wait for the publisher's ACL cleanup before removal.
+function temporaryPublisher() {
+  let child, interrupted;
+  const forward = signal => {
+    interrupted ||= signal;
+    child?.kill(signal);
+  };
+  const signals = ['SIGINT','SIGTERM','SIGHUP'];
+  for (const signal of signals) process.on(signal,forward);
+  return {
+    dispose() {
+      for (const signal of signals) process.off(signal,forward);
+    },
+    async publish(script,sha) {
+      // Drain signals queued during synchronous worktree setup before publishing.
+      await require('node:timers/promises').setImmediate();
+      if (interrupted) throw Error('发布中断 ' + interrupted);
+      const entry = `require(process.argv[1]).deploy([],process.argv[2]).then(
+        result => process.send({result}), error => process.send({error:error.message})
+      )`;
+      child = spawn(process.execPath,['-e',entry,script,sha],{stdio:['inherit','inherit','inherit','ipc']});
+      let reply;
+      child.once('message',message=>{ reply = message; });
+      const [code,signal] = await once(child,'close');
+      if (signal) throw Error('发布中断 ' + signal);
+      if (code || !reply?.result) throw Error(reply?.error || '发布进程异常退出，请核对回执。');
+      if (interrupted) throw Error('发布中断 ' + interrupted + '，请先核对回执。');
+      return reply.result;
+    },
+  };
+}
+
+async function release(root, argv, publish) {
   rejectNpmFlags();
   const plan = argv.length === 0 || (argv.length === 1 && argv[0] === '--plan');
   if (!plan && !(argv[0] === '--production' && (argv.length === 1 ||
@@ -63,6 +96,7 @@ async function release(root, argv, publish = (cwd,sha) =>
   // Never switch, stash or commit the developer's working tree.
   const temp = main ? null : fs.mkdtempSync(path.join(os.tmpdir(),'mamage-main-'));
   const cwd = main || path.join(temp,'main');
+  const publisher = temp && !publish ? temporaryPublisher() : null;
   let attached = false;
   try {
     if (temp) {
@@ -74,10 +108,14 @@ async function release(root, argv, publish = (cwd,sha) =>
     if (!stable(previous)) throw Error('发布准备期间 main 已发生变化。');
     if (previous !== sha) git(cwd,'merge','--ff-only','--no-overwrite-ignore',sha);
     if (!stable(sha)) throw Error('main 与待发布版本不一致。');
-    return await publish(cwd,sha);
+    if (publish) return await publish(cwd,sha);
+    const script = path.join(cwd,'scripts/deploy-kubernetes.cjs');
+    return publisher ? await publisher.publish(script,sha) : await require(script).deploy([],sha);
   } finally {
-    if (attached) git(root,'worktree','remove',cwd);
-    if (temp && !fs.readdirSync(temp).length) fs.rmdirSync(temp);
+    try {
+      if (attached) git(root,'worktree','remove',cwd);
+      if (temp && !fs.readdirSync(temp).length) fs.rmdirSync(temp);
+    } finally { publisher?.dispose(); }
   }
 }
 

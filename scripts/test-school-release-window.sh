@@ -195,4 +195,30 @@ reject auto-close "$token"
 cmp restricted <(acl)
 expect closed auto-close "$other"
 unchanged
+# Simulate interruption after setfacl restored every mask but before cleanup.
+expect opened auto-open "$token"
+(
+  setfacl() { command setfacl "$@"; kill -TERM "$BASHPID"; }
+  export -f setfacl
+  reject auto-close "$token"
+)
+cmp original <(acl)
+reject auto-close "$other"
+reject close
+touch "$lock"
+reject auto-close "$token"
+unlink "$lock"
+setfacl -m d:u:65534:r-x mamage-releases
+reject auto-close "$token"
+setfacl -m d:u:65534:rwx mamage-releases
+(
+  setfacl() { return 1; }
+  export -f setfacl
+  expect closed auto-close "$token"
+)
+expect absent auto-close "$token"
+unchanged
+expect opened auto-open "$other"
+expect closed auto-close "$other"
+unchanged
 echo "Window tests OK"

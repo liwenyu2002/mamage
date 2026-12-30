@@ -129,12 +129,17 @@ case "$action" in
         fail 'Missing or unsafe release window record.'
     done
     verify_snapshot
-    verify_restricted
-    unlocked
-    # Restore releases before its parent becomes writable by collaborators.
-    setfacl -m m::rwx -- "${dirs[@]:1}" "${dirs[0]}"
+    # After an interrupted restore, all three masks may already be writable.
+    # In that case only finish cleanup after matching the full original record.
+    if (( normal != 0 )); then
+      verify_restricted
+      unlocked
+      # Restore releases before its parent becomes writable by collaborators.
+      setfacl -m m::rwx -- "${dirs[@]:1}" "${dirs[0]}"
+    fi
     verify_identity
     acl | cmp -s "$state/before" - || fail 'Could not verify original release ACLs.'
+    unlocked
     remove_window
     if [[ "$action" == auto-close ]]; then
       echo closed

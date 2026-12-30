@@ -28,8 +28,8 @@ async function publishSchool({ sha, values, verifyBuild, ssh, preflight, current
 
   const build = await step('verify',verifyBuild);
   let state, failure;
-  process.on('SIGINT',cancel);
-  process.on('SIGTERM',cancel);
+  const signals = ['SIGINT','SIGTERM','SIGHUP'];
+  for (const signal of signals) process.on(signal,cancel);
   try {
     await step('open',()=>window('open'));
     const checked = await step('preflight',()=>preflight(build));
@@ -52,11 +52,13 @@ async function publishSchool({ sha, values, verifyBuild, ssh, preflight, current
       throw Error([failure?.message,error.message,'请检查远端发布锁和 ~/.mamage-release-window，核实后按文档恢复权限。']
         .filter(Boolean).join('\n'),{cause:error});
     } finally {
-      process.off('SIGINT',cancel);
-      process.off('SIGTERM',cancel);
+      // A signal received during synchronous close is delivered on the next turn.
+      await setImmediate();
+      for (const signal of signals) process.off(signal,cancel);
     }
   }
   if (failure) throw failure;
+  if (interrupted) throw Error('发布中断 ' + interrupted + '，已核验状态 ' + state + '，请先核对回执。');
   const result = {state,sha,ciRun:build.runId,seconds,totalSeconds:(Date.now()-started)/1000};
   log(JSON.stringify(result));
   return result;
