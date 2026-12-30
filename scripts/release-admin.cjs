@@ -15,10 +15,15 @@ if (host!=='ubuntu@10.1.131.37'||namespace!=='mamage'||release!=='school') throw
 const scripts = ['deploy-kubernetes','check-publish','release-retention','release-capacity','release-attempts','verify-release-backup'].map(file=>'scripts/'+file+'.cjs');
 const input = execFileSync('tar',['-cf','-',...scripts,'apps/server/scripts/video-publications-schema.cjs'],
   {cwd:path.resolve(__dirname,'..'),env:{...process.env,COPYFILE_DISABLE:'1'}});
-execFileSync('ssh',['-o','BatchMode=yes','-o','ConnectTimeout=10',host,`set -eu
+const {createReleaseSSH,schoolJump} = require('./release-ssh.cjs');
+const run = (file,args,opts) => execFileSync(file,args,{cwd:path.resolve(__dirname,'..'),stdio:'inherit',...opts});
+const transport = createReleaseSSH(host,run,schoolJump(run));
+try {
+  transport.ssh(`set -eu
 umask 077
 dir=$(mktemp -d)
 trap 'rm -rf -- "$dir"' EXIT
 cd "$dir"
 tar --warning=no-unknown-keyword -xf -
-~/.local/bin/node scripts/${commands[action]}`],{input,stdio:['pipe','inherit','inherit']});
+~/.local/bin/node scripts/${commands[action]}`,input);
+} finally { transport.close(); }

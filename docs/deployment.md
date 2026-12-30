@@ -21,6 +21,19 @@ npm run release:prod
 - 快进后先检查 SSH、发布锁和服务是否可读，通过后仅推送尚未到达目标提交的仓库。脚本等待该提交的主线 Verify 成功，核对容器测试和 Web 产物，再自动处理共享目录、检查存储、上传、备份和切换。正常私有目录不会修改 ACL。脚本只在执行命令时发布，保存代码或提交不会自动更新生产。
 - 结束时查看最后一行 JSON。`deployed` 表示本次发布及回执复核完成。`current` 表示新版回执、CI、基础镜像、配置版本、实际 API/Web 镜像、端点、首页和健康检查均吻合，已省略上传、构建和切换。旧版回执和私有 Helm 覆盖不会命中此优化。各阶段耗时记录在 `seconds` 中。
 
+### 从校外经 Mac mini 发布
+
+当本机不能直达学校服务器时，可用已接入同一 Tailscale 网络且能访问学校内网的 Mac mini 转发 SSH。先核对两台主机的 SSH 主机密钥，并确认本机能够分别以非交互方式登录。将下方的用户名与主机名替换为实际值，每个本地仓库只配置一次。
+
+```bash
+git config --local mamage.schoolJump 'operator@mini.example'
+npm run release:prod
+```
+
+配置保存在本机 Git 仓库中，关联的工作区共享这项设置。预检、发布和维护命令都会使用这台跳板，目标仍是学校服务器。两段 SSH 均严格校验主机，跳板只转发连接，私钥及 SSH agent 不转发。脚本会复用本次连接，失败不会自动切到另一台服务器重试写入。
+
+回到校内可用 `MAMAGE_SCHOOL_JUMP=direct npm run release:prod` 临时直连，或执行 `git config --local --unset mamage.schoolJump` 清除本机配置。环境变量也可指定临时的 `user@host`。下文手写的原生 SSH 命令不会读取 Git 配置，校外执行时需手动加上 `-J user@host`。
+
 ### 失败和重试
 
 GitHub 查询和下载遇到短暂网络错误最多重试两次。测试失败、网络中断或主线变化不会触发强制推送或自动回滚。已快进的本地主线和已完成的推送会保留。确认故障已解决、当前分支仍是目标提交后可重跑同一命令。若显示 `rollout`、`proof` 或 `close` 失败，版本可能已经上线，先核对当前回执 `~/mamage-deploy/current-kubernetes-release.json` 和锁，避免重复切流。

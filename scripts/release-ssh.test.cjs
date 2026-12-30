@@ -200,3 +200,52 @@ test('a substituted socket or exposed directory cannot redirect a command or mas
     assert.ok(fs.lstatSync(existing).isSocket());
   }
 });
+
+test('school hop is local to the checkout, opt-in and can be overridden without editing SSH configuration', () => {
+  const { schoolJump } = require('./release-ssh.cjs');
+  const config = (file,args,opts) => {
+    assert.equal(file,'git');
+    assert.deepEqual(args,['config','--local','--get','mamage.schoolJump']);
+    assert.equal(opts.encoding,'utf8');
+    return 'operator@mini.example\n';
+  };
+  assert.equal(schoolJump(config,{}),'operator@mini.example');
+  assert.equal(schoolJump(assert.fail,{MAMAGE_SCHOOL_JUMP:'mini'}),'mini');
+  assert.equal(schoolJump(assert.fail,{MAMAGE_SCHOOL_JUMP:'direct'}),'');
+  assert.equal(schoolJump(()=>{throw Object.assign(Error(),{status:1});},{}),'');
+  assert.throws(()=>schoolJump(()=>{throw Object.assign(Error('config unavailable'),{status:128});},{}),/config unavailable/);
+});
+
+test('one verified jump is retained for reads, staging and deployment even without a control socket', () => {
+  for (const support of [supported,'']) {
+    const calls = [];
+    const session = createReleaseSSH(target.host,(file,args,opts)=>{
+      if (args.includes('-G')) return support;
+      calls.push({file,args,opts});
+    },'operator@mini.example');
+    try {
+      session.read('inspect');
+      session.ssh('send',Buffer.from('fixture'));
+      session.ssh('switch');
+    } finally {session.close();}
+    assert.equal(calls.length,3);
+    for (const {file,args} of calls) {
+      assert.equal(file,'ssh');
+      assert.equal(args.at(-2),target.host);
+      const proxy = args.find(arg=>arg.startsWith('-oProxyCommand='));
+      assert.match(proxy,/^\-oProxyCommand=ssh .* -W %h:%p operator@mini\.example$/);
+      for (const option of ['-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oForwardAgent=no']) {
+        assert.ok(proxy.includes(option) && args.includes(option));
+      }
+      assert.ok(args.includes('-oConnectTimeout=70'));
+    }
+    assert.ok(calls[0].opts.timeout >= 120000);
+    assert.deepEqual(calls[1].opts.input,Buffer.from('fixture'));
+  }
+});
+
+test('jump must be one host, never options, shell input or a host chain',()=>{
+  for (const bad of ['-F','user@-host','a,other','user@mini host','a:b','a%h','host\n','a@b@c','mini;date','$(date)']) {
+    assert.throws(()=>createReleaseSSH(target.host,assert.fail,bad),/Invalid school jump/);
+  }
+});

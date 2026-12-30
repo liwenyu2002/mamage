@@ -243,8 +243,9 @@ async function deploy(argv = process.argv.slice(2), expectedSha) {
     throw Error('自动发布只适用于学校服务器。其他目标请使用 npm run deploy。');
   }
   const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
-  if (expectedSha) {
-    const transport = require('./release-ssh.cjs').createReleaseSSH(target.host,run);
+  if (isSchoolTarget(target) && target.host === targetOptions({}).host) {
+    const {createReleaseSSH, schoolJump} = require('./release-ssh.cjs');
+    const transport = createReleaseSSH(target.host,run,schoolJump(run));
     try { return await deployRevision({root,target,run,argv,expectedSha,...transport}); }
     finally { transport.close(); }
   }

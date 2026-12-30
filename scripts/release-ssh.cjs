@@ -2,6 +2,22 @@ const fs = require('node:fs');
 
 const options = ['-oBatchMode=yes', '-oConnectTimeout=10', '-oStrictHostKeyChecking=yes'];
 const multiplex = ['-o', 'ControlMaster=auto', '-o', 'ControlPersist=60'];
+const destination = /^(?:[\w.][\w.-]*@)?[\w.][\w.-]*$/;
+
+// Keep workstation-specific hosts out of the repository and remote release data.
+function schoolJump(run, env = process.env) {
+  let jump = env.MAMAGE_SCHOOL_JUMP;
+  if (jump === undefined) {
+    try {
+      jump = run('git',['config','--local','--get','mamage.schoolJump'],
+        {encoding:'utf8',stdio:['ignore','pipe','inherit']}).replace(/\r?\n$/, '');
+    } catch (error) {
+      if (error.status !== 1) throw error;
+      return '';
+    }
+  }
+  return jump === 'direct' ? '' : jump;
+}
 
 function privateDirectory(stat) {
   return stat.isDirectory() && stat.uid === process.geteuid() && (stat.mode & 0o777) === 0o700;
@@ -38,10 +54,17 @@ function checkedSocket({dir, socket, identity}) {
   return file;
 }
 
-function createReleaseSSH(host, run) {
-  if (typeof host !== 'string' || !/^(?:[\w.][\w.-]*@)?[\w.][\w.-]*$/.test(host)) {
+function createReleaseSSH(host, run, jump = '') {
+  if (typeof host !== 'string' || !destination.test(host)) {
     throw Error('Invalid deployment target');
   }
+  if (typeof jump !== 'string' || (jump && !destination.test(jump))) throw Error('Invalid school jump');
+  // Only a TCP stream passes through the jump host. The two independent SSH
+  // connections must both match known host keys, including on reconnect.
+  const secure = ['-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oForwardAgent=no'];
+  const route = jump ? [...secure,'-oConnectTimeout=70','-oServerAliveInterval=20','-oServerAliveCountMax=4',
+    '-oProxyCommand=ssh '+secure.join(' ')+' -Snone -oConnectTimeout=38 -W %h:%p '+jump] : options;
+  const session = jump ? ['-o','ControlMaster=auto','-o','ControlPersist=1200'] : multiplex;
   let control;
   let closed = false;
 
@@ -49,15 +72,15 @@ function createReleaseSSH(host, run) {
     if (closed) throw Error('Release SSH session closed');
     if (control === undefined) control = prepareControl(run);
     // -S none also prevents an inherited ControlPath from selecting a user's master.
-    if (!control) return run('ssh', [...options, '-Snone', host, command], opts);
+    if (!control) return run('ssh', [...route, '-Snone', host, command], opts);
     checkedSocket(control);
-    return run('ssh', [...options, ...multiplex, '-o', 'ControlPath=' + control.socket, host, command], opts);
+    return run('ssh', [...route, ...session, '-o', 'ControlPath=' + control.socket, host, command], opts);
   }
 
   const ssh = (command, input) => execute(command,
     input === undefined ? {} : {input, stdio:['pipe','inherit','inherit']});
   const read = command => execute(command,
-    {encoding:'utf8', stdio:['ignore','pipe','inherit'], maxBuffer:32*1024**2, timeout:60000});
+    {encoding:'utf8', stdio:['ignore','pipe','inherit'], maxBuffer:32*1024**2, timeout:jump ? 150000 : 60000});
 
   function close() {
     if (closed) return;
@@ -80,4 +103,4 @@ function createReleaseSSH(host, run) {
   return {ssh, read, close};
 }
 
-module.exports = { createReleaseSSH };
+module.exports = { createReleaseSSH, schoolJump };

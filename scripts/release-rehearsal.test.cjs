@@ -34,6 +34,7 @@ test('automatic release rehearses school offline, interrupted, new and current b
     if (file === 'git') {
       switch (args[0]) {
         case 'branch': return 'main';
+        case 'config': return 'operator@mini.example\n';
         case 'rev-parse': return sha;
         case 'merge-base': return args[1];
         case 'status': case 'rev-list': return '';
@@ -62,6 +63,7 @@ test('automatic release rehearses school offline, interrupted, new and current b
     }
     if (file==='ssh') {
       if (args[0]==='-G') return '';
+      assert.ok(args.some(a=>a.endsWith(' -W %h:%p operator@mini.example')));
       const command = args.at(-1);
       if (offline) throw Error('school unavailable');
       if (command.includes('test ! -e ~/.mamage-release-window')) return '';
