@@ -521,6 +521,41 @@ async function copyFromStation(browser, base, images) {
   return '390 中转站正常入口、仅复制、保留中转素材';
 }
 
+async function keepSelectedVideo(browser, base, images, viewport, mode) {
+  const { context, page, state } = await fixture(browser, base, viewport, images);
+  const action = mode === 'move' ? '移动' : '复制';
+  try {
+    state.photos = [seedPhotos[0], seedPhotos[1], { ...video, url: '/api/image/200.mp4' },
+      { ...video, id: 201, title: '另一段视频.mp4', url: '/api/image/201.mp4' }];
+    await page.goto(base + '/?projectId=1');
+    await exact(page, '选择').click();
+    for (const photo of seedPhotos.slice(0, 2)) await exact(page, `选择照片 ${photo.title}`).click();
+    await exact(page, `选择视频 ${video.title}`).click();
+    await exact(page, '转到相册').click();
+    const dialog = page.getByRole('dialog', { name: '转到相册', exact: true });
+    await dialog.getByText('不含 1 个视频或未入库项目', { exact: true }).waitFor();
+    await exact(dialog, action).click();
+    await sharedRow(dialog).getByRole('radio').check();
+    await primary(dialog).click();
+    await receipt(page).getByText(new RegExp('已' + action + ' 2 张照片到')).waitFor();
+    assert.deepEqual(state.writes.map(write => [write.mode, write.photoIds]), [[mode, [101, 102]]]);
+    if (mode === 'move') await page.locator('.detail-photo-item[data-photo-id="101"]').waitFor({ state: 'detached' });
+    await exact(receipt(page), '关闭转存回执').click();
+
+    const selected = page.locator('.detail-photo-item:has([aria-pressed="true"])');
+    assert.deepEqual(await selected.evaluateAll(cards => cards.map(card => Number(card.dataset.photoId))),
+      [video.id], '照片全部转存后应只保留原先勾选的视频');
+    await exact(page, '存入中转站').click();
+    await page.getByText('已存入 1 项', { exact: true }).waitFor();
+    assert.deepEqual(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:unknown:1'))
+      .map(item => [item.id, item.mediaType])), [[video.id, 'video']]);
+    assert.deepEqual(state.errors, []);
+  } finally {
+    await context.close();
+  }
+  return viewport.width + 'px 混选后仅' + action + '照片，保留勾选的视频直接存入中转站';
+}
+
 async function copyLastBatch(browser, base, images) {
   const { context, page, state, photos } = await fixture(browser, base, sizes[0], images, { large: true });
   try {
@@ -722,6 +757,8 @@ async function main() {
       await copyLastBatch(browser, base, images),
       await sameAlbumFromStation(browser, base, images),
       await keyboardCopyAndMissingPhoto(browser, base, images),
+      await keepSelectedVideo(browser, base, images, sizes[0], 'copy'),
+      await keepSelectedVideo(browser, base, images, sizes[1], 'move'),
     ];
     const results = { stage: before ? 'before' : 'after', viewports, flows };
     await fs.writeFile(path.join(artifacts, `transfer-receipt-browser-metrics-${results.stage}.json`), JSON.stringify(results, null, 2) + '\n');

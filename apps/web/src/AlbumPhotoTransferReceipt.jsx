@@ -14,10 +14,10 @@ export default function AlbumPhotoTransferReceipt({ receipt, placement, onDismis
   const currentCheck = check?.receipt === receipt ? check : null;
 
   React.useLayoutEffect(() => {
-    // Ending selection can move focus to either album toolbar's select button.
+    // The dialog can return focus to the transfer button when skipped items stay selected.
     const frame = receipt?.restoreFocus && requestAnimationFrame(() => {
       const active = document.activeElement;
-      const albumSelect = placement === 'album' && active.matches('.album-action-bar__select, .detail-bottom-nav-item--select');
+      const albumSelect = placement === 'album' && active.matches('.album-action-bar__select, .detail-bottom-nav-item--select, .album-batch-primary');
       if (active === document.body || albumSelect) {
         regionRef.current?.focus({ preventScroll: true });
       }

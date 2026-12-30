@@ -1867,13 +1867,16 @@ function ProjectDetailInner({
 
   const handleAlbumTransferComplete = receipt => {
     const { mode, photoIds, sourcePhotoIds } = receipt;
-    setAlbumTransferReceipt(receipt);
-    const hasRemainingBatch = sourcePhotoIds.length < albumTransfer.photoIds.length;
+    // Keep keyboard focus on the transfer action while another photo batch remains.
+    setAlbumTransferReceipt({ ...receipt, restoreFocus: receipt.restoreFocus && sourcePhotoIds.length === albumTransfer.photoIds.length });
+    // Videos and unnumbered items stay selected even after the last photo batch.
+    const completed = new Set(sourcePhotoIds);
+    const indexes = albumTransfer.review ? reviewSelection.selectedIndexes : selectedIndexes;
+    const remaining = indexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index]))));
+    const hasRemainingBatch = remaining.length > 0;
     if (hasRemainingBatch) {
-      const completed = new Set(sourcePhotoIds);
-      const indexes = albumTransfer.review ? reviewSelection.selectedIndexes : selectedIndexes;
       const replace = albumTransfer.review ? reviewSelection.replaceSelection : replaceSelection;
-      replace(indexes.filter(index => !completed.has(Number(getPhotoRecordId(photoMetas[index])))));
+      replace(remaining);
     } else if (albumTransfer.review) {
       reviewSelection.clearSelection();
     } else {
