@@ -23,7 +23,7 @@ function mediaTypeWhere(mediaType) {
 }
 
 const PHOTO_BROWSING_COLUMNS = `
-  p.id, p.uuid, p.project_id AS projectId, p.timeline_section_id AS timelineSectionId,
+  p.id, p.uuid, p.project_id AS projectId, pts.id AS timelineSectionId,
   p.url, p.thumb_url AS thumbUrl, p.playback_url AS playbackUrl, p.title,
   p.original_filename AS originalFilename, p.description, p.description_source AS descriptionSource,
   p.tags_source AS tagsSource, p.adjustments, p.tags, p.ai_status AS aiStatus, p.ai_error AS aiError,
@@ -32,7 +32,7 @@ const PHOTO_BROWSING_COLUMNS = `
   pts.section_time AS timelineSectionTime, p.created_at AS createdAt, p.updated_at AS updatedAt`;
 const PHOTO_BROWSING_JOINS = `
   LEFT JOIN users u ON p.photographer_id = u.id
-  LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id`;
+  LEFT JOIN project_timeline_sections pts ON p.timeline_section_id = pts.id AND pts.project_id = p.project_id`;
 const PHOTO_AI_COLUMNS = ', p.ai_score AS aiScore, p.ai_quality AS aiQuality';
 const VIDEO_ANALYSIS_JOIN = 'LEFT JOIN photo_video_semantics pvs ON pvs.photo_id = p.id';
 
@@ -62,6 +62,10 @@ async function listGalleryPhotos(db, {
   }
   const media = mediaTypeWhere(mediaType);
   if (media) where.push(media);
+  const imagePicker = paged && mediaType === 'image';
+  if (imagePicker) {
+    where.push("(NULLIF(TRIM(p.url), '') IS NOT NULL OR NULLIF(TRIM(p.thumb_url), '') IS NOT NULL)");
+  }
   if (type) {
     where.push('p.type = ?');
     params.push(type);
@@ -70,9 +74,9 @@ async function listGalleryPhotos(db, {
     where.push('p.project_id = ?');
     params.push(projectId);
   }
-  if (timelineSectionId === null) where.push('p.timeline_section_id IS NULL');
+  if (timelineSectionId === null) where.push('pts.id IS NULL');
   else if (timelineSectionId !== undefined) {
-    where.push('p.timeline_section_id = ? AND pts.project_id = p.project_id');
+    where.push('pts.id = ?');
     params.push(timelineSectionId);
   }
   if (paged && cursor) {
@@ -82,9 +86,11 @@ async function listGalleryPhotos(db, {
   const owner = photoOwnerFilter(workspace, 'p');
   const order = random ? 'RAND()' : paged ? 'p.id DESC' : 'p.created_at DESC, p.id DESC';
   params.push(...owner.params, paged ? limit + 1 : limit);
+  // Hash joins on small metadata tables can force MySQL to sort the whole album before LIMIT.
+  const hint = imagePicker ? '/*+ NO_BNL(u, pts) */' : '';
   const read = async (includeAi, includeVideo) => {
     const [rows] = await db.query(
-      `SELECT ${PHOTO_BROWSING_COLUMNS}${includeAi ? PHOTO_AI_COLUMNS : ''}${includeVideo ? ', pvs.analysis_json AS videoAnalysis' : ''}
+      `SELECT ${hint}${PHOTO_BROWSING_COLUMNS}${includeAi ? PHOTO_AI_COLUMNS : ''}${includeVideo ? ', pvs.analysis_json AS videoAnalysis' : ''}
          FROM photos p
          ${PHOTO_BROWSING_JOINS}
          ${includeVideo ? VIDEO_ANALYSIS_JOIN : ''}

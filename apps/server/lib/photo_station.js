@@ -39,7 +39,9 @@ function presentStationItem(row, access, workspace, maxAgeSeconds) {
   const original = isVideo ? videoFileSource(row.url, row.playbackUrl)?.url : row.url;
   const playback = isVideo && row.playbackUrl && !isImageUrl(row.playbackUrl) ? row.playbackUrl : null;
   const thumbnail = row.thumbUrl || (isVideo && isImageUrl(row.url) ? row.url : null);
-  const url = resolve(original), thumbUrl = resolve(thumbnail), playbackUrl = resolve(playback);
+  const url = resolve(original);
+  const thumbUrl = thumbnail === original ? url : resolve(thumbnail);
+  const playbackUrl = playback === original ? url : resolve(playback);
   const mimeSource = url ? original : playbackUrl ? playback : !isVideo && thumbUrl ? thumbnail : null;
   const { canReadLocalDetails, canReadProject } = stationPhotoPermissions(access, workspace);
 
@@ -66,14 +68,15 @@ async function readStationItems(pool, req) {
   return readStationPhotos(pool, req, values, { maxAgeSeconds: req.body.projection === 'editor' ? null : 300 });
 }
 
-function readStationPhotos(pool, req, ids, { maxAgeSeconds } = {}) {
+async function readStationPhotos(pool, req, ids, { maxAgeSeconds } = {}) {
   const ordered = [...new Set(ids)];
-  return withReadableStationPhotos(pool, req, ordered, async (db, workspace, accessById) => {
-    if (!accessById.size) return [];
-    const rows = await listStationPhotoDetails(db, [...accessById.keys()], workspace.orgId);
-    const byId = new Map(rows.map(row => [Number(row.id), row]));
-    return ordered.flatMap(id => byId.has(id) ? [presentStationItem(byId.get(id), accessById.get(id), workspace, maxAgeSeconds)] : []);
+  const { rows, accessById, workspace } = await withReadableStationPhotos(pool, req, ordered, async (db, workspace, accessById) => {
+    const rows = accessById.size ? await listStationPhotoDetails(db, [...accessById.keys()], workspace.orgId) : [];
+    return { rows, accessById, workspace };
   });
+  // Release the snapshot connection before signing a whole batch of media URLs.
+  const byId = new Map(rows.map(row => [Number(row.id), row]));
+  return ordered.flatMap(id => byId.has(id) ? [presentStationItem(byId.get(id), accessById.get(id), workspace, maxAgeSeconds)] : []);
 }
 
 function withReadableStationPhotos(pool, req, ids, read) {

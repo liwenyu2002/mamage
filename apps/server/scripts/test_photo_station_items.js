@@ -80,7 +80,7 @@ async function fixture(t) {
   add(92, { orgId: 2, unitId: null, projectId: 10, userId: 9, url: '/uploads/legacy/92.jpg', thumb: null });
   for (let id = 100; id < 300; id++) add(id);
 
-  const queries = [];
+  const queries = [], signingTransactions = [];
   const db = {
     async query(sql, params = []) {
       queries.push(sql);
@@ -96,7 +96,10 @@ async function fixture(t) {
     release() {},
   };
   stubModule('../db', { pool: { query: db.query, getConnection: async () => db }, UPLOAD_BASE_URL: uploadBase,
-    buildUploadUrl: value => uploadBase + value, buildInternalMediaUrl: value => value });
+    buildUploadUrl(value) {
+      signingTransactions.push(sqlite.isTransaction);
+      return uploadBase + value;
+    }, buildInternalMediaUrl: value => value });
   stubModule('../config/keys', { JWT_SECRET: secret, UPLOAD_BASE_URL: uploadBase });
   const storage = require('../lib/cos_storage');
   t.mock.method(storage, 'getObject', () => assert.fail('station must not read object bytes'));
@@ -116,7 +119,7 @@ async function fixture(t) {
     sqlite.close();
   });
   const origin = 'http://127.0.0.1:' + server.address().port;
-  return { queries, sqlite, db,
+  return { queries, signingTransactions, sqlite, db,
     async gallery(query) {
       queries.length = 0;
       const response = await fetch(origin + '/api/photos?' + new URLSearchParams(query), {
@@ -190,6 +193,20 @@ test('station-items uses the live workspace authorization and short photo-bound 
     assert.equal(many.status, 200);
     assert.equal(many.body.items.length, 200);
     assert.equal(f.queries.filter(sql => /FROM photos /.test(sql)).length, photoQueries, 'query count is independent of batch size');
+  });
+
+  await t.test('a full station batch signs each repeated source once per photo after the read transaction', async () => {
+    f.sqlite.exec('UPDATE photos SET thumb_url=url WHERE id BETWEEN 100 AND 298');
+    f.signingTransactions.length = 0;
+    const result = await f.request([13, ...Array.from({ length: 199 }, (_, i) => 100 + i)]);
+    assert.equal(result.status, 200);
+    const [video, ...photos] = result.body.items;
+    assert.equal(photos.length, 199);
+    assert.equal(f.signingTransactions.length, 201);
+    assert.ok(f.signingTransactions.every(inTransaction => inTransaction === false));
+    assert.ok(photos.every(photo => photo.url && photo.thumbUrl === photo.url));
+    assert.ok(video.playbackUrl && video.playbackUrl === video.url && video.thumbUrl !== video.url);
+    assert.equal(f.queries.filter(sql => /FROM photos /.test(sql)).length, 2);
   });
 
   await t.test('revoking an album grant clears project metadata even when the photo remains shared', async () => {
@@ -294,6 +311,7 @@ test('station-items uses the live workspace authorization and short photo-bound 
       UPDATE photos SET photographer_id=8 WHERE id=103;
       UPDATE photos SET type='video' WHERE id=102;
       UPDATE photos SET timeline_section_id=81 WHERE id=104;
+      UPDATE photos SET timeline_section_id=999 WHERE id=105;
     `);
     const options = { projectId: '1', cursor: '', mediaType: 'image', limit: '1' };
     const section = { ...options, timelineSectionId: '80' };
@@ -312,6 +330,33 @@ test('station-items uses the live workspace authorization and short photo-bound 
     const unassigned = await f.gallery({ ...options, timelineSectionId: 'unassigned' });
     assert.equal(unassigned.body.list[0].timelineSectionId, null);
     assert.ok(Array.isArray((await f.gallery({ projectId: '1', limit: '1' })).body));
+
+    for (const filter of [{}, { timelineSectionId: 'unassigned' }]) {
+      const stale = await f.gallery({ ...options, ...filter, cursor: '106', limit: '2' });
+      assert.deepEqual(stale.body.list.map(row => [row.id, row.timelineSectionId, row.timelineSectionName]),
+        [[105, null, null], [104, null, null]]);
+    }
+  });
+
+  await t.test('empty image slots do not displace selectable photos or break a picker cursor', async () => {
+    f.sqlite.exec(`
+      UPDATE photos SET url='', thumb_url=NULL WHERE id>=260;
+      UPDATE photos SET url='   ' WHERE id=259;
+      UPDATE photos SET thumb_url=' ' WHERE id=258;
+    `);
+    const options = { projectId: '1', cursor: '', mediaType: 'image', limit: '40' };
+    const first = await f.gallery(options);
+    assert.equal(first.status, 200);
+    assert.deepEqual(first.body.list.map(row => row.id), Array.from({ length: 40 }, (_, i) => 259 - i));
+    assert.ok(first.body.list[0].thumbUrl);
+    assert.equal(first.body.list[0].url, null);
+    assert.ok(first.body.list[1].url);
+    assert.equal(first.body.list[1].thumbUrl, null);
+    assert.equal(first.body.nextCursor, '220');
+    const next = await f.gallery({ ...options, cursor: first.body.nextCursor });
+    assert.equal(next.body.list[0].id, 219);
+    f.sqlite.exec("UPDATE photos SET url='/uploads/units/23/299.jpg' WHERE id=299");
+    assert.equal((await f.gallery(options)).body.list[0].id, 299);
   });
 
 });

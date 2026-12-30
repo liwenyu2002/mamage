@@ -379,7 +379,7 @@ const missingPhotoSvg = `<svg xmlns='http://www.w3.org/2000/svg' width='300' hei
 const missingPhotoUrl = 'data:image/svg+xml;utf8,' + encodeURIComponent(missingPhotoSvg);
 
 function listMediaUrl(raw, userId, photoId, workspaceId) {
-  if (!raw) return null;
+  if (!raw?.trim()) return null;
   if (skipLocalFileCheck || /^https?:\/\//i.test(raw)) return buildMediaUrl(raw, { userId, photoId, workspaceId });
   const file = localUploadPath(raw);
   return file && fs.existsSync(file) ? buildMediaUrl(raw, { userId, photoId, workspaceId }) : missingPhotoUrl;

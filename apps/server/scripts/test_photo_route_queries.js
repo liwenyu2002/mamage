@@ -23,6 +23,7 @@ test('authorized album gallery keeps its album unit, own-photo and private-album
     ...galleryOptions, album: { unit_id: 8 }, projectId: 91, type, mediaType: 'image', paged: true, cursor: 15,
   }), [{ id: 11 }]);
   const [{ sql, params }] = db.calls;
+  assert.ok(sql.startsWith('SELECT /*+ NO_BNL(u, pts) */'), 'keep the cursor scan ordered through the metadata joins');
   assert.deepEqual(params, [2, 8, 47, type, 91, 15, 47, 11]);
   assert.match(sql, /p\.organization_id <=> \? AND p\.unit_id <=> \?/);
   assert.match(sql, /restricted\.id = p\.project_id[\s\S]*restricted\.restricted_to_user_id <> \?/);
@@ -40,6 +41,7 @@ test('legacy gallery browsing preserves the distinction between an unscoped list
   await photos.listGalleryPhotos(db, { ...galleryOptions, workspace: { ...workspace, unitId: null, collegeAdmin: true } });
 
   assert.doesNotMatch(db.calls[0].sql, /p\.unit_id/);
+  assert.doesNotMatch(db.calls[0].sql, /NO_BNL|TRIM\(p\.thumb_url\)/);
   assert.deepEqual(db.calls[0].params, [null, 10]);
   assert.match(db.calls[1].sql, /p\.unit_id <=> \?/);
   assert.deepEqual(db.calls[1].params, [null, null, 4, 10]);
@@ -125,8 +127,9 @@ test('section selection filters authorized gallery rows before the cursor limit'
   const options = { ...galleryOptions, album: { unit_id: 8 }, projectId: 91, mediaType: 'image', paged: true, cursor: 15 };
   await photos.listGalleryPhotos(db, { ...options, timelineSectionId: 3 });
   await photos.listGalleryPhotos(db, { ...options, timelineSectionId: null });
-  assert.match(db.calls[0].sql, /p\.timeline_section_id = \? AND pts\.project_id = p\.project_id AND p\.id < \?/);
+  assert.match(db.calls[0].sql, /p\.timeline_section_id = pts\.id AND pts\.project_id = p\.project_id/);
+  assert.match(db.calls[0].sql, /pts\.id = \? AND p\.id < \?/);
   assert.deepEqual(db.calls[0].params, [2, 8, 47, 91, 3, 15, 47, 11]);
-  assert.match(db.calls[1].sql, /p\.timeline_section_id IS NULL AND p\.id < \?/);
+  assert.match(db.calls[1].sql, /pts\.id IS NULL AND p\.id < \?/);
   assert.deepEqual(db.calls[1].params, [2, 8, 47, 91, 15, 47, 11]);
 });
