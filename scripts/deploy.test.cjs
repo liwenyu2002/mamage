@@ -7,7 +7,11 @@ const { revision, replaceLink, readLink, processConfig, assertNoDataLoss, restor
 const { checkPublish } = require('./check-publish.cjs');
 
 test('private files are excluded from the entire publishable history', () => {
-  checkPublish(process.env.MAMAGE_PUBLISH_ROOT || path.resolve(__dirname, '..'));
+  // PR checkouts may have a detached HEAD and no local main. An extracted
+  // legacy release still checks main in its separate source repository.
+  const source = process.env.MAMAGE_PUBLISH_ROOT;
+  if (source) checkPublish(source);
+  else checkPublish(path.resolve(__dirname, '..'), 'HEAD');
 });
 
 test('only pinned full revisions can be deployed', () => {
