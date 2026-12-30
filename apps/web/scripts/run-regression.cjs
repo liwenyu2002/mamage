@@ -24,11 +24,11 @@ const suites = {
   'article-access': { files: ['album-article-reader-browser', 'article-album-scope-browser', 'public-share-management-browser'] },
   'tooling': { files: ['dev-server', 'project-hardening-browser'], repoConfig: true },
   'studio-entry': { dist: studioDist([
-    'studio-entry-budget', 'news-excerpt-browser', 'studio-headline-browser', 'studio-platforms-browser',
+    'studio-entry-budget', 'news-excerpt-browser', 'studio-platforms-browser',
     'studio-navigation-browser', 'studio-interactions-browser',
   ]) },
   'studio-publication': { dist: studioDist([
-    'studio-related-drafts-browser', 'studio-published-browser', 'studio-publication-cycle-browser',
+    'studio-headline-browser', 'studio-related-drafts-browser', 'studio-published-browser', 'studio-publication-cycle-browser',
     'studio-publication-destinations-browser', 'studio-published-wechat-batch-browser', 'wechat-published-reference-browser',
   ]) },
   'studio-social-video': { dist: studioDist([
@@ -48,11 +48,14 @@ const suites = {
   ], repoConfig: true },
   'editorial': { files: ['news-insights-browser', 'wechat-monitor-browser'], repoConfig: true },
   'photo-tools': { dist: sharedDist(['media-download-browser', 'media-viewer-browser', 'photo-original-browser', 'photo-tone-browser']) },
-  'station': { dist: { 'station-find-browser': 'STATION_FIND_DIST', 'mobile-station-safe-area-browser': 'NAV_DIST' } },
+  'station': { dist: {
+    'station-find-browser': 'STATION_FIND_DIST',
+    'mobile-station-safe-area-browser': 'NAV_DIST',
+    'mobile-navigation-browser': 'MAMAGE_WEB_DIST',
+  } },
   'sharing': { cssGlass: true, dist: { 'folder-sharing-browser': 'MAMAGE_FOLDER_SHARE_QA_DIST', 'share-original-browser': 'MAMAGE_SHARE_QA_DIST' }, ffmpeg: true },
   'browse': { dist: {
     'video-processing-refresh-browser': 'MAMAGE_WEB_DIST',
-    'mobile-navigation-browser': 'MAMAGE_WEB_DIST',
     'college-window-browser': 'MAMAGE_WEB_DIST',
     'scoped-search': 'MAMAGE_WEB_DIST',
     'search-suggestion-browser': 'MAMAGE_SEARCH_QA_DIST',
