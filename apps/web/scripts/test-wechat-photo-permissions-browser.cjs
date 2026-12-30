@@ -60,7 +60,9 @@ const deferred = () => {
 
 test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或过时的回包不落稿', { timeout: 30000 }, async t => {
   const app = await bundle();
-  const browser = await chromium.launch();
+  // SwiftShader can stall compositing before the canvas is actionable on CI.
+  // Keep WebGL and real pointer input, but composite the page in software.
+  const browser = await chromium.launch({ args: process.env.CI ? ['--disable-gpu-compositing'] : [] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 950 }, reducedMotion: 'reduce' });
   page.setDefaultTimeout(6500);

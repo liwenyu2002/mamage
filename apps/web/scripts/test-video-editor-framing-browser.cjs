@@ -212,12 +212,15 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
     });
     await page.addInitScript(({ slow, audioUrl, mode }) => {
       Object.defineProperty(navigator, 'hardwareConcurrency', { value: slow ? 2 : 8 });
-      const animate = window.requestAnimationFrame.bind(window);
-      window.previewTicks = 0;
-      window.requestAnimationFrame = callback => animate(now => {
-        if (String(callback).includes('blankTime')) window.previewTicks++;
-        callback(now);
-      });
+      // Only the failed-load check needs to inspect every animation callback.
+      if (mode === 'failed') {
+        const animate = window.requestAnimationFrame.bind(window);
+        window.previewTicks = 0;
+        window.requestAnimationFrame = callback => animate(now => {
+          if (String(callback).includes('blankTime')) window.previewTicks++;
+          callback(now);
+        });
+      }
       window.previewGraphs = new WeakMap();
       window.previewDisconnected = 0;
       window.previewEvents = [];
@@ -229,11 +232,15 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
         }, true);
       }
       if (mode === 'onset') {
-        window.a1Boundaries = [];
+        const boundaries = [];
+        const stopped = Promise.withResolvers();
+        window.a1Boundaries = stopped.promise;
         const record = (name, media) => {
           if (!media.matches?.('[data-preview-audio]')) return;
           const master = document.querySelector('[data-preview-video]');
-          if (master) window.a1Boundaries.push([name, master.currentTime, media.currentTime]);
+          if (!master) return;
+          boundaries.push([name, master.currentTime, media.currentTime]);
+          if (name === 'pause') stopped.resolve(boundaries.slice());
         };
         document.addEventListener('playing', event => record('playing', event.target), true);
         const play = HTMLMediaElement.prototype.play;
@@ -414,14 +421,18 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
   });
   assert.equal(await upcoming.evaluate(media => media.paused), true, 'A1 preloads and seeks before playback');
   await onset.page.getByRole('button', { name: '播放', exact: true }).click();
-  await onset.page.waitForFunction(() => window.a1Boundaries.some(([name]) => name === 'playing'));
-  const [, playRequest] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'play'));
+  // Keep Playwright polling and protocol round trips out of the measured frames.
+  // The page timeout still applies if the first pause never arrives.
+  const snapshot = await onset.page.waitForFunction(() => window.a1Boundaries);
+  const boundaries = await snapshot.jsonValue();
+  await snapshot.dispose();
+  assert.ok(boundaries.some(([name]) => name === 'playing'), 'A1 starts playing before it stops');
+  const [, playRequest] = boundaries.find(([name]) => name === 'play');
   assert.ok(playRequest >= 0.619 && playRequest <= 0.655, `A1 play requested at master time ${playRequest}`);
-  const [, videoStart, audioStart] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'playing'));
+  const [, videoStart, audioStart] = boundaries.find(([name]) => name === 'playing');
   assert.ok(videoStart >= 0.619 && videoStart <= 0.675, `A1 starts at master time ${videoStart}`);
   assert.ok(Math.abs((videoStart - 0.62) - (audioStart - 0.15)) <= 0.035, 'A1 stays aligned to the source in-point');
-  await onset.page.waitForFunction(() => window.a1Boundaries.some(([name]) => name === 'pause'));
-  const [, videoEnd] = await onset.page.evaluate(() => window.a1Boundaries.find(([name]) => name === 'pause'));
+  const [, videoEnd] = boundaries.find(([name]) => name === 'pause');
   assert.ok(videoEnd >= 1.11 && videoEnd <= 1.16, `A1 stops at master time ${videoEnd}`);
   assert.deepEqual(onset.errors, []);
   await onset.page.close();
