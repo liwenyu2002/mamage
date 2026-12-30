@@ -6,7 +6,28 @@
 
 `main` 同时推送到 GitHub `liwenyu2002/mamage` 与校内 Gitee `Levy/MaMage`。发布仅接受干净工作区的完整提交。服务器把该提交的源码和已验证 Web 产物解包到本次专属的 `~/mamage-releases/<提交>-<时间戳>-<随机值>/source`。私有覆盖文件放在同级目录的 `release-values.private.json`。
 
-根目录 `npm run deploy` 是当前入口。`scripts/deploy-remote.cjs` 是历史 Mac 流程，不再使用。通用集群安装与存储要求见 [Kubernetes 部署](kubernetes.md)。
+## 日常一键发布
+
+在已配置双仓库、GitHub CLI、SSH 主机信任和 Node.js 22 的校内发布机上，从准备发布的分支执行。可先用第一条命令查看目标，日常发布只需第二条。
+
+```bash
+npm run release:preview
+npm run release:prod
+```
+
+- 预览只读本地 Git。输出的 `commits` 是当前提交相对**本地主线**多出的提交数，不代表生产落后多少。预览不会联网或移动分支。
+- 正式发布锁定当前分支的 HEAD，检查历史和双仓库地址，只快进干净的本地 `main`。自动找到现有主线工作区，若主线未检出则临时创建工作区。发布过程中不会切换开发分支、自动提交、暂存或强制推送。
+- 开发目录有其他草稿时默认停止。要保留草稿并仅发布已经提交的内容，使用 `npm run release:prod -- --committed`。主线自身有未提交改动时仍然停止。学校目标固定为上面的服务器、命名空间和发布名。自定义环境沿用下方的手工入口。
+- 快进后先检查 SSH、发布锁和服务是否可读，通过后仅推送尚未到达目标提交的仓库。脚本等待该提交的主线 Verify 成功，核对容器测试和 Web 产物，再自动处理共享目录、检查存储、上传、备份和切换。正常私有目录不会修改 ACL。脚本只在执行命令时发布，保存代码或提交不会自动更新生产。
+- 结束时查看最后一行 JSON。`deployed` 表示本次发布及回执复核完成。`current` 表示新版回执、CI、基础镜像、配置版本、实际 API/Web 镜像、端点、首页和健康检查均吻合，已省略上传、构建和切换。旧版回执和私有 Helm 覆盖不会命中此优化。各阶段耗时记录在 `seconds` 中。
+
+### 失败和重试
+
+GitHub 查询和下载遇到短暂网络错误最多重试两次。测试失败、网络中断或主线变化不会触发强制推送或自动回滚。已快进的本地主线和已完成的推送会保留。确认故障已解决、当前分支仍是目标提交后可重跑同一命令。若显示 `rollout`、`proof` 或 `close` 失败，版本可能已经上线，先核对当前回执 `~/mamage-deploy/current-kubernetes-release.json` 和锁，避免重复切流。
+
+共享目录窗口在 CI 通过后才开启，成功、异常和可处理的中断都会尝试恢复本次窗口。若机器断电、网络中断或锁冲突导致窗口残留，先确认没有发布在进行，核实目录身份与 ACL。自动窗口的 `~/.mamage-release-window/ids` 首行为 `auto <编号>`。在发布机上用原编号执行 `ssh ubuntu@10.1.131.37 'bash -s -- auto-close <编号>' < scripts/school-release-window.sh`。手动窗口用下方的 `close`。校验不一致时保留记录，不强行清锁或覆盖权限。
+
+需要停写或排空 worker 的迁移仍按下文的专项流程操作。通用集群安装与存储要求见 [Kubernetes 部署](kubernetes.md)。
 
 ## 开发和发布
 
@@ -20,7 +41,7 @@
 
 ### 发布材料与学校目录权限
 
-发布脚本按同一个提交准备两份材料。远端源码包排除 `apps/web/` 和 `docs/prototypes/`，前端由 CI 校验过的 `web.tar.gz` 单独传输。服务器使用 `Dockerfile.web.release` 打包，无需再次构建前端。若更改远端构建输入，请同步检查 `releaseSourceArchive` 的排除项。
+发布脚本按同一个提交准备两份材料。远端源码包排除 `apps/web/`、`docs/{prototypes,audits,research}/` 和 `scripts/**/*.test.cjs`，使用 Brotli 压缩，接收后核对原始大小与 SHA-256 再解包。前端由 CI 校验过的 `web.tar.gz` 单独传输。服务器使用 `Dockerfile.web.release` 打包，无需再次构建前端。若更改远端构建输入，请同步检查 `releaseSourceArchive` 的排除项。
 
 已装发布用 Node 的主机会在预检时检查账号主目录及三个发布目录的属主、链接和写权限。上传登记及服务端认领会复查。源码压缩传输，按解压后大小预留空间，仅在本次私有目录内按普通源码权限解包，私有覆盖文件保持 `0600`。异常上传可用 `npm run release:plan-failed` 查看，命令不清理文件。
 

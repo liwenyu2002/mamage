@@ -88,10 +88,26 @@ function checkTips(sha, tips) {
   if (tips.length !== 2 || tips.some(tip=>tip!==sha)) throw Error('Both mirror main branches must match the verified commit');
 }
 
+function pause(ms = 12000) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
+}
+
+function githubRead(operation, wait = pause) {
+  for (let attempt = 0; ; attempt++) {
+    try { return operation(); }
+    catch (error) {
+      const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP 50[0234]\b/i;
+      if (attempt >= 2 || error.signal || !transient.test([error.code,error.message,error.stderr].join(' '))) throw error;
+      console.log('GitHub 暂时不可用，重试读取 (' + (attempt + 1) + '/2)');
+      wait(2000 * (attempt + 1));
+    }
+  }
+}
+
 function waitForCI(sha, {
   execute = execFileSync,
   now = Date.now,
-  wait = () => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12000)
+  wait = pause
 } = {}) {
   const started = now();
   const discoveryDeadline = started + 2 * 60000;
@@ -99,14 +115,14 @@ function waitForCI(sha, {
   let foundRun = false;
   console.log('Waiting for Verify on main '+sha);
   while (now() < deadline) {
-    const raw = execute('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
+    const raw = githubRead(()=>execute('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
       '--event','push','--commit',sha,'--json','databaseId,headSha,headBranch,event,status,conclusion'],
-    {encoding:'utf8', timeout:60000});
+    {encoding:'utf8', timeout:60000}),wait);
     const runs = JSON.parse(raw);
     const runId = verifiedRun(runs, sha);
     if (runId) {
-      const proof = execute('gh', ['run', 'view', String(runId), '-R', repository, '--json', 'jobs'],
-        {encoding:'utf8', timeout:60000});
+      const proof = githubRead(()=>execute('gh', ['run', 'view', String(runId), '-R', repository, '--json', 'jobs'],
+        {encoding:'utf8', timeout:60000}),wait);
       const job = JSON.parse(proof).jobs?.find(job => job.name === 'verify');
       if (job?.status !== 'completed' || job.conclusion !== 'success' ||
           !job.steps?.some(step => step.name === releaseProofStep && step.status === 'completed' && step.conclusion === 'success')) {
@@ -128,7 +144,7 @@ function webArtifact(sha, runId) {
   const temp = fs.mkdtempSync(path.join(require('node:os').tmpdir(),'mamage-verified-web-'));
   try {
     execFileSync('gh',['run','download',String(runId),'-R',repository,'-n','web-'+sha,'-D',temp],
-      {stdio:'inherit',timeout:180000});
+      {stdio:['ignore','inherit','pipe'],timeout:180000});
     const bytes = fs.readFileSync(path.join(temp,'web.tar.gz'));
     const hash = require('node:crypto').createHash('sha256').update(bytes).digest('hex');
     if (fs.readFileSync(path.join(temp,'web.sha256'),'utf8').trim()!==hash+'  web.tar.gz') throw Error('Artifact mismatch');
@@ -167,6 +183,18 @@ function releaseSpacePreflight(target, read, input) {
   return preflightBuildSpace(run, {...input, target, archive, stage, snapshotBytes});
 }
 
+// Sent to the bootstrapped Node runtime. Validate the exact Git tar in
+// bounded memory, before creating any files in the private source directory.
+function unpackSource(hash, length, directory) {
+  const tar = require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync(0),
+    {maxOutputLength:length});
+  if (tar.length !== length || require('node:crypto').createHash('sha256').update(tar).digest('hex') !== hash) {
+    throw Error('Source archive mismatch');
+  }
+  require('node:child_process').execFileSync('tar',
+    ['--no-same-owner','--no-same-permissions','-xf','-','-C',directory],{input:tar});
+}
+
 function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
   const { registerUploadStage, releaseDirectories } = require('./release-attempts.cjs');
   const { stagingReserve } = require('./deploy-kubernetes-capacity.cjs');
@@ -184,8 +212,11 @@ function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
       test "$free" -ge "$need" || { echo "Source and Web staging peak: need $need bytes, have $free" >&2; exit 1; }`);
     // Keep both parents private, but allow non-root Docker build steps to read
     // the source after COPY. The storage budget still uses uncompressed bytes.
-    ssh(`set -eu; umask 022; ${location}; tar --no-same-owner --no-same-permissions -xzf - -C "$source"`,
-      require('node:zlib').gzipSync(archive, {level:9}));
+    const zlib = require('node:zlib');
+    const hash = require('node:crypto').createHash('sha256').update(archive).digest('hex');
+    const unpack = '(' + unpackSource.toString() + ')("' + hash + '",' + archive.length + ',process.argv[1])';
+    ssh(`set -eu; umask 022; ${location}; ~/.local/bin/node -e ${quote(unpack)} "$source"`,
+      zlib.brotliCompressSync(archive,{params:{[zlib.constants.BROTLI_PARAM_QUALITY]:9}}));
     ssh(`set -eu; umask 077; ${location}; cd "$source"; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
     if (values) ssh(`set -eu; umask 077; ${location}; dd of="$stage/release-values.private.json" status=none`,values);
   } catch {
@@ -196,21 +227,37 @@ function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
 function releaseSourceArchive(root, sha) {
   // Dockerfile.web.release takes the verified CI artifact separately. Keep
   // the server, migrations and deployment inputs pinned to the same commit.
-  return execFileSync('git', ['archive', sha, '--', '.', ':(top,exclude)apps/web', ':(top,exclude)docs/prototypes'],
+  return execFileSync('git', ['archive', sha, '--', '.', ':(top,exclude)apps/web', ':(top,exclude)docs/prototypes',
+    ':(top,exclude)docs/audits', ':(top,exclude)docs/research', ':(top,exclude,glob)scripts/**/*.test.cjs'],
     {cwd:root, maxBuffer:128*1024**2});
 }
 
-async function deploy() {
+async function deploy(argv = process.argv.slice(2), expectedSha) {
+  require('./release.cjs').rejectNpmFlags();
+  if (argv.length > 1 || (argv.length && !['--skip-push','--verify-only','--preflight'].includes(argv[0])) ||
+      (expectedSha && argv.length)) throw Error('Usage: npm run deploy [-- --skip-push | --verify-only | --preflight]');
   const root = path.resolve(__dirname, '..');
-  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
-  const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
   const target = targetOptions();
+  assertSchoolBases(target);
+  if (expectedSha && (!isSchoolTarget(target) || target.host !== targetOptions({}).host)) {
+    throw Error('自动发布只适用于学校服务器。其他目标请使用 npm run deploy。');
+  }
+  const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
+  if (expectedSha) {
+    const transport = require('./release-ssh.cjs').createReleaseSSH(target.host,run);
+    try { return await deployRevision({root,target,run,argv,expectedSha,...transport}); }
+    finally { transport.close(); }
+  }
   const sshArgs = ['-o','BatchMode=yes','-o','ConnectTimeout=10',target.host];
   const ssh = (command,input) => run('ssh',[...sshArgs,command],
     input===undefined ? {} : {input,stdio:['pipe','inherit','inherit']});
   const read = command => run('ssh',[...sshArgs,command],
     {encoding:'utf8',stdio:['ignore','pipe','inherit'],maxBuffer:32*1024**2,timeout:60000});
-  assertSchoolBases(target);
+  return deployRevision({root,target,run,argv,ssh,read});
+}
+
+async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
+  const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const preflight = (revision, spaceInput) => {
     const guardCapacity = releasePreflight(target, ssh, read);
     const apiBase = isSchoolTarget(target) ? require('./deploy-api-base.cjs').verifySchoolApiBase({
@@ -221,7 +268,7 @@ async function deploy() {
     const space = releaseSpacePreflight({...target, base:apiBase || target.base}, read, spaceInput);
     return {guardCapacity, ...(apiBase ? {apiBase} : {}), space:{...space, estimatedWeb:spaceInput.estimatedWeb}};
   };
-  const preflightOnly = process.argv.includes('--preflight');
+  const preflightOnly = argv.includes('--preflight');
   if (!preflightOnly) {
     if (git('branch','--show-current')!=='main' || git('status','--porcelain')) throw Error('Deploy only a clean, committed main');
     if (!/github\.com[:/]liwenyu2002\/mamage(?:\.git)?$/.test(git('remote','get-url','origin'))) throw Error('Unexpected repository');
@@ -229,48 +276,104 @@ async function deploy() {
   }
   const sha = git('rev-parse','HEAD');
   if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
+  if (expectedSha && sha !== expectedSha) throw Error('main 已变化，请重新预览。');
   const archive = releaseSourceArchive(root, sha);
   const sourceEntries = execFileSync('tar',['-tf','-'],{input:archive,encoding:'utf8',maxBuffer:16*1024**2}).split('\n').length;
   const valuesPath = process.env.MAMAGE_HELM_VALUES;
   const values = !preflightOnly && valuesPath ? fs.readFileSync(valuesPath) : null;
-  if (values) JSON.parse(values);
+  if (values) {
+    try { JSON.parse(values); }
+    catch { throw Error('MAMAGE_HELM_VALUES 不是有效的 JSON 文件。'); }
+  }
   const valuesBytes = values?.length ?? (valuesPath ? fs.statSync(valuesPath).size : 0);
   // CI has not produced this revision's Web artifact yet. Replace this allowance
   // with the verified compressed and expanded sizes before any upload.
   const webAllowance = 64 * 1024 ** 2;
-  const initial = preflight(sha, {sourceBytes:archive.length, webBytes:webAllowance, compressedWebBytes:webAllowance,
+  const initial = expectedSha ? null : preflight(sha, {sourceBytes:archive.length, webBytes:webAllowance, compressedWebBytes:webAllowance,
     upload:{payload:archive.length + 2 * webAllowance + valuesBytes, entries:sourceEntries + 4096}, estimatedWeb:true});
   if (preflightOnly) {
     console.log(JSON.stringify(initial));
     return;
   }
   const mirrors = ['origin','gitee'];
-  const verifyTips = () => checkTips(sha,mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]));
-  if (!process.argv.includes('--skip-push') && !process.argv.includes('--verify-only')) for (const remote of mirrors) run('git',['push',remote,sha+':refs/heads/main']);
-  verifyTips();
-  const runId = waitForCI(sha);
-  const web = webArtifact(sha,runId);
-  verifyTips();
-  const budget = await require('./release-build-budget.cjs').uploadBudget(archive, web.bytes, values);
-  const checked = preflight(sha, {sourceBytes:archive.length, webBytes:budget.payload - archive.length - web.bytes.length - valuesBytes,
-    compressedWebBytes:web.bytes.length, upload:budget, estimatedWeb:false});
-  if (checked.space.apiBaseId !== initial.space.apiBaseId || checked.space.webBaseId !== initial.space.webBaseId) {
-    throw Error('Selected build base changed during preflight');
+  const remoteTips = () => mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]);
+  const verifySource = () => {
+    if (expectedSha) {
+      require('./release.cjs').checkRemotes(root);
+      if (git('branch','--show-current') !== 'main' || git('rev-parse','HEAD') !== sha ||
+          git('status','--porcelain')) throw Error('发布期间本地 main 已变化。');
+    }
+    checkTips(sha,remoteTips());
+  };
+  const verifyBuild = async () => {
+    if (expectedSha) {
+      // Fail early off campus. No permissions change or production write until
+      // the exact main push and its CI artifact have both been verified.
+      try {
+        read('set -eu; test ! -e ~/mamage-deploy/kubernetes-release.lock; ' +
+          'test ! -e ~/.mamage-release-window; sudo -n k3s kubectl -n mamage get deployment school-mamage-api school-mamage-web -o name');
+      } catch (error) {
+        throw Error('学校发布预检失败。请检查校内网络、SSH、发布锁及窗口。' + error.message,{cause:error});
+      }
+    }
+    if (!argv.includes('--skip-push') && !argv.includes('--verify-only')) {
+      if (expectedSha) require('./release.cjs').checkRemotes(root);
+      const tips = expectedSha ? remoteTips() : [];
+      for (const tip of tips) {
+        if (!/^[a-f0-9]{40}$/.test(tip) || git('merge-base',tip,sha) !== tip)
+          throw Error('远端 main 无法快进，请先同步两端历史。');
+      }
+      for (const [index,remote] of mirrors.entries()) {
+        if (tips[index] !== sha) run('git',['push',remote,sha+':refs/heads/main']);
+      }
+    }
+    verifySource();
+    const runId = waitForCI(sha);
+    const web = githubRead(()=>webArtifact(sha,runId));
+    verifySource();
+    const budget = await require('./release-build-budget.cjs').uploadBudget(archive,web.bytes,values);
+    console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
+    return {web,runId,budget};
+  };
+  const checkBuild = ({web,budget}) => {
+    const checked = preflight(sha, {sourceBytes:archive.length, webBytes:budget.payload - archive.length - web.bytes.length - valuesBytes,
+      compressedWebBytes:web.bytes.length, upload:budget, estimatedWeb:false});
+    if (initial && (checked.space.apiBaseId !== initial.space.apiBaseId || checked.space.webBaseId !== initial.space.webBaseId)) {
+      throw Error('Selected build base changed during preflight');
+    }
+    return checked;
+  };
+  const upload = ({web,budget},checked) => {
+    const image = checked.apiBase || target.base || 'mamage-api:bootstrap';
+    ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${checked.apiBase ? '--pull=never ' : ''}${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
+    const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
+    uploadReleaseStage(ssh, {stageId, archive, web, values, budget});
+    return stageId;
+  };
+  const rollout = ({web,runId},checked,stageId) => {
+    const options = {...target,base:checked.space.apiBaseId || target.base,webBase:checked.space.webBaseId || target.webBase,
+      values:Boolean(values),runId,webSHA256:web.hash,stageId};
+    ssh(`~/.local/bin/node "$HOME/mamage-releases/${stageId}/source/scripts/deploy-kubernetes-remote.cjs" ${quote(sha)} ${quote(JSON.stringify(options))}`);
+  };
+  if (expectedSha) {
+    const { currentRelease } = require('./release-current.cjs');
+    const proof = ({web,runId},checked,stageId) => {
+      const index = execFileSync('tar',['-xOzf','-','./index.html'],{input:web.bytes,maxBuffer:8*1024**2});
+      const indexSHA256 = require('node:crypto').createHash('sha256').update(index).digest('hex');
+      return currentRelease(read,{sha,runId,webSHA256:web.hash,indexSHA256,target,stageId,
+        apiBaseId:checked.space.apiBaseId,webBaseId:checked.space.webBaseId});
+    };
+    return require('./release-pipeline.cjs').publishSchool({sha,values,verifyBuild,ssh,preflight:checkBuild,
+      currentRelease:proof,verifySource,upload,rollout});
   }
-  console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
-  if (process.argv.includes('--verify-only')) return;
-  const image = checked.apiBase || target.base || 'mamage-api:bootstrap';
-  ssh(`set -e; test -x ~/.local/bin/node || { mkdir -p ~/.local/bin; c=$(sudo docker create ${checked.apiBase ? '--pull=never ' : ''}${quote(image)}); sudo docker cp "$c":/usr/local/bin/node ~/.local/bin/node; sudo docker rm "$c"; sudo chown "$(id -u):$(id -g)" ~/.local/bin/node; }`);
-  const stageId = `${sha}-${Date.now()}-${randomBytes(8).toString('hex')}`;
-  uploadReleaseStage(ssh, {stageId, archive, web, values, budget});
-  const options = {...target,base:checked.space.apiBaseId || target.base,webBase:checked.space.webBaseId || target.webBase,
-    values:Boolean(values),runId,webSHA256:web.hash,stageId};
-  ssh(`~/.local/bin/node "$HOME/mamage-releases/${stageId}/source/scripts/deploy-kubernetes-remote.cjs" ${quote(sha)} ${quote(JSON.stringify(options))}`);
+  const build = await verifyBuild();
+  const checked = checkBuild(build);
+  if (!argv.includes('--verify-only')) rollout(build,checked,upload(build,checked));
 }
 function main() {
   return deploy().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 if (require.main === module) main();
-module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
+module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, deploy, releasePreflight, assertNoTransitionGuards,
   releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases,
   releaseSpacePreflight, releaseSourceArchive };

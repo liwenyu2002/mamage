@@ -70,3 +70,26 @@ test('an absent Verify trigger has a bounded discovery window and a failed run n
   assert.throws(() => waitForCI(sha, failed.options), /CI failed/);
   assert.deepEqual(failed.calls.map(args => args[1]), ['list']);
 });
+
+test('intermittent GitHub reads retry only the failed request and retain the same commit evidence', () => {
+  const {options, calls} = fixture(()=>[successfulRun]);
+  const {execute} = options;
+  let attempts = 0;
+  options.execute = (file,args) => {
+    if (args[1] === 'view' && ++attempts <= 2) throw Object.assign(Error('timeout'),{code:'ETIMEDOUT'});
+    return execute(file,args);
+  };
+  assert.equal(waitForCI(sha,options),123);
+  assert.equal(attempts,3);
+  assert.deepEqual(calls.map(a=>a[1]),['list','view']);
+});
+
+test('non-transient errors stop immediately and persistent transport failures are bounded', () => {
+  for (const [msg, limit] of [['HTTP 403: forbidden',1],['HTTP 503: unavailable',3]]) {
+    let attempts = 0;
+    const {options} = fixture(()=>[]);
+    options.execute = () => {attempts++;throw Error(msg);};
+    assert.throws(()=>waitForCI(sha,options),new RegExp(msg));
+    assert.equal(attempts,limit);
+  }
+});

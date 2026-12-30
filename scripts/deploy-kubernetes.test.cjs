@@ -471,7 +471,8 @@ test('release source keeps the pinned server and build inputs without resending 
   const keep = ['.dockerignore', 'apps/server/app.js', 'apps/server/scripts/migrations/upgrade.sql',
     'scripts/deploy-kubernetes-remote.cjs', 'deploy/helm/mamage/Chart.yaml', 'deploy/docker/Dockerfile.web.release',
     'docs/integrations/library/openapi.yaml', 'apps/webhooks/index.js'];
-  for (const name of [...keep, 'apps/web/src/App.jsx', 'apps/web/package.json', 'docs/prototypes/design.png']) {
+  for (const name of [...keep, 'apps/web/src/App.jsx', 'apps/web/package.json', 'docs/prototypes/design.png',
+    'docs/audits/history.md', 'docs/research/notes.md', 'scripts/release.test.cjs', 'scripts/development/setup.test.cjs']) {
     fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true});
     fs.writeFileSync(path.join(root, name), 'committed');
   }
@@ -511,16 +512,26 @@ test('upload failures record verified remnants before any build and check peak s
   const sha = 'a'.repeat(40);
   const inventory = () => failedBuildPlan(root,home,() => assert.fail('Upload-only reports need no Docker or K3s inventory'));
 
-  for (const [index, scenario] of ['budget', 'source', 'web', 'ready'].entries()) {
+  for (const [index, scenario] of ['budget', 'source', 'web', 'ready', 'changed'].entries()) {
     const stageId = sha + '-' + (1700000000000 + index) + '-' + 'b'.repeat(16);
     const stage = path.join(home,'mamage-releases',stageId);
     const source = path.join(stage,'source');
     const registered = path.join(root,'releases',stageId.slice(0,54));
     let calls = 0;
+    let substituted = false;
     const ssh = (command, input) => {
       calls++;
       if (calls > 1) assert.equal(JSON.parse(fs.readFileSync(path.join(registered,'source-stage.json'))).path,source);
       if (scenario === 'source' && calls === 2) input = Buffer.from('interrupted source');
+      if (scenario === 'changed' && calls === 2) {
+        // Valid compressed stream and tar, wrong source. Refuse it before extraction.
+        const zlib = require('node:zlib');
+        const other = zlib.brotliDecompressSync(input);
+        assert.ok(other.equals(archive));
+        other[512] ^= 1;
+        input = zlib.brotliCompressSync(other);
+        substituted = true;
+      }
       if (scenario === 'web' && calls === 3) input = compressed.subarray(0, 10);
       execFileSync('bash', ['-c',command], {input, stdio:['pipe','pipe','pipe'], env:{
         HOME:home, PATH:bin + path.delimiter + process.env.PATH, STAGE_FREE:String(scenario === 'budget' ? peak - 1 : peak),
@@ -537,7 +548,11 @@ test('upload failures record verified remnants before any build and check peak s
       assert.equal(inventory().manualReview.find(row => row.archive === registered).reason,'release stopped before build');
     } else {
       assert.throws(upload,/release:plan-failed/);
-      assert.equal(calls,{budget:1,source:2,web:3}[scenario]);
+      assert.equal(calls,{budget:1,source:2,web:3,changed:2}[scenario]);
+      if (scenario === 'changed') {
+        assert.ok(substituted);
+        assert.deepEqual(fs.readdirSync(source),[]);
+      }
       const report = inventory();
       assert.deepEqual(report.potential,[]);
       assert.deepEqual(report.manualReview.find(row => row.archive === registered),
