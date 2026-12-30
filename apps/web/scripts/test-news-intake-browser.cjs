@@ -540,10 +540,14 @@ test('已有手写原文时，取消或追加为材料会保留正文；替换�
 }));
 
 test('Word 文档标题与正文一级标题应在编辑及保存后保持独立', async () => offlineWriter(async page => {
+  // Import saves the draft before the lazy editor mounts. Exercise that ordering even on a fast machine.
+  const editorGate = Promise.withResolvers();
+  await page.route('**/news-article-editor*.js', route => editorGate.promise.then(() => route.fallback()));
   await button(await chooseWord(page), '直接编辑').click();
-  const before = await savedDraft(page, body);
-  const visibleTitle = await result(page).getByRole('textbox', { name: '稿件标题', exact: true }).evaluateAll(nodes =>
-    nodes.map(node => node.value ?? node.textContent));
+  const before = await savedDraft(page, body).finally(editorGate.resolve);
+  const titleField = result(page).getByRole('textbox', { name: '稿件标题', exact: true });
+  await titleField.waitFor({ state: 'visible' });
+  const visibleTitle = await titleField.evaluateAll(nodes => nodes.map(node => node.value ?? node.textContent));
   await paragraph(page).fill(revised);
   const after = await savedDraft(page, revised);
   assert.deepEqual({

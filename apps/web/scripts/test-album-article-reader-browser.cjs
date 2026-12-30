@@ -419,10 +419,12 @@ async function verify(page, fixture, width) {
   const fixture = await bundle();
   const browser = await chromium.launch();
   try {
-    for (const width of [390, 1280]) {
+    const results = await Promise.allSettled([390, 1280].map(async width => {
       const page = await browser.newPage({ viewport: { width, height: 844 }, serviceWorkers: 'block' });
       try { await verify(page, fixture, width); } finally { await page.close(); }
       console.log(`Album article reader: ${width}px passed`);
-    }
+    }));
+    const failures = results.filter(result => result.status === 'rejected');
+    if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Article reader failed');
   } finally { await browser.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
