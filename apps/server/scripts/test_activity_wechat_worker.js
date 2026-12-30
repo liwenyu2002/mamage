@@ -75,7 +75,7 @@ function offlineJob(page = html, imageKeys = [], partial = 0) {
         return [{}];
       }
       if (sql.includes('JSON_ARRAYAGG')) {
-        return [[{ id: job.id, blocks: structuredClone(state.blocks), imageKeys: [...imageKeys], partial }]];
+        return [[{ id: job.id, blocks: structuredClone(state.blocks), imageKeys: [...imageKeys], imageBytes: state.imageBytes, partial }]];
       }
       if (sql.includes('SELECT c.asset_id FROM activity_article_archives c')) {
         assert.match(sql, /c.blocks=CAST\(\? AS JSON\) FOR UPDATE/);
@@ -101,6 +101,30 @@ function offlineJob(page = html, imageKeys = [], partial = 0) {
     clock: () => state.now, read: async () => ({ html: page }), ...options })(() => state.leader);
   return state;
 }
+
+test('剩余容量装不下最后一张时结束补图，下载中断仍可重试', async () => {
+  const page = html.replace(img, Array.from({length: 8}, (_, i) => img.replace('fixture-1', 'fixture-' + i)).join(''));
+  for (const interrupted of [false, true]) {
+    const keys = [];
+    const job = offlineJob(page, keys);
+    const photos = job.blocks.filter(block => block.type === 'image');
+    assert.equal(photos.length, 8);
+    keys.push(...photos.slice(0, -1).map(block => hash(block.url)));
+    job.imageBytes = 4 * 1024 * 1024 - 2048;
+    let attempts = 0;
+    const result = await job.run({ download: async url => {
+      attempts++;
+      assert.equal(url, photos.at(-1).url);
+      if (interrupted) throw Error('IMAGE_TOO_LARGE');
+      const raw = { width: 160, height: 160, channels: 3 };
+      const pixels = require('node:crypto').createHash('shake256', {outputLength: 160*160*3}).update('fixture').digest();
+      return sharp(pixels, {raw}).png().toBuffer();
+    } });
+    assert.equal(attempts, 1);
+    assert.deepEqual(result, interrupted ? {state:'retry', code:'unavailable'} : {state:'done',code:'limit'});
+    assert.deepEqual(job.inserted, []);
+  }
+});
 
 test('旧版残稿只给逐块相同的已有图位补缺，重复图片只下载一次，不重写存档', async t => {
   t.mock.method(require('../lib/activity_archive_storage'), 'enabled', () => false);

@@ -3,6 +3,7 @@
 const {execFileSync} = require('node:child_process');
 const {quote, targetOptions} = require('./deploy-kubernetes.cjs');
 const {createReleaseSSH, schoolJump} = require('./release-ssh.cjs');
+const {maxArchiveImages} = require('../apps/server/lib/activity_article_limits');
 
 async function activitySummary(pool, env = process.env, load = require) {
   let db;
@@ -10,6 +11,11 @@ async function activitySummary(pool, env = process.env, load = require) {
     db = await pool.getConnection();
     await db.query('START TRANSACTION READ ONLY');
     const now = Date.now();
+    const knownImage = "CAST(image.kind AS BINARY)='image' AND TRIM(image.url)<>''";
+    const atLimit = `a.saved=${maxArchiveImages} AND a.missing>0`;
+    // A superseded edition still contributes to the totals, but not to the explanation.
+    const capped = `${atLimit} AND (a.article_id IS NULL OR a.revision_id=m.current_revision_id)
+        AND (ir.asset_id IS NULL OR ir.version=i.version)`;
     // Jobs belong to one approval, but even a superseded block pauses the queue.
     // Count each reading copy once, including legacy image-only and missing-image copies.
     const [[row]] = await db.query(`SELECT COUNT(*) AS linked, COUNT(a.asset_id) AS archived,
@@ -17,6 +23,8 @@ async function activitySummary(pool, env = process.env, load = require) {
       COUNT(CASE WHEN a.incomplete THEN 1 END) AS partial,
       COUNT(CASE WHEN a.incomplete AND a.saved=0 THEN 1 END) AS noImage,
       COALESCE(SUM(a.missing),0) AS missingImages,
+      COALESCE(SUM(CASE WHEN ${capped} THEN a.missing END),0) AS cappedImages,
+      COUNT(CASE WHEN ${capped} THEN 1 END) AS cappedArticles,
       COUNT(CASE WHEN a.incomplete AND j.asset_id IS NULL THEN 1 END) AS noJob,
       COUNT(CASE WHEN j.state='blocked' AND j.next_run>? THEN 1 END) AS blocked,
       GREATEST(0, CEIL((CAST(GREATEST(
@@ -25,8 +33,8 @@ async function activitySummary(pool, env = process.env, load = require) {
       ) AS SIGNED)-?)/60000e0)) AS cooldownMinutes,
       (SELECT COUNT(DISTINCT project_id) FROM activity_web_polls WHERE last_success BETWEEN ? AND ?) AS searched24h
       FROM (
-        SELECT a.id,a.event_id,c.asset_id,COUNT(p.image_key) AS saved,
-          COUNT(DISTINCT CASE WHEN CAST(image.kind AS BINARY)='image' AND p.image_key IS NULL
+        SELECT a.id,a.event_id,a.article_id,a.revision_id,c.asset_id,COUNT(DISTINCT p.image_key) AS saved,
+          COUNT(DISTINCT CASE WHEN ${knownImage} AND p.image_key IS NULL
             THEN SHA2(image.url,256) END) AS missing,
           c.partial=1 OR MAX(CAST(image.kind AS BINARY)='image' AND p.image_key IS NULL)
             OR MIN(CAST(image.kind AS BINARY)='image' AND COALESCE(image.alt,'')='') AS incomplete
@@ -35,9 +43,14 @@ async function activitySummary(pool, env = process.env, load = require) {
           kind VARCHAR(24) PATH '$.type', url TEXT PATH '$.url', alt TEXT PATH '$.alt'
         )) AS image ON TRUE
         LEFT JOIN activity_article_archive_images p ON p.asset_id=c.asset_id
-          AND CAST(image.kind AS BINARY)='image' AND p.image_key=SHA2(image.url,256)
-        WHERE a.state='linked' GROUP BY a.id,a.event_id,c.asset_id,c.partial
-      ) AS a LEFT JOIN activity_wechat_archive_jobs j ON j.asset_id=a.id AND j.approval_id=(
+          AND ${knownImage} AND p.image_key=SHA2(image.url,256)
+        WHERE a.state='linked' GROUP BY a.id,a.event_id,a.article_id,a.revision_id,c.asset_id,c.partial
+      ) AS a
+      LEFT JOIN activity_events e ON ${atLimit} AND e.id=a.event_id
+      LEFT JOIN wechat_monitor_articles m ON m.id=a.article_id AND m.scope_key=e.scope_key
+      LEFT JOIN activity_intel_reviews ir ON ${atLimit} AND ir.asset_id=a.id
+      LEFT JOIN activity_intel_articles i ON i.id=ir.intel_id AND i.scope_key=e.scope_key
+      LEFT JOIN activity_wechat_archive_jobs j ON j.asset_id=a.id AND j.approval_id=(
         SELECT CASE WHEN h.action='linked' THEN h.id END FROM activity_history h
         WHERE h.event_id=a.event_id AND h.asset_id=a.id AND h.action IN ('linked','pending','excluded')
         ORDER BY h.id DESC LIMIT 1)`, [now,now,now-86400000,now]);
@@ -81,20 +94,26 @@ function collect(execute = require('node:child_process').execFileSync,
     return response.endsWith('200') && (path === '/' ? /<html\b/i.test(response) : JSON.parse(response.slice(0,-3)).status === 'ready');
   });
   const activity = observe(() => {
-    const input = '(' + activitySummary.toString() + ")(require('./db').pool).then(r=>console.log(JSON.stringify(r)),()=>process.exit(1))";
+    // Older releases predate the lightweight policy module. Do not initialize the image processor here.
+    const policy = "const maxArchiveImages = require('node:fs').existsSync('./lib/activity_article_limits.js')" +
+      " ? require('./lib/activity_article_limits').maxArchiveImages : " + maxArchiveImages + ";\n";
+    const input = policy + '(' + activitySummary.toString() + ")(require('./db').pool).then(r=>console.log(JSON.stringify(r)),()=>process.exit(1))";
     const raw = JSON.parse(kube(['exec','-i','deployment/school-mamage-api','-c','api','--','node'],input));
     const data = {sameVersion:!!sha && raw.sha === sha};
     for (const key of ['web','intel','wechat','cos']) {
       if (typeof raw[key] !== 'boolean') return null;
       data[key] = raw[key];
     }
-    for (const key of ['linked','archived','illustrated','partial','noImage','missingImages','blocked','noJob','cooldownMinutes','searched24h']) {
+    for (const key of ['linked','archived','illustrated','partial','noImage','missingImages',
+      'cappedImages','cappedArticles','blocked','noJob','cooldownMinutes','searched24h']) {
       if (!['number','string'].includes(typeof raw[key]) || !/^\d+$/.test(raw[key]) || !Number.isSafeInteger(Number(raw[key]))) return null;
       data[key] = Number(raw[key]);
     }
     if (data.archived > data.linked || data.illustrated > data.archived || data.partial > data.archived ||
         data.noImage > data.partial || data.noImage > data.archived-data.illustrated ||
-        data.partial-data.noImage > data.illustrated ||
+        data.partial-data.noImage > data.illustrated || data.cappedArticles > data.partial-data.noImage ||
+        data.cappedImages > data.missingImages || data.cappedArticles > data.cappedImages ||
+        (data.cappedImages > 0 && !data.cappedArticles) ||
         data.noJob > data.partial || data.blocked > data.linked) return null;
     return data;
   });
@@ -104,7 +123,8 @@ function collect(execute = require('node:child_process').execFileSync,
 }
 
 function readStatus(session) {
-  const js = [activitySummary.toString(),collect.toString(),'console.log(JSON.stringify(collect()));'].join('\n');
+  const js = ['const maxArchiveImages = '+maxArchiveImages+';',activitySummary.toString(),collect.toString(),
+    'console.log(JSON.stringify(collect()));'].join('\n');
   try {
     const status = JSON.parse(session.read('exec "$HOME/.local/bin/node" -e '+quote(js)));
     if (typeof status?.busy !== 'boolean' || ![status.ready,status.index].every(v => v === null || typeof v === 'boolean') ||
@@ -132,7 +152,8 @@ function describe(s) {
   else {
     if (!a.sameVersion) lines.push(s.sha ? 'API 实例与配置版本不一致' : '无法核对 API 实例与配置版本');
     lines.push('已存配图 '+a.illustrated+' / '+a.linked+' 篇关联报道 · 已归档 '+a.archived+' 篇 · 未归档 '+(a.linked-a.archived)+' 篇 · 归档不完整 '+a.partial+' 篇');
-    if (a.partial) lines.push('不完整归档中，未存图 '+a.noImage+' 篇 · 已有配图 '+(a.partial-a.noImage)+' 篇 · 已知图位缺少 '+a.missingImages+' 张');
+    if (a.partial) lines.push('不完整归档中，未存图 '+a.noImage+' 篇 · 已有配图 '+(a.partial-a.noImage)+' 篇 · 已知图位缺少 '+a.missingImages+' 张'+
+      (a.sameVersion && a.cappedImages ? '，其中因达到单篇张数上限未存 '+a.cappedImages+' 张（'+a.cappedArticles+' 篇）' : ''));
     lines.push('本次确认仍受限 '+a.blocked+' 篇 · 归档不完整且本次确认无公众号补图任务 '+a.noJob+' 篇 · 补图队列冷却剩余 '+a.cooldownMinutes+' 分钟');
     const flag = enabled => enabled ? '开' : '关';
     lines.push('任务配置 · 网页检索'+flag(a.web)+' · 情报订阅'+flag(a.intel)+' · 公众号补图'+flag(a.wechat)+' · COS 归档'+flag(a.cos)+

@@ -1,4 +1,5 @@
 const archiveStorage = require('./activity_archive_storage');
+const { archiveBytes, maxArchiveImages, maxArchivedImageBytes, minArchivedImageBytes } = require('./activity_article_limits');
 const sharp = require('sharp');
 const { createHash } = require('node:crypto');
 const { withTransaction } = require('./db_transaction');
@@ -22,10 +23,6 @@ function downloadSource(url, signal) {
 }
 
 const maxImageBytes = 8 * 1024 * 1024;
-const archiveBytes = 4 * 1024 * 1024;
-const maxArchiveImages = 32;
-const maxArchivedImageBytes = 768 * 1024;
-const minArchivedImageBytes = 1024;
 
 // The general illustration reader collapses non-200 responses into INVALID_IMAGE.
 // The scheduled WeChat job needs the CDN status to pause the whole queue.
@@ -105,13 +102,15 @@ async function encode(source, limit = maxImageBytes, signal) {
   const sizes = limit === maxImageBytes
     ? [[2048, 8192, 90]]
     : [[1600, 8192, 82], [1120, 6144, 70], [800, 4096, 58], [600, 3072, 46]];
+  let smallest = Infinity;
   for (const [width, height, quality] of sizes) {
     signal?.throwIfAborted();
     const bytes = await still.clone().rotate().resize({ width, height, fit: 'inside', withoutEnlargement: true })
       .webp({ quality, effort: 2 }).toBuffer();
     if (bytes.length <= limit) return bytes;
+    smallest = Math.min(smallest, bytes.length);
   }
-  throw Error('IMAGE_TOO_LARGE');
+  throw Object.assign(Error('IMAGE_TOO_LARGE'), { encodedBytes: smallest });
 }
 
 function archiveImageUrls(blocks) {
@@ -138,12 +137,17 @@ function archiveImagePlan({ blocks, imageKeys = [], imageBytes = 0 }) {
   return { saved, missing: urls.length - saved, pending, bytesLeft };
 }
 
-function archiveImageResult(article, reason = 'incomplete') {
-  const { saved, missing, pending } = archiveImagePlan(article);
+function archiveImageResult(article, reason = 'incomplete', encodedSizes) {
+  const { saved, missing, pending, bytesLeft } = archiveImagePlan(article);
   if (!missing) return { saved, missing };
   if (article.unverified) return { saved, missing, reason: 'archive_unverified', retryable: false };
-  const retryable = pending.length > 0 && !['source_changed', 'access_changed'].includes(reason);
-  return { saved, missing, reason: pending.length ? reason : 'limit', retryable };
+  // Failing one equal share is temporary. Retry if any remaining image might
+  // still fit after smaller images have been saved, or its download failed.
+  const limit = Math.min(bytesLeft, maxArchivedImageBytes);
+  if (!pending.length || (encodedSizes && pending.every(url => encodedSizes.get(url) > limit))) {
+    return { saved, missing, reason: 'limit', retryable: false };
+  }
+  return { saved, missing, reason, retryable: !['source_changed', 'access_changed'].includes(reason) };
 }
 
 // The retry already reads the linked edition. Keep its date and verified publisher
@@ -204,6 +208,7 @@ function createArchiveCapture({
       if (signature(current.blocks) !== signature(article.blocks)) return archiveImageResult(article, 'source_changed');
 
       const bytesPerImage = Math.min(maxArchivedImageBytes, Math.floor(bytesLeft / pending.length));
+      const encodedSizes = new Map();
       const captured = await mapConcurrent(pending, 3, async url => {
         if (signal.aborted || !isActive()) return null;
         let source;
@@ -214,11 +219,16 @@ function createArchiveCapture({
           if (wechat && isRestricted(error)) restricted.abort();
           return null;
         }
-        if (!isActive()) return null;
+        if (!isActive() || signal.aborted) return null;
+        let bytes;
         try {
-          signal.throwIfAborted();
-          const bytes = await encode(source, bytesPerImage, signal);
-          if (signal.aborted || !isActive()) return null;
+          bytes = await encode(source, bytesPerImage, signal);
+        } catch (error) {
+          if (error.encodedBytes) encodedSizes.set(url, error.encodedBytes);
+          return null;
+        }
+        if (signal.aborted || !isActive()) return null;
+        try {
           const { sha, reference } = external()
             ? await archiveStorage.saveImage(scope, bytes, signal, storage)
             : { sha: createHash('sha256').update(bytes).digest('hex'), reference: bytes };
@@ -228,7 +238,7 @@ function createArchiveCapture({
       // The publisher cooldown also applies if a concurrent write filled the archive.
       const cooldown = wechat && restricted.signal.aborted;
       const finish = (copy, reason) => {
-        const result = archiveImageResult(copy, reason);
+        const result = archiveImageResult(copy, reason, reason || signal.aborted ? undefined : encodedSizes);
         if (cooldown) result.reason = 'restricted';
         return result;
       };

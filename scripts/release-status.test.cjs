@@ -5,7 +5,7 @@ const { collect, activitySummary, readStatus, describe, exitCode } = require('./
 const sha = 'a'.repeat(40);
 const activity = { sha, web:true, intel:true, wechat:true, cos:true,
   linked:33, archived:33, illustrated:25, partial:8, noImage:5, missingImages:9,
-  blocked:4, noJob:4, cooldownMinutes:75, searched24h:19 };
+  cappedImages:0, cappedArticles:0, blocked:4, noJob:4, cooldownMinutes:75, searched24h:19 };
 function probe({ready = 2, locked = false, window = false, config = sha, api = 'ready', data = activity} = {}) {
   const calls = [];
   const execute = (file,args,opts) => {
@@ -45,7 +45,9 @@ test('a changing version, unready service or missing metrics must not print a cl
   for (const options of [{config:'b'.repeat(40)}, {ready:1}, {api:'starting'}, {data:null},
     {data:{...activity,linked:'private'}}, {data:{...activity,archived:-1}},
     {data:{...activity,linked:[33]}}, {data:{...activity,archived:24}}, {data:{...activity,noJob:9}},
-    {data:{...activity,noImage:9}}, {data:{...activity,missingImages:-1}}]) {
+    {data:{...activity,noImage:9}}, {data:{...activity,missingImages:-1}},
+    {data:{...activity,cappedImages:10,cappedArticles:1}}, {data:{...activity,cappedImages:4,cappedArticles:4}},
+    {data:{...activity,cappedImages:1,cappedArticles:2}}, {data:{...activity,cappedImages:1,cappedArticles:0}}]) {
     const {status} = probe(options);
     assert.equal(exitCode(status),1);
     assert.doesNotMatch(describe(status),/private/);
@@ -73,7 +75,8 @@ test('querying the API pod uses a read-only transaction with rollback even on fa
     else await activitySummary(pool, {});
     assert.equal(sql[0],'START TRANSACTION READ ONLY');
     assert.deepEqual(sql.slice(-3),['ROLLBACK','RELEASE','END']);
-    for (const statement of sql.slice(1,-3)) assert.match(statement.trim(),/^SELECT\b/i);
+    assert.equal(sql.length,5);
+    assert.match(sql[1].trim(),/^SELECT\b/i);
   }
 });
 
@@ -96,7 +99,7 @@ test('status transport is read-only and closed on malformed or failed probes', (
   }
 });
 
-test('only the current approval counts, while old blocks still cool the whole queue', async t => {
+function reportFixture(t) {
   const { DatabaseSync } = require('node:sqlite');
   const { createHash } = require('node:crypto');
   const now = 1700000000000;
@@ -106,14 +109,38 @@ test('only the current approval counts, while old blocks still cool the whole qu
   db.function('SHA2', (url,bits) => url && createHash('sha'+bits).update(url).digest('hex'));
   db.function('GREATEST', {varargs:true}, (...args) => Math.max(...args));
   db.exec(`
-    CREATE TABLE activity_assets(id, event_id, state);
+    CREATE TABLE activity_assets(id, event_id, state, article_id, revision_id);
+    CREATE TABLE activity_events(id, scope_key);
+    CREATE TABLE wechat_monitor_articles(id, scope_key, current_revision_id);
+    CREATE TABLE activity_intel_reviews(asset_id, intel_id, version);
+    CREATE TABLE activity_intel_articles(id, scope_key, version);
+    INSERT INTO activity_events VALUES (1,'scope');
     CREATE TABLE activity_history(id, event_id, asset_id, action);
     CREATE TABLE activity_article_archives(asset_id, partial, blocks);
     CREATE TABLE activity_article_archive_images(asset_id, image_key);
     CREATE TABLE activity_wechat_archive_jobs(asset_id, approval_id, state, next_run);
     CREATE TABLE runtime_state(namespace, state_key, expires_at);
     CREATE TABLE activity_web_polls(project_id, last_success);
-    INSERT INTO activity_assets VALUES (1,1,'linked'),(2,1,'linked'),(3,1,'linked'),(4,1,'linked'),
+  `);
+  const connection = {
+    async query(sql, params) {
+      if (sql === 'START TRANSACTION READ ONLY') return;
+      // Execute the report with SQLite's equivalent JSON table and binary comparison.
+      const query = sql.replace(/JSON_TABLE\(COALESCE\(c.blocks,JSON_ARRAY\(\)\),[\s\S]*?\)\) AS image/, 'json_each(c.blocks) AS image')
+        .replace(/image\.(kind|url|alt)\b/g, (_,key) => "json_extract(image.value,'$."+(key === 'kind' ? 'type' : key)+"')")
+        .replaceAll(' AS BINARY)',' AS TEXT)');
+      return [[db.prepare(query).get(...params)]];
+    },
+    async rollback(){}, release(){},
+  };
+  const summary = () => activitySummary({async getConnection(){return connection;},async end(){}}, {});
+  return {db,summary,now};
+}
+
+test('only the current approval counts, while old blocks still cool the whole queue', async t => {
+  const {db,summary,now} = reportFixture(t);
+  db.exec(`
+    INSERT INTO activity_assets(id,event_id,state) VALUES (1,1,'linked'),(2,1,'linked'),(3,1,'linked'),(4,1,'linked'),
       (5,1,'linked'),(6,1,'linked'),(7,1,'linked'),(8,1,'excluded'),(9,1,'linked'),(10,1,'linked');
     INSERT INTO activity_history VALUES (1,1,1,'linked'),(2,1,1,'pending'),(3,1,1,'linked'),
       (4,1,2,'linked'),(5,1,3,'linked'),(6,1,3,'edited'),(7,1,8,'linked'),(8,1,8,'excluded');
@@ -129,18 +156,6 @@ test('only the current approval counts, while old blocks still cool the whole qu
       (4,SHA2('a',256)),(5,SHA2('a',256)),(6,SHA2('old',256)),(9,SHA2('a',256));
     INSERT INTO activity_web_polls VALUES (1,${now}),(1,${now-1}),(2,${now-86400000}),(3,${now-86400001}),(4,${now+1});
   `);
-  const connection = {
-    async query(sql, params) {
-      if (sql === 'START TRANSACTION READ ONLY') return;
-      // Execute the report with SQLite's equivalent JSON table and binary comparison.
-      const query = sql.replace(/JSON_TABLE\(COALESCE\(c.blocks,JSON_ARRAY\(\)\),[\s\S]*?\)\) AS image/, 'json_each(c.blocks) AS image')
-        .replace(/image\.(kind|url|alt)\b/g, (_,key) => "json_extract(image.value,'$."+(key === 'kind' ? 'type' : key)+"')")
-        .replaceAll(' AS BINARY)',' AS TEXT)');
-      return [[db.prepare(query).get(...params)]];
-    },
-    async rollback(){}, release(){},
-  };
-  const summary = () => activitySummary({async getConnection(){return connection;},async end(){}}, {});
   const row = await summary();
   const {linked,archived,illustrated,partial,noJob,blocked,cooldownMinutes,searched24h} = row;
   assert.deepEqual({linked,archived,illustrated,partial,noJob,blocked,cooldownMinutes,searched24h},
@@ -151,6 +166,7 @@ test('only the current approval counts, while old blocks still cool the whole qu
   assert.equal(row.noImage,4);
   assert.equal(row.missingImages,2);
   assert.match(describe(status), /未存图 4 篇.*已有配图 2 篇.*缺少 2 张/);
+  assert.doesNotMatch(describe(status), /单篇张数上限/);
   assert.match(describe(status), /仍受限 1 篇.*无公众号补图任务 4 篇.*冷却剩余 4 分钟/);
   db.exec('DELETE FROM activity_wechat_archive_jobs WHERE asset_id=8');
   assert.equal((await summary()).cooldownMinutes,3);
@@ -161,6 +177,54 @@ test('only the current approval counts, while old blocks still cool the whole qu
   assert.equal(expired.cooldownMinutes,0);
   assert.equal(expired.blocked,0);
   assert.equal(expired.noJob,4);
+});
+
+test('only distinct images saved for this edition count towards the per-article limit', async t => {
+  const {db,summary} = reportFixture(t);
+  const add = (id, total, saved, extra = []) => {
+    const images = Array.from({length:total}, (_,i) => ({type:'image',url:'photo-'+i}));
+    const blocks = [{type:'paragraph',text:'body'}, ...images, images[0], images.at(-1), ...extra];
+    db.prepare("INSERT INTO activity_assets(id,event_id,state) VALUES (?,1,'linked')").run(id);
+    db.prepare('INSERT INTO activity_article_archives VALUES (?,0,?)').run(id,JSON.stringify(blocks));
+    const store = db.prepare('INSERT INTO activity_article_archive_images VALUES (?,SHA2(?,256))');
+    for (const image of images.slice(0,saved)) store.run(id,image.url);
+  };
+  add(1,37,32);
+  add(2,37,32);
+  add(3,56,32);
+  const row = await summary();
+  assert.equal(row.missingImages,34);
+  const data = {...row,sha,cappedImages:String(row.cappedImages)};
+  assert.match(describe(probe({data}).status), /已知图位缺少 34 张.*其中因达到单篇张数上限未存 34 张（3 篇）/);
+  assert.doesNotMatch(describe(probe({data,config:'b'.repeat(40)}).status), /单篇张数上限/);
+
+  add(4,33,31); // One repeated saved position and an obsolete key do not fill the current copy.
+  add(5,32,32); // Exactly full, with no known missing image.
+  add(6,34,33); // An unexpected historical inventory cannot prove this limit.
+  add(7,33,32);
+  add(8,33,32);
+  add(9,32,32,[{type:'image'}, {type:'image',url:''}, {type:'image',url:'  '}]);
+  db.exec(`
+    UPDATE activity_article_archives SET partial=1 WHERE asset_id=3;
+    INSERT INTO activity_article_archive_images VALUES (4,SHA2('old',256));
+    UPDATE activity_assets SET article_id=7,revision_id=1 WHERE id=7;
+    INSERT INTO wechat_monitor_articles VALUES (7,'scope',2);
+    INSERT INTO activity_intel_reviews VALUES (8,8,'old');
+    INSERT INTO activity_intel_articles VALUES (8,'scope','new');
+  `);
+  const mixed = await summary();
+  assert.equal(mixed.linked,9);
+  assert.equal(mixed.missingImages,39);
+  assert.equal(mixed.partial,8);
+  assert.equal(mixed.cappedImages,34);
+  assert.equal(mixed.cappedArticles,3);
+  db.exec(`
+    UPDATE wechat_monitor_articles SET current_revision_id=1;
+    UPDATE activity_intel_reviews SET version='new';
+  `);
+  const current = await summary();
+  assert.equal(current.cappedImages,36);
+  assert.equal(current.cappedArticles,5);
 });
 
 test('configuration reflects valid scopes, subscriptions and the offline worker guards', async () => {

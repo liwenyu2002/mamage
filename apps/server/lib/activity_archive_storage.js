@@ -1,6 +1,7 @@
 const { createHash } = require('node:crypto');
 const { readThumbnail } = require('./read_thumbnail');
 const { createSharedStore } = require('./shared_runtime_state');
+const { maxArchivedImageBytes } = require('./activity_article_limits');
 
 // Self-describing references let existing inline copies remain readable. Object
 // paths are derived only from a trusted workspace, a fixed type and a digest.
@@ -39,7 +40,7 @@ async function put(scope, kind, bytes, signal, storage = require('./cos_storage'
 }
 
 async function saveImage(scope, bytes, signal, storage) {
-  if (!bytes.length || bytes.length > 768 * 1024) throw Error('INVALID_ARCHIVE_SIZE');
+  if (!bytes.length || bytes.length > maxArchivedImageBytes) throw Error('INVALID_ARCHIVE_SIZE');
   const sha = await put(scope, 'webp', bytes, signal, storage);
   return { sha, reference: Buffer.from(prefix + bytes.length) };
 }

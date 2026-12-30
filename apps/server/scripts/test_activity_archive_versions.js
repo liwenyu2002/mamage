@@ -609,6 +609,21 @@ test('an over-limit article samples the whole gallery while storing at most 32 U
   for (const block of [photos[0], photos.at(-1)]) assert.ok(await dao.archivedImage(state.conn, scope, 1, hash(block.url)));
 });
 
+test('最后一张配图符合单图上限但压缩后仍超过整篇剩余容量时，不提示重试', async () => {
+  const photos = Array.from({ length: 32 }, (_, id) => photo(id));
+  const article = { id: 1, url, blocks: [paragraph('正文'), ...photos],
+    imageKeys: photos.slice(0, -1).map(block => hash(block.url)), imageBytes: 31 * 124 * 1024 };
+  const { pending, bytesLeft } = archiveImagePlan(article);
+  assert.deepEqual(pending, [photos.at(-1).url]);
+  const raw = { width: 600, height: 1200, channels: 3 };
+  const pixels = createHash('shake256', { outputLength: raw.width * raw.height * raw.channels }).update('offline').digest();
+  const png = await sharp(pixels, { raw }).png().toBuffer();
+  assert.ok((await encodeArchiveImage(png, 768 * 1024)).length <= 768 * 1024);
+  await assert.rejects(encodeArchiveImage(png, bytesLeft), /IMAGE_TOO_LARGE/);
+  const capture = createArchiveCapture({ verify: async () => article, download: async () => png, external: () => false });
+  assert.deepEqual(await capture(null, scope, article), { saved: 31, missing: 1, reason: 'limit', retryable: false });
+});
+
 test('the third archive and duplicate work report busy; retry downloads only missing images', async () => {
   const state = fixture();
   const items = [1, 2, 3].map(id => ({
