@@ -29,7 +29,12 @@ function imagePool(path, edition) {
         const url = URL.createObjectURL(blob);
         urls.add(url);
         return { url, blob };
-      }).catch(() => ({ url: '' })).finally(() => {
+      }).catch(error => {
+        // A later visible copy may retry a transient failure. Never retry on a timer.
+        const transient = error instanceof TypeError || error?.status === 408 || error?.status >= 500;
+        if (!signal.aborted && transient) loads.delete(key);
+        return { url: '' };
+      }).finally(() => {
         if (signal.aborted) return;
         pending--;
         drain();

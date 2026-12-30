@@ -5,6 +5,7 @@ import { pollWhileVisible } from './services/visiblePolling';
 export const articlePhotoPath = (albumId, articleId, cached = true) =>
   `/albums/${albumId}/article-photos?${cached ? 'cached=1&' : ''}assetId=${encodeURIComponent(articleId)}`;
 const rowFor = (data, id) => data?.matches?.find?.(row => String(row.id) === String(id));
+const comparableImage = block => block?.type === 'image' && block.key && block.imageStatus !== 'missing';
 const noComparison = state => state === 'unavailable' || state === 'empty';
 export function imageMatches(data, id) {
   const row = rowFor(data, id);
@@ -15,28 +16,32 @@ export function imageMatches(data, id) {
 // One explicit request can start a job. Subsequent polls are read-only, even
 // when the article changes, another API replica takes over or the job expires.
 export default function useArticlePhotoLookup({ active, projectId, articleId, detail }) {
+  const scope = React.useMemo(() => active && projectId && articleId && detail?.blocks?.some(comparableImage)
+    ? { projectId, articleId, detail } : null, [active, projectId, articleId, detail]);
   const [request, refresh] = React.useReducer(n => n + 1, 0);
   const requestedFor = React.useRef(null);
   const [result, setResult] = React.useState(null);
-  const lookup = () => {
-    requestedFor.current = detail;
-    setResult({ detail, label: '正在查找本册照片…' });
-    refresh();
-  };
   React.useEffect(() => {
-    if (!active) {
+    if (!scope) {
       requestedFor.current = null;
       return;
     }
-    let start = requestedFor.current === detail;
+    const { projectId, articleId, detail } = scope;
+    let start = requestedFor.current === scope;
     const explicit = start;
+    let disposed = false;
+    const lookup = () => {
+      if (disposed || requestedFor.current === scope) return;
+      requestedFor.current = scope;
+      refresh();
+    };
     let pending = false;
     let delay = 2000;
     let nextReadAt = 0;
     const deadline = Date.now() + 21 * 60_000;
-    const show = state => setResult({ detail, ...state });
-    if (start) show({ label: '正在查找本册照片…' });
-    return pollWhileVisible(async signal => {
+    const show = state => setResult({ scope, recheck: lookup, ...state });
+    if (start) setResult({ scope, label: '正在查找本册照片…' });
+    const stop = pollWhileVisible(async signal => {
       const now = Date.now();
       if (now >= deadline) {
         show({ label: '查找超时', retry: true });
@@ -51,7 +56,7 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
       if (signal.aborted) return null;
       const row = rowFor(data, articleId);
       if (data?.pending || data?.state === 'pending' || row?.state === 'pending') {
-        if (!pending) show(explicit ? { label: '正在查找本册照片…' } : { preparing: true });
+        if (!pending && !explicit) show({ preparing: true });
         pending = true;
         const wait = Math.max(delay, Math.min(15000, Number(data.retryAfterMs) || 0));
         nextReadAt = Date.now() + wait;
@@ -65,7 +70,7 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
         show(row || explicit || pending ? { label, checkOriginal: true } : {});
       } else if (row) {
         const images = Object.fromEntries(detail.blocks
-          .filter(b => b.type === 'image' && b.imageStatus !== 'missing' && row.imageMatches?.[b.key])
+          .filter(b => comparableImage(b) && row.imageMatches?.[b.key])
           .map(b => [b.key, row.imageMatches[b.key]]));
         const count = new Set(Object.values(images).map(String)).size;
         const partial = state === 'partial';
@@ -85,17 +90,21 @@ export default function useArticlePhotoLookup({ active, projectId, articleId, de
       if (isArticleAccessDenied(error)) show({});
       else show({ label: error.status === 429 ? '配图匹配繁忙' : '暂时无法比对配图', retry: true });
     });
-  }, [active, detail, projectId, articleId, request]);
+    return () => {
+      disposed = true;
+      stop();
+    };
+  }, [scope, request]);
 
   React.useEffect(() => {
-    if (!result?.retry || !(result.retryAfterMs > 0)) return;
+    if (!result?.retry || result.scope !== scope || !(result.retryAfterMs > 0)) return;
     const timer = setTimeout(() => setResult(prev => prev === result ? { ...prev, retryAfterMs: 0 } : prev),
       Math.min(result.retryAfterMs, 125000));
     return () => clearTimeout(timer);
-  }, [result]);
+  }, [result, scope]);
 
-  if (!active) return {};
-  if (result?.detail !== detail || result.preparing) return { preparing: true };
-  return { images: result.images, label: result.label, checkOriginal: result.checkOriginal, recheck: lookup,
-    lookup: result.retry && !result.retryAfterMs ? lookup : null };
+  if (!scope) return {};
+  if (result?.scope !== scope || result.preparing) return { preparing: true };
+  return { images: result.images, label: result.label, checkOriginal: result.checkOriginal, recheck: result.recheck,
+    lookup: result.retry && !result.retryAfterMs ? result.recheck : null };
 }
