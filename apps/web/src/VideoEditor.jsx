@@ -1684,26 +1684,32 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
   const importSelectedProductionProjects = React.useCallback(async (arrangeWithAi, activityAlbum) => {
     if (projectImportBusy || aiBusy) return;
     if (!activityAlbum && !selectedProjects.length) return Toast.warning('请至少选择一个相册');
-    const signal = workSignal();
+    const projectSignal = workSignal();
+    const signal = activityAlbum?.signal || projectSignal;
+    const cancelled = () => {
+      if (signal.aborted || projectSignal.aborted) return true;
+      activityAlbum?.checkScope?.();
+      return false;
+    };
     setProjectImportBusy(true);
     try {
       let projects = selectedProjects;
       if (activityAlbum) {
         const { eventId, projectId, sectionId } = activityAlbum;
-        const albums = await readVideoActivityAlbums(eventId, signal);
-        if (signal.aborted) return;
+        const albums = await readVideoActivityAlbums(eventId, signal, activityAlbum.assetId);
+        if (cancelled()) return;
         const album = albums.find(item => item.projectId === projectId && item.sectionId === sectionId);
         if (!album) throw new Error('报道的相册或环节关联已变化，请重新取用报道');
         projects = [{ id: album.projectId, name: album.title, activitySectionId: album.sectionId }];
       }
       const results = await readVideoAlbums(projects, scopeHeaders, signal);
-      if (signal.aborted) return;
+      if (cancelled()) return;
       const failures = results.filter(entry => entry.error);
       const albums = results.filter(entry => entry.videos?.some(video => video.url));
       const normalized = albums.flatMap(({ videos }) => videos.filter(video => video.url));
       if (!normalized.length) throw new Error(failures[0]?.error.message || '所选相册中没有可播放的视频');
       const hydrated = await mapConcurrent(normalized, 4, source => hydrateRemoteVideoMetadata(source, signal), signal);
-      if (signal.aborted) return;
+      if (cancelled()) return;
       const merged = new Map(sourcesRef.current.map(source => [source.id, source]));
       for (const source of hydrated) merged.set(source.id, { ...merged.get(source.id), ...source });
       const combinedSources = [...merged.values()];
@@ -1722,13 +1728,13 @@ function ScopedVideoEditor({ userId, workspaceId, IncomingPublication, incoming,
         await applyAiRoughCut([...localSources, ...readable], videoProjects);
       }
     } catch (error) {
-      if (!signal.aborted) Toast.error(error.message || '相册视频载入失败');
+      if (!signal.aborted && !projectSignal.aborted) Toast.error(error.message || '相册视频载入失败');
     } finally {
-      if (!signal.aborted) setProjectImportBusy(false);
+      if (!projectSignal.aborted) setProjectImportBusy(false);
     }
   }, [selectedProjects, workSignal, sourceProjects, projectName, applyAiRoughCut, scopeHeaders, projectImportBusy, aiBusy]);
 
-  const loadActivityAlbum = (eventId, album) => importSelectedProductionProjects(false, { eventId, ...album });
+  const loadActivityAlbum = (eventId, album, source) => importSelectedProductionProjects(false, { eventId, ...album, ...source });
 
   const timelineWidth = Math.max(900, (duration * zoom) + 90);
   const playheadLeft = duration > 0 ? playhead * zoom : 0;

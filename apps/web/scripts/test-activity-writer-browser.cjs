@@ -41,7 +41,7 @@ async function bundle() {
             draftStorageKey: 'fixture', initialChannelKey: 'press_release',
             activityIntent: ['photos', 'restore-tab'].includes(mode) ? null : { eventId: 24, assetId: 123, name: '论坛',
               ...(mode === 'matched-photos' ? { projectId: 71 } : {}) },
-            initialDraft: mode === 'restore-tab' ? null : {
+            initialDraft: mode === 'restore-tab' || location.search === '?restore' ? null : {
               formValues: { sourceMaterial: '原材料' },
               selectedPhotos: [34, '35', 'local-file'].map(id => ({ id, url: '/test.jpg' })),
               channelContent: mode === 'photos' ? {} : { press_release: { title: '旧标题', markdownText: '已有正文' } }
@@ -66,6 +66,7 @@ async function verify(browser, app, width) {
   const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending, revoked = false, photoMode = false, photoForbidden = false;
   const photoReads = [];
+  let elapsedSeconds = 0;
   const matchIds = [43, 34, 41, 43, 74, 98];
   const sameTitle = '同名报道';
   const focusReports = [123, 124, 125].map(id => ({ id, title: sameTitle, url: `https://news.test/report-${id}`, version: originalVersion }));
@@ -89,16 +90,22 @@ async function verify(browser, app, width) {
     }
     if (url.origin === origin && req.method() === 'POST' && p === '/api/photos/station-items') {
       if (req.headers()['x-mamage-unit-id'] !== '11') errors.push('照片工作空间错误');
-      const ids = req.postDataJSON().photoIds;
+      const { photoIds: ids, projection } = req.postDataJSON();
+      // photo_station caps station URLs at 300 seconds. Editor URLs use the normal media lifetime.
+      const expires = elapsedSeconds + (projection === 'editor' ? 14400 : 300);
       photoReads.push(ids);
       return route.fulfill({ json: { items: ids.toReversed().flatMap(id => {
         if (id === 74 || (id === 41 && revoked)) return [];
         return [{ id, projectId: id === 98 ? 72 : 71,
-          url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg', originalFilename: '原片-' + id }];
+          url: '/original-' + id + '.jpg', thumbUrl: '/thumb-' + id + '.jpg?expires=' + expires, originalFilename: '原片-' + id }];
       }) } });
     }
     if (req.method() !== 'GET') errors.push(req.method() + ' ' + p);
     if (url.origin !== origin) return route.abort();
+    if (p.startsWith('/thumb-')) {
+      if (elapsedSeconds > Number(url.searchParams.get('expires'))) return route.fulfill({ status: 403 });
+      return route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24"/>' });
+    }
     if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
     const asset = app.files.get(p);
     if (asset) return route.fulfill({ contentType: p.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
@@ -358,6 +365,20 @@ async function verify(browser, app, width) {
 
   revoked = false;
   await openMatches.click();
+  await selectAll.click();
+  await openMatches.click();
+  await openMatches.click();
+  await chooser.getByText(/本次选用 0 张/).waitFor();
+  assert.equal(await chooser.getByRole('checkbox', { checked: true }).count(), 1);
+  await selectAll.click();
+  const beforeReorder = photoReads.length;
+  [matchIds[0], matchIds[2]] = [matchIds[2], matchIds[0]];
+  await append.click();
+  await dialog.getByText('本册匹配已变化，请重新选择照片').waitFor();
+  assert.equal(photoReads.length, beforeReorder);
+  assert.equal(await field.inputValue(), '原材料');
+  [matchIds[0], matchIds[2]] = [matchIds[2], matchIds[0]];
+  await openMatches.click();
   await chooser.getByRole('checkbox', { name: /原片-41/ }).check();
   await selectAll.click();
   await button(dialog, '选段追加').click();
@@ -416,6 +437,45 @@ async function verify(browser, app, width) {
   await dialog.waitFor({ state: 'hidden' });
   assert.deepEqual(photoReads.at(-1), [43, 41, ...extraIds.slice(0, 24), 125]);
   await page.waitForFunction(() => JSON.parse(localStorage.fixture).selectedPhotos.length === 30);
+
+  elapsedSeconds = 301;
+  await page.goto(origin + '/matched-photos?restore');
+  await openMatches.click();
+  await chooser.getByText('本册可用 29 张 · 已在写作材料 28 张 · 本次选用 0 张').waitFor();
+  await chooser.getByText('已达稿件配图上限').waitFor();
+  assert.equal(await chooser.getByRole('checkbox', { disabled: false }).count(), 0);
+  assert.equal(await chooser.getByRole('checkbox', { checked: true }).count(), 28);
+  assert.equal(await selectAll.count(), 0);
+  await button(dialog, '取消').click();
+  await button(page, '补充材料 / 重新生成').click();
+  const restored = page.locator('.news-photo-strip img').nth(3);
+  await restored.scrollIntoViewIfNeeded();
+  assert.ok(await restored.evaluate(img => img.decode().then(() => true, () => false)),
+    '追加的第 43 号匹配图在 301 秒后重开稿件仍应可见');
+
+  // One photo slot remains. Reusing the same report adds no text, even at the text limit.
+  await button(page, '移除配图 30').click();
+  const currentText = await field.inputValue();
+  const fullText = '字'.repeat(20000 - currentText.length - 2) + '\n\n' + currentText;
+  await field.fill(fullText);
+  await page.waitForFunction(() => {
+    const draft = JSON.parse(localStorage.fixture);
+    return draft.selectedPhotos.length === 29 && draft.formValues.sourceMaterial.length === 20000;
+  });
+  await page.reload();
+  await openMatches.click();
+  await button(chooser, '按顺序再选 1 张').click();
+  assert.ok(await chooser.getByRole('checkbox', { name: /原片-124/ }).isChecked());
+  assert.ok(await append.isEnabled(), '已在材料中的同篇全文不应重复占用字数，仍可补图');
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await field.inputValue(), fullText);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).selectedPhotos.length === 30);
+  const updated = await page.evaluate(() => JSON.parse(localStorage.fixture));
+  assert.deepEqual(updated.selectedPhotos.map(photo => String(photo.id)),
+    ['34', '35', 'local-file', '43', '41', ...extraIds.slice(0, 25).map(String)]);
+  assert.equal(updated.formValues.activitySources.length, 1);
+  assert.equal(updated.channelContent.press_release.markdownText, '已有正文');
 
   const showHits = async () => {
     await open.click();

@@ -33,14 +33,20 @@ function SourceAlbumButton({ source, workspaceId, disabled, onLoad }) {
       const scope = tabWorkspaceHeaders(getToken());
       const changed = '账号或工作空间已变化，请重新打开来源报道';
       if (scope?.['x-mamage-unit-id'] !== String(workspaceId ?? 'legacy')) throw new Error(changed);
+      const checkScope = () => {
+        if (scope !== tabWorkspaceHeaders(getToken())) throw new Error(changed);
+      };
       const albums = await readVideoActivityAlbums(source.eventId, controller.signal, source.assetId);
       if (controller.signal.aborted) return;
-      if (scope !== tabWorkspaceHeaders(getToken())) throw new Error(changed);
+      checkScope();
       const matches = albums.filter(album => album.projectId === source.projectId);
       if (matches.length !== 1) throw new Error('无法确认报道的来源相册或环节');
+      if (source.sectionId !== undefined && matches[0].sectionId !== source.sectionId) {
+        throw new Error('报道的相册或环节关联已变化，请重新取用报道');
+      }
       if (!load.current) return Toast.info('正在处理视频，请稍后重试');
       // The editor rechecks this exact binding before loading and merging the videos.
-      await load.current(source.eventId, matches[0]);
+      await load.current(source.eventId, matches[0], { assetId: source.assetId, signal: controller.signal, checkScope });
     } catch (failure) {
       if (!controller.signal.aborted) Toast.warning(failure.message || '无法核对来源相册，请重试');
     } finally {
@@ -104,7 +110,7 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
     {userId && workspaceId !== undefined && <>
       <VideoActivityExcerpt activityIntent={activityIntent} onAppend={onAppend} />
       {sourceAlbum?.projectId && onLoadActivityAlbum && <SourceAlbumButton
-        key={`${sourceAlbum.eventId}:${sourceAlbum.assetId}:${sourceAlbum.projectId}`} source={sourceAlbum}
+        key={`${sourceAlbum.eventId}:${sourceAlbum.assetId}:${sourceAlbum.projectId}:${sourceAlbum.sectionId}`} source={sourceAlbum}
         workspaceId={workspaceId} disabled={loadingActivityAlbum} onLoad={onLoadActivityAlbum} />}
       <PublishedReference receive userId={userId} workspaceId={workspaceId} disabled={loading || loadingActivityAlbum}
         current={currentPublication} appendLabel="追加到文案"

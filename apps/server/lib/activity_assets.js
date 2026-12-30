@@ -167,7 +167,7 @@ async function articles(db, ctx, projectId, withPhotos = false, assetId = null, 
         { id, title, channel, url, publishedAt, ...(webId && webPublication(url)), ...(publisher && { sourceLabel: publisher }),
           eventId: Number(eventId),
           ...(revisionId || editionVersion ? { edition: hash([revisionId, editionVersion]) } : {}),
-          sectionName: bindings.get(Number(eventId)).sectionName })),
+          sectionId: bindings.get(Number(eventId)).sectionId, sectionName: bindings.get(Number(eventId)).sectionName })),
     };
   }
 

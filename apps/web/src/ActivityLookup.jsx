@@ -6,6 +6,7 @@ import WriteFromArticle from './WriteFromArticle';
 import ActivityLookupPhotos, { readActivityMatchedPhotos, readActivityPhotoMatches } from './ActivityLookupPhotos';
 import { ExcerptDialog } from './NewsExcerpt';
 import { NEWS_PHOTO_LIMIT } from './utils/newsPhotoSelection';
+import { hasActivityMaterial } from './utils/newsSourceLinks';
 import collectRelatedReports from './collectRelatedReports';
 import useReportReader from './useReportReader';
 import useFocusAfterRender from './ui/useFocusAfterRender';
@@ -315,7 +316,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', sta
       }
       const confirmed = unchanged ? preview : latest;
       const addition = suffix || (confirmed.text?.trim() ? separator + confirmed.text : '');
-      if (previewOnly || !addition || materialLength + addition.length > materialLimit) {
+      if (previewOnly || !addition || lengthAfterAppend(addition) > materialLimit) {
         setPreview(confirmed);
         return;
       }
@@ -330,7 +331,8 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', sta
           }
           // Read the selected originals under the current grant only after
           // both the archived version and the ordered matches have passed.
-          additions = await readActivityMatchedPhotos(projectId, ids, options);
+          // Drafts need editor URLs. The station preview expires after five minutes.
+          additions = await readActivityMatchedPhotos(projectId, ids, { ...options, projection: 'editor' });
           if (additions.length !== ids.length) throw Error('部分照片已不可用，请重新选择');
         } catch (error) {
           if (!signal.aborted) {
@@ -414,7 +416,9 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', sta
   const canUseAll = !pickingReport && !assetId && !singleReport && (!preview || preview.error) && sources.length > 0;
   const text = preview?.text;
   const separator = materialLength ? '\n\n' : '';
-  const fullLength = materialLength + separator.length + (text?.length || 0);
+  const lengthAfterAppend = addition => materialLength +
+    (draftMaterial && hasActivityMaterial(draftMaterial, addition) ? 0 : addition.length);
+  const fullLength = lengthAfterAppend(separator + (text || ''));
   const needsExcerpt = fullLength > materialLimit;
   const body = assetId && excerptBody(preview);
   const excerpt = excerptDraft?.preview === preview ? excerptDraft.text : '';
@@ -426,7 +430,7 @@ export default function ActivityLookup({ scope, onSearch, initialQuery = '', sta
     return projectId && !album.needsReview ? [{ projectId, title: album.title || `相册 ${projectId}` }] : [];
   }) : [];
   const suffix = material?.trim() ? separator + material : '';
-  const total = materialLength + suffix.length;
+  const total = lengthAfterAppend(suffix);
   const overLimit = total > materialLimit;
   const footer = selected && <>
     {text?.trim() && <span className="activity-lookup-count" role={overLimit || needsExcerpt && !suffix ? 'alert' : 'status'}>

@@ -10,9 +10,15 @@ export function videoActivityReport(intent) {
 // The reader passes its chosen album. A search result may only carry a list of matches.
 export function videoSourceAlbum(intent) {
   const matches = intent?.matchAlbums;
-  if (intent?.projectId != null) return videoActivityReport(intent);
-  if (!Array.isArray(matches) || matches.length !== 1 || matches[0]?.needsReview) return null;
-  return videoActivityReport({ ...intent, projectId: matches[0]?.projectId });
+  const single = Array.isArray(matches) && matches.length === 1 && !matches[0]?.needsReview ? matches[0] : null;
+  const report = videoActivityReport({ ...intent, projectId: intent?.projectId ?? single?.projectId });
+  if (!report?.projectId) return null;
+  // A known whole-album binding (null) differs from an older handoff without a section.
+  const sectionId = intent.sectionId !== undefined ? intent.sectionId
+    : parseRecordId(single?.projectId) === report.projectId ? single.sectionId : undefined;
+  if (sectionId == null) return { ...report, sectionId };
+  const id = parseRecordId(sectionId);
+  return id ? { ...report, sectionId: id } : null;
 }
 
 export async function readVideoActivityReport({ eventId, assetId }, { signal, version } = {}) {

@@ -132,3 +132,15 @@ test('新建活动在相册锁下查重，命中时不绑定也不记历史', as
   assert.deepEqual(await activities.attach(first, ctx, 1, { name }), { id: 2 });
   first.done();
 });
+
+test('相册报道保留阅读时的环节，供视频载入复核', async () => {
+  const db = runQueries([
+    [/FROM projects p WHERE p.id=/, [project]],
+    [/FROM activity_events e JOIN/, [{ ...binding, sectionId: 8, sectionName: '圆桌' }]],
+    [/COUNT\(\*\) AS n FROM activity_assets/, [{ event_id: 2, n: 1 }]],
+    [/SELECT a.id, a.event_id AS eventId/, [{ id: 42, eventId: 2, title, url }]],
+  ]);
+  const { articles } = await activities.articles(db, { ...ctx, web: null }, 1);
+  assert.equal(articles[0].sectionId, 8);
+  db.done();
+});

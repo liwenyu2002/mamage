@@ -39,7 +39,8 @@ async function bundle(dir) {
     } : params.has('publication-title')
       ? { incoming: { name: '新闻稿', title: '来稿标题', text: '可单独选用的来稿段落。' } }
       : { IncomingPublication };
-    if (source.activityIntent) bindTabWorkspace({ 'x-mamage-unit-id': '11' });
+    window.bindWorkspace = id => bindTabWorkspace({ 'x-mamage-unit-id': String(id) });
+    if (source.activityIntent) window.bindWorkspace(11);
     const root = createRoot(document.getElementById('app'));
     window.openEditor = workspaceId => root.render(<Editor userId={7} workspaceId={workspaceId} {...source} />);
     window.openEditor(11);
@@ -728,8 +729,9 @@ test('带来的报道可只取来源环节视频，撤权或关联变化时保�
     }));
   }, draftKey);
   const album = { projectId: 55, title: '返校日', sectionId: 8, sectionName: '圆桌' };
-  let state = 'linked', denied = false, changeAt = 0;
+  let state = 'linked', denied = false, changeAt = 0, withdrawAt = 0;
   const firstRead = Promise.withResolvers();
+  let hold;
   await page.route('**/*', route => {
     const req = route.request(), url = new URL(req.url());
     if (url.origin !== origin || req.method() !== 'GET') {
@@ -745,8 +747,13 @@ test('带来的报道可只取来源环节视频，撤权或关联变化时保�
     if (url.pathname.startsWith('/api/')) reads.push([url.pathname, req.headers()['x-mamage-unit-id']]);
     if (url.pathname === '/api/activity-assets/events/24') {
       const current = reads.length === changeAt ? { ...album, sectionId: 9 } : album;
-      const respond = () => route.fulfill({ json: { id: 24, assets: [{ id: 41, state: 'linked' }, { id: 42, state }],
+      const status = reads.length === withdrawAt ? 'pending' : state;
+      const respond = () => route.fulfill({ json: { id: 24, assets: [{ id: 41, state: 'linked' }, { id: 42, state: status }],
         albums: [{ projectId: 56, title: '其他相册' }, current] } });
+      if (reads.length === hold?.at) {
+        hold.started.resolve();
+        return hold.release.promise.then(respond);
+      }
       return reads.length === 1 ? firstRead.promise.then(respond) : respond();
     }
     if (url.pathname === '/api/photos') {
@@ -795,6 +802,27 @@ test('带来的报道可只取来源环节视频，撤权或关联变化时保�
   await load.click();
   await page.getByText('报道的相册或环节关联已变化，请重新取用报道', { exact: true }).waitFor();
   assert.deepEqual(media, []);
+  withdrawAt = reads.length + 2;
+  await load.click();
+  await page.waitForFunction(() => !document.querySelector('.ve-manuscript-source button[disabled]'));
+  assert.deepEqual(media, [], '二次核对时报道被撤回，不能再读相册视频');
+  assert.equal(await cards.count(), 1);
+  for (const action of ['cancel', 'rebind']) {
+    hold = { at: reads.length + 2, started: Promise.withResolvers(), release: Promise.withResolvers() };
+    await load.click();
+    await hold.started.promise;
+    if (action === 'cancel') {
+      await panel.getByRole('button', { name: '取消', exact: true }).click();
+      await panel.waitFor({ state: 'hidden' });
+    } else {
+      await page.evaluate(() => { window.bindWorkspace(12); window.bindWorkspace(11); });
+    }
+    hold.release.resolve();
+    await page.waitForFunction(() => !document.querySelector('.ve-ai-run').disabled);
+    assert.equal(await cards.count(), 1, action + ' 后不能写入视频');
+    assert.deepEqual(media, []);
+    if (action === 'cancel') await open();
+  }
   denied = true;
   await load.click();
   await page.getByText('本册读取权限已撤回', { exact: true }).waitFor();
@@ -808,14 +836,18 @@ test('带来的报道可只取来源环节视频，撤权或关联变化时保�
   assert.deepEqual(await saved(), before, '保留原剪辑、文案版本和已有出处');
   assert.equal(await cards.count(), 2);
   assert.match(await cards.last().innerText(), /圆桌原片/);
-  const count = reads.length;
   await page.setViewportSize({ width: 375, height: 812 });
   await page.goto(origin + '/?activity&match=55');
   await open();
-  await load.waitFor();
+  hold = { at: reads.length + 2, started: Promise.withResolvers(), release: Promise.withResolvers() };
+  await load.click();
+  await hold.started.promise;
+  const count = reads.length;
   await page.evaluate(() => window.openEditor(12));
   await panel.waitFor({ state: 'hidden' });
+  hold.release.resolve();
   await open();
+  assert.equal(await cards.count(), 0, '空间切换后旧请求不能写入新工程');
   await load.click();
   await page.getByText('账号或工作空间已变化，请重新打开来源报道', { exact: true }).waitFor();
   assert.equal(reads.length, count, '空间绑定不符时不能请求来源资料');

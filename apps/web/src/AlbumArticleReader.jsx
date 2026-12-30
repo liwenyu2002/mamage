@@ -118,6 +118,7 @@ function useReaderPosition(body, visit, ready) {
 
 function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumChange, matchImage, locateMatchedPhotos = false,
   previewing, onClose, onWrite, onRefreshMatches }) {
+  const selectedAlbum = albums.find(album => album.value === projectId);
   const titleId = React.useId();
   const dialog = React.useRef(null);
   const body = React.useRef(null);
@@ -268,7 +269,8 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
       ref={dialog} tabIndex={-1} aria-labelledby={titleId} onKeyDown={handleKey}>
       <div className="mamage-modal-header">
         <span><BookOpen size={17} aria-hidden="true" />文章阅读</span>
-        <WriteFromArticle article={{ ...article, projectId }} onWrite={detail?.accessDenied ? undefined : onWrite} />
+        <WriteFromArticle article={{ ...article, projectId, sectionId: selectedAlbum ? selectedAlbum.sectionId : article.sectionId }}
+          onWrite={detail?.accessDenied ? undefined : onWrite} />
         {canOpenOriginal && <a className="album-reader__original" href={original} target="_blank" rel="noopener noreferrer">
           打开原文<ArrowUpRight size={14} aria-hidden="true" />
         </a>}
@@ -318,7 +320,7 @@ function ArticleReader({ visit, projectId, albumLabel, article, albums, onAlbumC
 export default function AlbumArticleReader(props) {
   const [choice, setChoice] = React.useState(null);
   const albums = props.locateMatchedPhotos ? (props.albums || []).map(album => ({
-    value: album.projectId,
+    value: album.projectId, sectionId: album.sectionId,
     label: [album.title, album.sectionName].filter(Boolean).join(' · ') || '未命名相册',
   })) : [];
   const projectId = choice?.article === props.article && albums.some(a => a.value === choice.value)

@@ -15,12 +15,12 @@ export async function readActivityPhotoMatches(projectId, assetId, { signal, hea
   return { ids, partial: row?.state === 'partial', pending: result?.pending || result?.state === 'pending' };
 }
 
-export async function readActivityMatchedPhotos(projectId, ids, { signal, headers }) {
+export async function readActivityMatchedPhotos(projectId, ids, { signal, headers, projection }) {
   const photos = new Map();
   for (let start = 0; start < ids.length; start += 200) {
     const photoIds = ids.slice(start, start + 200);
     const result = await request('/api/photos/station-items', {
-      method: 'POST', data: { photoIds }, headers, signal, cache: 'no-store',
+      method: 'POST', data: { photoIds, projection }, headers, signal, cache: 'no-store',
     });
     if (!Array.isArray(result.items)) throw Error('无法核对本册照片，请重试');
     for (const row of result.items) {

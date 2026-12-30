@@ -74,6 +74,11 @@ function removeExcerpt(text, excerpt) {
   return value.slice(1, -1).replace(/\n/g, newline);
 }
 
+// The preview and the writer must count an exact re-import only once.
+export function hasActivityMaterial(text, suffix) {
+  return includesExcerpt(text, suffix.trim());
+}
+
 export function appendActivityMaterial(form, suffix, added) {
   const existing = form.sourceMaterial || '';
   const prior = new Map(references(form).map(ref => [keyOf(ref), ref]));
@@ -82,7 +87,7 @@ export function appendActivityMaterial(form, suffix, added) {
     if (old && old.version !== ref.version) return null;
   }
   // Exact re-imports (including legacy records) are a no-op for the text.
-  let addition = includesExcerpt(existing, suffix.trim()) ? '' : suffix;
+  let addition = hasActivityMaterial(existing, suffix) ? '' : suffix;
   for (const ref of added) {
     const old = prior.get(keyOf(ref));
     if (!old?.excerpts) continue;

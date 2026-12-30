@@ -384,7 +384,7 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   await page.waitForFunction(readDraft, expectedMaterial);
   const saved = await page.evaluate(readDraft, expectedMaterial);
   assert.deepEqual(saved.selectedPhotos.map(photo => [Number(photo.id), photo.url]), [
-    [102, '/original-102.jpg'], [101, '/original-101.jpg'],
+    [102, '/api/image/fixture-102.jpg?ma=editor'], [101, '/api/image/fixture-101.jpg?ma=editor'],
   ]);
   assert.deepEqual(saved.formValues.activitySources, [{
     eventId: 27, assetId: 37, url: reportUrl, title: '春季论坛报道', version: handoffVersion, excerpts: [handoffParagraphs[1]],
@@ -423,7 +423,10 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   await button(picker, '选择照片 102').click();
   await button(picker, '使用所选照片').click();
   await picker.waitFor({ state: 'detached' });
-  assert.deepEqual(photoChecks, [{ photoIds: [102], projection: 'editor' }]);
+  assert.deepEqual(photoChecks, [
+    { photoIds: [102, 101], projection: 'editor' },
+    { photoIds: [102], projection: 'editor' },
+  ]);
   await page.getByText('已选素材 2 张 · 正文 1 张图', { exact: true }).waitFor();
   assert.equal(await editor.locator('img').count(), 1);
   assert.match(await editor.locator('img').getAttribute('src'), /fixture-102\.jpg/);
@@ -706,7 +709,7 @@ async function verifySearchWritingPhotos(page, { calls, photoReads, revokeAlbum,
   assert.deepEqual(photoReads, [[106], [106]], '仅追加报道时不应再请求配图');
 }
 
-async function verifyVideoHandoff(page, { videoChecks, videoReport, revisedReport }) {
+async function openVideoHandoff(page, changeAlbum) {
   await page.goto(origin + '/?q=' + encodeURIComponent('春季论坛报道'));
   const mobile = page.viewportSize().width === 320;
   const operate = target => mobile ? target.tap() : target.click();
@@ -715,11 +718,53 @@ async function verifyVideoHandoff(page, { videoChecks, videoReport, revisedRepor
   await operate(button(card, '春季论坛报道'));
   const reader = page.getByRole('dialog');
   await reader.getByText('已确认的春季圆桌记录', { exact: true }).waitFor();
+  if (changeAlbum) {
+    await operate(reader.getByRole('combobox', { name: '配图相册' }));
+    await operate(page.getByRole('option', { name: /融媒体相册/ }));
+    await reader.getByText('融媒体相册正文：' + archiveQuery).waitFor();
+  }
   await operate(button(reader, '选择写稿平台'));
   await operate(page.getByRole('menuitem', { name: '视频发布文案', exact: true }));
   await page.waitForURL(origin + '/function/video');
   await operate(button(page, '选段写视频文案'));
   const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  return { panel, operate };
+}
+
+async function verifySourceVideos(page, { calls }) {
+  const media = [];
+  let sectionId = null;
+  await page.route('**/api/activity-assets/events/24', route => {
+    assert.equal(route.request().headers()['x-mamage-unit-id'], '11');
+    return route.fulfill({ json: { id: 24, assets: [{ id: 33, state: 'linked' }],
+      albums: [{ projectId: 71, title: '会务相册' }, { projectId: 72, title: '融媒体相册', sectionId }] } });
+  });
+  await page.route('**/api/photos?*', route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get('mediaType') !== 'video') return route.fallback();
+    media.push([params.get('projectId'), route.request().headers()['x-mamage-unit-id']]);
+    return route.fulfill({ json: { list: [
+      { id: 70, projectId: 72, timelineSectionId: 8, title: '圆桌原片', playbackUrl: '/media/70', duration: 10 },
+      { id: 71, projectId: 72, timelineSectionId: 9, title: '其他环节', playbackUrl: '/media/71', duration: 8 },
+    ] } });
+  });
+  const { panel, operate } = await openVideoHandoff(page, true);
+  const load = button(panel, '载入来源相册视频');
+  const cards = page.locator('.ve-media-card');
+  await operate(load);
+  await load.click({ trial: true });
+  assert.equal(await cards.count(), 0);
+  assert.deepEqual(media, [], '阅读时选定的环节已改为整册，不能自动扩大载入范围');
+  sectionId = 8;
+  await operate(load);
+  await cards.filter({ hasText: '圆桌原片' }).waitFor({ state: 'attached' });
+  assert.equal(await cards.count(), 1);
+  assert.deepEqual(media, [['72', '11']]);
+  assert.ok(!calls.some(([route]) => route.endsWith('/material')));
+}
+
+async function verifyVideoHandoff(page, { videoChecks, videoReport, revisedReport }) {
+  const { panel, operate } = await openVideoHandoff(page, false);
   const body = panel.getByRole('textbox', { name: '正文', exact: true });
   const topics = panel.getByRole('textbox', { name: '话题', exact: true });
   const opening = '已有采访开场。';
@@ -812,11 +857,13 @@ async function main() {
         console.log('活动资料浏览器验证通过', { width, allowed, boundaryOnly });
       }
       if (allowed && !boundaryOnly) {
-        const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
-        const fixture = await setup(page, app, true, { video: true });
-        await verifyVideoHandoff(page, fixture);
-        fixture.verify();
-        await page.close();
+        for (const verify of [verifySourceVideos, verifyVideoHandoff]) {
+          const page = await browser.newPage({ viewport: { width, height: 720 }, isMobile: width === 320, hasTouch: width === 320 });
+          const fixture = await setup(page, app, true, { video: true });
+          await verify(page, fixture);
+          fixture.verify();
+          await page.close();
+        }
         console.log('活动报道转视频验证通过', { width });
       }
     }

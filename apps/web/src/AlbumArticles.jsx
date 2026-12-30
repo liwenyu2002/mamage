@@ -141,7 +141,7 @@ function useArticles(projectId, enabled, reviewing, photos, revision, query, ins
         if (signal.aborted) return null;
         const articles = reports.flatMap(({ article, albums }) => {
           const album = albums.find(item => String(item.projectId) === String(projectId));
-          return album ? [articleDetails({ ...article, sectionName: album.sectionName })] : [];
+          return album ? [articleDetails({ ...article, sectionId: album.sectionId, sectionName: album.sectionName })] : [];
         });
         next = { projectId, articles, query };
       } else if (!next) {
