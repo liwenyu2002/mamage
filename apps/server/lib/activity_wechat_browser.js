@@ -46,8 +46,10 @@ function checkResponse({ statusCode, headers }) {
     const code = statusCode === 429 ? 'SOURCE_RATE_LIMITED' : [401, 402, 403, 451].includes(statusCode)
       ? 'SOURCE_ACCESS_DENIED' : statusCode === 404 ? 'SOURCE_NOT_FOUND' : 'SOURCE_HTTP_ERROR';
     const error = new SourceError(code, '公众号页面返回 HTTP ' + statusCode);
-    const seconds = Number(headers['retry-after']);
-    if (Number.isFinite(seconds) && seconds > 0) error.retryAfter = Math.min(seconds, 86400) * 1000;
+    const value = headers['retry-after'];
+    const seconds = Number(value);
+    const delay = Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now();
+    if (Number.isFinite(delay) && delay > 0) error.retryAfter = Math.min(delay, 86400000);
     throw error;
   }
   if (headers.refresh) rejectRedirect(headers.refresh);

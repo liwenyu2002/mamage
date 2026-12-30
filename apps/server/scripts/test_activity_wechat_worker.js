@@ -189,6 +189,27 @@ test('原文 503 按 Retry-After 和原有退避中较长者重试，第三次�
   assert.equal(job.blockedUntil, undefined);
 });
 
+test('原文 503 给出 HTTP 日期时，维护结束前不耗尽三次补图机会', async t => {
+  t.mock.method(require('../lib/activity_archive_storage'), 'enabled', () => false);
+  const job = offlineJob(), start = Date.parse('2026-06-04T00:00:00Z'), hour = 3600000;
+  const { readPublicArticle } = require('../lib/activity_wechat_browser');
+  t.mock.method(Date, 'now', () => job.now);
+  const open = t.mock.method(require('../lib/public_remote_fetch'), 'openPublicHttps', async target => ({
+    url: target, response: Object.assign(Readable.from([]), {
+      statusCode: 503, headers: { 'retry-after': new Date(start + 8 * hour).toUTCString() },
+    }),
+  }));
+  for (const hours of [0, 1, 7]) {
+    job.now = start + hours * hour;
+    await job.run({ read: readPublicArticle });
+  }
+  assert.equal(open.mock.callCount(), 1);
+  assert.equal(job.records.at(-1).next, start + 8 * hour);
+  job.now = start + 8 * hour;
+  assert.deepEqual(await job.run({ download: photo }), { state: 'done', code: 'complete' });
+  assert.equal(job.records.at(-1).attempts, 2);
+});
+
 test('限流冷却期间配图已补齐，期满只核对本地进度，不多记尝试', async () => {
   for (const partial of [0, 1]) {
     const keys = [], job = offlineJob(html, keys, partial);

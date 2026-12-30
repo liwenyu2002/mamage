@@ -85,17 +85,20 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
   ),256),1,13),16,10) AS UNSIGNED) FROM photos p WHERE ${photoScope})`;
   const edition = currentEdition(keys, 'candidate');
   const retry = retryDue(now, config.groupFaces, 'candidate', 'visual');
-  const visualRetry = `EXISTS (SELECT 1 FROM activity_web_candidates candidate
+  const pendingVisual = (condition = '') => `EXISTS (SELECT 1 FROM activity_web_candidates candidate
     JOIN activity_web_photo_evidence visual ON visual.candidate_key=candidate.candidate_key
     WHERE candidate.scope_key=albumScope.scopeKey AND candidate.project_id=album.id
       AND candidate.event_id IN (0,COALESCE(e.id,0))
       AND candidate.fingerprint=COALESCE(w.fingerprint,base.fingerprint)
-      AND ${retry.sql} AND ${edition.sql}
+      ${condition && 'AND ' + condition} AND ${edition.sql}
       AND ${pendingEvidence('COALESCE(e.id,0)', 'candidate')}
   )`;
+  // A first search can fail but still save a verified listing or subscription.
+  // Wake only albums with pending evidence, keeping their paid backoff intact.
+  const fallbackEvidence = `(${latestSuccess}=0 AND ${pendingVisual()})`;
   const [rows] = await db.query(`SELECT * FROM (
     ${timed ? `SELECT /*+ NO_MERGE(media) */ media.*,
-      (latestSuccess>0 AND (lastVisualPhoto<>photoSnapshot OR retryDue)) AS localDue,
+      ((lastVisualPhoto<>photoSnapshot AND (latestSuccess>0 OR fallbackEvidence)) OR retryDue) AS localDue,
       (CASE WHEN paidCursor>=${PHOTO_SNAPSHOT} THEN paidCursor<>photoSnapshot ELSE legacyPhotoChanged END) AS photoChanged
     FROM (` : ''}
     SELECT album.id AS projectId, UNIX_TIMESTAMP(album.created_at)*1000 AS createdAt,
@@ -113,7 +116,8 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
       CASE WHEN ${baseNewer} THEN COALESCE(base.failures,0) ELSE COALESCE(w.failures,0) END AS effectiveFailures,
       ${photoSnapshot} AS photoSnapshot,${paidCursor} AS paidCursor,
       (w.fingerprint IS NULL OR COALESCE(NOT ${baseNewer},1)) AS ownsPaidCursor,
-      (${visualRetry} AND EXISTS (SELECT 1 FROM photos p WHERE ${photoScope} AND NULLIF(p.thumb_url,'') IS NOT NULL)) AS retryDue,
+      ${fallbackEvidence} AS fallbackEvidence,
+      (${pendingVisual(retry.sql)} AND EXISTS (SELECT 1 FROM photos p WHERE ${photoScope} AND NULLIF(p.thumb_url,'') IS NOT NULL)) AS retryDue,
       CASE WHEN ${paidCursor}<${PHOTO_SNAPSHOT} THEN f.id<>${paidCursor} OR EXISTS (
         SELECT 1 FROM photos p WHERE ${photoScope}
           AND p.activity_media_version>(${latestSuccess}) AND p.activity_media_version<=?
@@ -162,7 +166,7 @@ async function targets(db, scope, config, { now, limit, projectId, eventId, even
   ))`}
     ORDER BY ${localOnly ? 'lastVisualAt' : 'CASE WHEN effectiveNext<=? THEN effectiveNext ELSE ? END, lastVisualAt'},
       createdAt DESC,projectId DESC,eventId LIMIT ?` : ''),
-  timed ? [...retry.params, ...edition.params, now, now, chinaDay(now), ...params,
+  timed ? [...edition.params, ...retry.params, ...edition.params, now, now, chinaDay(now), ...params,
     ...(localOnly ? [] : [Math.max(0, now - MIN_POLL_MS), now, now, now, now, now]), limit] : params);
   return rows.map(row => {
     // Only the inferred date may leave this process, never the description or photo metadata.
@@ -432,9 +436,20 @@ async function reserve(db, job, now) {
   [...values(job), now + MIN_POLL_MS, chinaDay(now), photoCursor(job), pendingFailure(job)]);
 }
 
-async function finish(db, job, now, nextRun, accepted, charged) {
+async function finish(db, job, now, schedule, accepted, charged, keys) {
   await db.beginTransaction();
   try {
+    // The feed may change while the verifier runs. Pin the surviving editions
+    // through the candidate insert and the corresponding poll update.
+    if (accepted.some(row => row.feed)) {
+      const current = await activeSources(db, job.scope, keys, accepted, { lock: true });
+      accepted = accepted.filter(row => !row.feed || current.has(sourceKey(row)));
+    }
+    const nextRun = schedule(accepted);
+    if (nextRun == null) {
+      await db.rollback();
+      return 0;
+    }
     for (const item of accepted) {
       const key = hash([...values(job), item.url, ...(item.feed ? [item.feed.id, item.feed.version] : [])]);
       const blocks = item.photoEvidence && item.blocks.length
@@ -456,6 +471,7 @@ async function finish(db, job, now, nextRun, accepted, charged) {
       last_success=VALUES(last_success),last_novel=VALUES(last_novel),round_no=VALUES(round_no),failures=VALUES(failures)`,
     [...values(job), nextRun, job.lastSuccess, job.lastNovelAt, job.round, storedFailure(job), chinaDay(now), charged ? 1 : 0, photoCursor(job)]);
     await db.commit();
+    return accepted.length;
   } catch (error) { await db.rollback(); throw error; }
 }
 

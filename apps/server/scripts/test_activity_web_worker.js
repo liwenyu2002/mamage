@@ -67,9 +67,10 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   t.mock.method(webDao, 'rejectedEditions', async (_db, job) => job.eventId === 1 ? rejected : []);
   t.mock.method(webDao, 'unseen', async (_db, _job, links) => links);
   t.mock.method(webDao, 'reserve', async () => {});
-  t.mock.method(webDao, 'finish', async (_db, job, _now, nextRun, accepted) => {
-    Object.assign(state, job, { nextRun });
+  t.mock.method(webDao, 'finish', async (_db, job, _now, schedule, accepted) => {
+    Object.assign(state, job, { nextRun: schedule(accepted) });
     previous.unshift(...accepted);
+    return accepted.length;
   });
   const db = { async query(sql) {
     if (sql.includes('WITH distinctPhotos AS')) return [[{ day: event.date }]];

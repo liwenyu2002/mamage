@@ -490,9 +490,9 @@ for (const code of ['TIMEOUT', 'HTTP_503', 'HTTP_401', 'HTTP_403', 'HTTP_429', '
       const now = Date.parse(initialDay), allow = code === 'TIMEOUT' || code === 'HTTP_503';
       const fromFeed = code === 'TIMEOUT';
       const calls = [], errors = [];
-      const result = await runBatch({ db, clock: () => now, logger: { error: (_, value) => errors.push(value) },
-        ...(fromFeed ? { feeds, scopes } :
-          { scopes: new Map([[scope, { ...scopes.get(scope), listings: ['https://campus.example.org/news'] }]]) }),
+      const sources = fromFeed ? { feeds, scopes } :
+        { scopes: new Map([[scope, { ...scopes.get(scope), listings: ['https://campus.example.org/news'] }]]) };
+      const result = await runBatch({ db, ...sources, clock: () => now, logger: { error: (_, value) => errors.push(value) },
         provider: {
           search: async () => { calls.push('search'); throw Object.assign(Error('search'), { code }); },
           verify: async () => { calls.push('verify'); return [{ index: 0, sameEvent: true, evidence }]; },
@@ -513,7 +513,29 @@ for (const code of ['TIMEOUT', 'HTTP_503', 'HTTP_401', 'HTTP_403', 'HTTP_429', '
       assert.equal(Number(record.last_success), 0);
       assert.ok(Number(record.next_run) >= now + 24 * hour);
       const hint = await unbound(allow);
-      if (allow) assert.equal(hint[fromFeed ? 'fromSubscription' : 'fromDirectory'], true);
+      if (!allow) return;
+      assert.equal(hint[fromFeed ? 'fromSubscription' : 'fromDirectory'], true);
+      await db.query("UPDATE photos SET thumb_url='new-frame' WHERE id=2");
+      await unbound(false);
+      let compared = 0;
+      const refresh = at => runBatch({ db, ...sources, clock: () => at, provider: {},
+        comparePhotos: async ({ onScene }) => {
+          if (++compared === 1) throw Error('thumbnail timeout');
+          onScene(url, [1, 2]);
+          return new Map();
+        },
+      });
+      assert.deepEqual(await refresh(now + hour / 2), { searched: 0, added: 0, failed: 0 });
+      assert.equal(compared, 1);
+      await refresh(now + hour - 1);
+      assert.equal(compared, 1);
+      await unbound(false);
+      assert.deepEqual(await refresh(now + hour), { searched: 0, added: 0, failed: 0 });
+      assert.equal((await unbound(true)).reportKey, hint.reportKey);
+      await refresh(now + 2 * hour);
+      assert.equal(compared, 2);
+      const [[after]] = await db.query('SELECT failures,quota_used,last_success,next_run FROM activity_web_polls WHERE project_id=1');
+      assert.deepEqual(after, record);
     });
 }
 
@@ -686,6 +708,31 @@ sceneTest('读取原文期间被替换的订阅版本不占用合影复核名额
     assert.deepEqual(result, { searched: 1, added: 0, failed: 0 });
     assert.deepEqual(calls, [url]);
     await unbound(false);
+  });
+
+sceneTest('核对期间订阅已换版，旧稿不计新增也不触发老相册提频',
+  async ({ db, setVersion, unbound, poll }) => {
+    await db.query("UPDATE projects SET created_at='2025-01-01' WHERE id=1");
+    const now = Date.parse('2026-06-09');
+    await runBatch({ db, scopes, clock: () => Date.parse(date), provider: { search: async () => [] } });
+    const stats = await runBatch({ db, scopes, feeds, clock: () => now,
+      provider: { search: async () => [], verify: async () => {
+        await setVersion(revisedVersion);
+        return [{ index: 0, sameEvent: true, evidence }];
+      } },
+      fetchArticle: async () => ({ title, publishedAt, blocks: [{ type: 'paragraph', text: evidence },
+        { type: 'image', url: url + '.jpg' }] }),
+      comparePhotos: async ({ onScene }) => { onScene(url, [1, 2]); return new Map(); },
+    });
+    await unbound(false);
+    const [[row]] = await db.query(`SELECT last_novel, next_run, (SELECT COUNT(*) FROM activity_web_candidates) AS n
+      FROM activity_web_polls WHERE project_id=1`);
+    assert.deepEqual(stats, { searched: 1, added: 0, failed: 0 });
+    assert.equal(row.n, 0);
+    assert.equal(row.last_novel, 0);
+    assert.ok(row.next_run > now + 6 * 24 * hour);
+    await poll('2026-06-17', revisedVersion);
+    assert.equal((await unbound(true)).title, revisedTitle);
   });
 
 sceneTest('有效订阅原址换版后重新发现一次，编辑只能复核新版',

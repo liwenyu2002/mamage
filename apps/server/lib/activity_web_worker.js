@@ -329,6 +329,7 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
         if (current?.fingerprint !== job.fingerprint || current.photoId !== job.photoId) continue;
       }
       if (!canSearch || !active()) continue;
+      const previousSuccess = job.lastSuccess;
       let accepted = [];
       job.noQuery = !query;
       if (query && active()) {
@@ -374,11 +375,6 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
             stage = 'search';
             throw unavailable;
           }
-          // Search-provider dates and new galleries on old text are not publication events.
-          if (job.lastSuccess && accepted.some(row =>
-            row.novel && row.sourceDated && recentPublication(row.publishedAt, job.lastSuccess, now))) {
-            job.lastNovelAt = now;
-          }
           if (job.lastSuccess && approved) {
             job.lastNovelAt = Math.max(job.lastNovelAt, job.approvalAt);
           }
@@ -397,9 +393,16 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
       if (!active()) return stats;
       if (!await isCurrent() || !active()) continue;
       const seed = [scope, job.projectId, job.eventId].join(':');
-      const next = nextPoll({ now, createdAt: job.createdAt, lastNovelAt: job.lastNovelAt, failures: job.failures, seed });
-      await dao.finish(db, job, now, next, accepted, !!query);
-      stats.added += accepted.length;
+      const schedule = current => {
+        if (!active()) return null;
+        // Only a successful search and a still-current publisher edition can boost cadence.
+        if (query && !job.failures && previousSuccess && current.some(row =>
+          row.novel && row.sourceDated && recentPublication(row.publishedAt, previousSuccess, now))) {
+          job.lastNovelAt = now;
+        }
+        return nextPoll({ now, createdAt: job.createdAt, lastNovelAt: job.lastNovelAt, failures: job.failures, seed });
+      };
+      stats.added += await dao.finish(db, job, now, schedule, accepted, !!query, keys);
     }
   }
   return stats;

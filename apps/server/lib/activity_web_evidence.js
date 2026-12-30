@@ -39,7 +39,7 @@ function groupAttempt(evidence, previous, now) {
 
 async function refreshPhotoEvidence({ db, job, album, event, comparePhotos,
   now, active, isCurrent, keys, groupFaces, scheduled }) {
-  if (!job.lastSuccess || !album.base.byId.size || !active()) return { changes: [], more: false };
+  if ((!job.lastSuccess && !job.localDue) || !album.base.byId.size || !active()) return { changes: [], more: false };
   const { sample } = evidenceRecord(album.base, []);
   let queued = await dao.refreshableCandidates(db, job, sample, now, keys, groupFaces);
   if (!queued.length && groupFaces && scheduled && active()) {
