@@ -3,6 +3,8 @@ import { Button, Toast } from './ui';
 import { ExcerptDialog } from './NewsExcerpt';
 import PublishedReference from './PublishedReference';
 import VideoActivityExcerpt from './VideoActivityExcerpt';
+import { getToken, tabWorkspaceHeaders } from './services/sessionToken';
+import { readVideoActivityAlbums, videoSourceAlbum } from './utils/videoActivitySources';
 
 function sourceLabel({ name, originName, edition }) {
   return [name, edition, originName && originName !== name && `来自${originName}编辑台`].filter(Boolean).join(' · ');
@@ -15,8 +17,44 @@ function version(source) {
   return [label, source.savedAt ? '本机保存' : '转入', new Date(timestamp).toLocaleString('zh-CN', { hour12: false })].join(' · ');
 }
 
-export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, loadingActivityAlbum,
+function SourceAlbumButton({ source, workspaceId, disabled, onLoad }) {
+  const [loading, setLoading] = React.useState(false);
+  const pending = React.useRef(null);
+  const load = React.useRef(onLoad);
+  React.useLayoutEffect(() => { load.current = disabled ? null : onLoad; }, [disabled, onLoad]);
+  React.useLayoutEffect(() => () => pending.current?.abort(), []);
+
+  async function importVideos() {
+    if (pending.current || disabled) return;
+    const controller = new AbortController();
+    pending.current = controller;
+    setLoading(true);
+    try {
+      const scope = tabWorkspaceHeaders(getToken());
+      const changed = '账号或工作空间已变化，请重新打开来源报道';
+      if (scope?.['x-mamage-unit-id'] !== String(workspaceId ?? 'legacy')) throw new Error(changed);
+      const albums = await readVideoActivityAlbums(source.eventId, controller.signal, source.assetId);
+      if (controller.signal.aborted) return;
+      if (scope !== tabWorkspaceHeaders(getToken())) throw new Error(changed);
+      const matches = albums.filter(album => album.projectId === source.projectId);
+      if (matches.length !== 1) throw new Error('无法确认报道的来源相册或环节');
+      if (!load.current) return Toast.info('正在处理视频，请稍后重试');
+      // The editor rechecks this exact binding before loading and merging the videos.
+      await load.current(source.eventId, matches[0]);
+    } catch (failure) {
+      if (!controller.signal.aborted) Toast.warning(failure.message || '无法核对来源相册，请重试');
+    } finally {
+      pending.current = null;
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
+
+  return <Button size="small" loading={loading} disabled={disabled} onClick={importVideos}>载入来源相册视频</Button>;
+}
+
+export default function VideoManuscriptSource({ userId, workspaceId, incoming, activityIntent, loadingActivityAlbum, onLoadActivityAlbum,
   publicationTitle, currentPublication, onAdoptTitle, onAppend }) {
+  const sourceAlbum = videoSourceAlbum(activityIntent);
   const [dialog, setDialog] = React.useState(null);
   const [loading, setLoading] = React.useState(false);
   const mounted = React.useRef(false);
@@ -65,6 +103,9 @@ export default function VideoManuscriptSource({ userId, workspaceId, incoming, a
     <Button size="small" theme="borderless" loading={loading} onClick={open}>从本机稿件选段</Button>
     {userId && workspaceId !== undefined && <>
       <VideoActivityExcerpt activityIntent={activityIntent} onAppend={onAppend} />
+      {sourceAlbum?.projectId && onLoadActivityAlbum && <SourceAlbumButton
+        key={`${sourceAlbum.eventId}:${sourceAlbum.assetId}:${sourceAlbum.projectId}`} source={sourceAlbum}
+        workspaceId={workspaceId} disabled={loadingActivityAlbum} onLoad={onLoadActivityAlbum} />}
       <PublishedReference receive userId={userId} workspaceId={workspaceId} disabled={loading || loadingActivityAlbum}
         current={currentPublication} appendLabel="追加到文案"
         onAppend={source => onAppend({

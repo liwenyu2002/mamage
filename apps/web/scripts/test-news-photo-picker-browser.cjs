@@ -257,6 +257,164 @@ test('station only offers scoped readable photos in batches and leaves persisted
   assert.deepEqual(await order(), [501]);
 });
 
+test('station album selection reuses checked pages and fills only free places in station order', async t => {
+  const { page, dialog, pick, order, stationReads, photoPages, originals, otherRequests } = await fixture(t, {}, ids =>
+    [...ids].reverse().filter(id => id !== 2).map(id => ({
+      ...picture(id, id === 4 ? null : id === 3 ? 17 : [5, 12, 7, 33, 41, 62].includes(id) ? '9' : 8),
+      projectTitle: id === 3 ? null : '运动会', mediaType: id === 1 ? 'video' : 'image',
+    })));
+  const ids = Array.from({ length: 64 }, (_, i) => i + 1);
+  [ids[6], ids[11]] = [12, 7];
+  await page.evaluate(async rows => {
+    await window.addStationPhotos(rows);
+    window.renderPicker(9, undefined, false, 5, [{ id: 99, url: '/thumb/99.svg' }, rows[4]]);
+  }, ids.map(id => ({ ...picture(id, 9), projectTitle: '旧记录中的相册' })));
+  await dialog.getByText('已选 2 / 5 张').waitFor();
+  await dialog.getByRole('button', { name: '中转站', exact: true }).click();
+  await pick(12).waitFor();
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  assert.equal(await album.count(), 1, '中转站应能从已核验的照片中按来源相册筛选');
+  const names = await album.locator('option').allTextContents();
+  assert.equal(names.filter(name => name.includes('运动会')).length, 2, '同名相册不能混选');
+  assert.ok(names.every(name => !name.includes('旧记录')));
+  assert.ok(names.some(name => name.includes('#9') && name.includes('3 张')));
+  await album.selectOption('9');
+  assert.deepEqual(await dialog.locator('.news-picker-photo').evaluateAll(nodes => nodes.map(node => node.ariaLabel)),
+    ['选择照片 5', '选择照片 12', '选择照片 7']);
+  assert.deepEqual(stationReads, [{ method: 'POST', ids: ids.slice(0, 30), workspace: '9' }]);
+  const select = dialog.getByRole('button', { name: '选择本相册', exact: true });
+  await select.click();
+  await dialog.getByText('已选 5 / 5 张，已达上限').waitFor();
+  assert.ok(await select.isDisabled());
+  const expected = [99, 5, 12, 7, 33];
+  assert.deepEqual(await order(), expected);
+  assert.deepEqual(stationReads.slice(1), [{ method: 'POST', ids: ids.slice(30, 60), workspace: '9' }]);
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => photo.id)), expected);
+  assert.deepEqual(stationReads.slice(2), [{ method: 'POST', ids: expected, workspace: '9', projection: 'editor' }]);
+  assert.deepEqual(await page.evaluate(() => window.readStationPhotos().map(photo => photo.id)), ids);
+  assert.deepEqual([photoPages, originals, otherRequests], [[], [], []]);
+});
+
+test('station album selection survives a failed page without partial additions and drops revoked results', async t => {
+  let fail = true, recheck = false;
+  const { page, dialog, pick, order, stationReads, photoPages } = await fixture(t, {}, ids => {
+    if (fail && ids.includes(31)) return null;
+    return ids.filter(id => [1, 2, 31].includes(id) && !(recheck && id === 1)).map(id => ({
+      ...picture(id, id === 2 ? null : recheck ? 18 : 7),
+      projectTitle: recheck ? '转入相册' : '颁奖礼',
+    }));
+  });
+  const rows = Array.from({ length: 31 }, (_, i) => picture(i + 1, 7));
+  await page.evaluate(rows => window.addStationPhotos(rows), rows);
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  await button('中转站').click();
+  await pick(2).click();
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  await album.selectOption('7');
+  assert.equal(await pick(2).count(), 0, '缺少相册 ID 的照片只能单选，不能由同名相册带入');
+  await button('选择本相册').click();
+  await dialog.getByRole('alert').getByText('暂时无法核对照片').waitFor();
+  assert.deepEqual(await order(), [2]);
+  fail = false;
+  await button('重试').click();
+  await pick(31).waitFor();
+  assert.equal(await album.inputValue(), '7');
+  assert.deepEqual(await order(), [2]);
+  await button('选择本相册').click();
+  assert.deepEqual(await order(), [2, 1, 31]);
+  assert.ok(await button('选择本相册').isDisabled());
+  assert.deepEqual(stationReads.map(read => read.ids), [rows.map(row => row.id).slice(0, 30), [31], [31]]);
+
+  recheck = true;
+  await button('使用所选照片').click();
+  await dialog.getByRole('alert').getByText(/原第 2 张照片在当前小组已不可用/).waitFor();
+  assert.deepEqual(await order(), [2, 31]);
+  assert.equal(await page.evaluate(() => window.confirmed), undefined);
+  assert.equal(await pick(1).count(), 0);
+  assert.doesNotMatch(await album.textContent(), /颁奖礼/);
+  await album.selectOption('18');
+  assert.ok(await button('选择本相册').isDisabled());
+  assert.deepEqual(photoPages, []);
+});
+
+test('station album selection clears album labels on a forbidden page and never uses cached URLs', async t => {
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, ids =>
+    ids.map(id => ({ ...picture(id, id === 1 ? 7 : 8), projectTitle: '仅组内可见' })));
+  const rows = Array.from({ length: 31 }, (_, i) => picture(i + 1, 7));
+  rows[0] = { id: 1 }; // A historical station item can be missing its media URLs.
+  await page.evaluate(rows => window.addStationPhotos(rows), rows);
+  await dialog.getByRole('button', { name: '中转站' }).click();
+  await pick(2).waitFor();
+  assert.deepEqual(stationReads[0].ids, rows.slice(0, 30).map(row => row.id));
+  assert.equal(await pick(1).count(), 1);
+  await dialog.getByRole('combobox', { name: '来源相册' }).selectOption('7');
+  await page.route('**/api/photos/station-items', route =>
+    route.fulfill({ status: 403, json: { error: '无权访问该小组' } }), { times: 1 });
+  await dialog.getByRole('button', { name: '选择本相册' }).click();
+  await dialog.getByRole('alert').getByText('无权访问该小组').waitFor();
+  assert.doesNotMatch(await dialog.textContent(), /仅组内可见/);
+  assert.equal(await dialog.locator('.news-picker-photo').count(), 0);
+  assert.deepEqual(await order(), []);
+  await dialog.getByRole('button', { name: '重试' }).click();
+  await pick(2).waitFor();
+  assert.deepEqual(await order(), []);
+});
+
+test('changing a late station album during a bulk read cancels selection and reuses loaded pages', { timeout: 15000 }, async t => {
+  const started = Promise.withResolvers(), settle = Promise.withResolvers();
+  t.after(settle.resolve);
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, async ids => {
+    if (ids.includes(31)) { started.resolve(); await settle.promise; }
+    return ids.filter(id => [100, 1, 2, 31].includes(id)).map(id => picture(id, id === 100 ? 6 : id === 1 ? 7 : 8));
+  });
+  const rows = [...Array.from({ length: 30 }, (_, i) => picture(i + 100, 6)),
+    ...Array.from({ length: 31 }, (_, i) => picture(i + 1, 7))];
+  await page.evaluate(rows => window.addStationPhotos(rows), rows);
+  await dialog.getByRole('button', { name: '中转站' }).click();
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  const select = dialog.getByRole('button', { name: '选择本相册' });
+  await pick(100).waitFor();
+  assert.equal(await select.count(), 0, '全部来源下不能跨相册批量选图');
+  await dialog.getByRole('button', { name: '加载更多' }).click();
+  await album.selectOption('7');
+  await select.click();
+  await started.promise;
+  assert.ok(await dialog.getByRole('button', { name: '使用所选照片' }).isDisabled());
+  await album.selectOption('8');
+  settle.resolve();
+  await pick(31).waitFor();
+  assert.deepEqual(await order(), []);
+  await select.click();
+  assert.deepEqual(await order(), [2, 31]);
+  assert.deepEqual(stationReads.flatMap(read => read.ids), rows.map(row => row.id));
+});
+
+test('station album filtering on a narrow replacement picker exposes no bulk action or cached title', async t => {
+  const { page, stationReads } = await fixture(t, {
+    viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true,
+  }, ids => ids.map(id => ({ ...picture(id, id), projectTitle: id === 2 ? null : '春季运动会'.repeat(12) })));
+  await page.evaluate(async rows => {
+    await window.addStationPhotos(rows);
+    window.renderPicker(9, undefined, true);
+  }, [1, 2].map(id => ({ ...picture(id, 1), projectTitle: '旧相册名' })));
+  const dialog = page.getByRole('dialog', { name: '选择替换照片' });
+  await dialog.getByRole('button', { name: '中转站' }).tap();
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  await album.selectOption('1');
+  assert.ok(await album.evaluate(el => el.getBoundingClientRect().right <= window.innerWidth));
+  await album.selectOption('2');
+  assert.doesNotMatch(await album.textContent(), /旧相册名/);
+  assert.equal(await dialog.getByRole('button', { name: '选择本相册' }).count(), 0);
+  assert.equal(await dialog.getByRole('button', { name: '选择照片 1' }).count(), 0);
+  await dialog.getByRole('button', { name: '选择照片 2' }).tap();
+  await dialog.getByRole('button', { name: '确认更换' }).tap();
+  await page.waitForFunction(() => Array.isArray(window.confirmed));
+  assert.deepEqual(await page.evaluate(() => window.confirmed.map(photo => [photo.id, photo.projectTitle])), [[2, '']]);
+  assert.deepEqual(stationReads.map(read => read.ids), [[1, 2], [2]]);
+});
+
 test('station lookup errors are retryable and manuscript illustrations stay available', async t => {
   let attempts = 0;
   const { page, dialog, pick, order, stationReads } = await fixture(t, {}, () => {

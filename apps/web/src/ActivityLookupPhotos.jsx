@@ -60,17 +60,24 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
     onPick(null);
   }
 
-  function toggle(id, photos) {
+  const current = result?.projectId === projectId && result.revision === revision ? result : null;
+  const photos = current?.photos || [];
+  const availableIds = photos.map(photo => parseRecordId(photo.id)).filter(id => !attached.has(id));
+  const already = photos.length - availableIds.length;
+  const unpicked = availableIds.filter(id => !picked.has(id));
+  const slots = Math.max(0, remaining - picked.size);
+
+  function updatePicked(next) {
+    setPicked(next);
+    onPick({ projectId, ids: availableIds.filter(id => next.has(id)) });
+  }
+
+  function toggle(id) {
     const next = new Set(picked);
     if (next.has(id)) next.delete(id);
     else next.add(id);
-    setPicked(next);
-    onPick({ projectId, ids: photos.map(photo => parseRecordId(photo.id)).filter(id => next.has(id)) });
+    updatePicked(next);
   }
-
-  const current = result?.projectId === projectId && result.revision === revision ? result : null;
-  const photos = current?.photos || [];
-  const already = photos.filter(photo => attached.has(parseRecordId(photo.id))).length;
 
   return <section className="activity-lookup-photo-options" aria-label="本册匹配照片">
     <Button size="small" disabled={disabled} aria-expanded={open} onClick={() => {
@@ -91,6 +98,13 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
         : photos.length ? <>
           <p className="activity-lookup-meta">匹配不代表已获刊用授权，发布前请核实。选用照片会加入写作材料，可在稿件中另行插入。</p>
           <p role="status">本册可用 {photos.length} 张{current.partial ? '（部分匹配）' : ''} · 已在写作材料 {already} 张 · 本次选用 {picked.size} 张</p>
+          {availableIds.length > 0 && remaining > 0 && <div className="activity-lookup-actions">
+            <Button size="small" disabled={disabled || !slots || !unpicked.length}
+              onClick={() => updatePicked(new Set([...picked, ...unpicked.slice(0, slots)]))}>
+              {slots && slots < unpicked.length ? `按顺序再选 ${slots} 张` : '全选可用配图'}
+            </Button>
+            <Button size="small" disabled={disabled || !picked.size} onClick={reset}>清空本次选用</Button>
+          </div>}
           <ol className="activity-lookup-photo-picks">
             {photos.map((photo, index) => {
               const id = parseRecordId(photo.id);
@@ -98,8 +112,8 @@ export default function ActivityLookupPhotos({ albums, assetId, headers, attache
               const label = photo.originalFilename || `照片 #${id}`;
               return <li key={id}><label>
                 <input type="checkbox" checked={added || picked.has(id)}
-                  disabled={disabled || added || (!picked.has(id) && picked.size >= remaining)}
-                  onChange={() => toggle(id, photos)} />
+                  disabled={disabled || added || (!picked.has(id) && !slots)}
+                  onChange={() => toggle(id)} />
                 <img src={photo.thumbUrl} alt="" loading="lazy" />
                 <span>{index + 1}. {label}{added && '（已在写作材料）'}</span>
               </label></li>;

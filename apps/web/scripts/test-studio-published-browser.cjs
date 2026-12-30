@@ -248,6 +248,7 @@ cases.push({
     await query.press('Enter');
     await dialog.getByText('没有找到相符的已发稿').waitFor();
     await paste.click();
+    assert.equal(await button(dialog, '按链接查已发稿').count(), 0, '不提示重复查询折叠栏中的原文链接');
     await text.fill(body);
     await button(dialog, '标题、链接、日期（选填）').click();
     assert.equal(await url.inputValue(), item.url);
@@ -276,6 +277,132 @@ cases.push({
     }
     await check('linkBack', 'materials', 'writer');
     assert.equal(reads, 2, '只读取初始列表和提交过的一次链接搜索');
+  },
+});
+
+cases.push({
+  name: 'publishedLinkLookup', route: 'weibo',
+  seed: { [retryKey]: { ...draft('weibo'), channelContent: { weibo: original } } },
+  async run(p, check) {
+    await p.setViewportSize({ width: 320, height: 640 });
+    const origin = new URL(p.url()).origin, reads = [];
+    const url = 'https://xhslink.com/o/Abc';
+    const shared = url + '?xsec_token=sample\n复制后打开【小红书】查看笔记！';
+    const row = { ...item, platform: 'xiaohongshu', url };
+    await p.route(u => u.origin === origin && u.pathname.startsWith(endpoint), route => {
+      const req = route.request(), { pathname, searchParams } = new URL(req.url());
+      const q = searchParams.get('q');
+      reads.push([req.method(), pathname, q, req.headers()['x-mamage-unit-id']]);
+      if (req.method() !== 'GET') return route.abort();
+      if (pathname === endpoint) return route.fulfill({ json: {
+        items: q === url ? [row] : [{ ...item, id: 38 }], hasMore: !q,
+      } });
+      if (pathname === detail) return route.fulfill({ json: { ...row, body } });
+      return route.abort();
+    });
+    const dialog = p.getByRole('dialog'), editor = field(p, '微博正文');
+    const source = p.locator('#news-source-material'), lookup = button(dialog, '按链接查已发稿');
+    await button(p, '参考已发稿').click();
+    await dialog.getByText(item.title).waitFor(); // A newer article has the same title, but a different link.
+    await button(dialog, '粘贴原稿').click();
+    const input = dialog.getByLabel('已发正文');
+    await input.fill(shared);
+    assert.equal(await lookup.count(), 1, '只粘贴分享链接时，应能直接取用库中已发版本');
+    assert.equal(await button(dialog, '加入写作材料').count(), 0);
+    assert.equal(await button(dialog, '选段').count(), 0);
+    assert.ok(await button(dialog, '收录到工作空间').isDisabled());
+    await fits(lookup);
+    assert.deepEqual(reads, [['GET', endpoint, '', '11']], '粘贴不发起搜索');
+    await lookup.click();
+    const selected = body.split('\n\n')[1];
+    await dialog.getByRole('checkbox', { name: selected }).check();
+    assert.equal(await dialog.getByRole('link', { name: '查看原文' }).getAttribute('href'), url);
+    assert.equal(await editor.inputValue(), original.markdownText);
+    assert.equal(await source.inputValue(), material);
+    await button(dialog, '加入写作材料').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await source.inputValue(), [material, item.title, selected].join('\n\n'));
+    assert.equal(await editor.inputValue(), original.markdownText);
+    assert.equal(await p.locator('#news-style-reference').inputValue(), style);
+    const read = ['GET', detail, null, '11'];
+    assert.deepEqual(reads, [['GET', endpoint, '', '11'], ['GET', endpoint, url, '11'], read, read]);
+    await check('linkLookup', 'materials', 'writer');
+  },
+});
+
+cases.push({
+  name: 'publishedLinkMiss', route: 'news', seed: { [pasteKey]: draft('press_release') },
+  async run(p, check) {
+    const dialog = await openEmptyLibrary(p);
+    await button(dialog, '粘贴原稿').click();
+    const input = dialog.getByLabel('已发正文'), url = 'https://xhslink.com/o/Abc';
+    await dialog.getByLabel('来源平台').selectOption('xiaohongshu_video');
+    await input.fill(url + '?share_from=copy');
+    await button(dialog, '按链接查已发稿').click();
+    await dialog.getByRole('alert').filter({ hasText: /未找到/ }).waitFor();
+    assert.equal(await input.inputValue(), '', '未收录时保留出处，正文留给编辑补充');
+    assert.equal(await dialog.getByLabel('原文链接').inputValue(), url);
+    assert.equal(await dialog.getByLabel('来源平台').inputValue(), 'xiaohongshu_video');
+    await input.fill(item.url);
+    await button(dialog, '按链接查已发稿').click();
+    await dialog.getByRole('alert').filter({ hasText: /保留一个链接/ }).waitFor();
+    assert.equal(await input.inputValue(), item.url);
+    assert.equal(await dialog.getByLabel('原文链接').inputValue(), url);
+    await input.fill(note);
+    assert.equal(await dialog.getByRole('alert').count(), 0);
+    await button(dialog, '加入写作材料').click();
+    await dialog.waitFor({ state: 'hidden' });
+    assert.equal(await p.locator('#news-source-material').inputValue(), material + '\n\n' + note);
+    const credits = p.getByRole('region', { name: '已发稿参考' });
+    await credits.getByText('写作材料 · 小红书视频').click();
+    assert.equal(await credits.getByRole('link', { name: '查看原文' }).getAttribute('href'), url);
+    await check('linkMiss', 'materials', 'writer');
+  },
+});
+
+cases.push({
+  name: 'publishedLinkDenied', route: 'news', seed: { [pasteKey]: draft('press_release') },
+  async run(p, check) {
+    const origin = new URL(p.url()).origin, reads = [];
+    let response = 'ambiguous';
+    await p.route(u => u.origin === origin && u.pathname.startsWith(endpoint), route => {
+      const req = route.request(), { pathname, searchParams } = new URL(req.url());
+      const q = searchParams.get('q');
+      reads.push([req.method(), pathname, q]);
+      if (req.method() !== 'GET') return route.abort();
+      if (pathname === endpoint) {
+        const items = !q ? [] : response === 'ambiguous' ? [item, { ...item, id: 38 }] : [item];
+        return route.fulfill({ json: { items, hasMore: false } });
+      }
+      if (pathname !== detail) return route.abort();
+      if (response === 'changed') return route.fulfill({ json: { ...item, url: item.url + '8', body } });
+      return route.fulfill({ status: 403, json: { message: '无权读取此稿件' } });
+    });
+    await button(p, '参考已发稿').click();
+    const dialog = p.getByRole('dialog'), lookup = button(dialog, '按链接查已发稿');
+    await dialog.getByText('这里还没有收录的稿件').waitFor();
+    await button(dialog, '粘贴原稿').click();
+    const input = dialog.getByLabel('已发正文');
+    for (const text of [item.url + '?token=sample', note + '\n' + item.url, item.url + '\n' + item.url + '8']) {
+      await input.fill(text);
+      assert.equal(await lookup.count(), 0, '不查私密链接，也不替正文或多条链接选择来源');
+    }
+    await input.fill(item.url);
+    await lookup.click();
+    await dialog.getByRole('alert').filter({ hasText: /无法确认/ }).waitFor();
+    response = 'changed';
+    await lookup.click();
+    await dialog.getByRole('alert').filter({ hasText: /原文有变化/ }).waitFor();
+    await check('mismatch', 'materials', 'writer');
+    response = 'denied';
+    await lookup.click();
+    await dialog.getByRole('alert').filter({ hasText: /无权读取/ }).waitFor();
+    assert.equal(await input.inputValue(), item.url);
+    assert.equal(await dialog.getByText(item.excerpt).count(), 0);
+    assert.equal(await p.locator('#news-source-material').inputValue(), material);
+    assert.equal(await p.locator('#news-style-reference').inputValue(), style);
+    const search = ['GET', endpoint, item.url], read = ['GET', detail, null];
+    assert.deepEqual(reads, [['GET', endpoint, ''], search, search, read, search, read]);
   },
 });
 
@@ -414,6 +541,9 @@ cases.push({
     await paste.click();
     await dialog.getByLabel('来源平台').selectOption('weibo');
     await input.fill(item.url);
+    await button(dialog, '按链接查已发稿').waitFor();
+    assert.equal(await button(dialog, '只借写法').count(), 0, '单个链接只可查库');
+    await input.fill(item.url + '\n' + item.url + '8');
     await button(dialog, '只借写法').click();
     await dialog.getByText(/不能只有链接/).waitFor();
     await input.fill(note);

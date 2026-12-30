@@ -86,7 +86,7 @@ function PublicationList({ active, filter, onFilter, headers, onRead, onPaste, o
   </>;
 }
 
-function PublicationForm({ draft, onChange, current, onPreview, saveLabel }) {
+function PublicationForm({ draft, onChange, current, onPreview, saveLabel, lookupUrl, busy }) {
   const patch = fields => onChange({ ...draft, ...fields });
   const normalizeLink = value => {
     const link = publishedPaste(value, draft.platform, { keepPlatform: current || draft.chosenPlatform });
@@ -96,20 +96,20 @@ function PublicationForm({ draft, onChange, current, onPreview, saveLabel }) {
   const platform = <label>{current ? '发布平台' : '来源平台'}
     <PlatformSelect value={draft.platform} onChange={platform => patch({ platform, chosenPlatform: true })} /></label>;
   const body = draft.body.trim();
-  return <div className="pr-form">
+  return <div className="pr-form" inert={busy}>
     {current ? <p>请核对平台上最终发布的内容。这里的修改不会改动编辑中的稿件。</p>
       : <div className="pr-wide pr-paste-row">
         {platform}
-        {body.includes('\n') && <Button size="small" onClick={() => onPreview(false)}>选段</Button>}
+        {!lookupUrl && body.includes('\n') && <Button size="small" onClick={() => onPreview(false)}>选段</Button>}
       </div>}
-    <label className="pr-wide">已发正文<textarea rows={current ? 6 : 9} value={draft.body} placeholder="粘贴已发表的正文"
+    <label className="pr-wide">已发正文<textarea rows={current ? 6 : 9} value={draft.body} placeholder={current ? '粘贴已发表的正文' : '粘贴已发表的正文或原文链接'}
       onChange={event => patch({ body: event.target.value })} /></label>
     <small className="pr-meta pr-wide">{draft.body.length} / 20000 字</small>
     {!current && <div className="pr-wide pr-paste-row">
       <Button size="small" theme="borderless" aria-expanded={!!draft.details} onClick={() => patch({ details: !draft.details })}>
         <ChevronRight size={14} aria-hidden />标题、链接、日期（选填）
       </Button>
-      <Button size="small" theme="borderless" disabled={!body} onClick={() => onPreview(true)}>{saveLabel}</Button>
+      <Button size="small" theme="borderless" disabled={!body || !!lookupUrl} onClick={() => onPreview(true)}>{saveLabel}</Button>
     </div>}
     {(current || draft.details) && <>
       <label className="pr-wide">原稿标题<input value={draft.title} maxLength={160} placeholder="留空时取正文开头"
@@ -214,6 +214,9 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
   const scopeLabel = group ? '当前工作空间的编辑' : '当前账号';
   const writing = view === 'paste' || view === 'current';
   const changing = view === 'save' || view === 'remove';
+  const link = view === 'paste' && publishedPaste(draft.body.trim() || (draft.details ? draft.url : ''),
+    draft.platform, { keepPlatform: draft.chosenPlatform });
+  const lookupUrl = link && !link.text ? link.url : '';
   const parts = React.useMemo(() => item?.body.split(/\r?\n/).map(line => line.trim()).filter(Boolean) || [], [item]);
   const canTake = !busy && (view === 'paste' ? !!draft.body.trim() : selected?.size !== 0);
   const validSession = () => headers === tabWorkspaceHeaders(getToken());
@@ -282,6 +285,31 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
     });
     return () => controller.abort();
   }, [initialId, view, headers, showSource, handoff?.paragraphs]);
+
+  // Only an explicit lookup sends the public URL. Never take the list excerpt or share prompt as copy.
+  const lookup = () => run(async call => {
+    const matches = url => {
+      try { return new URL(url).href === new URL(lookupUrl).href; } catch { return false; }
+    };
+    if (draft.url && draft.body.trim() && !matches(draft.url)) {
+      setDraft({ ...draft, details: true });
+      throw Error('正文和原文链接不同，请保留一个链接');
+    }
+    const { items, hasMore } = await call('', { data: { ...initialFilter, q: lookupUrl } });
+    if (!Array.isArray(items)) throw Error('暂时无法读取已发稿');
+    if (!items.length && !hasMore) {
+      setDraft({ ...draft, body: '', url: lookupUrl, platform: link.platform, details: true });
+      setError('未找到对应的已发稿。已保留原文链接，请粘贴正文。');
+      return;
+    }
+    const [row] = items;
+    if (hasMore || items.length !== 1 || !Number.isSafeInteger(row?.id) || row.id < 1 || !matches(row.url)) {
+      throw Error('无法确认对应的已发稿，请从列表选取');
+    }
+    const source = await call('/' + row.id);
+    if (source?.id !== row.id || !matches(source.url)) throw Error('原文有变化，请从列表重新选取');
+    showSource(source);
+  });
 
   const takeText = action => run(async call => {
     const source = view === 'paste' ? readDraft() : item;
@@ -384,7 +412,8 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
       </Button>}
       {view === 'saved' && <Button onClick={onClose}>完成</Button>}
       {view === 'current' && <Button size="small" type="primary" onClick={() => preview(true)}>{saveLabel}</Button>}
-      {(view === 'review' || view === 'paste') && <>
+      {lookupUrl ? <Button size="small" type="primary" loading={busy} onClick={lookup}>按链接查已发稿</Button>
+      : (view === 'review' || view === 'paste') && <>
         {onStyle && <Button size="small" onClick={() => takeText('onStyle')} disabled={!canTake}>只借写法</Button>}
         {onMaterial && <Button size="small" type="primary" disabled={!canTake} onClick={() => takeText('onMaterial')}>加入写作材料</Button>}
         {onAppend && <Button size="small" type="primary" disabled={!canTake} onClick={() => takeText('onAppend')}>{appendLabel}</Button>}
@@ -406,7 +435,8 @@ export default function PublishedReferenceDialog({ headers, current, onClose, on
           editDraft(JSON.stringify(['current', value]), { ...value, fromCurrent: true });
         }))}
         onBrowseReports={onBrowseReports && (query => {onClose(); onBrowseReports(query);})} />}
-      {writing && <PublicationForm draft={draft} current={view === 'current'} onChange={setDraft} onPreview={preview} saveLabel={saveLabel} />}
+      {writing && <PublicationForm draft={draft} current={view === 'current'} lookupUrl={lookupUrl} busy={busy}
+        onChange={value => { setError(''); setDraft(value); }} onPreview={preview} saveLabel={saveLabel} />}
       {changing && <>
         <SourceHeading item={item} />
         {duplicate ? <p role="status">相同稿件或链接已收录。可以查看库中版本，核对后取用。</p>

@@ -25,15 +25,21 @@ async function bundle(dir) {
     import { createRoot } from 'react-dom/client';
     import Editor from ${JSON.stringify(editor)};
     import { getNavigation } from ${JSON.stringify(path.resolve(__dirname, '../src/utils/navigation.js'))};
+    import { bindTabWorkspace } from ${JSON.stringify(path.resolve(__dirname, '../src/services/sessionToken.js'))};
     window.fixtureNav = getNavigation();
     function IncomingPublication({ userId, workspaceId, projectId, platform, onAppend }) {
       return <button onClick={() => onAppend({
         text: '手动选中的稿件段落', sourceTitle: '现场报道', sourceVersion: '修订 3',
       })}>从稿件追加到{platform}（{userId}/{workspaceId}/{projectId}）</button>;
     }
-    const source = new URLSearchParams(location.search).has('publication-title')
+    const params = new URLSearchParams(location.search);
+    const source = params.has('activity') ? {
+      activityIntent: { eventId: 24, assetId: 42, name: '校友圆桌报道', projectId: params.get('project'),
+        matchAlbums: params.getAll('match').map(projectId => ({ projectId })) },
+    } : params.has('publication-title')
       ? { incoming: { name: '新闻稿', title: '来稿标题', text: '可单独选用的来稿段落。' } }
       : { IncomingPublication };
+    if (source.activityIntent) bindTabWorkspace({ 'x-mamage-unit-id': '11' });
     const root = createRoot(document.getElementById('app'));
     window.openEditor = workspaceId => root.render(<Editor userId={7} workspaceId={workspaceId} {...source} />);
     window.openEditor(11);
@@ -704,6 +710,116 @@ test('云端导出历史按当前工程恢复，支持分页、撤权和迟到�
     [{ id: '700', version: 7, fingerprint: 'local-only' }]);
   assert.deepEqual(errors, []);
   assert.deepEqual(unexpected, []);
+});
+
+test('带来的报道可只取来源环节视频，撤权或关联变化时保留稿件和剪辑', { timeout: 20000 }, async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ serviceWorkers: 'block' });
+  page.setDefaultTimeout(4500);
+  const errors = [], reads = [], media = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.addInitScript(key => {
+    localStorage.setItem('mamage_jwt_token', 'video-offline');
+    localStorage.setItem(key, JSON.stringify({
+      name: '返校日初剪', creationKey: 'return-day',
+      sources: [{ id: 'camera', name: '开场原片', duration: 12 }],
+      clips: [{ id: 'intro', sourceId: 'camera', inPoint: 1, outPoint: 8 }],
+    }));
+  }, draftKey);
+  const album = { projectId: 55, title: '返校日', sectionId: 8, sectionName: '圆桌' };
+  let state = 'linked', denied = false, changeAt = 0;
+  const firstRead = Promise.withResolvers();
+  await page.route('**/*', route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin !== origin || req.method() !== 'GET') {
+      errors.push(req.method() + ' ' + url.pathname);
+      return route.abort();
+    }
+    if (url.pathname === '/') return route.fulfill({ contentType: 'text/html',
+      body: '<!doctype html><meta charset="utf-8"><div class="mamage-toast-root"><div role="alert"></div><div role="status"></div></div><div id="app"></div><script src="/fixture.js"></script>' });
+    if (/^\/(fixture|chunk-[.\w-]+)\.js$/.test(url.pathname)) {
+      return route.fulfill({ path: path.join(dir, path.basename(url.pathname)), contentType: 'text/javascript' });
+    }
+    if (url.pathname === '/api/video-projects') return route.fulfill({ json: { projects: [] } });
+    if (url.pathname.startsWith('/api/')) reads.push([url.pathname, req.headers()['x-mamage-unit-id']]);
+    if (url.pathname === '/api/activity-assets/events/24') {
+      const current = reads.length === changeAt ? { ...album, sectionId: 9 } : album;
+      const respond = () => route.fulfill({ json: { id: 24, assets: [{ id: 41, state: 'linked' }, { id: 42, state }],
+        albums: [{ projectId: 56, title: '其他相册' }, current] } });
+      return reads.length === 1 ? firstRead.promise.then(respond) : respond();
+    }
+    if (url.pathname === '/api/photos') {
+      media.push([url.searchParams.get('projectId'), url.searchParams.get('mediaType')]);
+      if (denied) return route.fulfill({ status: 403, json: { message: '本册读取权限已撤回' } });
+      return route.fulfill({ json: { list: [
+        { id: 70, projectId: 55, timelineSectionId: 8, title: '圆桌原片', playbackUrl: '/media/70', duration: 10 },
+        { id: 71, projectId: 55, timelineSectionId: 9, title: '其他环节', playbackUrl: '/media/71', duration: 8 },
+      ] } });
+    }
+    if (url.pathname.startsWith('/api/')) errors.push(url.pathname);
+    return route.fulfill({ status: 404, body: '' });
+  });
+  const open = () => page.getByRole('button', { name: '选段写视频文案' }).click();
+  const panel = page.getByRole('dialog', { name: '发布文案', exact: true });
+  const load = panel.getByRole('button', { name: '载入来源相册视频', exact: true });
+  await page.goto(origin + '/?activity&match=55&match=56');
+  await open();
+  await panel.getByRole('button', { name: '从带来的报道选段' }).waitFor();
+  assert.equal(await load.count(), 0, '多个候选相册不能默认取第一个');
+  await page.goto(origin + '/?activity&project=55');
+  await open();
+  const field = name => panel.getByRole('textbox', { name, exact: true });
+  const copy = { 标题: '返校日', 正文: '已有采访开场。', 话题: '#校友' };
+  for (const [name, text] of Object.entries(copy)) await field(name).fill(text);
+  const saved = () => page.evaluate(key => ({
+    clips: JSON.parse(localStorage.getItem(key)).clips,
+    drafts: Object.entries(localStorage).filter(([name]) => name.startsWith('mamage_video_publication_v1:')).sort(),
+  }), draftKey);
+  const before = await saved();
+  assert.ok(before.drafts.length && before.clips.length);
+  assert.deepEqual(reads, [], '进入发布文案不预读报道或素材');
+  assert.ok(await load.isVisible(), '应能直接载入来源视频，无需先选段写入文案');
+  const cards = page.locator('.ve-media-card');
+  state = 'rejected';
+  await load.click();
+  assert.ok(await load.isDisabled(), '复核期间不应重复载入');
+  firstRead.resolve();
+  await page.getByText('找不到对应报道', { exact: true }).waitFor();
+  state = 'linked';
+  album.needsReview = true;
+  await load.click();
+  await page.getByText('无法确认报道的来源相册或环节', { exact: true }).waitFor();
+  album.needsReview = false;
+  changeAt = reads.length + 2;
+  await load.click();
+  await page.getByText('报道的相册或环节关联已变化，请重新取用报道', { exact: true }).waitFor();
+  assert.deepEqual(media, []);
+  denied = true;
+  await load.click();
+  await page.getByText('本册读取权限已撤回', { exact: true }).waitFor();
+  assert.equal(await cards.count(), 1);
+  denied = false;
+  await load.click();
+  await page.getByText('已从 1 个相册载入 1 个视频', { exact: true }).waitFor();
+  assert.deepEqual(media, [['55', 'video'], ['55', 'video']]);
+  assert.ok(reads.every(([, scope]) => scope === '11'));
+  for (const [name, text] of Object.entries(copy)) assert.equal(await field(name).inputValue(), text);
+  assert.deepEqual(await saved(), before, '保留原剪辑、文案版本和已有出处');
+  assert.equal(await cards.count(), 2);
+  assert.match(await cards.last().innerText(), /圆桌原片/);
+  const count = reads.length;
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto(origin + '/?activity&match=55');
+  await open();
+  await load.waitFor();
+  await page.evaluate(() => window.openEditor(12));
+  await panel.waitFor({ state: 'hidden' });
+  await open();
+  await load.click();
+  await page.getByText('账号或工作空间已变化，请重新打开来源报道', { exact: true }).waitFor();
+  assert.equal(reads.length, count, '空间绑定不符时不能请求来源资料');
+  assert.deepEqual(errors, []);
 });
 
 test('视频号和抖音分别采用或编辑标题，旧稿和正文复制兼容桌面与手机', { timeout: 30000 }, async () => {

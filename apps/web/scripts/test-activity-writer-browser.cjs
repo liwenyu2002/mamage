@@ -66,6 +66,7 @@ async function verify(browser, app, width) {
   const errors = [], calls = [], reviews = [];
   let removed = false, matched = false, changed = false, pending, revoked = false, photoMode = false, photoForbidden = false;
   const photoReads = [];
+  const matchIds = [43, 34, 41, 43, 74, 98];
   const sameTitle = '同名报道';
   const focusReports = [123, 124, 125].map(id => ({ id, title: sameTitle, url: `https://news.test/report-${id}`, version: originalVersion }));
   const focusFragments = ['甲独有要点。\n\n两版共有。\n\n待人工校订。', '乙独有全文。\n\n两版共有。', '丙也命中。']
@@ -107,7 +108,7 @@ async function verify(browser, app, width) {
       calls.push(key);
       if (key === '/albums/71/article-photos?cached=1&assetId=123') {
         if (photoForbidden) return route.fulfill({ status: 403, json: { message: '无本册照片权限' } });
-        return route.fulfill({ json: { matches: [{ id: 123, state: 'ready', photoIds: [43, 34, 41, 43, 74, 98] }] } });
+        return route.fulfill({ json: { matches: [{ id: 123, state: 'ready', photoIds: matchIds }] } });
       }
       if (removed) return route.fulfill({ status: 404, json: { message: '已移除' } });
       if (p.endsWith('/search')) {
@@ -325,10 +326,13 @@ async function verify(browser, app, width) {
   const chooser = dialog.getByRole('region', { name: '本册匹配照片' });
   await dialog.getByText(photoArticle, { exact: true }).waitFor();
   const openMatches = button(chooser, '同时选用本册匹配照片');
+  const selectAll = button(chooser, '全选可用配图');
+  const clearPicked = button(chooser, '清空本次选用');
   assert.equal(calls.filter(call => call.includes('article-photos')).length, 0);
   photoForbidden = true;
   await openMatches.click();
   await chooser.getByRole('alert').getByText('无本册照片权限').waitFor();
+  assert.equal(await selectAll.count(), 0);
   assert.deepEqual(photoReads, []);
   photoForbidden = false;
   await button(chooser, '刷新本册匹配').click();
@@ -338,8 +342,14 @@ async function verify(browser, app, width) {
     '1. 原片-43', '2. 原片-34（已在写作材料）', '3. 原片-41',
   ]);
   assert.ok(await chooser.getByRole('checkbox', { name: /原片-34/ }).isDisabled());
-  await chooser.getByRole('checkbox', { name: /原片-41/ }).check();
-  await chooser.getByRole('checkbox', { name: /原片-43/ }).check();
+  await selectAll.click();
+  await chooser.getByText(/本次选用 2 张/).waitFor();
+  await clearPicked.click();
+  assert.equal(await chooser.getByRole('checkbox', { checked: true }).count(), 1);
+  assert.ok(await chooser.getByRole('checkbox', { name: /原片-34/ }).isChecked());
+  await selectAll.click();
+  assert.equal(photoReads.length, 1, '勾选和清空不重新取图');
+  assert.equal(await field.inputValue(), '原材料');
   revoked = true;
   await append.click();
   await dialog.getByRole('alert').getByText('部分照片已不可用，请重新选择').waitFor();
@@ -349,7 +359,7 @@ async function verify(browser, app, width) {
   revoked = false;
   await openMatches.click();
   await chooser.getByRole('checkbox', { name: /原片-41/ }).check();
-  await chooser.getByRole('checkbox', { name: /原片-43/ }).check();
+  await selectAll.click();
   await button(dialog, '选段追加').click();
   const excerpt = page.getByRole('dialog', { name: '选择报道原文段落' });
   await excerpt.waitFor();
@@ -370,6 +380,7 @@ async function verify(browser, app, width) {
   await Promise.all([versionRead, matchRead]);
   assert.equal(photoReads.length, beforeConfirmation, 'match and version overlap, originals wait for both');
   await button(dialog, '正在核对资料…').waitFor();
+  assert.ok(await clearPicked.isDisabled());
   await field.evaluate(el => {
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, '其他操作刚追加的材料');
     el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -390,6 +401,22 @@ async function verify(browser, app, width) {
     excerpts: ['第一段原文。\n\n第三段原文。'],
   }]);
   assert.equal(saved.channelContent.press_release.markdownText, '已有正文');
+
+  // Keep the last hand-picked image, then fill only the remaining places in report order.
+  const extraIds = Array.from({ length: 26 }, (_, index) => 100 + index);
+  matchIds.push(...extraIds);
+  await page.goto(origin + '/matched-photos');
+  await openMatches.click();
+  await chooser.getByRole('checkbox', { name: /原片-125/ }).check();
+  await button(chooser, '按顺序再选 26 张').click();
+  await chooser.getByText('已达稿件配图上限').waitFor();
+  assert.ok(await chooser.getByRole('checkbox', { name: /原片-124/ }).isDisabled());
+  assert.ok(await chooser.getByRole('checkbox', { name: /原片-125/ }).isChecked());
+  await append.click();
+  await dialog.waitFor({ state: 'hidden' });
+  assert.deepEqual(photoReads.at(-1), [43, 41, ...extraIds.slice(0, 24), 125]);
+  await page.waitForFunction(() => JSON.parse(localStorage.fixture).selectedPhotos.length === 30);
+
   const showHits = async () => {
     await open.click();
     await dialog.getByText('按报道', { exact: true }).click();

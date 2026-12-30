@@ -7,6 +7,14 @@ export function videoActivityReport(intent) {
   return eventId && assetId ? { eventId, assetId, projectId: parseRecordId(intent.projectId) } : null;
 }
 
+// The reader passes its chosen album. A search result may only carry a list of matches.
+export function videoSourceAlbum(intent) {
+  const matches = intent?.matchAlbums;
+  if (intent?.projectId != null) return videoActivityReport(intent);
+  if (!Array.isArray(matches) || matches.length !== 1 || matches[0]?.needsReview) return null;
+  return videoActivityReport({ ...intent, projectId: matches[0]?.projectId });
+}
+
 export async function readVideoActivityReport({ eventId, assetId }, { signal, version } = {}) {
   const query = new URLSearchParams({ assetId, versioned: '1' });
   if (version) query.set('ifVersion', version);
@@ -17,9 +25,14 @@ export async function readVideoActivityReport({ eventId, assetId }, { signal, ve
   return report;
 }
 
-export async function readVideoActivityAlbums(eventId, signal) {
+export async function readVideoActivityAlbums(eventId, signal, assetId) {
   const event = await activityRequest(`/events/${eventId}`, { signal });
   if (parseRecordId(event.id) !== eventId || !Array.isArray(event.albums)) throw new Error('无法核对活动相册');
+  // A video-only transfer has no excerpt version check. Verify the report in the same event snapshot.
+  if (assetId != null && !(Array.isArray(event.assets) &&
+      event.assets.some(asset => asset?.state === 'linked' && parseRecordId(asset.id) === assetId))) {
+    throw new Error('找不到对应报道');
+  }
   return event.albums.flatMap(album => {
     const projectId = parseRecordId(album.projectId);
     const sectionId = parseRecordId(album.sectionId);

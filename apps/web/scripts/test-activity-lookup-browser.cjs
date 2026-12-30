@@ -363,8 +363,11 @@ async function verifyReportLookup(page, { calls, revokeAlbum, handoffChecks, pho
   assert.deepEqual(await matches.getByRole('listitem').allTextContents(), [
     '1. 主会场原片-102', '2. 主会场原片-101', '3. 主会场原片-103',
   ]);
-  await matches.getByRole('checkbox', { name: /主会场原片-101/ }).check();
-  await matches.getByRole('checkbox', { name: /主会场原片-102/ }).check();
+  const selectAll = button(matches, '全选可用配图');
+  assert.equal(await selectAll.count(), 1, '当前报道有多张本册可用配图时可一次勾选');
+  await selectAll.click();
+  await matches.getByText(/本次选用 3 张/).waitFor();
+  await matches.getByRole('checkbox', { name: /主会场原片-103/ }).uncheck();
   await matches.getByText(/本次选用 2 张/).waitFor();
   assert.equal(await field.inputValue(), original, '确认追加前应保留原材料');
   await button(preview, '追加到写作材料').click();
@@ -685,6 +688,7 @@ async function verifySearchWritingPhotos(page, { calls, photoReads, revokeAlbum,
   revokeAlbum();
   await album.selectOption('72');
   await matches.getByRole('alert').getByText('本册照片权限已撤回').waitFor();
+  assert.equal(await button(matches, '全选可用配图').count(), 0);
   assert.equal(calls.at(-1)[0], '/albums/72/article-photos');
   assert.deepEqual(photoReads, []);
   await album.selectOption('71');

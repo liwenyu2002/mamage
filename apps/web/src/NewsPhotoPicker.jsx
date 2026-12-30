@@ -1,5 +1,5 @@
 import React from 'react';
-import { Grip, Image as ImageIcon, Maximize2 } from 'lucide-react';
+import { GripVertical, Image as ImageIcon, Maximize2 } from 'lucide-react';
 import { Modal, Button, Input, SegmentedControl } from './ui';
 import { IconChevronLeft, IconChevronRight, IconClose } from './ui/icons';
 import PhotoImage from './PhotoImage';
@@ -9,7 +9,7 @@ import PageControls from './wechat/PageControls';
 import { workspaceHeaders } from './utils/workspaceHeaders.mjs';
 import { fetchAlbumMediaPage } from './services/albumMediaPage';
 import { resolveAssetUrl } from './services/request';
-import { getAll as getTransferAll } from './services/transferStore';
+import { getAll as getTransferAll, getMediaKind } from './services/transferStore';
 import { readableStationPhotos, STATION_PHOTO_BATCH_SIZE } from './services/newsStationPhotos';
 import { getPhotoTimelineSectionId, getPhotoTimelineSectionLabel, normalizeTimelineSections } from './utils/albumTimeline';
 import { projectPreviewSourceKey } from './utils/projectPreviewPhotos';
@@ -49,6 +49,22 @@ function timelineKey(photo) {
   const id = getPhotoTimelineSectionId(photo);
   const name = getPhotoTimelineSectionLabel(photo);
   return id ? 'id:' + id : name ? 'name:' + name : 'unassigned';
+}
+
+function stationAlbumKey(photo) {
+  return String(parseRecordId(photo.projectId) || '');
+}
+
+// Never group by a display name or by metadata cached in the transfer store.
+function stationAlbums(photos) {
+  const groups = new Map();
+  for (const photo of photos) {
+    const id = stationAlbumKey(photo);
+    if (!id) continue;
+    if (!groups.has(id)) groups.set(id, { name: photo.projectTitle || '相册', count: 0 });
+    groups.get(id).count++;
+  }
+  return new Map([...groups].map(([id, { name, count }]) => [id, `${name} #${id}（${count} 张）`]));
 }
 
 function albumTimeline(album, photos, availableSections) {
@@ -149,7 +165,7 @@ function SelectedPhotos({ photos, onMove, onRemove, onPreview, clearRef }) {
           }}>
           <PickerThumbnail photo={photo} />
           <span className="news-picker-selection-position" aria-hidden="true">{index + 1}</span>
-          <Grip className="news-picker-grip" aria-hidden="true" />
+          <GripVertical className="news-picker-grip" aria-hidden="true" />
         </button>
         <div className="news-picker-selection-controls">
           <button type="button" aria-label={`将照片 ${id} 前移`} aria-disabled={index === 0}
@@ -187,6 +203,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const [albumSections, setAlbumSections] = React.useState(undefined);
   const [keyword, setKeyword] = React.useState('');
   const [section, setSection] = React.useState('all');
+  const [filling, setFilling] = React.useState(false);
   const [limitNotice, setLimitNotice] = React.useState(false);
   const [preview, setPreview] = React.useState(null);
   const clearRef = React.useRef(null);
@@ -217,6 +234,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
     target?.focus();
   }, [single, confirmNotice, needsPhoto]);
   const headers = React.useMemo(() => workspaceHeaders(workspaceId), [workspaceId]);
+  const station = source === 'station';
   const browsingAlbums = source === 'albums' && !album;
   React.useLayoutEffect(() => {
     if (!focusSearchFromEmpty.current) return;
@@ -241,21 +259,25 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const photoPages = usePagedItems(loadPhotos, { enabled: !browsingAlbums });
   const pages = browsingAlbums ? albumPages : photoPages;
   const { items: rows, hasMore, busy } = pages;
-  const sections = React.useMemo(() => album ? albumTimeline(album, rows, albumSections) : new Map(), [album, rows, albumSections]);
-  const hasTimeline = sections.size > 0 || album?.timelineEnabled === true || album?.meta?.timelineEnabled === true;
-  const localSectionFilter = section !== 'all' && filteredSection === undefined;
+  const available = React.useMemo(() => browsingAlbums ? rows : rows.filter(photo => !unavailableIds.includes(photo.id)),
+    [browsingAlbums, rows, unavailableIds]);
+  const sections = React.useMemo(() => station ? stationAlbums(available) : album ? albumTimeline(album, rows, albumSections) : new Map(),
+    [station, available, album, rows, albumSections]);
+  const showFilter = sections.size > 0 || album?.timelineEnabled === true || album?.meta?.timelineEnabled === true;
+  const filtering = section !== 'all' && (!station || sections.has(section));
   // A request may reach an older server during a rolling update.
-  const visibleRows = React.useMemo(() => browsingAlbums ? rows : rows.filter(photo =>
-    !unavailableIds.includes(photo.id) && (section === 'all' || timelineKey(photo) === section)),
-  [browsingAlbums, rows, section, unavailableIds]);
+  const visibleRows = filtering ? available.filter(photo =>
+    (station ? stationAlbumKey(photo) : timelineKey(photo)) === section) : available;
 
   const openAlbum = next => {
     setAlbum(next);
     setAlbumSections(undefined);
     setSection('all');
+    setFilling(false);
     setKeyword('');
   };
   const resetConfirmation = () => {
+    setFilling(false);
     confirmingRequest.current?.abort();
     confirmingRequest.current = null;
     setConfirming(false);
@@ -298,11 +320,12 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
     setUnavailableIds(previous => previous.filter(id => !restored.has(id)));
   }, '暂时无法核验本稿配图，请重试。');
   const finishConfirmation = current => {
-    const currentIds = new Set(current.map(photo => photo.id));
-    const removed = selected.flatMap((photo, index) => currentIds.has(photo.id) ? [] : [{ id: photo.id, position: index + 1 }]);
+    const checked = new Map(current.map(photo => [photo.id, photo]));
+    const removed = selected.flatMap((photo, index) => checked.has(photo.id) ? [] : [{ id: photo.id, position: index + 1 }]);
     setSelected(current);
     setLimitNotice(false);
     if (removed.length) {
+      if (station) photoPages.updateItems(rows => rows.map(row => checked.get(row.id) || row));
       setUnavailableIds(previous => [...previous, ...removed.map(photo => photo.id)]);
       if (single) {
         setConfirmNotice('这张照片在当前小组已不可用，请重新选图。');
@@ -346,22 +369,42 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
       return next;
     });
   };
+  // The station reader restores author order and the pager deduplicates IDs.
+  const additions = visibleRows.filter(photo => !selectedOrder.has(photo.id));
   const selectVisible = () => {
-    resetConfirmation();
-    // Paged rows are already normalized and unique by ID.
-    const next = [...selected];
-    for (const photo of visibleRows) {
-      if (selectedOrder.has(photo.id)) continue;
-      if (next.length >= limit) {
-        setLimitNotice(true);
-        break;
-      }
-      next.push(photo);
+    // A scope failure can clear the group while the next page is in flight.
+    if (station && (!filtering || pages.error)) {
+      setFilling(false);
+      if (!filtering) setSection('all');
+      return;
     }
-    if (next.length !== selected.length) setSelected(next);
+    const next = selected.concat(additions);
+    if (station && hasMore && next.length < limit) {
+      setFilling(true);
+      pages.loadNext();
+      return;
+    }
+    resetConfirmation();
+    setLimitNotice(next.length > limit || (station && next.length === limit));
+    setSelected(next.slice(0, limit));
   };
-  const loadingText = source === 'materials' ? '正在读取配图…' : source === 'station' ? '正在核对中转站照片…' : album ? '正在读取照片…' : '正在读取相册…';
-  const emptyText = source === 'materials' ? '暂无配图' : source === 'station' ? '中转站暂无当前小组可用的照片' : album ? '相册暂无照片' : '没有找到相册';
+  // Only an explicit album selection advances station pages. Commit once, after
+  // all needed pages have been checked, so a failed read never adds a partial batch.
+  React.useEffect(() => {
+    if (filling && !busy) selectVisible();
+  });
+  const loadingText = source === 'materials' ? '正在读取配图…' : station ? '正在核对中转站照片…' : album ? '正在读取照片…' : '正在读取相册…';
+  const emptyText = source === 'materials' ? '暂无配图' : station ? '中转站暂无当前小组可用的照片' : album ? '相册暂无照片' : '没有找到相册';
+  const pagination = <div className="news-picker-pagination">
+    {source === 'materials' && !busy && !pages.error && !visibleRows.length ? <>
+      <p role="status">本稿配图暂不可用，可切换到相册选图。</p>
+      <Button onClick={() => {
+        focusSearchFromEmpty.current = true;
+        setSource('albums');
+      }}>从相册选图</Button>
+      <Button disabled={confirming} onClick={retryMaterials}>重新核验本稿配图</Button>
+    </> : <PageControls pages={pages} loadingText={loadingText} emptyText={filtering ? '' : emptyText} />}
+  </div>;
 
   return <>
     <Modal visible className="news-photo-picker" title={single ? '选择替换照片' : '选择活动照片'} width={820} onCancel={onClose} footer={
@@ -380,7 +423,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
             <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); setLimitNotice(false); }}>清空选择</Button>
           </>}
           <Button type="primary" ref={single ? confirmRef : undefined} aria-describedby={single ? selectionId : undefined}
-            disabled={needsPhoto} loading={confirming} onClick={confirm}>
+            disabled={needsPhoto || filling} loading={confirming} onClick={confirm}>
             {single ? '确认更换' : '使用所选照片'}
           </Button>
         </div>
@@ -389,28 +432,32 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
         <div className="news-picker-toolbar" data-with-materials={materials.length > 0 || undefined}>
           <SegmentedControl label="照片来源" value={source} options={sources}
             onChange={value => {
-              if (value === 'station') setStationPhotos(getTransferAll().map(photo => normalizeNewsPhoto(photo)).filter(Boolean));
+              if (value === 'station') setStationPhotos(getTransferAll().filter(photo => getMediaKind(photo) !== 'video'));
               setSource(value);
               openAlbum(null);
             }} />
           {browsingAlbums ? <Input aria-label="搜索活动相册" placeholder="搜索相册" value={keyword} onChange={setKeyword} /> : null}
         </div>
-        {album ? <>
-          <div className="news-picker-path">
-            <Button icon={<IconChevronLeft />} size="small" theme="borderless" aria-label={single ? '返回相册列表' : undefined}
-              onClick={() => openAlbum(null)}>相册</Button>
-            <strong>{album.projectName || album.name || album.title}</strong>
-            {!single && <Button size="small" theme="borderless" disabled={busy || !visibleRows.length} onClick={selectVisible}>选择本页</Button>}
-          </div>
-          {hasTimeline && <div className="news-picker-timeline">
-            <label>时间线环节 <select value={section} onChange={event => setSection(event.target.value)}>
-              <option value="all">全部环节</option>
-              {[...sections].map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-              <option value="unassigned">未归类</option>
-            </select></label>
-            {hasMore && localSectionFilter && <span>仅筛选已加载的照片</span>}
-          </div>}
-        </> : null}
+        {album && <div className="news-picker-path">
+          <Button icon={<IconChevronLeft />} size="small" theme="borderless" aria-label={single ? '返回相册列表' : undefined}
+            onClick={() => openAlbum(null)}>相册</Button>
+          <strong>{album.projectName || album.name || album.title}</strong>
+          {!single && <Button size="small" theme="borderless" disabled={busy || !visibleRows.length} onClick={selectVisible}>选择本页</Button>}
+        </div>}
+        {showFilter && <div className="news-picker-timeline">
+          <label>{station ? '来源相册' : '时间线环节'} <select value={filtering ? section : 'all'}
+            onChange={event => { setFilling(false); setSection(event.target.value); }}>
+            <option value="all">{station ? '全部来源' : '全部环节'}</option>
+            {[...sections].map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+            {!station && <option value="unassigned">未归类</option>}
+          </select></label>
+          {station && !single && filtering && <Button size="small" theme="borderless"
+            disabled={busy || confirming || !!pages.error || selected.length >= limit || (!hasMore && !additions.length)}
+            onClick={selectVisible}>选择本相册</Button>}
+          {hasMore && (station || (filtering && filteredSection === undefined)) &&
+            <span>{station && filtering && !single ? '选择时会继续核对后续照片' : '仅筛选已加载的照片'}</span>}
+        </div>}
+        {station && pagination}
         <div className={`news-picker-grid${browsingAlbums ? '' : ' is-photos'}`} aria-busy={busy}>
           {visibleRows.map(row => browsingAlbums ? <AlbumTile key={row.id} album={row} onOpen={openAlbum} />
             : <button type="button" className="news-picker-photo" key={row.id}
@@ -420,21 +467,12 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
             <span className="news-picker-check" aria-hidden="true">{selectedOrder.get(row.id) ?? ''}</span>
           </button>)}
         </div>
-        {!busy && !pages.error && section !== 'all' && !visibleRows.length && <p className="news-picker-message">
+        {!station && !busy && !pages.error && filtering && !visibleRows.length && <p className="news-picker-message">
           {hasMore ? '已加载的照片中暂无此环节，可继续加载。' : '此环节暂无照片。'}
         </p>}
-        {source === 'station' && !busy && !pages.error && hasMore && !rows.length &&
+        {station && !busy && !pages.error && hasMore && !available.length &&
           <p className="news-picker-message">已核对的照片在当前小组不可用，可继续加载。</p>}
-        <div className="news-picker-pagination">
-          {source === 'materials' && !busy && !pages.error && !visibleRows.length ? <>
-            <p role="status">本稿配图暂不可用，可切换到相册选图。</p>
-            <Button onClick={() => {
-              focusSearchFromEmpty.current = true;
-              setSource('albums');
-            }}>从相册选图</Button>
-            <Button disabled={confirming} onClick={retryMaterials}>重新核验本稿配图</Button>
-          </> : <PageControls pages={pages} loadingText={loadingText} emptyText={section === 'all' ? emptyText : ''} />}
-        </div>
+        {!station && pagination}
       </div>
     </Modal>
     {preview && <Modal visible width={760} className="news-picker-original" title="查看原图"
