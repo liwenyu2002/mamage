@@ -5,6 +5,25 @@ const { waitForCI, readMirrorTip } = require('./deploy-kubernetes.cjs');
 const sha = 'a'.repeat(40);
 const main = 'refs/heads/main';
 
+test('a relayed publication rereads the canonical GitHub ref on every check, Gitee stays independent', () => {
+  const newer = 'c'.repeat(40);
+  const calls = [];
+  const read = (remote, tip) => readMirrorTip('.',remote,{apiFirst:true,wait:assert.fail,execute(file,args) {
+    calls.push(file);
+    if (file === 'gh') {
+      assert.deepEqual(args,['api','--hostname','github.com','repos/liwenyu2002/mamage/git/ref/heads/main']);
+      return JSON.stringify({ref:main,object:{type:'commit',sha:tip}});
+    }
+    assert.deepEqual(args,['ls-remote','gitee',main]);
+    return tip+'\t'+main;
+  }});
+  assert.equal(read('origin',sha),sha);
+  assert.equal(read('gitee',sha),sha);
+  assert.equal(read('origin',newer),newer);
+  assert.throws(()=>read('origin',sha.slice(0,8)),/Invalid GitHub main ref/);
+  assert.deepEqual(calls,['gh','git','gh','gh']);
+});
+
 test('a transient GitHub transport error can read the same commit ref via GitHub API', () => {
   const calls = [];
   const read = response => readMirrorTip('.', 'origin', {wait() {}, execute(file,args,opts) {
@@ -168,6 +187,20 @@ test('intermittent GitHub reads retry only the failed request and retain the sam
   assert.equal(attempts,3);
   assert.equal(options.now(), 2 * 60000 + 2000 + 4000);
   assert.deepEqual(calls.map(a=>a[1]),['list','view']);
+});
+
+test('a change of network during CI polling retries only the read and keeps the original revision', () => {
+  const {options, calls} = fixture(()=>[successfulRun]);
+  const {execute} = options;
+  const errors = ['connect: network is unreachable', "read: can't assign requested address"];
+  options.execute = (file,args) => {
+    if (errors.length) throw Error(errors.shift());
+    return execute(file,args);
+  };
+  assert.equal(waitForCI(sha,options),123);
+  assert.deepEqual(calls.map(args=>args[1]),['list','view']);
+  assert.equal(calls[0][calls[0].indexOf('--commit')+1],sha);
+  assert.equal(options.now(),40000);
 });
 
 test('external signals still interrupt a transient read immediately', () => {

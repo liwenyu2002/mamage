@@ -28,6 +28,7 @@ npm run release:prod
 
 - 输出线上配置的提交、API 与 Web 就绪副本、首页和就绪检查。还会核对被查询 API 实例的运行版本，并通过只读事务汇总报道归档、补图冷却和近 24 小时检索成功的相册数。
 - “已存配图”按有至少一张在用配图的报道计数。部分图片缺失或仅含无图说图片的旧归档也计入“归档不完整”，两项可能重叠。“已知图位缺少”按每篇报道的图片地址去重，尚未取得图片地址的报道没有估算张数。
+- 若当前版本的图位已存满单篇上限，额外列出这部分未存图片及涉及的报道数。单篇最多存 32 张、合计 4 MiB。最后一张图经压缩仍无法放入剩余容量时，补图任务会记录容量限制。可恢复的下载或存储错误仍按原策略重试。
 - “无公众号补图任务”只统计归档不完整且本次确认没有任务记录的报道。旧任务的来源限制仍可能影响整个队列的冷却。任务配置有效不代表该任务最近运行成功。
 - 脚本调用可用 `npm run -s release:status -- --json`。退出码 0 表示服务就绪且统计可读，1 表示服务、版本或查询需检查，2 表示看到发布窗口或锁。发布中的快照可能跨版本，稍后再查。发布成功仍以 `release:prod` 的回执复核为准。
 
@@ -41,6 +42,15 @@ npm run release:prod
 ```
 
 配置保存在本机 Git 仓库中，关联的工作区共享这项设置。预检、发布和维护命令都会使用这台跳板，目标仍是学校服务器。两段 SSH 均严格校验主机，跳板只转发连接，私钥及 SSH agent 不转发。脚本会复用本次连接，失败不会自动切到另一台服务器重试写入。
+
+若 GitHub HTTPS 推送经常中断，但 GitHub CLI 能查询工作流，可以选择让推送也经过这台 Mac mini。本机需要支持 Unix 套接字转发的 OpenSSH 和支持 Unix 套接字代理的 Git/libcurl。仅在需要这条路径的仓库配置一次。
+
+```bash
+git config --local mamage.githubViaSchoolJump true
+npm run release:prod
+```
+
+这项设置仅适用于学校自动发布以及本项目的 GitHub HTTPS 地址。Git 在本机通过私有临时套接字推送，使用 HTTP/1.1，完成推送阶段就移除套接字。GitHub 分支优先通过官方 API 重新读取。Gitee、CI 查询与产物下载沿用原连接。使用 `git config --local --unset mamage.githubViaSchoolJump` 可单独关闭这项设置。
 
 回到校内可用 `MAMAGE_SCHOOL_JUMP=direct npm run release:prod` 临时直连，或执行 `git config --local --unset mamage.schoolJump` 清除本机配置。环境变量也可指定临时的 `user@host`。下文手写的原生 SSH 命令不会读取 Git 配置，校外执行时需手动加上 `-J user@host`。
 

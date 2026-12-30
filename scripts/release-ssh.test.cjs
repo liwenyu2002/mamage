@@ -237,11 +237,88 @@ test('one verified jump is retained for reads, staging and deployment even witho
       for (const option of ['-oBatchMode=yes','-oStrictHostKeyChecking=yes','-oForwardAgent=no']) {
         assert.ok(proxy.includes(option) && args.includes(option));
       }
-      assert.ok(args.includes('-oConnectTimeout=70'));
+      assert.ok(args.includes('-oConnectTimeout=175'));
+      assert.ok(proxy.includes('-oConnectTimeout=145'));
     }
-    assert.ok(calls[0].opts.timeout >= 120000);
+    assert.ok(calls[0].opts.timeout >= 235000);
     assert.deepEqual(calls[1].opts.input,Buffer.from('fixture'));
   }
+});
+
+test('only an opted-in repository with one canonical HTTPS push URL can use the GitHub relay', () => {
+  const {githubViaSchoolJump} = require('./release-ssh.cjs');
+  const enabled = (flag,remote) => githubViaSchoolJump((file,args)=>{
+    assert.equal(file,'git');
+    if (args[0] === 'config') {
+      assert.deepEqual(args,['config','--local','--bool','--get','mamage.githubViaSchoolJump']);
+      if (flag == null) throw Object.assign(Error('absent'),{status:1});
+      return flag+'\n';
+    }
+    assert.deepEqual(args,['remote','get-url','--push','--all','origin']);
+    return remote+'\n';
+  });
+  const url = 'https://github.com/liwenyu2002/mamage';
+  assert.equal(enabled(true,url+'.git'),true);
+  for (const flag of [false,null]) assert.equal(enabled(flag,url),false);
+  for (const other of ['git@github.com:liwenyu2002/mamage',url+'-other',url+'\n'+url]) assert.equal(enabled(true,other),false);
+});
+
+test('GitHub relay reuses only the private jump, forwards no agent and closes the Unix listener before CI', t => {
+  const jump = 'example@mini';
+  const calls = [], writes = [];
+  let dir, proxy, master;
+  const transport = createReleaseSSH(target.host,(file,args) => {
+    if (args.includes('-G')) return supported;
+    if (file === 'git') {
+      writes.push(args);
+      throw Error('ambiguous git response');
+    }
+    if (args.includes('-D')) {
+      master = args[args.indexOf('-S')+1];
+      proxy = args[args.indexOf('-D')+1];
+      dir = path.dirname(master);
+      assert.ok(args.includes('-oForwardAgent=no') && args.includes('-oStrictHostKeyChecking=yes'));
+      assert.equal(args.at(-1),jump);
+      assert.equal(path.dirname(proxy),dir);
+      assert.equal(fs.statSync(dir).mode & 0o777,0o700);
+      listen(t,master);
+      listen(t,proxy);
+    } else if (args.includes('-O')) {
+      calls.push('close '+args.at(-1));
+    } else {
+      const socket = socketOf(args);
+      if (!fs.existsSync(socket)) listen(t,socket);
+      assert.ok(args.some(a=>a.includes('-S'+master+' ')));
+      calls.push(args.at(-1));
+    }
+  },jump,{github:true});
+  t.after(transport.close);
+  transport.read('check');
+  const sha = 'b'.repeat(40);
+  assert.throws(()=>transport.github.push(sha),/ambiguous git response/);
+  transport.github.finish();
+  assert.equal(writes.length,1);
+  assert.ok(writes[0].includes('http.https://github.com/.proxy=socks5h://localhost'+proxy));
+  assert.ok(writes[0].includes('http.https://github.com/.version=HTTP/1.1'));
+  assert.deepEqual(writes[0].slice(-3),['push','origin',sha+':refs/heads/main']);
+  assert.ok(!fs.existsSync(proxy));
+  assert.ok(fs.existsSync(master));
+  assert.throws(()=>transport.github.push(sha));
+  assert.equal(writes.length,1);
+  transport.read('verify');
+  transport.close();
+  assert.deepEqual(calls,['check','verify','close '+target.host,'close '+jump]);
+  assert.ok(!fs.existsSync(dir));
+});
+
+test('a requested private GitHub relay cannot silently fall back to a public listener or another host', t => {
+  assert.throws(()=>createReleaseSSH(target.host,assert.fail,'',{github:true}),/jump/);
+  const transport = createReleaseSSH(target.host,(file,args)=>{
+    if (args.includes('-G')) return '';
+    assert.fail('transport must stop before the first command');
+  },'mini',{github:true});
+  t.after(transport.close);
+  assert.throws(()=>transport.read('check'),/private/);
 });
 
 test('jump must be one host, never options, shell input or a host chain',()=>{

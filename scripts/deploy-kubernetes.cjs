@@ -96,26 +96,29 @@ function retryRemoteRead(operation, wait = pause, remaining = () => Infinity) {
   for (let attempt = 0; ; attempt++) {
     try { return operation(attempt); }
     catch (error) {
-      const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP 50[0234]\b|HTTP2 framing layer|operation (?:too slow|timed out)|connection timed out/i;
+      const message = [error.code,error.message,error.stderr].join(' ');
+      const disconnected = /ENETUNREACH|EADDRNOTAVAIL|ENETDOWN|network is (?:unreachable|down)|can't assign requested address/i.test(message);
+      const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP (?:408|50[0234])\b|HTTP2 framing layer|operation (?:too slow|timed out)|connection timed out/i;
       // execFileSync reports its own timeout as both ETIMEDOUT and SIGTERM.
       const timedOut = error.code === 'ETIMEDOUT' && error.signal === 'SIGTERM';
-      const delay = 2000 * (attempt + 1);
+      const delay = disconnected ? (attempt ? 30000 : 10000) : 2000 * (attempt + 1);
       if (attempt >= 2 || (error.signal && !timedOut) || remaining() <= delay ||
-          !transient.test([error.code,error.message,error.stderr].join(' '))) throw error;
+          (!disconnected && !transient.test(message))) throw error;
       console.log('远端暂时不可用，重试读取 (' + (attempt + 1) + '/2)');
       wait(delay);
     }
   }
 }
 
-function readMirrorTip(root, remote, {execute = execFileSync, wait = pause} = {}) {
+function readMirrorTip(root, remote, {execute = execFileSync, wait = pause, apiFirst = false} = {}) {
   const ref = 'refs/heads/main';
   return retryRemoteRead(attempt => {
     const options = {cwd:root,encoding:'utf8',timeout:45000,
       env:{...process.env,GIT_TERMINAL_PROMPT:'0',GIT_HTTP_LOW_SPEED_LIMIT:'1',GIT_HTTP_LOW_SPEED_TIME:'20'}};
     // The GitHub Git and REST endpoints provide the same ref over different
-    // transports. Only switch after a transient read error, never a mismatch.
-    if (remote === 'origin' && attempt > 0) {
+    // transports. When only the push uses the relay, prefer REST for the ref.
+    // Only switch after a transient read error, never a mismatch.
+    if (remote === 'origin' && (apiFirst ? attempt !== 1 : attempt > 0)) {
       const tip = JSON.parse(execute('gh',['api','--hostname','github.com','repos/'+repository+'/git/ref/heads/main'],options));
       if (tip?.ref !== ref || tip.object?.type !== 'commit' || typeof tip.object.sha !== 'string' ||
           !/^[a-f0-9]{40}$/.test(tip.object.sha)) throw Error('Invalid GitHub main ref');
@@ -357,8 +360,11 @@ async function deploy(argv = process.argv.slice(2), expectedSha) {
   }
   const run = (name, args, options = {}) => execFileSync(name, args, { cwd: root, stdio: 'inherit', ...options });
   if (isSchoolTarget(target) && target.host === targetOptions({}).host) {
-    const {createReleaseSSH, schoolJump} = require('./release-ssh.cjs');
-    const transport = createReleaseSSH(target.host,run,schoolJump(run));
+    const {createReleaseSSH, schoolJump, githubViaSchoolJump} = require('./release-ssh.cjs');
+    const jump = schoolJump(run);
+    const transport = createReleaseSSH(target.host,run,jump,{
+      github:Boolean(expectedSha && jump && githubViaSchoolJump(run)),
+    });
     try { return await deployRevision({root,target,run,argv,expectedSha,...transport}); }
     finally { transport.close(); }
   }
@@ -370,7 +376,7 @@ async function deploy(argv = process.argv.slice(2), expectedSha) {
   return deployRevision({root,target,run,argv,ssh,read});
 }
 
-async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
+async function deployRevision({root,target,run,argv,ssh,read,expectedSha,github}) {
   const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
   const preflight = (revision, spaceInput) => {
     const guardCapacity = releasePreflight(target, ssh, read);
@@ -410,7 +416,7 @@ async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
     return;
   }
   const mirrors = ['origin','gitee'];
-  const remoteTips = () => mirrors.map(remote => readMirrorTip(root,remote));
+  const remoteTips = () => mirrors.map(remote => readMirrorTip(root,remote,{apiFirst:Boolean(github)}));
   const verifySource = () => {
     if (expectedSha) {
       require('./release.cjs').checkRemotes(root);
@@ -437,9 +443,13 @@ async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
         if (!/^[a-f0-9]{40}$/.test(tip) || git('merge-base',tip,sha) !== tip)
           throw Error('远端 main 无法快进，请先同步两端历史。');
       }
-      for (const [index,remote] of mirrors.entries()) {
-        if (tips[index] !== sha) run('git',['push',remote,sha+':refs/heads/main']);
-      }
+      try {
+        for (const [index,remote] of mirrors.entries()) {
+          if (tips[index] === sha) continue;
+          if (github && remote === 'origin') github.push(sha);
+          else run('git',['push',remote,sha+':refs/heads/main']);
+        }
+      } finally { if (github) github.finish(); }
     }
     verifySource();
     const runId = waitForCI(sha);
