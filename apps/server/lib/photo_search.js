@@ -115,7 +115,17 @@ const textFieldsSql = textColumns.map(contains).join(' OR ');
 function photoNameMatch(term) {
   const literal = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const role = '(?:摄影师?|拍摄者?|供图|图文|撰稿|文字|作者|通讯员|记者|编辑|审核|署名)';
-  const credit = `(?:(?:${role}\\s*[:：|｜/ ]?|[图文]\\s*[:：|｜/])[^。；;\\r\\n"，,]{0,48}${literal}|${literal}\\s*[（(]?\\s*(?:${role}|摄)[）)]?)`;
+  // Only a separated label can introduce a list. Bare roles must touch the name
+  // and end the credit, so 编辑部 and 摄影比赛 remain ordinary caption text.
+  const space = '[^\\S\\r\\n]';
+  const label = `(?:(?:${role}|[图文])${space}*[:：|｜/／]|${role}${space})`;
+  const precedingNames = '(?:[^。；;\\r\\n"，,()（）]{1,48}[、|｜/／])?';
+  const end = '(?=$|[\\s。；;，,、"“”|｜/／()（）])';
+  const credit = [
+    `${label}${precedingNames}${space}*${literal}`,
+    `${role}${literal}${end}`,
+    `${literal}${space}*(?:[（(]${space}*)?(?:${role}|摄)${end}`,
+  ].join('|');
   const like = `%${escapeLikeToken(term.toLowerCase())}%`;
   const columns = ['p.title', 'p.original_filename', 'p.description', 'p.detailed_description', 'CAST(p.tags AS CHAR)', 'p.ocr_text'];
   const clauses = columns.map(column =>

@@ -100,15 +100,18 @@ function reportBody(legacyBodies) {
   };
 }
 
-function visibleEvents(workspace, eventIds, projectId = null, dates) {
+function visibleEvents(workspace, eventIds, projectId = null, dates, { preview = false } = {}) {
   const visible = projectListScope(workspace, 'p');
   // Narrow the candidate events without dropping other albums before the
   // all-bindings visibility check. Rank and limit within this album only.
   const bound = projectId == null ? '' : ` AND EXISTS (SELECT 1 FROM activity_albums local_album
         WHERE local_album.event_id=e.id AND local_album.project_id=? AND local_album.detached=0)`;
   const dateWindow = dates ? ' AND (e.event_date IS NULL OR (e.event_date>=? AND e.event_date<?))' : '';
+  // Only repeated single-album destinations are interchangeable for ranking.
+  // A scoped preview always has the same destination, regardless of other bindings.
+  const album = projectId == null ? 'IF(COUNT(*)=1,MIN(b.project_id),NULL)' : '0';
   return {
-    sql: `SELECT e.id FROM activity_events e
+    sql: `SELECT e.id${preview ? `,${album} AS single_album` : ''} FROM activity_events e
       JOIN activity_albums b ON b.event_id=e.id AND b.detached=0
       JOIN projects p ON p.id=b.project_id
       WHERE e.scope_key=? AND p.organization_id=? AND ${visible.sql}${eventIds ? ' AND e.id IN (?)' : ''}${bound}${dateWindow}
@@ -357,24 +360,34 @@ async function illustratedReports(db, { scope, workspace }, query, legacyBodies,
   return rows;
 }
 
+const PREVIEW_LIMIT = 24;
+
 async function previewReports(db, { scope, workspace }, query, legacyBodies, projectId, photos = new Map()) {
   const prepared = reportBody(legacyBodies);
   const filter = reportFilter(query, prepared.text, workspace, projectId);
-  const visible = visibleEvents(workspace, null, projectId, filter.dates);
-  // Rank exact titles before applying the cap, then project authorized destinations.
+  const visible = visibleEvents(workspace, null, projectId, filter.dates, { preview: true });
+  // Rank narrow rows before limiting. Any fixed lookahead can consist entirely
+  // of copies of one URL. Prefer distinct URLs, then other destinations, then
+  // remaining editions. Only the final selection gets excerpts and evidence.
+  const priority = 'exact_title DESC,has_photo DESC,published_at DESC,id DESC';
   const terms = filter.terms.slice().reverse();
   const positions = terms.map(() => `NULLIF(LOCATE(?,${prepared.text}),0)`).join(',');
   const evidence = bodyMatches(prepared.text, terms);
   const preview = captionPreview(terms);
   const photoMatch = photos.size ? 'a.id IN (?)' : '0';
   const photoParams = photos.size ? [[...photos.keys()]] : [];
-  const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), matches AS (
-    SELECT a.id,a.event_id,TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title,
+  const [rows] = await db.query(`WITH ${prepared.cte ? prepared.cte + ', ' : ''}visible_events AS (${visible.sql}), candidates AS (
+    SELECT a.id,a.event_id,a.url_hash,a.published_at,v.single_album,
+      TRIM(REGEXP_REPLACE(a.title,'[[:space:]]+',' '))=? AS exact_title,
       ${photoMatch} AS has_photo
     FROM visible_events v JOIN activity_events e ON e.id=v.id
     JOIN activity_assets a ON a.event_id=e.id ${prepared.joins}
     WHERE a.state='linked' AND ${available} AND (${photoMatch} OR ${filter.sql})
-    ORDER BY exact_title DESC,has_photo DESC,a.published_at DESC,a.id DESC LIMIT 24
+  ), matches AS (
+    SELECT id,event_id,exact_title,has_photo FROM candidates
+    ORDER BY (ROW_NUMBER() OVER (PARTITION BY url_hash ORDER BY ${priority})=1) DESC,
+      (single_album IS NULL OR ROW_NUMBER() OVER (PARTITION BY url_hash,single_album ORDER BY ${priority})=1) DESC,
+      ${priority} LIMIT ${PREVIEW_LIMIT}
   ), album_destinations AS (
     SELECT b.event_id, JSON_ARRAYAGG(JSON_OBJECT('projectId',p.id,'title',p.name,
       'sectionId',b.section_id,'sectionName',s.name)) AS albums

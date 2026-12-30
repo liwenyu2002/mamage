@@ -427,17 +427,110 @@ async function personRankedPage(q, plan = {}, overrides = {}) {
   return queries.find(query => query.sql.includes('AS relevanceScore'));
 }
 
-test('required faces earn one ranking bonus per photo without a second face lookup', async () => {
+function createRankedPhotoDb() {
   const db = new DatabaseSync(':memory:');
+  db.exec(`CREATE TABLE photos(id, uuid, project_id, timeline_section_id, url, thumb_url, playback_url,
+    title, original_filename, description, adjustments, tags, description_source, tags_source, ocr_text,
+    ai_status, ai_error, ai_started_at, ai_finished_at, ai_score REAL, ai_quality, type, photographer_id,
+    capture_time, created_at, updated_at, organization_id, unit_id, detailed_description, copy_origin_id, source_attribution);
+    CREATE TABLE users(id, name, nickname);
+    CREATE TABLE projects(id, name, unit_id, restricted_to_user_id, description, tags);
+    CREATE TABLE project_timeline_sections(id, name, section_time);`);
+  return db;
+}
+
+function localPhotoSearch(t) {
+  const db = createRankedPhotoDb();
+  t.after(() => db.close());
+  db.function('SUBSTRING_INDEX', (value, delimiter, count) => value?.split(delimiter).slice(0, count).join(delimiter) ?? null);
+  db.function('REGEXP', (pattern, value) => Number(new RegExp(pattern).test(value)));
+  db.function('REGEXP_REPLACE', (value, pattern, replacement) => value?.replace(new RegExp(pattern, 'giu'), replacement) ?? null);
+  const query = t.mock.method(require('../db').pool, 'query', async (sql, params) => [db.prepare(sql).all(...params)]);
+  const find = (q, extra = {}) => {
+    reset(ai.heuristicPhotoSearchPlan(q), { degraded: true });
+    return searchPhotos({ ...options, q, faceSearchAllowed: false, mediaType: 'image', ...extra });
+  };
+  return { db, query, find };
+}
+
+test('photo captions about editors and photography survive while actual credit lines are excluded', async t => {
+  const { db, find } = localPhotoSearch(t);
+  db.exec(`INSERT INTO photos(id, organization_id, unit_id, title) VALUES
+    (1,2,7,'编辑部张老师在台上发言'), (2,2,7,'摄影比赛冠军张老师领奖'), (3,2,7,'摄影：张老师');`);
+  const result = await find('张老师');
+  assert.equal(result.total, 2);
+  assert.deepEqual(result.list.map(row => [row.id, row.matchEvidence]),
+    [2, 1].map(id => [id, { source: 'title', text: '张老师' }]));
+
+  db.exec(`INSERT INTO photos(id, organization_id, unit_id, title) VALUES
+    (4,2,7,'张老师摄影比赛获奖'), (5,2,7,'张老师（摄影）'), (6,2,7,'张老师摄'),
+    (7,2,7,'图文 | 李同学、张老师'), (8,2,7,'编辑 张老师'), (9,2,7,'摄影张老师'),
+    (10,2,7,'（摄影：方舟）张老师在会上发言'), (11,2,7,'(摄影:方舟)张老师在会上发言'),
+    (12,2,7,'摄影\u3000张老师'), (13,2,7,'（摄影：张老师）方舟在会上发言');`);
+  assert.deepEqual((await find('张老师')).list.map(row => row.id), [11, 10, 4, 2, 1]);
+});
+
+test('compact name queries cannot match an album description alone when face search and AI are unavailable', async t => {
+  const { db, find } = localPhotoSearch(t);
+  db.exec(`INSERT INTO projects(id, unit_id, description) VALUES (10,7,'张老师招新，王婧琦发言');
+    INSERT INTO photos(id, organization_id, project_id, title) VALUES
+      (1,2,10,NULL), (2,2,10,'招新现场'), (3,2,10,'代表发言'), (4,2,10,'摄影：张老师');`);
+  const counts = [];
+  for (const q of ['张老师招新', '王婧琦发言']) {
+    const result = await find(q, { pageSize: 1 });
+    counts.push([q, result.total, result.hasMore, result.list.map(row => row.id)]);
+  }
+  assert.deepEqual(counts, [['张老师招新', 0, false, []], ['王婧琦发言', 0, false, []]]);
+
+  db.exec(`UPDATE photos SET title='张老师' WHERE id=2;
+    INSERT INTO projects(id, unit_id, description) VALUES (11,7,'校庆');
+    INSERT INTO photos(id, organization_id, project_id, title) VALUES (5,2,11,'张老师');`);
+  const hit = await find('张老师招新');
+  assert.deepEqual(hit.list.map(row => row.id), [2]);
+  assert.deepEqual(hit.list[0].matchEvidence, { source: 'title', text: '张老师' });
+});
+
+test('non-person activity queries still match album text without photo captions', async t => {
+  const { db, find } = localPhotoSearch(t);
+  db.exec(`INSERT INTO projects(id, unit_id) VALUES (10,7);
+    INSERT INTO photos(id, organization_id, project_id) VALUES (1,2,10), (2,2,10);`);
+  const label = db.prepare('UPDATE projects SET description=?');
+  for (const q of ['招新', '摄影比赛', '学生会招新', '文创招新', '文艺部招新', '马拉松招新', '新生代表发言', '文化节发言', '高年级发言']) {
+    label.run(q);
+    const result = await find(q);
+    assert.deepEqual(result.list.map(row => row.id), [2, 1], q);
+    assert.equal(result.list[0].matchEvidence.source, 'albumDescription', q);
+  }
+});
+
+test('surname with a title requires photo evidence before counting and paging an activity album', async t => {
+  const { db, query, find } = localPhotoSearch(t);
+  db.exec(`INSERT INTO projects(id, unit_id, description) VALUES (10, 7, '招新现场，张老师出席');
+    INSERT INTO photos(id, organization_id, project_id, title, ocr_text) VALUES
+      (1,2,10,'张老师',NULL), (2,2,10,NULL,NULL), (3,2,10,NULL,'张老师'),
+      (4,2,10,'摄影：张老师',NULL), (5,2,10,'张老师',NULL), (6,2,10,NULL,NULL);`);
+  const pages = [];
+  for (const page of [1, 2, 3]) {
+    const { total, hasMore, list } = await find('张老师 招新', { pageSize: 2, page });
+    pages.push({ total, hasMore, ids: list.map(photo => photo.id) });
+  }
+  assert.deepEqual(pages, [
+    { total: 3, hasMore: true, ids: [5, 3] },
+    { total: 3, hasMore: false, ids: [1] },
+    { total: 3, hasMore: false, ids: [] },
+  ]);
+
+  query.mock.resetCalls();
+  const last = await find('张老师 招新', { pageSize: 2, page: 2, onProgress() {} });
+  assert.equal(last.total, 3);
+  assert.deepEqual(last.list.map(row => [row.id, row.matchEvidence]), [[1, { source: 'title', text: '张老师' }]]);
+  assert.equal(query.mock.callCount(), 1, 'a short streamed page needs only the ranked query');
+});
+
+test('required faces earn one ranking bonus per photo without a second face lookup', async () => {
+  const db = createRankedPhotoDb();
   try {
-    db.exec(`CREATE TABLE photos(id, uuid, project_id, timeline_section_id, url, thumb_url, playback_url,
-      title, original_filename, description, adjustments, tags, description_source, tags_source, ocr_text,
-      ai_status, ai_error, ai_started_at, ai_finished_at, ai_score REAL, ai_quality, type, photographer_id,
-      capture_time, created_at, updated_at, organization_id, unit_id);
-      CREATE TABLE users(id, name, nickname);
-      CREATE TABLE projects(id, name, unit_id, restricted_to_user_id);
-      CREATE TABLE project_timeline_sections(id, name, section_time);
-      CREATE TABLE photo_faces(photo_id, organization_id, person_id, status);
+    db.exec(`CREATE TABLE photo_faces(photo_id, organization_id, person_id, status);
       INSERT INTO photos(id,organization_id,unit_id,ai_score) VALUES
         (1,2,7,60),(2,2,7,80),(3,2,7,90),(4,2,7,100),(5,2,8,100);
       INSERT INTO photo_faces VALUES

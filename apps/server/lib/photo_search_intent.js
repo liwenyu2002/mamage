@@ -60,20 +60,26 @@ const SHORT_NAME = /^[赵钱孙李周吴郑王冯陈褚卫蒋沈韩杨朱秦尤�
 const COMPOUND_NAME = /^(?:欧阳|司马|上官|诸葛|夏侯|东方|皇甫|尉迟|慕容|司徒|令狐|公孙)\p{Script=Han}{1,2}$/u;
 const words = new Intl.Segmenter('zh', { granularity: 'word' });
 const eventTerm = term => /(?:活动|招新|组织|协会|俱乐部|典礼|仪式|讲座|论坛|晚宴|展览|庆典|开幕|闭幕|比赛|运动|[会赛节团社])$/u.test(term);
-const campusTerm = term => eventTerm(term) || /(?:大学|学院|校区|校园|中心|广场|操场|食堂|教学|图书|志愿者|新媒体|公众号|账号|[校馆楼园路站队班系部])$/u.test(term);
+const campusTerm = term => eventTerm(term) || /(?:大学|学院|年级|校区|校园|中心|广场|操场|食堂|教学|图书|志愿者|新媒体|公众号|账号|[校馆楼园路站队班系部])$/u.test(term);
 
 function likelyName(term) {
   if (campusTerm(term) || visualCondition(term) || /(?:色|大褂|衬衣|衣服)$/.test(term)) return false;
   if (COMPOUND_NAME.test(term)) return true;
   if (!SHORT_NAME.test(term)) return false;
+  // A surname with a title (张老师) can be a single dictionary token.
+  if (/(?:老师|同学|先生|女士|[一二三四五六七八九十])$/.test(term)) return true;
   // Keep dictionary words such as 田径、文化、马拉松 available to album search.
-  return words.segment(term).containing(0).segment.length === 1 || /[一二三四五六七八九十]$/.test(term);
+  return words.segment(term).containing(0).segment.length === 1;
 }
+
+// Split only bounded suffixes after a plausible full name. Two-character
+// prefixes are often activity labels or club abbreviations (文创招新).
+const compactSubject = /^(\p{Script=Han}{3,4}(?:老师|同学|先生|女士)?)(?:招新(?:活动)?|发言|演讲|讲话|致辞|颁奖|授奖|签约)$/u;
 
 function localNames(terms) {
   return terms.flatMap(term => term.replace(/^(?:一下|摄影师|摄影者|拍摄者|摄影)\s*[：:]?/, '')
     .split(/(?:拍摄的?|拍的?|和|与|跟|在|的|或者|或|同框|一起|合影|合照|穿着?)/))
-    .map(term => term.replace(/(?<=\p{Script=Han}{2})(?:老师|同学|先生|女士)$/u, ''))
+    .map(term => term.replace(compactSubject, '$1').replace(/(?<=\p{Script=Han}{2})(?:老师|同学|先生|女士)$/u, ''))
     .filter(likelyName);
 }
 

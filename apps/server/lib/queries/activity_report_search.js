@@ -84,10 +84,20 @@ async function reportGalleries(db, workspace, sectionsByProject) {
 }
 
 // Some WeChat copies flatten adjacent credit blocks onto a single line.
-// Require an explicit role delimiter, and stop at a line or sentence boundary.
+// A parenthesized credit ends before the caption resumes on the same line.
+const shortRoleStart = '(?:^|[[:space:]。！；（(【])';
+const creditEnd = '\\r\\n。！？；;!?）)】';
 const role = '(?:文稿|文字|文案|撰稿|供稿|采写|作者|记者|图文|图片|供图|摄影|摄像|视频|剪辑|编辑|排版|校对|责编|责任编辑|' +
-  '初审|复审|终审|一审|二审|三审|审核|审校|审定|监制|来源|(?:^|[[:space:]。！；])[文图])';
-const credit = role + '[[:blank:]]*[:：|｜][[:blank:]]*(?:\\r?\\n)?[^\\r\\n。！？；;!?]{0,160}';
+  `初审|复审|终审|一审|二审|三审|审核|审校|审定|监制|来源|${shortRoleStart}文)`;
+const delimiter = '[[:blank:]]*[:：|｜][[:blank:]]*(?:\\r?\\n)?';
+// “图：” also introduces a description. Only treat a standalone name list
+// as a byline, leaving short captions such as “图：林岚致辞” searchable.
+const figureName = '(?:\\p{Han}{2,4}(?<!发言|讲话|致辞|主持|合影|演讲)|\\p{Latin}[\\p{Latin}.-]{0,39})';
+const figureNames = `${figureName}(?:[[:blank:]、，,/·]+${figureName}){0,39}`;
+// Byline suffixes include “林岚 摄”, “林岚（学生记者）” and “林岚｜文：方舟”.
+const figureEnd = `(?:摄?[[:blank:]]*(?:$|[${creditEnd}])|[（(][^${creditEnd}]{1,24}[）)]|[|｜][[:blank:]]*(?:文|${role})${delimiter}|${role}${delimiter})`;
+const figureCredit = `${shortRoleStart}图${delimiter}(?=${figureNames}[[:blank:]]*${figureEnd})`;
+const credit = `(?:${role}${delimiter}|${figureCredit})[^${creditEnd}]{0,160}`;
 
 // Return only flags for the selected 24 editions. Neither the entire body
 // nor a 120-character snippet alone is suitable as the evidence payload.
@@ -125,6 +135,9 @@ function captionPreview(terms) {
   if (!words.length || words.length !== terms.length) return { sql: 'NULL', params: [] };
   const next = field => `JSON_UNQUOTE(JSON_EXTRACT(archive.blocks, CONCAT('$[', img.pos, '].', '${field}')))`;
   const text = next('text');
+  // The importer can classify a short byline after an image as a caption.
+  // Strip credits for matching before LIMIT 1, but keep the publisher's wording.
+  const description = `REGEXP_REPLACE(LEFT(${text},160),?,' ')`;
   return {
     sql: `(SELECT JSON_OBJECT('key',illustration.image_key,'caption',LEFT(${text},160))
       FROM JSON_TABLE(archive.blocks, '$[*]' COLUMNS (
@@ -132,9 +145,9 @@ function captionPreview(terms) {
       )) AS img
       JOIN activity_article_archive_images illustration ON illustration.image_key=SHA2(img.url,256)
       WHERE illustration.asset_id=a.id AND BINARY img.kind='image' AND BINARY ${next('type')}='caption'
-        AND ${words.map(() => `LOCATE(?,LEFT(${text},160))>0`).join(' AND ')}
+        AND ${words.map(() => `LOCATE(?,${description})>0`).join(' AND ')}
       ORDER BY img.pos LIMIT 1)`,
-    params: words,
+    params: words.flatMap(word => [word, credit]),
   };
 }
 
