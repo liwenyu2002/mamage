@@ -290,8 +290,44 @@ async function main(signal) {
       await conn.query("CREATE USER 'mamage_test'@'%' IDENTIFIED BY ?", [password]);
       await conn.query("GRANT ALL PRIVILEGES ON ??.* TO 'mamage_test'@'%'", [name.replaceAll('_', '\\_')]);
       workspaceEnv = { DB_USER: 'mamage_test', DB_PASSWORD: password, DB_NAME: name };
-      await run(['scripts/run_migrations.js'], workspaceEnv);
     }
+
+    async function createFixture(test, migrated) {
+      const id = crypto.randomBytes(8).toString('hex');
+      const database = 'mamage_mysql_fixture_' + id;
+      const user = 'fixture_' + id;
+      const password = crypto.randomBytes(24).toString('hex');
+      await conn.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [database]);
+      await conn.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, password]);
+      // The child owns the fixture tables but cannot access another schema.
+      const triggers = test === collegeWindowSuite || migrated ? ', TRIGGER' : '';
+      const privileges = mysqlFixturePrivileges.get(test) ??
+        `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers}`;
+      await conn.query(`GRANT ${privileges} ON ??.* TO ?@'%'`, [
+        database.replaceAll('_', '\\_'), user,
+      ]);
+      const fixtureEnv = {
+        MAMAGE_MYSQL_FIXTURE_ID: id, DB_NAME: database, DB_USER: user, DB_PASSWORD: password,
+      };
+      if (migrated) {
+        await conn.changeUser({ database });
+        await conn.query(fs.readFileSync(path.join(serverRoot, 'db/mamage_schema_only.sql'), 'utf8'));
+      }
+      return fixtureEnv;
+    }
+
+    // Keep root schema changes serial. Drain every isolated migration child before testing or cleanup.
+    const migratedFixtures = new Map();
+    for (const test of tests) {
+      if (externalImportFixtures.has(test) || test === 'test_news_publications_db') {
+        migratedFixtures.set(test, await createFixture(test, true));
+      }
+    }
+    const migrations = [workspaceEnv, ...migratedFixtures.values()].filter(Boolean);
+    const results = await Promise.allSettled(migrations.map(db => run(['scripts/run_migrations.js'], db)));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure) throw failure.reason;
+
     for (const test of tests) {
       if (test === activitySuite) {
         const runId = crypto.randomBytes(8).toString('hex');
@@ -312,29 +348,9 @@ async function main(signal) {
           MAMAGE_ACTIVITY_TEST_RUN: runId, DB_USER: user, DB_PASSWORD: password, DB_NAME: prefix + 'unused',
         }, strictOpenCV);
       } else if (mysqlFixtures.has(test)) {
-        const id = crypto.randomBytes(8).toString('hex');
-        const database = 'mamage_mysql_fixture_' + id;
-        const user = 'fixture_' + id;
-        const password = crypto.randomBytes(24).toString('hex');
-        await conn.query('CREATE DATABASE ?? CHARACTER SET utf8mb4', [database]);
-        await conn.query("CREATE USER ?@'%' IDENTIFIED BY ?", [user, password]);
-        // The child owns the fixture tables but cannot access another schema.
-        const migrated = externalImportFixtures.has(test) || test === 'test_news_publications_db';
-        const triggers = test === collegeWindowSuite || migrated ? ', TRIGGER' : '';
-        const privileges = mysqlFixturePrivileges.get(test) ??
-          `SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, INDEX, DROP, REFERENCES${triggers}`;
-        await conn.query(`GRANT ${privileges} ON ??.* TO ?@'%'`, [
-          database.replaceAll('_', '\\_'), user,
-        ]);
-        const fixtureEnv = {
-          MAMAGE_MYSQL_FIXTURE_ID: id, DB_NAME: database, DB_USER: user, DB_PASSWORD: password,
-        };
-        if (migrated) {
-          await conn.changeUser({ database });
-          await conn.query(fs.readFileSync(path.join(serverRoot, 'db/mamage_schema_only.sql'), 'utf8'));
-          await run(['scripts/run_migrations.js'], fixtureEnv);
-        }
+        const fixtureEnv = migratedFixtures.get(test) ?? await createFixture(test, false);
         if (externalImportFixtures.has(test)) {
+          await conn.changeUser({ database: fixtureEnv.DB_NAME });
           const [org] = await conn.query("INSERT INTO organizations (name) VALUES ('External import fixture')");
           await conn.query(`INSERT INTO users (student_no, name, role, organization_id, view_organization_photos)
             VALUES ('external-test', 'External import fixture', 'admin', ?, 1)`, [org.insertId]);
