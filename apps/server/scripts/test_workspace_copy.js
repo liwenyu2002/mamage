@@ -25,7 +25,14 @@ const aiWorker = require('../lib/ai_tags_worker');
 async function waitForCopy(jobId) {
   for (let attempt = 0; attempt < 160; attempt += 1) {
     const [[row]] = await pool.query('SELECT * FROM organization_copy_jobs WHERE id=?', [jobId]);
-    if (row.status === 'ready' || row.status === 'failed') return row;
+    if (row.status === 'ready' || row.status === 'failed') {
+      // Another session can see 'ready' before the worker gets its COMMIT reply.
+      // Its job lock covers post-commit analysis dispatch as well as the copy.
+      const finished = await acquire(pool, 'organization-copy:' + jobId, 5);
+      assert.ok(finished, 'Copy worker did not finish post-commit dispatch');
+      await finished.release();
+      return row;
+    }
     await new Promise(resolve => setTimeout(resolve, 30));
   }
   throw Error('Copy job timed out');
