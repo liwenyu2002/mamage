@@ -133,6 +133,51 @@ const handoff = locator => locator.evaluate(node => {
 const launcherDrag = page => handoff(page.locator('.station-trigger[draggable="true"]'));
 const accepted = (page, ids) => page.waitForFunction(ids => document.querySelector('#drop output')?.textContent === ids, ids);
 
+async function recoveryFixture(t, count) {
+  const checks = [];
+  const open = await fixture(t, (route, url) => {
+    if (url.pathname !== stationItemsPath) return route.fulfill({ json: {} });
+    const { photoIds } = route.request().postDataJSON();
+    checks.push(photoIds);
+    return route.fulfill({ json: { items: photoIds.filter(id => id !== 1000).map(photo) } });
+  });
+  const page = await open(1, 'source');
+  await seed(page, Array.from({ length: count }, (_, i) => i + 1));
+  await page.evaluate(() => localStorage.setItem('photo-transfer-selection:7',
+    JSON.stringify([{ id: 1 }, { id: 1000 }, { id: 1001 }, { id: '1001' }, { id: 1002 }])));
+  await page.locator('.station-trigger[draggable="true"]').click();
+  await page.getByTitle('展开中转预览').click();
+  const recovery = page.getByRole('group', { name: '旧版中转站' });
+  const find = recovery.getByRole('button', { name: '找回旧选择' });
+  const confirm = recovery.getByRole('button', { name: '存入本组' });
+  await find.click();
+  await confirm.waitFor();
+  return { page, open, checks, find, confirm, status: recovery.getByRole('status') };
+}
+
+test('中转站只剩一个空位时，找回旧选择只确认和复核可存入的一项', async t => {
+  const { page, checks, find, confirm, status } = await recoveryFixture(t, 999);
+  assert.equal(await status.innerText(), '可找回 1 张照片，空间不足，另有 1 项暂不存入');
+  await confirm.click();
+  await page.getByText('已存入 (1000)', { exact: true }).waitFor();
+  assert.deepEqual(checks, [[1000, 1001, 1002], [1001]]);
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('photo-transfer-selection:7:1:1')).at(-1).id), 1001);
+  assert.equal(await find.isDisabled(), true);
+});
+
+test('找回旧选择待确认时，另一标签页占用空位后需按剩余容量重新核对', async t => {
+  const { page, open, checks, find, confirm, status } = await recoveryFixture(t, 998);
+  assert.equal(await status.innerText(), '可找回 2 张照片');
+  await seed(await open(1, 'source'), [2001]);
+  await find.waitFor();
+  assert.equal(await confirm.count(), 0);
+  await find.click();
+  await confirm.waitFor();
+  assert.match(await status.innerText(), /可找回 1 张照片/);
+  assert.deepEqual(checks, [[1000, 1001, 1002], [1000, 1001, 1002]]);
+  await page.getByText('已存入 (999)', { exact: true }).waitFor();
+});
+
 test('真实中转站单张和整批拖入各查一次 editor 投影，已选、跨组与无来源旧整批均不查询', async t => {
   const checks = [];
   const open = await fixture(t, (route, url) => {

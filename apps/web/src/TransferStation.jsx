@@ -1,5 +1,5 @@
 import { ALBUM_TRANSFER_LIMIT, albumTransferBatch } from '../../server/lib/editor_shared/albumTransferBatch.mjs';
-import TransferStationPreview from './TransferStationPreview';
+import useDeferredComponent from './ui/useDeferredComponent';
 import MobileTransferActions from './MobileTransferActions';
 import { GlassButton } from './components/liquid-glass/glass-button';
 import {
@@ -34,6 +34,20 @@ import AlbumPhotoTransferReceipt from './AlbumPhotoTransferReceipt';
 const ZIP_POLL_MS = 1200;
 const MAX_ZIP_RETRY_MS = 9600;
 const isPendingZip = job => job.status === 'queued' || job.status === 'packing';
+
+const loadPreview = () => import(/* webpackChunkName: "station-preview" */ './TransferStationPreview');
+
+// Keep the launcher, drag target and running downloads available without the
+// filename filter, batch selection and legacy recovery UI on every page.
+function TransferStationPreview(props) {
+  const { Component, failed, retry } = useDeferredComponent(loadPreview);
+  if (Component) return <Component {...props} />;
+  return <div className="station-panel-heading">
+    <strong role="status">{failed ? '中转预览加载失败' : '正在加载中转预览'}</strong>
+    {failed && <button type="button" onClick={retry}>重试</button>}
+    <button type="button" onClick={props.onBack}>返回</button>
+  </div>;
+}
 
 function useResumedDirectZipJobs(scope) {
   const [result, setResult] = React.useState(null);

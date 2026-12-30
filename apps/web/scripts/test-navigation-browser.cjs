@@ -56,6 +56,13 @@ async function main() {
     await page.getByRole('button', { name: 'AI 工作流', exact: true }).click();
     await page.getByRole('heading', { name: '公众号内容稿', exact: true }).waitFor();
   };
+  async function openStationPreview(page) {
+    await page.getByTitle('展开中转预览').click();
+    const panel = page.locator('.transfer-preview-panel');
+    // The preview loads on first use. count() does not wait for the list to mount.
+    await panel.waitFor();
+    return panel;
+  }
   async function checkStationTabs(page, origin) {
     const other = await page.context().newPage();
     const tabs = [page, other];
@@ -87,8 +94,7 @@ async function main() {
     assert.deepEqual((await stored(page)).sort((a,b)=>a-b),[1,2,3,4,5]);
     await page.reload();
     await page.getByTitle('中转站', {exact:true}).click();
-    await page.getByTitle('展开中转预览').click();
-    const rows = page.locator('.transfer-preview-panel .transfer-media-item');
+    const rows = (await openStationPreview(page)).locator('.transfer-media-item');
     assert.equal(await rows.count(),5);
     await page.evaluate(() => {window.deferStationEvents = true;});
     await drop(other,[6]);
@@ -2376,8 +2382,7 @@ async function main() {
       await page.evaluate(original => { document.execCommand = original; }, originalCopy);
       await originalCopy.dispose();
       await page.getByTitle('中转站', { exact: true }).click();
-      await page.getByTitle('展开中转预览').click();
-      const panel = page.locator('.transfer-preview-panel');
+      const panel = await openStationPreview(page);
       assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 100);
       await panel.getByLabel('选择复制批次').selectOption('100');
       assert.equal(await panel.getByRole('checkbox', { checked: true }).count(), 1);
@@ -2442,8 +2447,8 @@ async function main() {
       await trigger.waitFor();
       assert.equal(await trigger.getAttribute('draggable'), 'true');
       await trigger.click();
-      await page.getByTitle('展开中转预览').click();
-      await page.locator('.transfer-preview-panel .transfer-media-item').first().dragTo(articleType);
+      const preview = await openStationPreview(page);
+      await preview.locator('.transfer-media-item').first().dragTo(articleType);
       await count.getByText('1 张', { exact: true }).waitFor();
       await trigger.dragTo(articleType);
       await count.getByText('30 张', { exact: true }).waitFor();
@@ -2573,7 +2578,7 @@ async function main() {
       await page.getByText('中转站有 1 项缺少图库编号，请移出这些素材或从相册重新存入', { exact: true }).first().waitFor();
       await page.getByRole('menu', { name: '分享有效期', exact: true }).waitFor({ state: 'hidden' });
       await launcher.click();
-      await page.getByTitle('展开中转预览').click();
+      await openStationPreview(page);
       const row = page.locator('.transfer-media-item').filter({ hasText: '缺少图库编号' });
       assert.equal(await row.count(), 1);
       await row.getByRole('button', { name: '移出中转站' }).click();
@@ -2589,8 +2594,7 @@ async function main() {
       await page.goto(base);
       const launcher = page.getByTitle('中转站', { exact: true });
       await launcher.click();
-      await page.getByTitle('展开中转预览').click();
-      const rows = page.locator('.transfer-preview-panel .transfer-media-item');
+      const rows = (await openStationPreview(page)).locator('.transfer-media-item');
       assert.equal(await rows.count(), 2);
       await page.evaluate(() => {
         for (const method of ['setItem', 'removeItem']) {

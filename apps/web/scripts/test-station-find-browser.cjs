@@ -435,8 +435,18 @@ async function verifyRecovery(browser, base) {
     await context.addInitScript(previous => {
       if (!localStorage.getItem('photo-transfer-selection:7')) localStorage.setItem('photo-transfer-selection:7', JSON.stringify(previous));
     }, old);
+    let previewLoads = 0;
+    await page.route(/\/bundle\.station-preview\.[\w-]+\.js$/, route =>
+      ++previewLoads === 1 ? route.abort() : route.continue());
     await page.goto(base);
-    await openPreview(page);
+    await launcher(page).getByTitle('中转站', { exact: true }).click();
+    assert.equal(previewLoads, 0, 'opening actions does not load the preview');
+    await page.getByTitle('展开中转预览').click();
+    await panel(page).getByText('中转预览加载失败').waitFor();
+    assert.deepEqual(state.lookups, []);
+    await button(panel(page), '重试').click();
+    await panel(page).locator('.transfer-preview-panel').waitFor();
+    assert.equal(previewLoads, 2);
     const find = button(panel(page), '找回旧选择');
     const recover = button(panel(page), '存入本组');
     assert.equal(await rows(page).count(), 0);
