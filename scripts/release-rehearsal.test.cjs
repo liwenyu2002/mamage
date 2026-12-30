@@ -13,8 +13,10 @@ test('automatic release rehearses school offline, interrupted, new and current b
   const root = path.resolve(__dirname,'..');
   const temp = fs.mkdtempSync(path.join(os.tmpdir(),'release-ci-'));
   t.after(()=>fs.rmSync(temp,{recursive:true,force:true}));
-  const page = '<!doctype html><title>test</title>';
+  const page = '<!doctype html><title>test</title><script defer src="/bundle.a1.js"></script><script src="/bundle.b2.js"></script>';
   fs.writeFileSync(path.join(temp,'index.html'),page);
+  fs.writeFileSync(path.join(temp,'bundle.a1.js'),'first');
+  fs.writeFileSync(path.join(temp,'bundle.b2.js'),'second');
   const execute = cp.execFileSync;
   const archive = execute('tar',['-C',temp,'-cf','-','.']);
   const web = execute('tar',['-C',temp,'-czf','-','.']);
@@ -96,6 +98,7 @@ test('automatic release rehearses school offline, interrupted, new and current b
   t.mock.method(require('./release-current.cjs'),'currentRelease',(_,e)=>{
     assert.equal(e.sha,sha);
     assert.equal(e.indexSHA256,hash(page));
+    assert.deepEqual(e.webEntries,{'bundle.a1.js':hash('first'),'bundle.b2.js':hash('second')});
     assert.equal(e.webSHA256,hash(web));
     assert.equal(e.runId,9);
     calls.push(e.stageId?'proof':'current');

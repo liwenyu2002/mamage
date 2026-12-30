@@ -1,8 +1,46 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
-const { waitForCI } = require('./deploy-kubernetes.cjs');
+const { waitForCI, readMirrorTip } = require('./deploy-kubernetes.cjs');
 
 const sha = 'a'.repeat(40);
+const main = 'refs/heads/main';
+
+test('a transient GitHub transport error can read the same commit ref via GitHub API', () => {
+  const calls = [];
+  const read = response => readMirrorTip('.', 'origin', {wait() {}, execute(file,args,opts) {
+    assert.ok(opts.timeout > 0 && opts.timeout <= 45000);
+    calls.push(file);
+    if (file === 'git') {
+      assert.deepEqual(args,['ls-remote','origin',main]);
+      throw Error('Error in the HTTP2 framing layer');
+    }
+    assert.deepEqual(args,['api','--hostname','github.com','repos/liwenyu2002/mamage/git/ref/heads/main']);
+    return JSON.stringify(response);
+  }});
+  const ref = {ref:main,object:{type:'commit',sha}};
+  assert.equal(read(ref),sha);
+  assert.deepEqual(calls,['git','gh']);
+  for (const other of [{...ref,ref:'refs/heads/main-old'},{...ref,object:{type:'tag',sha}},
+    {...ref,object:{type:'commit',sha:sha.slice(0,12)}}]) assert.throws(() => read(other),/Invalid/);
+});
+
+test('mirror retries stay bounded, preserve cancellation and never replace Gitee with GitHub', () => {
+  for (const [remote,error,count] of [
+    ['gitee',Error('connection reset'),3],
+    ['origin',Error('access denied'),1],
+    ['origin',Object.assign(Error('connection reset'),{signal:'SIGINT'}),1],
+  ]) {
+    let calls = 0;
+    assert.throws(() => readMirrorTip('.',remote,{wait() {},execute(file,args) {
+      calls++;
+      assert.equal(file,'git');
+      assert.deepEqual(args,['ls-remote',remote,main]);
+      throw error;
+    }}),error);
+    assert.equal(calls,count);
+  }
+  assert.throws(() => readMirrorTip('.','origin',{execute:()=>sha+'\trefs/heads/other'}),/Invalid/);
+});
 const successfulRun = {
   databaseId: 123,
   headSha: sha,

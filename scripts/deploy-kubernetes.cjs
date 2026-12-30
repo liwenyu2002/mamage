@@ -92,20 +92,39 @@ function pause(ms = 12000) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 }
 
-function githubRead(operation, wait = pause, remaining = () => Infinity) {
+function retryRemoteRead(operation, wait = pause, remaining = () => Infinity) {
   for (let attempt = 0; ; attempt++) {
-    try { return operation(); }
+    try { return operation(attempt); }
     catch (error) {
-      const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP 50[0234]\b/i;
+      const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP 50[0234]\b|HTTP2 framing layer|operation (?:too slow|timed out)|connection timed out/i;
       // execFileSync reports its own timeout as both ETIMEDOUT and SIGTERM.
       const timedOut = error.code === 'ETIMEDOUT' && error.signal === 'SIGTERM';
       const delay = 2000 * (attempt + 1);
       if (attempt >= 2 || (error.signal && !timedOut) || remaining() <= delay ||
           !transient.test([error.code,error.message,error.stderr].join(' '))) throw error;
-      console.log('GitHub 暂时不可用，重试读取 (' + (attempt + 1) + '/2)');
+      console.log('远端暂时不可用，重试读取 (' + (attempt + 1) + '/2)');
       wait(delay);
     }
   }
+}
+
+function readMirrorTip(root, remote, {execute = execFileSync, wait = pause} = {}) {
+  const ref = 'refs/heads/main';
+  return retryRemoteRead(attempt => {
+    const options = {cwd:root,encoding:'utf8',timeout:45000,
+      env:{...process.env,GIT_TERMINAL_PROMPT:'0',GIT_HTTP_LOW_SPEED_LIMIT:'1',GIT_HTTP_LOW_SPEED_TIME:'20'}};
+    // The GitHub Git and REST endpoints provide the same ref over different
+    // transports. Only switch after a transient read error, never a mismatch.
+    if (remote === 'origin' && attempt > 0) {
+      const tip = JSON.parse(execute('gh',['api','--hostname','github.com','repos/'+repository+'/git/ref/heads/main'],options));
+      if (tip?.ref !== ref || tip.object?.type !== 'commit' || typeof tip.object.sha !== 'string' ||
+          !/^[a-f0-9]{40}$/.test(tip.object.sha)) throw Error('Invalid GitHub main ref');
+      return tip.object.sha;
+    }
+    const line = execute('git',['ls-remote',remote,ref],options).trim();
+    if (!/^[a-f0-9]{40}\trefs\/heads\/main$/.test(line)) throw Error('Invalid '+remote+' main ref');
+    return line.slice(0,40);
+  },wait);
 }
 
 function waitForCI(sha, {
@@ -125,7 +144,7 @@ function waitForCI(sha, {
     throw Error('No Verify main push run found for ' + sha + '. Check the workflow trigger before retrying.');
   }
   function read(args) {
-    const response = githubRead(() => execute('gh', args, {
+    const response = retryRemoteRead(() => execute('gh', args, {
       encoding: 'utf8', timeout: Math.min(60000, requireTime())
     }), wait, remaining);
     const result = JSON.parse(response);
@@ -313,7 +332,7 @@ async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
     return;
   }
   const mirrors = ['origin','gitee'];
-  const remoteTips = () => mirrors.map(remote=>git('ls-remote',remote,'refs/heads/main').split(/\s+/)[0]);
+  const remoteTips = () => mirrors.map(remote => readMirrorTip(root,remote));
   const verifySource = () => {
     if (expectedSha) {
       require('./release.cjs').checkRemotes(root);
@@ -346,7 +365,10 @@ async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
     }
     verifySource();
     const runId = waitForCI(sha);
-    const web = githubRead(()=>webArtifact(sha,runId));
+    const web = retryRemoteRead(()=>webArtifact(sha,runId));
+    // Compute once from the exact CI bundle, before opening the release window.
+    if (expectedSha) web.evidence = require('./release-web.cjs').webEvidence(file =>
+      execFileSync('tar',['-xOzf','-','./'+file],{input:web.bytes,maxBuffer:8*1024**2}));
     verifySource();
     const budget = await require('./release-build-budget.cjs').uploadBudget(archive,web.bytes,values);
     console.log('Verified GitHub run '+runId+'; web SHA256 '+web.hash);
@@ -374,12 +396,9 @@ async function deployRevision({root,target,run,argv,ssh,read,expectedSha}) {
   };
   if (expectedSha) {
     const { currentRelease } = require('./release-current.cjs');
-    const proof = ({web,runId},checked,stageId) => {
-      const index = execFileSync('tar',['-xOzf','-','./index.html'],{input:web.bytes,maxBuffer:8*1024**2});
-      const indexSHA256 = require('node:crypto').createHash('sha256').update(index).digest('hex');
-      return currentRelease(read,{sha,runId,webSHA256:web.hash,indexSHA256,target,stageId,
+    const proof = ({web,runId},checked,stageId) =>
+      currentRelease(read,{sha,runId,webSHA256:web.hash,...web.evidence,target,stageId,
         apiBaseId:checked.space.apiBaseId,webBaseId:checked.space.webBaseId});
-    };
     return require('./release-pipeline.cjs').publishSchool({sha,values,verifyBuild,ssh,preflight:checkBuild,
       currentRelease:proof,verifySource,upload,rollout});
   }
@@ -391,6 +410,6 @@ function main() {
   return deploy().catch(error => { console.error(error.message); process.exitCode = 1; });
 }
 if (require.main === module) main();
-module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, deploy, releasePreflight, assertNoTransitionGuards,
+module.exports = { quote, targetOptions, verifiedRun, waitForCI, readMirrorTip, checkTips, main, deploy, releasePreflight, assertNoTransitionGuards,
   releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases,
   releaseSpacePreflight, releaseSourceArchive };

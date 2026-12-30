@@ -13,8 +13,10 @@ const { currentRelease, schoolEvidence } = require('./release-current.cjs');
 const sha = 'a'.repeat(40), stageId = sha + '-1700000000000-' + 'b'.repeat(16);
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const target = targetOptions({MAMAGE_DEPLOY_HOST:'fixture'});
-const index = '<html>verified</html>\n';
+const boot = 'document.getElementById("root").textContent="ok"';
+const index = '<html><script defer src="/bundle.abc.js"></script><link href="/bundle.123.css" rel="stylesheet"></html>\n';
 const expected = {sha, runId:42, webSHA256:hash('bundle'), indexSHA256:hash(index),
+  webEntries:{'bundle.abc.js':hash(boot),'bundle.123.css':hash('body{}')},
   target, apiBaseId:target.base, webBaseId:target.webBase};
 
 function fixture(t) {
@@ -103,12 +105,17 @@ function fixture(t) {
   const state = {data,helm,values:{persistence:{webAssets:{existingClaim:''}}},ready:'{"status":"ready"}',index};
   fs.writeFileSync(path.join(home,'probe.cjs'), `
     const fs = require('node:fs'), assert = require('node:assert/strict');
-    const {data,helm,values,ready,index,race,httpStatus} = JSON.parse(fs.readFileSync('state.json'));
+    const {data,helm,values,ready,index,race,httpStatus,missingEntry,style} = JSON.parse(fs.readFileSync('state.json'));
     const kube = ${kube.toString()};
     require('node:child_process').execFileSync = (bin,args) => {
       if (bin==='curl') {
         const url=args.at(-1);
         assert.ok(url.startsWith('https://fixture.invalid/'));
+        if (url.endsWith('/bundle.abc.js')) {
+          if (missingEntry) throw Error('HTTP 404 for /bundle.abc.js');
+          return Buffer.from(${JSON.stringify(boot)} + '200');
+        }
+        if (url.endsWith('/bundle.123.css')) return Buffer.from((style ?? 'body{}')+'200');
         if (race==='lock') fs.writeFileSync('mamage-deploy/kubernetes-release.lock','busy');
         if (race==='pointer') fs.writeFileSync('mamage-deploy/current-kubernetes-release.json','{}');
         return Buffer.from((url.endsWith('/api/health/ready')?ready:index)+(httpStatus || '200'));
@@ -249,6 +256,40 @@ test('Helm, config, runtime version, HTTP checks and concurrent publication fail
   fs.unlinkSync(lock);
   state.race = 'pointer';
   blocked(check,/pointer changed/);
+});
+
+for (const phase of ['proof','current']) {
+  test(phase+' must reject a public 404 for the only entry script despite matching HTML and a ready API', t => {
+    const {check,state,receipt,publish} = fixture(t);
+    state.index = '<div id="root"></div><script defer src="/bundle.abc.js"></script>';
+    const indexSHA256 = hash(state.index);
+    publish({...receipt,indexSHA256});
+    const probe = () => check({indexSHA256,webEntries:{'bundle.abc.js':hash(boot)},stageId:phase==='proof' ? stageId : undefined});
+    assert.equal(probe(),true);
+    state.missingEntry = true;
+    blocked(probe,/HTTP 404 for .*bundle.abc.js/);
+  });
+}
+
+test('an HTML fallback or an empty response cannot stand in for an entry stylesheet', t => {
+  const {check,state} = fixture(t);
+  state.style = index;
+  blocked(check,/Web entry content differs/);
+  state.style = '';
+  blocked(check,/Empty Web entry/);
+});
+
+test('only local build entries can be read or probed and at least one script is mandatory', () => {
+  const {webEvidence} = require('./release-web.cjs');
+  for (const src of ['https://example.org/a.js','//example.org/bundle.a.js','/../bundle.a.js','/bundle.a.js?x']) {
+    const files = [];
+    assert.throws(() => webEvidence(file => {
+      files.push(file);
+      return '<script src="'+src+'"></script>';
+    }),/Unexpected Web entry/);
+    assert.deepEqual(files,['index.html']);
+  }
+  assert.throws(() => webEvidence(() => '<script>void 0</script>'), /Invalid Web entry count/);
 });
 
 test('reject mixed workloads, stale owners, missing or foreign endpoints and invalid image proofs', t => {

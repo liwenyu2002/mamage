@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const { releaseDirectories } = require('./release-attempts.cjs');
+const { webEvidence, verifyPublicWeb } = require('./release-web.cjs');
 
 // Shared by the final Helm handoff and the read-only check. Only record versions,
 // never Helm values, Secret data or the contents of either ConfigMap.
@@ -26,7 +27,7 @@ function schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL, secre
     publicURL, secretName, indexSHA256, apiBaseId:budget.apiBaseId, webBaseId:budget.webBaseId};
 }
 
-function verifyServing(receipt) {
+function verifyServing(receipt, webEntries) {
   const { execFileSync } = require('node:child_process');
   const { isIP } = require('node:net');
   const familyOf = ip => 'IPv'+isIP(ip);
@@ -141,15 +142,7 @@ function verifyServing(receipt) {
     assert.equal(remaining.size,0,'Missing ready endpoint: '+name);
   }
 
-  const origin = new URL(receipt.publicURL).origin;
-  const get = path => {
-    const response = run('curl',['--disable','--globoff','--silent','--fail','--max-time','15',
-      '--write-out','%{http_code}','--',origin+path],null);
-    assert.equal(response.subarray(-3).toString(),'200','Unexpected HTTP status');
-    return response.subarray(0,-3);
-  };
-  assert.equal(JSON.parse(get('/api/health/ready')).status,'ready','API is not ready');
-  assert.equal(createHash('sha256').update(get('/')).digest('hex'),receipt.indexSHA256,'Web index changed');
+  verifyPublicWeb(receipt.publicURL,{indexSHA256:receipt.indexSHA256,webEntries});
   const versions = schoolConfiguration(kube,helm,receipt.sha,receipt.secretName,receipt.helmRevision);
   assert.deepEqual(versions,receipt.configVersions,'Release configuration changed');
 }
@@ -225,7 +218,7 @@ function checkCurrent(expected) {
   const eligible = expected.stageId === undefined ? !r.privateValues : r.stageId === expected.stageId;
   const matches = eligible && r.ciRun === expected.runId &&
     ['sha','webSHA256','indexSHA256','apiBaseId','webBaseId'].every(key => r[key] === expected[key]);
-  if (matches) verifyServing(r);
+  if (matches) verifyServing(r,expected.webEntries);
   // A concurrent publisher may have finished while we were probing the cluster.
   checkArchive();
   assert.deepEqual(read(pointer),r,'Release pointer changed during verification');
@@ -233,7 +226,7 @@ function checkCurrent(expected) {
   return matches;
 }
 
-function currentRelease(read, {sha,runId,webSHA256,indexSHA256,target,apiBaseId,webBaseId,stageId}) {
+function currentRelease(read, {sha,runId,webSHA256,indexSHA256,webEntries,target,apiBaseId,webBaseId,stageId}) {
   const {quote,assertSchoolBases} = require('./deploy-kubernetes.cjs');
   assertSchoolBases(target);
   assert.equal(target.profile,'school');
@@ -245,10 +238,10 @@ function currentRelease(read, {sha,runId,webSHA256,indexSHA256,target,apiBaseId,
     assert.match(stageId,/^[a-f0-9]{40}-\d{13}-[a-f0-9]{16}$/,'Invalid release stage');
     assert.ok(stageId.startsWith(sha+'-'));
   }
-  const expected = {sha,runId,webSHA256,indexSHA256,apiBaseId,webBaseId,stageId};
+  const expected = {sha,runId,webSHA256,indexSHA256,webEntries,apiBaseId,webBaseId,stageId};
   // Ship trusted local code in one SSH request. Successful releases remove their source tree.
   const script = [fs.readFileSync(require.resolve('./deploy-kubernetes-image.cjs'),'utf8'),
-    releaseDirectories,schoolConfiguration,verifyServing,checkCurrent,
+    releaseDirectories,schoolConfiguration,webEvidence,verifyPublicWeb,verifyServing,checkCurrent,
     'console.log(checkCurrent(JSON.parse(process.argv[1])))'].join('\n');
   // On the first release the private Node binary may not have been installed yet.
   // A missing interpreter must never hide an existing pointer, a lock or an inaccessible directory.

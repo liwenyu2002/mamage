@@ -854,7 +854,8 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     } finally { fs.closeSync(dumpFd); }
     run('gzip', ['-t', path.join(archive, 'database-before.sql.gz')]);
     checkWebAssets(kube, webName, assetDirectory, Math.max(releaseCapacity(json, options.release).web.guards, webGuards));
-    const index = fs.readFileSync(path.join(assetDirectory,'index.html'));
+    const { webEvidence, verifyPublicWeb } = require('./release-web.cjs');
+    const evidence = webEvidence(file => fs.readFileSync(path.join(assetDirectory,file)));
     await switchRelease({
       release: options.release, sha, images, guards, kube, json, waitFor, save,
       apiAutoscaling: next.api.autoscaling ? next.api : null,
@@ -873,9 +874,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
       verify: () => {
         assertProtectedSnapshot(before, snapshot());
         assert.equal(json('get', 'pod', databasePod.metadata.name).metadata.uid, databasePod.metadata.uid, 'Database pod unexpectedly changed');
-        run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/api/health/ready']);
-        const liveIndex = run('curl', ['--fail', '--silent', '--max-time', '15', next.publicURL + '/'], {encoding:null});
-        assert.ok(liveIndex.equals(index),'Web build differs from the tested artifact');
+        verifyPublicWeb(next.publicURL,evidence);
       },
       complete: () => {
         const receipt = { sha, images, archive, at: new Date().toISOString(), dataVerified: true,
@@ -883,7 +882,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
         if (offline && stageId) {
           const { schoolEvidence } = require('./release-current.cjs');
           Object.assign(receipt, schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL:next.publicURL,
-            secretName:next.existingSecret, indexSHA256:createHash('sha256').update(index).digest('hex'), values:options.values}));
+            secretName:next.existingSecret, indexSHA256:evidence.indexSHA256, values:options.values}));
         }
         save('receipt.json', receipt);
         const pointer = path.join(home,'mamage-deploy/current-kubernetes-release.json');
