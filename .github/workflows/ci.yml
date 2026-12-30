@@ -50,7 +50,9 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: apps/server
       - name: Provide Chinese text metrics for Chromium
-        run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+        uses: ./.github/actions/ci-cjk
+        with:
+          seed: 'true'
       - run: bash scripts/ci.sh --skip-build
       - run: node --test scripts/deploy-release-gate.test.cjs
       - run: npm --prefix apps/server run test:external-gallery
@@ -130,7 +132,7 @@ jobs:
           ONNXRUNTIME_NODE_INSTALL: skip
       - run: npx playwright install --with-deps chromium --only-shell
         working-directory: apps/server
-      - run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+      - uses: ./.github/actions/ci-cjk
       - if: matrix.ffmpeg
         run: sudo apt-get install -y --no-install-recommends ffmpeg
       - if: matrix.suite == 'people'
@@ -169,7 +171,7 @@ jobs:
         run: npx playwright install --with-deps chromium --only-shell
         working-directory: apps/server
       - if: matrix.chromium
-        run: sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+        uses: ./.github/actions/ci-cjk
       - if: matrix.ffmpeg
         run: sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Verify the loopback-only boundary
@@ -239,8 +241,9 @@ jobs:
         working-directory: apps/server
       - run: npx playwright install --with-deps chromium --only-shell
         working-directory: apps/server
+      - uses: ./.github/actions/ci-cjk
       - name: Install the video renderer, subtitle fonts and photo matcher
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-noto-cjk fonts-liberation python3-opencv
+        run: sudo apt-get install -y --no-install-recommends ffmpeg fontconfig fonts-liberation python3-opencv
       - name: Check video rendering, original assets and exported subtitles
         run: node --test apps/server/scripts/test_video_render.js apps/server/scripts/test_video_editor_asset_sources.js apps/server/scripts/test_video_production_logic.js
         env:

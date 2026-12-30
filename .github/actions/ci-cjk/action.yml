@@ -1,0 +1,24 @@
+name: Verified CJK font package
+description: Reuse the Ubuntu font package across browser jobs and check it against the local APT index
+inputs:
+  seed:
+    description: Save the package on a cache miss from one early job
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - id: package
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/package.sh" identify
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: restore
+      with:
+        path: .local/ci-fonts/fonts-noto-cjk.deb
+        key: ubuntu-cjk-${{ steps.package.outputs.sha }}
+    - shell: bash
+      run: bash "$GITHUB_ACTION_PATH/package.sh" install
+    - if: inputs.seed == 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .local/ci-fonts/fonts-noto-cjk.deb
+        key: ubuntu-cjk-${{ steps.package.outputs.sha }}
