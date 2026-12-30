@@ -54,7 +54,15 @@ function fixture(t) {
       env:[{name:'MAMAGE_PUBLIC_URL',value:publicURL}],
       envFrom:[{configMapRef:{name:'school-mamage-config'}},{secretRef:{name:'runtime'}}]
     });
-    else spec.initContainers = [{name:'retain-hashed-assets',image,imagePullPolicy:'Never'}];
+    else {
+      spec.initContainers = [{name:'retain-hashed-assets',image,imagePullPolicy:'Never',
+        volumeMounts:[{name:'assets',mountPath:'/assets'}]}];
+      spec.containers[0].volumeMounts = [
+        {name:'config',mountPath:'/etc/nginx/conf.d/default.conf',subPath:'nginx.conf',readOnly:true},
+        {name:'assets',mountPath:'/var/cache/mamage-assets',readOnly:true}];
+      spec.volumes = [{name:'config',configMap:{name:'school-mamage-web',defaultMode:420}},
+        {name:'assets',persistentVolumeClaim:{claimName:'school-mamage-webassets'}}];
+    }
     data['get deployment '+name] = {metadata:{uid:name,annotations,generation:3},
       spec:{selector:{matchLabels:selector},replicas:1,template:{spec}},
       status:{observedGeneration:3,replicas:1,updatedReplicas:1,readyReplicas:1,availableReplicas:1}};
@@ -92,10 +100,10 @@ function fixture(t) {
   fs.mkdirSync(bin,{recursive:true});
   fs.symlinkSync(process.execPath,path.join(bin,'node'));
   // Execute the real SSH command in a disposable HOME. No kubectl, curl or sudo is on PATH.
-  const state = {data,helm,ready:'{"status":"ready"}',index};
+  const state = {data,helm,values:{persistence:{webAssets:{existingClaim:''}}},ready:'{"status":"ready"}',index};
   fs.writeFileSync(path.join(home,'probe.cjs'), `
     const fs = require('node:fs'), assert = require('node:assert/strict');
-    const {data,helm,ready,index,race,httpStatus} = JSON.parse(fs.readFileSync('state.json'));
+    const {data,helm,values,ready,index,race,httpStatus} = JSON.parse(fs.readFileSync('state.json'));
     const kube = ${kube.toString()};
     require('node:child_process').execFileSync = (bin,args) => {
       if (bin==='curl') {
@@ -108,7 +116,13 @@ function fixture(t) {
       assert.equal(bin,'sudo');
       assert.equal(args[0],'-n');
       if (args.includes('helm')) {
-        assert.equal(args[args.indexOf('helm')+1],'status');
+        const cmd = args.slice(args.indexOf('helm')+1);
+        if (cmd[0]==='get') {
+          assert.deepEqual(cmd,['get','values','school','-n','mamage','--revision','9','--all','-o','json']);
+          if (values===null) throw Error('private-canary');
+          return typeof values==='string' ? values : JSON.stringify(values);
+        }
+        assert.equal(cmd[0],'status');
         return JSON.stringify(helm);
       }
       if (args[2]==='ctr') return data[args.at(-1)];
@@ -159,6 +173,13 @@ test('missing and legacy receipts allow a normal deployment, malformed evidence 
   publish(legacy);
   assert.equal(check(),false);
   assert.equal(check({stageId}),false);
+  // The first receipts predate stage IDs, CI metadata and Docker config IDs.
+  const images = {};
+  for (const [component,{repository,digest}] of Object.entries(legacy.images)) {
+    images[component] = {repository,digest,tag:'release-'+sha.slice(0,12),pullPolicy:'Never'};
+  }
+  publish({sha,archive,at:legacy.at,dataVerified:true,images});
+  assert.equal(check(),false);
   publish({...receipt,receiptVersion:undefined});
   blocked(check,/Incomplete release receipt/);
   publish({...receipt,archive:path.dirname(archive)+'/other/'+path.basename(archive)});
@@ -235,10 +256,16 @@ test('reject mixed workloads, stale owners, missing or foreign endpoints and inv
   const api = data['get pods'].items[0], web = data['get pods'].items[1];
   const service = data['get service school-mamage-api'].spec;
   const deployment = data['get deployment school-mamage-web'];
+  const template = deployment.spec.template.spec;
   const slice = data['get endpointslice web'].items[0];
   for (const [object,key,value,pattern] of [
     [deployment.status,'readyReplicas',0,/Deployment not settled/],
-    [deployment.spec.template.spec.containers[0],'image','mamage-web:old',/Unexpected image/],
+    [template.containers[0],'image','mamage-web:old',/Unexpected image/],
+    [template.volumes[0].configMap,'name','old-web',/Web config/],
+    [web.spec.containers[0].volumeMounts[0],'subPath','other.conf',/Web config/],
+    [web.spec.volumes,1,{name:'assets',emptyDir:{}},/Web assets/],
+    [template.initContainers[0].volumeMounts[0],'readOnly',true,/Web assets/],
+    [web.spec.containers[0].volumeMounts[1],'name','other',/Web assets/],
     [api.spec.containers[0],'image','mamage-api:old',/Unexpected image/],
     [api.metadata.ownerReferences[0],'uid','old',/stale Pod/],
     [api.status.containerStatuses[0],'ready',false,/stale Pod/],
@@ -257,6 +284,82 @@ test('reject mixed workloads, stale owners, missing or foreign endpoints and inv
   }
   data['get pods'].items.push({metadata:{name:'school-mamage-web-release-12345678'}});
   blocked(check,/Release guard present/);
+});
+
+test('database targets must come from envFrom in both template and running API', t => {
+  const {check,data} = fixture(t);
+  const template = data['get deployment school-mamage-api'].spec.template.spec;
+  const pod = data['get pods'].items[0].spec;
+  for (const [spec,name] of [[template,'DB_NAME'],[pod,'DB_HOST'],[pod,'DB_PORT']]) {
+    const env = spec.containers[0].env;
+    env.push({name,value:name==='DB_PORT' ? '3307' : 'other'});
+    blocked(check,/database override/);
+    env.pop();
+  }
+});
+
+test('use the recorded Helm revision for custom Web claims and never print values', t => {
+  const {check,data,state} = fixture(t);
+  const template = data['get deployment school-mamage-web'].spec.template.spec;
+  const pod = data['get pods'].items[1].spec;
+  state.values.persistence.webAssets.existingClaim = 'shared-assets';
+  blocked(check,/Web assets/);
+  for (const spec of [template,pod]) spec.volumes[1].persistentVolumeClaim.claimName = 'shared-assets';
+  assert.equal(check({stageId}),true);
+  for (const value of [null,'private-canary',{}]) {
+    state.values = value;
+    assert.throws(check,error => {
+      const stderr = String((error.cause || error).stderr);
+      assert.match(stderr,/Cannot verify Web asset claim/);
+      assert.doesNotMatch(stderr,/private-canary/);
+      return true;
+    });
+  }
+});
+
+test('terminal Pods do not count as replicas but cannot appear in endpoints', t => {
+  const {check,data} = fixture(t);
+  const pods = data['get pods'].items;
+  const old = structuredClone(pods[0]);
+  Object.assign(old.metadata,{name:'old',uid:'old'});
+  old.status = {phase:'Failed',reason:'Evicted'};
+  pods.push(old);
+  assert.equal(check(),true);
+  old.status = {phase:'Succeeded'};
+  assert.equal(check(),true);
+  const endpoints = data['get endpointslice api'].items[0].endpoints;
+  endpoints.push({...endpoints[0],targetRef:{name:'old',kind:'Pod',uid:'old'}});
+  blocked(check,/Unexpected endpoint/);
+  endpoints.pop();
+  old.status.phase = 'Pending';
+  blocked(check,/Unexpected Pod count/);
+});
+
+test('require one ready endpoint per Pod and Service address family, in either slice order', t => {
+  const {check,data} = fixture(t);
+  const service = data['get service school-mamage-api'].spec;
+  const status = data['get pods'].items[0].status;
+  status.podIPs = [{ip:status.podIP},{ip:'2001:db8::1'}];
+  const slices = data['get endpointslice api'].items;
+  slices[0].addressType = 'IPv4';
+  service.ipFamilies = ['IPv4'];
+  assert.equal(check(),true);
+  service.ipFamilies.push('IPv6');
+  blocked(check,/Missing ready endpoint/);
+  const v6 = structuredClone(slices[0]);
+  v6.addressType = 'IPv6';
+  v6.endpoints[0].addresses = [status.podIPs[1].ip];
+  slices.push(v6);
+  assert.equal(check({stageId}),true);
+  slices.reverse();
+  assert.equal(check(),true);
+  slices.push(v6);
+  blocked(check,/Unexpected endpoint/);
+  slices.pop();
+  v6.endpoints[0].addresses = ['2001:db8::2'];
+  blocked(check,/Unexpected endpoint/);
+  v6.endpoints[0].addresses = [status.podIP];
+  blocked(check,/Unexpected endpoint/);
 });
 
 test('a second replica must have its own ready endpoint and verified runtime image', t => {

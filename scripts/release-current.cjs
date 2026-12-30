@@ -28,6 +28,8 @@ function schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL, secre
 
 function verifyServing(receipt) {
   const { execFileSync } = require('node:child_process');
+  const { isIP } = require('node:net');
+  const familyOf = ip => 'IPv'+isIP(ip);
   const run = (file,args,encoding='utf8') => execFileSync(file,args,
     {encoding,stdio:'pipe',maxBuffer:32*1024**2,timeout:15000});
   const sudo = (...args) => run('sudo',['-n',...args]);
@@ -40,6 +42,14 @@ function verifyServing(receipt) {
   assert.ok(!pods.some(pod => /^school-mamage-(api|web)-release-/.test(pod.metadata.name)), 'Release guard present');
   const ownedBy = (object,kind,uid) => uid && object.metadata.ownerReferences?.some(owner =>
     owner.controller && owner.kind === kind && owner.uid === uid);
+  // Keep values local to this probe. Neither command errors nor JSON errors may echo them.
+  let webAssetsClaim;
+  try {
+    const {existingClaim} = JSON.parse(helm('get','values','school','-n','mamage',
+      '--revision',String(receipt.helmRevision),'--all','-o','json')).persistence.webAssets;
+    assert.ok(typeof existingClaim === 'string');
+    webAssetsClaim = existingClaim || 'school-mamage-webassets';
+  } catch { throw Error('Cannot verify Web asset claim'); }
 
   for (const component of ['api','web']) {
     const name = 'school-mamage-'+component;
@@ -72,15 +82,29 @@ function verifyServing(receipt) {
       if (component === 'web') {
         const init = spec.initContainers.find(c => c.name === 'retain-hashed-assets');
         assert.ok(init?.image === image && init.imagePullPolicy === 'Never','Unexpected Web asset image');
+        const mounted = (container,path,readOnly,subPath='') => {
+          const m = container.volumeMounts?.find(m => m.mountPath === path);
+          if (m && Boolean(m.readOnly) === readOnly && (m.subPath || '') === subPath && !m.subPathExpr) {
+            return spec.volumes?.find(v => v.name === m.name);
+          }
+        };
+        const config = mounted(app,'/etc/nginx/conf.d/default.conf',true,'nginx.conf')?.configMap;
+        assert.ok(config?.name === name && !config.items?.length,'Unexpected Web config mount');
+        const assets = mounted(app,'/var/cache/mamage-assets',true);
+        assert.ok(assets && assets === mounted(init,'/assets',false) &&
+          assets.persistentVolumeClaim?.claimName === webAssetsClaim && !assets.persistentVolumeClaim.readOnly,
+          'Unexpected Web assets mount');
         if (pod) verifyImage(pod,init.name,image);
       } else {
+        assert.ok(!app.env.some(e => ['DB_HOST','DB_PORT','DB_NAME'].includes(e.name)),'Unexpected API database override');
         assert.equal(app.env.find(e => e.name === 'MAMAGE_PUBLIC_URL')?.value,receipt.publicURL);
         assert.deepEqual(app.envFrom,[{configMapRef:{name:'school-mamage-config'}},{secretRef:{name:receipt.secretName}}]);
       }
       if (pod) verifyImage(pod,component,image);
     };
     verifyContainer(spec.template.spec);
-    const selected = pods.filter(pod => labels.every(([key,value]) => pod.metadata.labels?.[key] === value));
+    const selected = pods.filter(pod => !['Failed','Succeeded'].includes(pod.status?.phase) &&
+      labels.every(([key,value]) => pod.metadata.labels?.[key] === value));
     assert.equal(selected.length,spec.replicas,'Unexpected Pod count: '+name);
     const remaining = new Map();
     for (const pod of selected) {
@@ -90,17 +114,28 @@ function verifyServing(receipt) {
         pod.status.conditions.some(c => c.type === 'Ready' && c.status === 'True'), 'Unready or stale Pod: '+name);
       verifyContainer(pod.spec,pod);
       assert.ok(!remaining.has(pod.metadata.uid),'Duplicate Pod identity');
-      remaining.set(pod.metadata.uid,pod);
+      // Dual-stack Pods can also back single-stack Services. Require exactly the routed families.
+      const {podIP,podIPs = [{ip:podIP}]} = pod.status;
+      const ips = new Map();
+      for (const family of service.ipFamilies ?? [familyOf(podIP)]) {
+        const ip = podIPs.find(a => familyOf(a.ip) === family)?.ip;
+        assert.ok(isIP(ip) && !ips.has(family),'Missing or duplicate Pod address: '+name);
+        ips.set(family,ip);
+      }
+      assert.ok(ips.size && podIPs[0]?.ip === podIP,'Unexpected Pod addresses: '+name);
+      remaining.set(pod.metadata.uid,{name:pod.metadata.name,ips});
     }
     for (const slice of json('get','endpointslice','-l','kubernetes.io/service-name='+name).items) {
       assert.ok(slice.ports.some(port => port.name === 'http' && port.port === 8080 && (port.protocol || 'TCP') === 'TCP'),
         'Unexpected endpoint port: '+name);
       for (const {targetRef,addresses,conditions} of slice.endpoints) {
         const pod = remaining.get(targetRef?.uid);
-        assert.ok(pod && targetRef.kind === 'Pod' && targetRef.name === pod.metadata.name &&
+        const family = slice.addressType ?? familyOf(addresses[0]);
+        assert.ok(pod && targetRef.kind === 'Pod' && targetRef.name === pod.name &&
           conditions.ready === true && !conditions.terminating && conditions.serving !== false &&
-          addresses.length === 1 && addresses[0] === pod.status.podIP, 'Unexpected endpoint: '+name);
-        remaining.delete(targetRef.uid);
+          addresses.length === 1 && addresses[0] === pod.ips.get(family), 'Unexpected endpoint: '+name);
+        pod.ips.delete(family);
+        if (!pod.ips.size) remaining.delete(targetRef.uid);
       }
     }
     assert.equal(remaining.size,0,'Missing ready endpoint: '+name);
