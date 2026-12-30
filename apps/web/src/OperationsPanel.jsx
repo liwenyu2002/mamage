@@ -71,7 +71,7 @@ function LibraryTransferLog({ onDenied }) {
           <time className="operations-muted" dateTime={item.startedAt}>{time(item.startedAt)}</time></div>
         <div><span data-outcome={item.outcome}>{TRANSFER_OUTCOMES[item.outcome]}</span>
           {item.httpStatus != null && <span className="operations-muted"> · HTTP {item.httpStatus}</span>}
-          <div className="operations-muted">已发 {formatBytes(item.bytesSent)}{item.expectedBytes != null && <> / {formatBytes(item.expectedBytes)}</>}</div>
+          <div className="operations-muted">{item.outcome === 'completed' ? '已发' : '已处理'} {formatBytes(item.bytesSent)}{item.expectedBytes != null && <> / {formatBytes(item.expectedBytes)}</>}</div>
         </div>
         <details className="operations-muted"><summary>请求编号</summary><code>{item.requestId}</code></details>
       </li>)}</ul>}

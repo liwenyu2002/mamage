@@ -11,7 +11,8 @@ const dist = path.join(output, 'dist');
 const transferPath = '/api/operations/library-transfers';
 const transfers = [
   { outcome: 'completed', httpStatus: 200, bytesSent: 2048, expectedBytes: 2048 },
-  { outcome: 'interrupted', httpStatus: 200, bytesSent: 512, expectedBytes: 4096 },
+  // The meter can see the final chunk before the socket drops it.
+  { outcome: 'interrupted', httpStatus: 200, bytesSent: 11, expectedBytes: 11 },
   { outcome: 'denied', httpStatus: 403, bytesSent: 0, expectedBytes: null },
   { outcome: 'failed', httpStatus: 500, bytesSent: 0, expectedBytes: 1024 },
   { outcome: 'started', httpStatus: null, bytesSent: 0, expectedBytes: null, serviceName: 'LongServiceName'.repeat(6) },
@@ -36,7 +37,9 @@ async function verifyTransfers(page, panel, mock, width) {
   assert.equal(await first.locator('time').getAttribute('datetime'), transfers[0].startedAt);
   assert.deepEqual(await log.locator('[data-outcome]').allTextContents(), ['发送完成', '已中断', '已拒绝', '发送失败', '已开始']);
   assert.match(await first.innerText(), /发送完成.*HTTP 200/);
-  assert.ok((await log.innerText()).includes('已发 512 B / 4 KB'));
+  assert.ok((await first.innerText()).includes('已发 2 KB / 2 KB'));
+  assert.ok((await log.locator('li').nth(1).innerText()).includes('已处理 11 B / 11 B'));
+  assert.ok((await log.locator('li').nth(3).innerText()).includes('已处理 0 B / 1 KB'));
   assert.doesNotMatch(await log.getByRole('listitem').last().innerText(), /HTTP|0 B \//);
   await first.getByText('请求编号').click();
   await first.getByText(transfers[0].requestId).waitFor();
