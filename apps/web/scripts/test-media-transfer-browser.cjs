@@ -294,6 +294,24 @@ async function stepWithPhotoCheck(page, action, photoIds, draft) {
   assert.equal(await response.finished(), null);
 }
 
+for (const ids of [[], [303, 302]]) {
+  test(`从新闻稿直接编辑空白笔记，保留相册选图，仅交付来稿的 ${ids.length} 张配图`, async t => {
+    const target = { selectedPhotos: [testImage(301), testImage(302)], channelContent: {} };
+    const source = draftWith('press_release', ids.map(testImage));
+    source.channelContent.press_release.markdownText += ids.map(id => '\n\n![现场](PHOTO:' + id + ')').join('');
+    const page = await setup(t, { drafts: [[noteKey, target], [newsKey, source]] });
+    await page.goto(origin + '/function/news');
+    const dialog = await transfer(page, '小红书笔记', 'xiaohongshu', '取用新闻稿稿件', exampleTitle, exampleText);
+    await button(dialog, '直接编辑').click();
+    await dialog.waitFor({ state: 'hidden' });
+    await page.reload();
+    assert.equal(await textbox(page, '笔记正文').inputValue(), exampleText);
+    const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), noteKey);
+    assert.deepEqual(saved.selectedPhotos.map(photo => photo.id), [...new Set([301, 302, ...ids])]);
+    assert.deepEqual(saved.channelContent.xiaohongshu.extra.deliveryPhotoIds, ids);
+  });
+}
+
 test('目标平台恢复过其他渠道的结果，无图转稿不会借用旧图，撤销和重做一起还原选图', async t => {
   const original = draftWith('xiaohongshu', [testImage(302)]);
   original.channelContent.report_brief = { title: '另一份简报', markdownText: '独立内容' };

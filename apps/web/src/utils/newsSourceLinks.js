@@ -79,7 +79,18 @@ export function hasActivityMaterial(text, suffix) {
   return includesExcerpt(text, suffix.trim());
 }
 
-export function appendActivityMaterial(form, suffix, added) {
+// An intact selection can belong to both sources. The library may prefix its title.
+function samePublishedExcerpt(clip, ref, excerpt) {
+  return clip.kind === 'material' && ref.url && clip.url === ref.url &&
+    (clip.text === excerpt || (!clip.omitTitle && clip.text === clip.title + '\n\n' + excerpt));
+}
+
+export function sharedActivityText(form, clip) {
+  return references(form).some(ref => ref.excerpts?.some(text =>
+    samePublishedExcerpt(clip, ref, text) && uniqueExcerpt(form.sourceMaterial, text)));
+}
+
+export function appendActivityMaterial(form, suffix, added, clips = []) {
   const existing = form.sourceMaterial || '';
   const prior = new Map(references(form).map(ref => [keyOf(ref), ref]));
   for (const ref of added) {
@@ -90,6 +101,11 @@ export function appendActivityMaterial(form, suffix, added) {
   let addition = hasActivityMaterial(existing, suffix) ? '' : suffix;
   for (const ref of added) {
     const old = prior.get(keyOf(ref));
+    const selected = ref.excerpts?.[0];
+    if (added.length === 1 && ref.excerpts?.length === 1 &&
+        clips.some(clip => samePublishedExcerpt(clip, ref, selected)) && uniqueExcerpt(existing, selected)) {
+      addition = removeExcerpt(addition, selected);
+    }
     if (!old?.excerpts) continue;
     for (const excerpt of ref.excerpts || []) {
       if (old.excerpts.includes(excerpt) && includesExcerpt(existing, excerpt)) addition = removeExcerpt(addition, excerpt);
@@ -100,10 +116,11 @@ export function appendActivityMaterial(form, suffix, added) {
   return editSourceMaterial(form, material, added);
 }
 
-export function detachActivitySource(form, source) {
+export function detachActivitySource(form, source, clips = []) {
   const remaining = references(form).filter(ref => keyOf(ref) !== keyOf(source));
   const sharedLink = remaining.some(ref => ref.url === source.url);
-  const otherParagraphs = remaining.flatMap(ref => paragraphs(ref.excerpts));
+  const shared = source.excerpts?.filter(text => clips.some(clip => samePublishedExcerpt(clip, source, text)));
+  const otherParagraphs = remaining.flatMap(ref => paragraphs(ref.excerpts)).concat(paragraphs(shared));
   const unknownSources = remaining.some(ref => !ref.excerpts?.length);
   const removedParagraphs = new Set(paragraphs(source.excerpts));
   let sourceMaterial = form.sourceMaterial || '';

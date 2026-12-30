@@ -1,4 +1,5 @@
 import { appendExcerpt } from './newsExcerpt';
+import { sharedActivityText } from './newsSourceLinks.js';
 
 // This is a private clipping in the editor's draft. Only the chosen text goes
 // to the writer. Links, publication dates and tracking fields stay out of it.
@@ -32,7 +33,7 @@ export function addPublicationClip(draft, source, kind) {
   const before = draft[key] || '';
   // Compare restored drafts using the same line endings as stored publications.
   const lines = text => '\n' + text.replace(/\r\n?/g, '\n') + '\n';
-  if (lines(before).includes(lines(clip.text))) {
+  if (lines(before).includes(lines(clip.text)) || sharedActivityText(draft, clip)) {
     throw Error(kind === 'style' ? '文风范文中已有这段文字' : '写作材料中已有这段文字');
   }
   const value = appendExcerpt(before, clip.text);
@@ -45,7 +46,7 @@ export function addPublicationClip(draft, source, kind) {
 export function dropPublicationClip(draft, clip) {
   const key = field(clip.kind);
   const value = draft[key] || '';
-  const at = findFragment(value, clip.text);
+  const at = sharedActivityText(draft, clip) ? -1 : findFragment(value, clip.text);
   const end = at + clip.text.length;
   const remaining = draft.publicationClips.filter(item => item !== clip);
   // Preserve any line breaks the editor had typed before adding this excerpt.

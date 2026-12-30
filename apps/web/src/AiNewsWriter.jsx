@@ -933,7 +933,9 @@ const NewsWriter = ({ requestedDraft, activityIntent, incoming, onDismiss, onTra
     const incomingPhotos = mergeNewsPhotos([], draft.photos || []);
     const replacing = mode === 'edit' && fromIncoming;
     const localTextOnly = !fromIncoming && draft.localText && !incomingPhotos.length;
-    const merged = replacing ? incomingPhotos : localTextOnly ? selectedPhotos : mergeNewsPhotos(selectedPhotos, incomingPhotos);
+    // “直接编辑” fills an empty draft. Only “替换本稿” replaces its reference photos too.
+    const merged = replacing && hasManuscript ? incomingPhotos
+      : incomingPhotos.length ? mergeNewsPhotos(selectedPhotos, incomingPhotos) : selectedPhotos;
     if (incomingPhotos.some(p => !merged.some(item => item.id === p.id))) {
       Toast.warning(`超过 ${NEWS_PHOTO_LIMIT} 张，请先减少当前选图`);
       return false;
@@ -1100,7 +1102,8 @@ const NewsWriter = ({ requestedDraft, activityIntent, incoming, onDismiss, onTra
   const protectEdition = key => keepNewsEdition(channelContent[key], { standalone, published: publicationClips.length > 0 });
   const changeClip = (source, kind) => {
     if (!draftReady || isGenerating || revalidating || !canUseActivities) return '当前稿件暂时无法修改，请稍后再试';
-    const draft = { publicationClips, sourceMaterial: formValues.sourceMaterial, referenceArticle };
+    const draft = { publicationClips, referenceArticle, sourceMaterial: formValues.sourceMaterial,
+      activitySources: formValues.activitySources };
     const next = kind ? addPublicationClip(draft, source, kind) : dropPublicationClip(draft, source);
     if (kind === 'style') {
       const collected = referenceFindings(Array.isArray(formValues.monitorReferences) ? formValues.monitorReferences : []);
@@ -1133,7 +1136,7 @@ const NewsWriter = ({ requestedDraft, activityIntent, incoming, onDismiss, onTra
   };
   const appendActivity = (suffix, sources, photos = []) => {
     if (!draftReady || isGenerating || !canUseActivities) return false;
-    const next = appendActivityMaterial(formValues, suffix, sources);
+    const next = appendActivityMaterial(formValues, suffix, sources, publicationClips);
     if (!next) return '材料中已有这篇报道的其他版本，请先移除旧引用及摘录';
     if (next.sourceMaterial.length > MATERIAL_LIMIT) return false;
     const attached = new Set(selectedPhotos.map(getPhotoId).filter(Boolean));
@@ -1565,7 +1568,7 @@ const NewsWriter = ({ requestedDraft, activityIntent, incoming, onDismiss, onTra
                 '粘贴采访原话、议程或已核实的事实。已有导语可直接取用。'} />
                 <ActivityReferences sources={formValues.activitySources} disabled={isGenerating}
                   onDetach={source => {
-                    const { form: next, keptUncertain } = detachActivitySource(formValues, source);
+                    const { form: next, keptUncertain } = detachActivitySource(formValues, source, publicationClips);
                     setFormValues(next);
                     setInputError('');
                     setSourceFailure(prev => prev && next.activitySources ? { ...prev, sources: next.activitySources } : null);

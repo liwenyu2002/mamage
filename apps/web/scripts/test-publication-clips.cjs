@@ -167,7 +167,7 @@ test('单篇未改动的材料起稿时分离标题；手写内容、混合材�
   assert.equal(publicationManuscript(material, [{ title: post.title, text: material, kind: 'style' }]), null);
 });
 
-const { appendActivityMaterial, editSourceMaterial } = require('../src/utils/newsSourceLinks.js');
+const { appendActivityMaterial, detachActivitySource, editSourceMaterial } = require('../src/utils/newsSourceLinks.js');
 const { redactWechatActivityMaterial } = require('../src/utils/wechatRecoveryMaterial.js');
 const report = { eventId: 7, assetId: 18, version: 'a'.repeat(64), url: 'https://activity.test/18',
   excerpts: ['论坛报道\n\n公众号 · 会前预告', '存档原文\n撤回的安排。'] };
@@ -176,6 +176,27 @@ const activityForm = appendActivityMaterial({ sourceMaterial: '采访笔记' }, 
 const mixed = addPublicationClip(addPublicationClip(activityForm, post, 'material'), post, 'style');
 const local = { formValues: editSourceMaterial(activityForm, mixed.sourceMaterial + '\n\n追加的采访记录。'),
   publicationClips: mixed.publicationClips, referenceArticle: mixed.referenceArticle, interviewText: '单独记录的采访原话' };
+
+test('同址已发稿和活动选段共用一份原文，保留活动版本，移除任一出处不删另一份材料', () => {
+  const ref = { ...report, url: post.url, excerpts: [post.body] };
+  const excerpt = post.body + '\n\n' + post.url;
+  const published = addPublicationClip({}, post, 'material');
+  const clips = published.publicationClips;
+  const append = (form, source = ref) => appendActivityMaterial(form, excerpt, [source], clips);
+  const both = append(published);
+  assert.equal(both.sourceMaterial, material + '\n\n' + post.url);
+  assert.deepEqual(both.activitySources, [ref]);
+  assert.deepEqual(append(both), both);
+  assert.equal(append(both, { ...ref, version: 'b'.repeat(64) }), null);
+  assert.equal(detachActivitySource(both, ref, clips).form.sourceMaterial.trim(), material);
+  const edited = { ...both, sourceMaterial: both.sourceMaterial.replace(post.title, '改过的标题') };
+  assert.equal(detachActivitySource(edited, ref, clips).form.sourceMaterial.trim(), '改过的标题\n\n' + post.body);
+  assert.ok(dropPublicationClip(both, clips[0]).sourceMaterial.includes(excerpt));
+  const activity = appendActivityMaterial({}, excerpt, [ref]);
+  assert.throws(() => addPublicationClip(activity, post, 'material'), /已有/);
+  assert.ok(addPublicationClip(activity, { ...post, body: '另一段。' }, 'material').sourceMaterial.includes('另一段。'));
+  assert.ok(append({ sourceMaterial: '手动改过。' }).sourceMaterial.includes(excerpt));
+});
 
 test('撤回整段活动报道，只保留两侧手写记录、独立已发稿和文风，二次打开不丢材料', () => {
   const clean = redactWechatActivityMaterial(local);
