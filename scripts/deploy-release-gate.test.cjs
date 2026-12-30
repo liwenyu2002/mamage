@@ -24,7 +24,7 @@ function fixture(list, jobs = [verifyJob]) {
   let listings = 0;
   const options = {
     now: () => time,
-    wait: () => { time += 12000; },
+    wait: (ms = 12000) => { time += ms; },
     execute(command, args) {
       assert.equal(command, 'gh');
       calls.push(args);
@@ -71,17 +71,75 @@ test('an absent Verify trigger has a bounded discovery window and a failed run n
   assert.deepEqual(failed.calls.map(args => args[1]), ['list']);
 });
 
+test('a vanished main push gets a fresh discovery window, while a visible run can take longer', () => {
+  const running = { ...successfulRun, status: 'in_progress', conclusion: '' };
+  const unrelated = [{ ...successfulRun, event: 'pull_request' }, { ...successfulRun, headBranch: 'dev' },
+    { ...successfulRun, headSha: 'b'.repeat(40) }];
+  const lost = fixture(i => i <= 20 ? [running] : unrelated);
+  assert.throws(() => waitForCI(sha, lost.options), /No Verify main push run found/);
+  assert.equal(lost.options.now(), 20 * 12000 + 120000);
+  assert.ok(lost.calls.every(args => args[1] === 'list'));
+
+  const recovered = fixture(i => i < 20 ? [running] : i < 22 ? [] : [successfulRun]);
+  assert.equal(waitForCI(sha, recovered.options), 123);
+  assert.equal(recovered.options.now(), 22 * 12000);
+});
+
+test('slow list attempts and retry delays share the discovery deadline', () => {
+  const { options } = fixture(() => []);
+  const timeouts = [];
+  options.execute = (file, args, { timeout }) => {
+    timeouts.push(timeout);
+    options.wait(timeout - 1);
+    throw Error('HTTP 503: unavailable');
+  };
+  assert.throws(() => waitForCI(sha, options), /HTTP 503/);
+  assert.equal(options.now(), 119999);
+  assert.deepEqual(timeouts, [60000, 58001]);
+});
+
+test('a Verify proof arriving past the overall deadline cannot start a release', () => {
+  const lastPoll = 60 * 60000 / 12000 - 1;
+  const { options } = fixture(i => [i < lastPoll
+    ? { ...successfulRun, status: 'in_progress', conclusion: '' } : successfulRun]);
+  const { execute } = options;
+  let proofTimeout;
+  options.execute = (file, args, { timeout }) => {
+    if (args[1] === 'view') {
+      proofTimeout = timeout;
+      options.wait(12001);
+    }
+    return execute(file, args);
+  };
+  assert.throws(() => waitForCI(sha, options), /CI timeout/);
+  assert.equal(proofTimeout, 12000);
+});
+
 test('intermittent GitHub reads retry only the failed request and retain the same commit evidence', () => {
   const {options, calls} = fixture(()=>[successfulRun]);
   const {execute} = options;
   let attempts = 0;
   options.execute = (file,args) => {
-    if (args[1] === 'view' && ++attempts <= 2) throw Object.assign(Error('timeout'),{code:'ETIMEDOUT'});
+    if (args[1] === 'view' && ++attempts <= 2) {
+      options.wait(60000);
+      throw Object.assign(Error('spawnSync gh ETIMEDOUT'), { code: 'ETIMEDOUT', signal: attempts === 1 ? 'SIGTERM' : null });
+    }
     return execute(file,args);
   };
   assert.equal(waitForCI(sha,options),123);
   assert.equal(attempts,3);
+  assert.equal(options.now(), 2 * 60000 + 2000 + 4000);
   assert.deepEqual(calls.map(a=>a[1]),['list','view']);
+});
+
+test('external signals still interrupt a transient read immediately', () => {
+  for (const signal of ['SIGINT', 'SIGTERM']) {
+    const { options } = fixture(() => []);
+    const error = Object.assign(Error('connection reset'), { signal });
+    options.execute = () => { throw error; };
+    assert.throws(() => waitForCI(sha, options), error);
+    assert.equal(options.now(), 0);
+  }
 });
 
 test('non-transient errors stop immediately and persistent transport failures are bounded', () => {

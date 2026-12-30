@@ -92,14 +92,18 @@ function pause(ms = 12000) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,ms);
 }
 
-function githubRead(operation, wait = pause) {
+function githubRead(operation, wait = pause, remaining = () => Infinity) {
   for (let attempt = 0; ; attempt++) {
     try { return operation(); }
     catch (error) {
       const transient = /ETIMEDOUT|ECONNRESET|EAI_AGAIN|TLS handshake timeout|connection reset|HTTP 50[0234]\b/i;
-      if (attempt >= 2 || error.signal || !transient.test([error.code,error.message,error.stderr].join(' '))) throw error;
+      // execFileSync reports its own timeout as both ETIMEDOUT and SIGTERM.
+      const timedOut = error.code === 'ETIMEDOUT' && error.signal === 'SIGTERM';
+      const delay = 2000 * (attempt + 1);
+      if (attempt >= 2 || (error.signal && !timedOut) || remaining() <= delay ||
+          !transient.test([error.code,error.message,error.stderr].join(' '))) throw error;
       console.log('GitHub 暂时不可用，重试读取 (' + (attempt + 1) + '/2)');
-      wait(2000 * (attempt + 1));
+      wait(delay);
     }
   }
 }
@@ -110,20 +114,33 @@ function waitForCI(sha, {
   wait = pause
 } = {}) {
   const started = now();
-  const discoveryDeadline = started + 2 * 60000;
+  const discoveryMs = 2 * 60000;
   const deadline = started + 60 * 60000;
-  let foundRun = false;
+  let until = started + discoveryMs;
+  const remaining = () => until - now();
+  function requireTime() {
+    const ms = remaining();
+    if (ms > 0) return ms;
+    if (until === deadline) throw Error('CI timeout; no release started');
+    throw Error('No Verify main push run found for ' + sha + '. Check the workflow trigger before retrying.');
+  }
+  function read(args) {
+    const response = githubRead(() => execute('gh', args, {
+      encoding: 'utf8', timeout: Math.min(60000, requireTime())
+    }), wait, remaining);
+    const result = JSON.parse(response);
+    requireTime(); // A synchronous child may return after its timeout.
+    return result;
+  }
   console.log('Waiting for Verify on main '+sha);
-  while (now() < deadline) {
-    const raw = githubRead(()=>execute('gh',['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
-      '--event','push','--commit',sha,'--json','databaseId,headSha,headBranch,event,status,conclusion'],
-    {encoding:'utf8', timeout:60000}),wait);
-    const runs = JSON.parse(raw);
+  while (true) {
+    const runs = read(['run','list','-R',repository,'--workflow','ci.yml','--branch','main',
+      '--event','push','--commit',sha,'--json','databaseId,headSha,headBranch,event,status,conclusion']);
     const runId = verifiedRun(runs, sha);
     if (runId) {
-      const proof = githubRead(()=>execute('gh', ['run', 'view', String(runId), '-R', repository, '--json', 'jobs'],
-        {encoding:'utf8', timeout:60000}),wait);
-      const job = JSON.parse(proof).jobs?.find(job => job.name === 'verify');
+      until = deadline;
+      const proof = read(['run', 'view', String(runId), '-R', repository, '--json', 'jobs']);
+      const job = proof.jobs?.find(job => job.name === 'verify');
       if (job?.status !== 'completed' || job.conclusion !== 'success' ||
           !job.steps?.some(step => step.name === releaseProofStep && step.status === 'completed' && step.conclusion === 'success')) {
         throw Error('Verify run ' + runId + ' lacks successful release container compatibility evidence. ' +
@@ -131,13 +148,12 @@ function waitForCI(sha, {
       }
       return runId;
     }
-    foundRun ||= runs.some(run => run.headSha === sha && run.headBranch === 'main' && run.event === 'push');
-    if (!foundRun && now() >= discoveryDeadline) {
-      throw Error('No Verify main push run found for ' + sha + '. Check the workflow trigger before retrying.');
+    // A vanished run must not keep us polling for the entire hour.
+    if (runs.some(run => run.headSha === sha && run.headBranch === 'main' && run.event === 'push')) {
+      until = Math.min(deadline, now() + discoveryMs);
     }
-    wait();
+    wait(Math.min(12000, requireTime()));
   }
-  throw Error('CI timeout; no release started');
 }
 
 function webArtifact(sha, runId) {
