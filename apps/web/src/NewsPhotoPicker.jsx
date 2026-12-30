@@ -1,7 +1,7 @@
 import React from 'react';
-import { GripVertical, Image as ImageIcon, Maximize2 } from 'lucide-react';
+import { GripVertical, Maximize2 } from 'lucide-react';
 import { Modal, Button, Input, SegmentedControl } from './ui';
-import { IconChevronLeft, IconChevronRight, IconClose } from './ui/icons';
+import { IconChevronLeft, IconChevronRight, IconClose, IconSimilarStack } from './ui/icons';
 import PhotoImage from './PhotoImage';
 import useAlbumPages from './useAlbumPages';
 import usePagedItems from './usePagedItems';
@@ -25,7 +25,7 @@ function thumbnailUrl(thumb, original) {
 function PickerThumbnail({ photo, alt = '' }) {
   const src = thumbnailUrl(photo.thumbUrl, photo.url);
   return src ? <img src={src} alt={alt} loading="lazy" decoding="async" draggable={false} />
-    : <span className="news-picker-thumb-placeholder" aria-hidden="true"><ImageIcon /></span>;
+    : <span className="news-picker-thumb-placeholder" aria-hidden="true"><IconSimilarStack /></span>;
 }
 
 async function loadStationPage(photos, page, workspaceId, signal) {
@@ -35,12 +35,16 @@ async function loadStationPage(photos, page, workspaceId, signal) {
   return { list, hasMore: start + batch.length < photos.length };
 }
 
+function albumLabel(album) {
+  return album.projectName || album.name || album.title || '未命名相册';
+}
+
 function AlbumTile({ album, onOpen }) {
   const cover = thumbnailUrl(album.coverThumbUrl, album.coverUrl || album.cover);
   return <button type="button" className="news-picker-album" onClick={() => onOpen(album)}>
     {cover ? <img src={cover} alt="" loading="lazy" decoding="async" />
       : <span className="news-picker-album-placeholder" aria-hidden="true" />}
-    <strong>{album.projectName || album.name || album.title || '未命名相册'}</strong>
+    <strong>{albumLabel(album)}</strong>
     <small>{album.photoCount ?? album.count ?? 0} 张</small>
   </button>;
 }
@@ -446,7 +450,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
         {album && <div className="news-picker-path">
           <Button icon={<IconChevronLeft />} size="small" theme="borderless" aria-label={single ? '返回相册列表' : undefined}
             onClick={() => openAlbum(null)}>相册</Button>
-          <strong>{album.projectName || album.name || album.title}</strong>
+          <strong>{albumLabel(album)}</strong>
           {!single && <Button size="small" theme="borderless" disabled={busy || !visibleRows.length} onClick={selectVisible}>选择本页</Button>}
         </div>}
         {showFilter && <div className="news-picker-timeline">
