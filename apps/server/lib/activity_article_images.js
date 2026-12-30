@@ -4,14 +4,16 @@ const { createHash } = require('node:crypto');
 const { withTransaction } = require('./db_transaction');
 const { normalizeUrl } = require('./activity_values');
 const { openPublicHttps } = require('./public_remote_fetch');
-const { fetchWebContent } = require('./activity_article_content');
-const { signature } = require('./activity_article_archive');
+const { fetchWebContent, wechatContent } = require('./activity_article_content');
+const { fetchWechatArticleHtml } = require('./wechat_article_source');
+const { parseWechatEdition } = require('./activity_wechat_edition');
+const { loadArchives, signature } = require('./activity_article_archive');
 const { hash } = require('./wechat_monitor_content');
 const { downloadIllustration, wechatImageUrl } = require('./activity_article_photos');
 const { isRestricted } = require('./activity_web_backoff');
 const { downloadWebImage } = require('./activity_web_source');
 const { mapConcurrent } = require('./editor_shared/mapConcurrent.mjs');
-const { lockArchiveCapture, archivedImageInventory, insertArchivedImages } = require('./queries/activity_assets');
+const { linkedArticles, lockArchiveCapture, archivedImageInventory, insertArchivedImages } = require('./queries/activity_assets');
 
 function downloadSource(url, signal) {
   const host = new URL(url).hostname;
@@ -144,14 +146,43 @@ function archiveImageResult(article, reason = 'incomplete') {
   return { saved, missing, reason: pending.length ? reason : 'limit', retryable };
 }
 
-// Read only the publisher and addresses in the approved copy. Never reuse a mutable URL cache.
-function createArchiveCapture({
-  verify = (article, signal) => fetchWebContent(article, (url, options) => openPublicHttps(url, {
+// The retry already reads the linked edition. Keep its date and verified publisher
+// locally; neither the retry payload nor a URL alone can establish the publisher.
+async function loadArchiveRetry(db, ctx, eventId, assetId) {
+  const rows = await linkedArticles(db, ctx.scope, [eventId], assetId);
+  await loadArchives(db, ctx, rows, { capture: true, persist: false });
+  const row = rows[0], copy = row?.capture;
+  if (!copy || copy.unverified || !row.publishedAt || !copy.url.startsWith('https://mp.weixin.qq.com/s')) return copy;
+  const report = ctx.reports?.get(copy.url);
+  let publisher = row.publisher;
+  if (!publisher && !row.revisionId && !row.webId && report?.publisher && !report.partial &&
+      report.url === copy.url && report.title === copy.title && report.publishedAt === row.publishedAt &&
+      Array.isArray(report.blocks) && signature(report.blocks) === signature(copy.blocks)) publisher = report.publisher;
+  return publisher ? { ...copy, publisher, publishedAt: row.publishedAt } : copy;
+}
+
+async function verifySource(article, signal, open) {
+  const read = (url, options) => open(url, {
     ...options, signal, validateUrl: next => {
       if (new URL(normalizeUrl(next.href)).search !== next.search) throw Error('INVALID_ARCHIVE_SOURCE');
       return options.validateUrl?.(next);
     },
-  })),
+  });
+  if (!article.publisher || !article.publishedAt || !article.url.startsWith('https://mp.weixin.qq.com/s')) {
+    return fetchWebContent(article, read);
+  }
+  const { html, finalUrl } = await fetchWechatArticleHtml(article.url, { open: read });
+  if (finalUrl !== article.url) return null;
+  // Neither parser may discard a changed caption, photo or repeated position.
+  const original = wechatContent(article, html);
+  if (!original || signature(original.blocks) !== signature(article.blocks)) return original;
+  const edition = parseWechatEdition(article, html);
+  return edition.publisher === article.publisher ? edition : null;
+}
+
+// Read only the publisher and addresses in the approved copy. Never reuse a mutable URL cache.
+function createArchiveCapture({
+  open = openPublicHttps, verify = (article, signal) => verifySource(article, signal, open),
   wechat = false, download = wechat ? downloadWechatImage : downloadSource,
   isActive = () => true, stopSignal,
   external = archiveStorage.enabled, storage,
@@ -234,5 +265,5 @@ function createArchiveCapture({
   };
 }
 
-module.exports = { archiveImagePlan, archiveImageResult, encodeArchiveImage: encode, createArchiveCapture,
+module.exports = { archiveImagePlan, archiveImageResult, loadArchiveRetry, encodeArchiveImage: encode, createArchiveCapture,
   captureArchiveImages: createArchiveCapture() };

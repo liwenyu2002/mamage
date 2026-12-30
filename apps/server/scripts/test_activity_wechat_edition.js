@@ -21,6 +21,52 @@ const images = edition => edition.blocks.filter(b => b.type === 'image').map(b =
 const parse = body => parseWechatEdition(article, page(body));
 const range = n => Array.from({ length: n }, (_, i) => i + 1);
 
+test('已审批的补图重试只读一次原文，装饰图不能遮挡同版正文，异版和非法正文图仍拒绝', async () => {
+  const { Readable } = require('node:stream');
+  const { createArchiveCapture, loadArchiveRetry } = require('../lib/activity_article_images');
+  const url = 'https://mp.weixin.qq.com/s/fixture';
+  const ornament = '<img data-src="https://mmecoa.qpic.cn/sz_mmecoa_png/ornament/640" width="24" height="32">';
+  const html = page(text + ornament + img(photo(1)) + img(photo(2)) + img(photo(1)));
+  const edition = parseWechatEdition({ ...article, url }, html);
+  const scope = '10:20', reports = new Map([[url, edition]]);
+  async function check(source, { date = article.publishedAt, catalog = reports, partial = 0, blocks = edition.blocks, finalUrl = url } = {}) {
+    let queries = 0, reads = 0;
+    const downloads = [];
+    const db = { async query(sql) {
+      assert.match(sql, /^SELECT/);
+      queries++;
+      return sql.includes('a.channel') ? [[{ id: 1, eventId: 2, url, title: article.title, publishedAt: date }]]
+        : [[{ id: 1, blocks, partial, imageKeys: [hash(photo(1))] }]];
+    } };
+    const copy = await loadArchiveRetry(db, { scope, reports: catalog }, 2, 1);
+    assert.equal(queries, 2);
+    const capture = createArchiveCapture({
+      open: async (target, options) => {
+        reads++;
+        assert.equal(target, url);
+        options.validateUrl(new URL(target));
+        return { url: finalUrl, response: Object.assign(Readable.from([Buffer.from(source)]), { statusCode: 200 }) };
+      },
+      download: async address => { downloads.push(address); throw Error('offline'); },
+    });
+    const result = await capture(null, scope, { ...copy, eventId: 2, approvalId: 3 });
+    assert.equal(reads, partial ? 0 : 1);
+    return { downloads, result };
+  }
+  const good = await check(html);
+  assert.deepEqual(good.downloads, [photo(2)]);
+  assert.equal(good.result.saved, 1);
+  for (const source of [html.replace(publisher, '另一校报'), html.replace('4月2日', '4月3日'),
+    html.replace('24" height="32', '1080" height="720'), html.replace(intro, intro + '改文'),
+    html.replace(photo(2), photo(3)), '<title>安全验证</title>' + html]) {
+    assert.deepEqual((await check(source)).downloads, []);
+  }
+  for (const options of [{ catalog: new Map() }, { date: null }, { date: '2024-04-03' },
+    { partial: 1 }, { finalUrl: url + '-other' }, { blocks: [{ type: 'paragraph', text: '独立校订' }, ...edition.blocks.slice(1)] }]) {
+    assert.deepEqual((await check(html, options)).downloads, []);
+  }
+});
+
 test('同步核对长链接账号、标题和北京时间，输出经原有阅读器校验的有序图文', () => {
   const stamp = Date.parse('2024-04-01T16:01:00Z') / 1000;
   const html = page(text + img(photo(1)) + '<p>现场记录</p>').replace('2024年4月2日', '') +
