@@ -6,6 +6,7 @@ const { test } = require('node:test');
 const root = path.resolve(__dirname, '..');
 const { chromium } = createRequire(path.join(root, '../server/package.json'))('playwright');
 const origin = 'http://wechat-photo-permissions.fixture';
+const actionTimeout = 6500;
 const pixel = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==', 'base64');
 const photo = (id, fresh = false) => ({ id, projectId: 33, description: `照片 ${id}`,
   url: `/fixture/${fresh ? 'fresh' : 'old'}-${id}.png`, thumbUrl: `/fixture/thumb-${id}.png` });
@@ -58,14 +59,31 @@ const deferred = () => {
   return { promise, resolve };
 };
 
+// Playwright's action timeout does not cover promises controlled by the fixture.
+async function waitForCheck(check, phase) {
+  let timer;
+  try {
+    await Promise.race([
+      check[phase].promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`station-items photo ${check.id}: timed out waiting for ${phase}`)), actionTimeout);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或过时的回包不落稿', { timeout: 30000 }, async t => {
+  const start = Date.now();
+  const checkpoint = name => t.diagnostic(`${name} +${Date.now() - start}ms`);
   const app = await bundle();
-  // SwiftShader can stall compositing before the canvas is actionable on CI.
-  // Keep WebGL and real pointer input, but composite the page in software.
-  const browser = await chromium.launch({ args: process.env.CI ? ['--disable-gpu-compositing'] : [] });
+  // Software compositing alone still runs the glass shaders on SwiftShader.
+  // Use the app's CSS glass fallback for this CI workflow, keeping the real editor and input.
+  const browser = await chromium.launch({ args: process.env.CI ? ['--disable-gpu-compositing', '--disable-webgl'] : [] });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 950 }, reducedMotion: 'reduce' });
-  page.setDefaultTimeout(6500);
+  page.setDefaultTimeout(actionTimeout);
   const errors = [], requests = [], foreign = [], writes = [];
   const readable = new Set([51, 52, 53]);
   let delay;
@@ -134,12 +152,14 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
 
   await page.goto(origin);
   await canvas.locator('[data-cve-uid="text"]').waitFor();
+  checkpoint('正文画布就绪');
   await openAlbum(sidebar);
   const stale = button(sidebar, '照片 53');
   await stale.waitFor();
   readable.delete(53);
   await reject(() => stale.click());
   assert.deepEqual(await photoIds(), [11, 12]);
+  checkpoint('侧栏撤权');
 
   await replace('first');
   await openAlbum(picker);
@@ -155,7 +175,7 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
   const held = { id: 51, started: deferred(), release: deferred(), finished: deferred() };
   delay = held;
   await button(picker, '照片 51').click();
-  await held.started.promise;
+  await waitForCheck(held, 'started');
   await page.keyboard.press('Escape');
   await picker.waitFor({ state: 'hidden' });
 
@@ -165,8 +185,9 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
   await expectPhoto('second', 52);
   await picker.waitFor({ state: 'hidden' });
   held.release.resolve();
-  await held.finished.promise;
+  await waitForCheck(held, 'finished');
   assert.deepEqual(await photoIds(), [11, 52]);
+  checkpoint('相册、AI 搜图及旧回包');
 
   // Exercise the real pointer drop, including suppressing the source click.
   const drag = async () => {
@@ -176,7 +197,9 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
     assert.ok(source && target);
     await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2);
     await page.mouse.down();
-    await page.mouse.move(target.x + target.width / 2, target.y + 2, { steps: 12 });
+    // Cross the drag threshold, then land on the block. Each move waits on the renderer.
+    await page.mouse.move(target.x + target.width / 2, target.y + 2, { steps: 2 });
+    await page.locator('.wxc-drag-ghost').waitFor();
     await page.mouse.up();
   };
   await reject(drag);
@@ -189,12 +212,13 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
   const heldDrop = { id: 53, started: deferred(), release: deferred(), finished: deferred() };
   delay = heldDrop;
   await drag();
-  await heldDrop.started.promise;
+  await waitForCheck(heldDrop, 'started');
   await canvas.locator('[data-cve-uid="text"] [contenteditable="true"]').fill('画布在拖放核对期间继续编辑。');
   heldDrop.release.resolve();
-  await heldDrop.finished.promise;
+  await waitForCheck(heldDrop, 'finished');
   await page.getByRole('alert').getByText('画布已变化，请重新选择照片和位置').waitFor();
   assert.deepEqual(await photoIds(), [53, 11, 52]);
+  checkpoint('拖放及编辑期间的回包');
 
   await sidebar.getByRole('tab', { name: '模板', exact: true }).click();
   await button(sidebar, '为 1 张占位图配图').click();
@@ -208,6 +232,7 @@ test('公众号真实画布先核对相册、AI 搜图及拖放，已撤权或�
   await button(fill, '替换 1 张占位图').click();
   await expectPhoto('spot', 51);
   await fill.waitFor({ state: 'hidden' });
+  checkpoint('占位图替换');
   assert.deepEqual(requests.map(item => item.ids), [[53], [53], [51], [51], [52], [53], [53], [53], [51], [51]]);
   assert.ok(requests.every(item => item.unit === '21' && item.auth === 'Bearer photo-confirmation-fixture'));
   assert.deepEqual(errors, []);
