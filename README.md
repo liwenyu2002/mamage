@@ -10,6 +10,8 @@ MaMage 将照片、视频、人物档案与编辑工具连接起来，服务校�
 
 ## 学校生产发布
 
+用 `npm run release:status` 只读查看线上版本、服务就绪情况和报道补图进度。
+
 在当前分支提交改动后执行 `npm run release:prod`。脚本自动快进主线、推送双仓库、等待 CI、发布并验收。用 `npm run release:preview` 离线查看待发提交，不会推送或连接服务器。未提交草稿、断线重试和维护窗口见[生产发布说明](docs/deployment.md)。
 
 ## 核心功能
