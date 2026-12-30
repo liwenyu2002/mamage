@@ -559,6 +559,45 @@ test('a later station read can show newly granted photos without restoring a rev
   assert.deepEqual(await order(), []);
 });
 
+test('fresh album pages show every reauthorized photo explicitly selected in the station', async t => {
+  let readable = false;
+  const { page, dialog, pick, order, stationReads, photoPages } = await fixture(t, {}, ids =>
+    readable ? ids.map(id => picture(id, 3)) : []);
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  const first = Array.from({ length: 30 }, (_, i) => 200 - i);
+  const station = [...first.slice(0, 29), 160];
+  await page.evaluate(rows => window.addStationPhotos(rows), station.map(id => picture(id, 3)));
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await button('选择本页').click();
+  assert.deepEqual(await order(), first);
+  await button('使用所选照片').click();
+  await dialog.getByRole('alert').getByText(/已不可用/).waitFor();
+  assert.deepEqual(await order(), []);
+
+  readable = true;
+  await button('中转站').click();
+  await dialog.getByRole('combobox', { name: '来源相册' }).selectOption('3');
+  assert.deepEqual(await order(), [], '重新授权不能自动恢复选择');
+  await button('选择本相册').click();
+  assert.equal(await pick(160).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(stationReads.map(read => read.ids), [first, station]);
+  const chosen = await order();
+
+  await button('相册').click();
+  await dialog.getByRole('button', { name: /长相册/ }).click();
+  await button('加载更多').click();
+  await pick(160).waitFor();
+  assert.deepEqual(photoPages.map(([id, cursor]) => [id, cursor]), [['3', ''], ['3', ''], ['3', '161']]);
+  assert.deepEqual(await order(), chosen);
+  const pressed = await dialog.locator('.news-picker-photo[aria-pressed="true"]')
+    .evaluateAll(nodes => nodes.map(node => Number(node.ariaLabel.split(' ').pop())));
+  assert.deepEqual(pressed, chosen, '同一相册两页均已重新返回，所有手动选中的照片都应可在相册取消');
+  await pick(200).click();
+  assert.equal(await pick(200).getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(await order(), chosen.slice(1));
+  assert.equal(await pick(171).count(), 0, '未重新授权的原选择不可恢复');
+});
+
 test('a late station confirmation cannot close the picker after switching sources', async t => {
   const settle = Promise.withResolvers();
   t.after(settle.resolve);

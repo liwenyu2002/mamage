@@ -316,15 +316,15 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
     }
     if (!controller.signal.aborted) onChecked(current);
   };
-  const retryMaterials = () => checkPhotos(materials, current => {
-    if (!current.length) {
-      setConfirmNotice('重新核验后仍无可用配图，请从相册选图。');
-      return;
-    }
+  const restorePhotos = current => {
     // Restore only freshly authorized records. Picking and confirming remain separate.
     const restored = new Map(current.map(photo => [photo.id, photo]));
     setMaterials(previous => previous.map(photo => restored.get(photo.id) || photo));
     setUnavailableIds(previous => previous.filter(id => !restored.has(id)));
+  };
+  const retryMaterials = () => checkPhotos(materials, current => {
+    if (current.length) restorePhotos(current);
+    else setConfirmNotice('重新核验后仍无可用配图，请从相册选图。');
   }, '暂时无法核验本稿配图，请重试。');
   const finishConfirmation = current => {
     const checked = new Map(current.map(photo => [photo.id, photo]));
@@ -440,6 +440,9 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
                 const next = getTransferAll().filter(photo => parseRecordId(photo.id) && getMediaKind(photo) !== 'video');
                 if (station && next.length === stationPhotos.length && next.every((photo, i) => photo === stationPhotos[i])) return;
                 setStationPhotos(next);
+              } else if (station && unavailableIds.length) {
+                // Only explicitly reselected station rows can lift a previous revocation.
+                restorePhotos(selected.filter(photo => unavailableIds.includes(photo.id)));
               }
               if (confirming) resetConfirmation();
               setSource(value);
