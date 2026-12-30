@@ -32,7 +32,8 @@
 
 @media (max-width: 900px) {
   .media-studio-station-slot { flex-basis: 44px; }
-  .media-studio-station-slot .is-studio-nav .station-trigger { width: 44px; height: 40px; padding: 0; }
+  /* The desktop label can still be mounted when the viewport first narrows. */
+  .media-studio-station-slot .is-studio-nav .station-trigger { width: 44px; min-width: max-content; height: 40px; padding: 0; }
   .media-studio-station-slot .is-studio-nav .station-trigger svg { width: 19px; height: 19px; }
   .media-studio-station-slot .is-studio-nav .station-count {
     min-width: 16px; height: 16px; padding-inline: 3px; font-size: 10px;
