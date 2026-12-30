@@ -15,8 +15,8 @@ function subscribeToAppearance(update) {
   return () => window.removeEventListener(GLASS_APPEARANCE_EVENT, update);
 }
 
-export default function OverlayGlass() {
+export default function OverlayGlass({ softwarePixelRatio }) {
   const blur = React.useSyncExternalStore(subscribeToAppearance, () => readGlassAppearance().blur, () => DEFAULT_GLASS_BLUR);
   if (typeof document === 'undefined' || document.documentElement.dataset.glassFallback === 'true') return null;
-  return <GlassLayer material="clear" tint={0.9} blur={blur} optics={optics} swell={false} pull={false} />;
+  return <GlassLayer material="clear" tint={0.9} blur={blur} optics={optics} swell={false} pull={false} softwarePixelRatio={softwarePixelRatio} />;
 }

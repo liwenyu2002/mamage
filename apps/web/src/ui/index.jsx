@@ -521,7 +521,8 @@ const Typography = { Text, Title };
 
 function ModalOverlay({ className, children }) {
   return <div className={cx(className, 'mamage-overlay-glass')} data-glass="readable" data-glass-host="">
-    <OverlayGlass />
+    {/* Large modal backdrops can otherwise block input during software rendering. */}
+    <OverlayGlass softwarePixelRatio={0.5} />
     {children}
   </div>;
 }

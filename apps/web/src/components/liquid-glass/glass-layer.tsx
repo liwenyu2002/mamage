@@ -204,6 +204,8 @@ export type GlassLayerProps = {
   trigger?: string
   /** Turn the glass off and keep the host's CSS look. */
   disabled?: boolean
+  /** Limit the glass bitmap resolution on software WebGL renderers only. */
+  softwarePixelRatio?: number
   /** Swell on hover and grow when pressed (default). `false` keeps the glass still under the pointer. */
   swell?: boolean
   /**
@@ -538,6 +540,7 @@ export function GlassLayer({
   except,
   trigger,
   disabled = false,
+  softwarePixelRatio,
   swell = true,
   pulse,
   pulseHold,
@@ -704,6 +707,7 @@ export function GlassLayer({
     const maxScale = () => 1 + (2 * MAX_GROW_PX) / Math.max(w, 1)
     const view: GlassView = {
       canvas,
+      softwarePixelRatio,
       ctx,
       dirty: true,
       visible: false,
@@ -1310,7 +1314,7 @@ export function GlassLayer({
       nodRef.current = null
       unlit()
     }
-  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull])
+  }, [material, backdrop, live, roomX, roomY, fixedWidth, except, trigger, disabled, swell, pull, softwarePixelRatio])
 
   return (
     <>
