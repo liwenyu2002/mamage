@@ -462,6 +462,28 @@ test('release paths are checked before transfer without provisioning or changing
   assert.equal(require('../package.json').scripts['release:plan-failed'], 'node scripts/release-admin.cjs plan-failed');
 });
 
+test('release source keeps the pinned server and build inputs without resending the Web tree or design prototypes', t => {
+  const { releaseSourceArchive } = require('./deploy-kubernetes.cjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mamage-source-'));
+  t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+  const git = (...args) => execFileSync('git', args, {cwd:root, encoding:'utf8'}).trim();
+  git('init', '-q');
+  const keep = ['.dockerignore', 'apps/server/app.js', 'apps/server/scripts/migrations/upgrade.sql',
+    'scripts/deploy-kubernetes-remote.cjs', 'deploy/helm/mamage/Chart.yaml', 'deploy/docker/Dockerfile.web.release',
+    'docs/integrations/library/openapi.yaml', 'apps/webhooks/index.js'];
+  for (const name of [...keep, 'apps/web/src/App.jsx', 'apps/web/package.json', 'docs/prototypes/design.png']) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), {recursive:true});
+    fs.writeFileSync(path.join(root, name), 'committed');
+  }
+  git('add', '-f', '.');
+  const tree = git('write-tree');
+  fs.writeFileSync(path.join(root, 'apps/server/app.js'), 'uncommitted');
+  const input = releaseSourceArchive(root, tree);
+  const tar = (...args) => execFileSync('tar', args, {input, encoding:'utf8'});
+  assert.deepEqual(tar('-tf', '-').trim().split('\n').filter(name => !name.endsWith('/')).sort(), keep.sort());
+  assert.equal(tar('-xOf', '-', 'apps/server/app.js'), 'committed');
+});
+
 test('upload failures record verified remnants before any build and check peak space before transfer', async t => {
   const { uploadReleaseStage } = require('./deploy-kubernetes.cjs');
   const { uploadBudget } = require('./release-build-budget.cjs');

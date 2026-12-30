@@ -185,12 +185,19 @@ function uploadReleaseStage(ssh, {stageId, archive, web, values, budget}) {
     // Keep both parents private, but allow non-root Docker build steps to read
     // the source after COPY. The storage budget still uses uncompressed bytes.
     ssh(`set -eu; umask 022; ${location}; tar --no-same-owner --no-same-permissions -xzf - -C "$source"`,
-      require('node:zlib').gzipSync(archive, {level:3}));
+      require('node:zlib').gzipSync(archive, {level:9}));
     ssh(`set -eu; umask 077; ${location}; cd "$source"; cat > web.tar.gz; echo '${web.hash}  web.tar.gz' | sha256sum -c -; mkdir release-web; tar -xzf web.tar.gz -C release-web --no-same-owner; chmod -R a+rX release-web; test -s release-web/index.html; rm web.tar.gz`,web.bytes);
     if (values) ssh(`set -eu; umask 077; ${location}; dd of="$stage/release-values.private.json" status=none`,values);
   } catch {
     throw Error('Source staging stopped for ' + stageId + '. Use npm run release:plan-failed to inspect verified remnants.');
   }
+}
+
+function releaseSourceArchive(root, sha) {
+  // Dockerfile.web.release takes the verified CI artifact separately. Keep
+  // the server, migrations and deployment inputs pinned to the same commit.
+  return execFileSync('git', ['archive', sha, '--', '.', ':(top,exclude)apps/web', ':(top,exclude)docs/prototypes'],
+    {cwd:root, maxBuffer:128*1024**2});
 }
 
 async function deploy() {
@@ -222,7 +229,7 @@ async function deploy() {
   }
   const sha = git('rev-parse','HEAD');
   if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('Invalid revision');
-  const archive = execFileSync('git',['archive',sha],{cwd:root,maxBuffer:128*1024**2});
+  const archive = releaseSourceArchive(root, sha);
   const sourceEntries = execFileSync('tar',['-tf','-'],{input:archive,encoding:'utf8',maxBuffer:16*1024**2}).split('\n').length;
   const valuesPath = process.env.MAMAGE_HELM_VALUES;
   const values = !preflightOnly && valuesPath ? fs.readFileSync(valuesPath) : null;
@@ -266,4 +273,4 @@ function main() {
 if (require.main === module) main();
 module.exports = { quote, targetOptions, verifiedRun, waitForCI, checkTips, main, releasePreflight, assertNoTransitionGuards,
   releaseCapacity, trafficLabel, verifiedApiLabel, releaseName, uploadReleaseStage, isSchoolTarget, assertSchoolBases,
-  releaseSpacePreflight };
+  releaseSpacePreflight, releaseSourceArchive };

@@ -18,7 +18,9 @@
 - `npm run release:preflight` 通过 SSH 只读检查发布锁、空间、部署状态和固定基础镜像，并列出 API、Web 的现有副本数与所需 guard 数。旧 worker 兼容性在正式发布的远端阶段检查。
 - `npm run deploy` 从干净主线发布整个版本。需要 Git、可访问仓库及 Actions 的 gh、SSH 和 Node.js。已推送两端时可用 `-- --skip-push`，仍会检查远端和 CI。`-- --verify-only` 验证已推送的版本与构建产物，也会通过 SSH 做主机预检。
 
-### 学校发布目录权限
+### 发布材料与学校目录权限
+
+发布脚本按同一个提交准备两份材料。远端源码包排除 `apps/web/` 和 `docs/prototypes/`，前端由 CI 校验过的 `web.tar.gz` 单独传输。服务器使用 `Dockerfile.web.release` 打包，无需再次构建前端。若更改远端构建输入，请同步检查 `releaseSourceArchive` 的排除项。
 
 已装发布用 Node 的主机会在预检时检查账号主目录及三个发布目录的属主、链接和写权限。上传登记及服务端认领会复查。源码压缩传输，按解压后大小预留空间，仅在本次私有目录内按普通源码权限解包，私有覆盖文件保持 `0600`。异常上传可用 `npm run release:plan-failed` 查看，命令不清理文件。
 
