@@ -83,6 +83,58 @@ function offlinePoll(t, { now, event, photos = [], lastSuccess = 0, createdAt = 
   };
 }
 
+for (const [failure, code, stage] of [
+  ['search 400', 'HTTP_400', 'search'],
+  ['review 400', 'HTTP_400', 'review'],
+  ['missing sources', 'DISCOVERY_FAILED', 'search'],
+  ['unreadable pages', 'DISCOVERY_FAILED', 'discovery'],
+  ['invalid verdicts', 'DISCOVERY_FAILED', 'review'],
+]) {
+  test('gateway failure logs only the code and stage for ' + failure, async t => {
+    const now = Date.parse('2026-06-04');
+    const poll = offlinePoll(t, { now, createdAt: now - hour, event: { name, date, organization: config.organization } });
+    const logs = [], calls = [];
+    const apiKey = 'fixture-only';
+    const provider = createDeepseek({ provider: 'lightingtheword', apiKey, fetchImpl: async endpoint => {
+      const step = endpoint.endsWith('/responses') ? 'search' : 'review';
+      calls.push(step);
+      if (failure === step + ' 400') return new Response([apiKey, url, body].join(' '), { status: 400 });
+      if (step === 'review') return Response.json({ choices: [{ message: { content: body } }] });
+      return Response.json({ status: 'completed', output: failure === 'missing sources' ? [] : [
+        { type: 'web_search_call', status: 'completed', action: { type: 'search', sources: [{ url }] } },
+      ] });
+    } });
+    const result = await poll.run({ provider, logger: { error: (...args) => logs.push(args) },
+      fetchArticle: async () => {
+        if (failure === 'unreadable pages') throw Error(url);
+        return { title, blocks: [{ type: 'paragraph', text: body }] };
+      },
+    });
+    assert.deepEqual(result, { searched: 1, added: 0, failed: 1 });
+    assert.deepEqual(calls, stage === 'review' ? ['search', 'review'] : ['search']);
+    assert.equal(webDao.reserve.mock.callCount(), 1);
+    assert.equal(poll.state.failures, 1);
+    assert.equal(poll.state.lastSuccess, 0);
+    assert.ok(poll.state.nextRun >= now + 24 * hour);
+    assert.deepEqual(logs, [['[activity-web]', code, stage]]);
+  });
+}
+
+test('only string error codes can trigger fallback or reach the logger', async t => {
+  const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization },
+    photos: [1, 2, 3].map(id => ({ id, thumbUrl: 'thumb-' + id })) });
+  const scopes = scopesFor({ ...config, listings: ['https://campus.example.org/news'] });
+  const invalid = { toString: () => 'HTTP_503', url, body };
+  for (const code of [invalid, 'HTTP_400', 'HTTP_401', 'HTTP_403', 'HTTP_429', 'REQUEST_FAILED', 'HTTP_503', 'TIMEOUT']) {
+    const readListings = t.mock.fn(async () => []);
+    const logs = [];
+    const provider = { search: async () => { throw Object.assign(Error(body), { code, stage: url }); } };
+    await poll.run({ provider, scopes, readListings, logger: { error: (...args) => logs.push(args) } });
+    assert.equal(readListings.mock.callCount(), Number(code === 'HTTP_503' || code === 'TIMEOUT'));
+    assert.deepEqual(logs, [['[activity-web]', code === invalid ? 'DISCOVERY_FAILED' : code, 'search']]);
+  }
+});
+
 test('revocation during reservation keeps the charge without searching or finishing', async t => {
   const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization } });
   webDao.reserve.mock.mockImplementation(async () => {

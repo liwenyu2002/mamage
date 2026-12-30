@@ -122,6 +122,76 @@ test('补齐已关联的纯文字稿时核对公众号版本，不改动其他�
   assert.equal(changed.capture, undefined);
 });
 
+test('首次归档订阅正文即核对配置稿，保留只读、版次和并发写入保护', async () => {
+  const title = '迎新赛回顾', publishedAt = '2026-11-20';
+  const report = { url, title, publishedAt, publisher: '研究生会', blocks: [paragraph('A组决赛'), a, b, a] };
+  const ctx = { scope, reports: new Map([[url, report]]) };
+  const feedText = 'A组“决赛”', text = [paragraph(feedText)];
+  async function read({ options, body = feedText, duplicate, changed } = {}) {
+    const article = { id: 1, eventId: 2, intelId: 3, editionVersion: 'v1', url, title, publishedAt };
+    const db = { async query(sql, params) {
+      if (sql.includes('FOR SHARE') && sql.startsWith('SELECT')) {
+        assert.ok(duplicate);
+        return [[{ blocks: text, partial: 1 }]];
+      }
+      if (sql.startsWith('SELECT')) return [[{ id: 1, currentFeed: 3, feedText: body, reviewId: 42 }]];
+      assert.notEqual(options?.persist, false);
+      if (sql.startsWith('INSERT')) {
+        if (duplicate) throw Object.assign(Error('concurrent insert'), { code: 'ER_DUP_ENTRY' });
+        return [{ affectedRows: 1 }];
+      }
+      assert.match(sql, /^UPDATE activity_article_archives/);
+      assert.ok(!duplicate && options?.capture !== false && body === feedText);
+      assert.deepEqual(params.slice(4), [1, 2, 42, 3, 'v1', url, title, publishedAt, null, JSON.stringify(text)]);
+      return [{ affectedRows: changed ? 0 : 1 }];
+    } };
+    await loadArchives(db, ctx, [article], { capture: true, ...options });
+    return article;
+  }
+  const first = await read();
+  assert.equal(first.archive.partial, false);
+  assert.deepEqual(first.capture.blocks, report.blocks);
+  assert.equal(first.capture.unverified, false);
+  for (const input of [{ options: { persist: false } }, { options: { capture: false } },
+    { body: '另一届比赛' }, { duplicate: true }, { changed: true }]) {
+    const item = await read(input);
+    assert.equal(item.archive.partial, true);
+    assert.equal(item.capture, undefined);
+  }
+});
+
+test('首次确认订阅稿保存同版图位，不自动请求原站，授权重试可立即使用', activityDbTest, async () => {
+  const title = '迎新赛回顾', publishedAt = '2026-11-20', body = 'A组决赛';
+  const report = { url, title, publishedAt, publisher: '研究生会', blocks: [paragraph(body), a, b, a], layout: '<p>版式</p>' };
+  const reports = new Map([[scope, new Map([[url, report]])]]);
+  const calls = [];
+  const capture = async (_db, _scope, article) => { calls.push(article); return { saved: 0, missing: 2 }; };
+  await sandbox(async (db, base) => {
+    await db.query(`INSERT INTO activity_events(id,scope_key,name,created_by) VALUES (1,?,'迎新赛',7);
+      INSERT INTO activity_albums(event_id,project_id) VALUES (1,1);
+      INSERT INTO activity_assets(id,event_id,channel,title,source_url,url_hash,published_at,state)
+        VALUES (1,1,'公众号',?,?,?,?,'pending');
+      INSERT INTO activity_intel_articles(id,scope_key,feed_key,url_hash,version,channel,title,source_url,published_at,summary,plain_text)
+        VALUES (1,?,'feed',?,'v1','公众号',?,?,?,'摘要',?);
+      INSERT INTO activity_intel_reviews VALUES (1,1,'v1');
+      INSERT INTO activity_history(event_id,actor_id,asset_id,action) VALUES (1,7,1,'pending')`,
+    [scope, title, url, hash(url), publishedAt, scope, hash(url), title, url, publishedAt, body]);
+    const send = (payload, role = 'manager') => fetch(base + '/api/activity-assets/events/1/assets/1', {
+      method: 'PATCH', headers: { 'content-type': 'application/json', 'x-test-role': role }, body: JSON.stringify(payload),
+    });
+    assert.equal((await send({ state: 'linked', previousState: 'pending' })).status, 200);
+    const [[saved]] = await db.query('SELECT blocks,partial,wechat_layout FROM activity_article_archives WHERE asset_id=1');
+    assert.deepEqual(saved, { blocks: report.blocks, partial: 0, wechat_layout: report.layout });
+    const retry = { action: 'retryArchiveImages' };
+    assert.equal((await send(retry, 'viewer')).status, 403);
+    assert.deepEqual(calls, []);
+    assert.equal((await send(retry)).status, 200);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].blocks, report.blocks);
+    assert.equal(calls[0].unverified, false);
+  }, new Map(), undefined, reports, undefined, undefined, undefined, capture);
+});
+
 test('并发首次归档只使用先写入的版本，不能拿迟到的图文覆盖已校正文稿', activityDbTest, () => sandbox(async db => {
   const title = '迎新赛事';
   const report = { url, title, publisher: '研究生会', blocks: [paragraph('原始稿'), a] };

@@ -109,12 +109,13 @@ async function searchPages(provider, query, nearby) {
   } catch (error) {
     // The search and verification endpoints can fail independently. Never
     // continue past authentication errors, throttling or malformed results.
-    if (!nearby || !/^(TIMEOUT|HTTP_5\d\d)$/.test(error?.code)) throw error;
+    const code = error?.code;
+    if (!nearby || typeof code !== 'string' || !/^(TIMEOUT|HTTP_5\d\d)$/.test(code)) throw error;
     return { results: [], unavailable: error };
   }
 }
 
-async function discover({ db, job, event, album, results, history, now, provider, fetchArticle, comparePhotos,
+async function discover({ db, job, event, album, results, history, now, verify, fetchArticle, comparePhotos,
   backoff, active, isCurrent, keys, groupFaces, listings, readListings, explore }) {
   const { previous } = history;
   if (!active()) return null;
@@ -215,7 +216,7 @@ async function discover({ db, job, event, album, results, history, now, provider
   // Publisher reads and matching can outlive both a report link and the album binding.
   const confirmed = history.confirmed.length ? await confirmedForVerification(db, job) : [];
   if (!await isCurrent() || !active()) return null;
-  const verdicts = await provider.verify(target, confirmed, evidence);
+  const verdicts = await verify(target, confirmed, evidence);
   if (!active()) return null;
   const accepted = [];
   let linked;
@@ -351,16 +352,28 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
         if (series && series !== await publishedSeriesQuery(db, job, event, keys)) continue;
         if (!await isCurrent() || !active()) continue;
         stats.searched++;
+        // Only the call site identifies the stage. Never log provider-supplied context.
+        let stage = 'search';
         try {
           const explore = dateSearch(event, album.base) && Boolean(keys.length || config.listings?.length);
           const { results, unavailable } = await searchPages(provider, query, explore);
-          accepted = await discover({ db, job, event, album, results, history, now, provider, explore,
+          stage = 'discovery';
+          const verify = async (...args) => {
+            stage = 'review';
+            const verdicts = await provider.verify(...args);
+            stage = 'discovery';
+            return verdicts;
+          };
+          accepted = await discover({ db, job, event, album, results, history, now, verify, explore,
             fetchArticle, comparePhotos: compareInJob, backoff, active, isCurrent, keys, groupFaces,
             listings: config.listings, readListings });
           if (accepted === null) continue; // Keep the charge without recording a successful poll.
           // Keep independently verified leads in finish(), while retaining
           // the failure, quota and retry schedule of the interrupted search.
-          if (unavailable) throw unavailable;
+          if (unavailable) {
+            stage = 'search';
+            throw unavailable;
+          }
           // Search-provider dates and new galleries on old text are not publication events.
           if (job.lastSuccess && accepted.some(row =>
             row.novel && row.sourceDated && recentPublication(row.publishedAt, job.lastSuccess, now))) {
@@ -375,8 +388,10 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
         } catch (error) {
           stats.failed++;
           job.failures = Math.min(7, job.failures + 1);
-          const code = /^(HTTP_\d{3}|TIMEOUT|REQUEST_FAILED)$/.test(error.code) ? error.code : 'DISCOVERY_FAILED';
-          logger.error('[activity-web]', code);
+          const code = error?.code;
+          const safeCode = typeof code === 'string' && /^(HTTP_\d{3}|TIMEOUT|REQUEST_FAILED)$/.test(code)
+            ? code : 'DISCOVERY_FAILED';
+          logger.error('[activity-web]', safeCode, stage);
         }
       }
       if (!active()) return stats;

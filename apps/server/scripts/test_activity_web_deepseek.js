@@ -367,6 +367,24 @@ test('非法响应、空白 JSON、伪造消息和未生成完的回答均不重
 
 const operations = [client => client.search(query), client => client.verify(event, [], [row])];
 
+test('网关搜索和核对遇到 400 均只发一次，保留错误码且不读取错误正文', async () => {
+  for (const run of operations) {
+    const response = new Response([apiKey, query, result.url].join(' '), { status: 400 });
+    let calls = 0;
+    const client = createDeepseek({ provider: 'lightingtheword', apiKey, fetchImpl: async () => {
+      calls++;
+      return response;
+    } });
+    await assert.rejects(run(client), error => {
+      assert.equal(error.code, 'HTTP_400');
+      assert.equal(error.message, 'DeepSeek 请求或响应读取失败');
+      return redacted(error);
+    });
+    assert.equal(calls, 1);
+    assert.equal(response.bodyUsed, false);
+  }
+});
+
 test('拒绝跳转和非预期响应地址，屏蔽 HTTP、读取、解析与请求异常中的敏感内容', async () => {
   for (const run of operations) {
     for (const reply of [

@@ -140,6 +140,7 @@ test('残稿已存齐不读上游，读取时改为纯文字也不替换正文',
   let reads = 0;
   assert.equal((await full.run({ read: async () => { reads++; return { html }; } })).state, 'done');
   assert.equal(reads, 0);
+  assert.equal(full.records.at(-1).attempts, 0);
   const edited = offlineJob(html, [], 1);
   const result = await edited.run({ read: async () => {
     edited.blocks = [{ type: 'paragraph', text: body }];
@@ -160,6 +161,49 @@ test('残稿下载中被手改时按内容复核，不以时间戳覆盖', async
   assert.equal(job.blocks[0].text, '保留手改');
   assert.deepEqual(job.inserted, []);
   assert.deepEqual(job.writes, []);
+});
+
+test('原文 503 按 Retry-After 和原有退避中较长者重试，第三次失败停止', async t => {
+  const job = offlineJob();
+  const { readPublicArticle } = require('../lib/activity_wechat_browser');
+  const delays = ['7200', '60', '86400'];
+  const open = t.mock.method(require('../lib/public_remote_fetch'), 'openPublicHttps', async target => ({
+    url: target, response: Object.assign(Readable.from([]), {
+      statusCode: 503, headers: { 'retry-after': delays.shift() },
+    }),
+  }));
+  const run = () => job.run({ read: readPublicArticle });
+  for (const [i, hours] of [2, 6].entries()) {
+    assert.deepEqual(await run(), { state: 'retry', code: 'unavailable' });
+    const next = job.now + hours * 3600000;
+    assert.equal(job.records.at(-1).next, next);
+    job.now = next - 1;
+    assert.equal(await run(), undefined);
+    assert.equal(open.mock.callCount(), i + 1);
+    job.now++;
+  }
+  assert.deepEqual(await run(), { state: 'review', code: 'unavailable' });
+  assert.equal(open.mock.callCount(), 3);
+  assert.equal(job.blockedUntil, undefined);
+});
+
+test('限流冷却期间配图已补齐，期满只核对本地进度，不多记尝试', async () => {
+  for (const partial of [0, 1]) {
+    const keys = [], job = offlineJob(html, keys, partial);
+    let reads = 0;
+    const run = () => job.run({ read: async () => {
+      reads++;
+      throw Object.assign(Error(), { code: 'SOURCE_RATE_LIMITED' });
+    } });
+    assert.deepEqual(await run(), { state: 'blocked', code: 'restricted' });
+    keys.push(hash(job.blocks.find(block => block.type === 'image').url));
+    job.now += 86400000 - 1;
+    assert.equal(await run(), undefined);
+    job.now++;
+    assert.deepEqual(await run(), { state: 'done', code: 'complete' });
+    assert.equal(reads, 1);
+    assert.equal(job.records.at(-1).attempts, 1);
+  }
 });
 
 test('原文读取前已提交占用，失主后跨实例按 1h、6h 恢复，第三次中断后停止', async () => {

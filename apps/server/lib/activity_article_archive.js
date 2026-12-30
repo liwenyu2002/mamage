@@ -56,7 +56,7 @@ async function saveFirstEdition(db, article, content, columns, includeLayout) {
     const [result] = await db.query(`INSERT INTO activity_article_archives (asset_id,blocks,plain_text,wechat_layout,partial)
       SELECT a.id,?,?,?,? FROM activity_assets a WHERE ${binding}`,
     [JSON.stringify(blocks), plainText(blocks), layout || null, partial ? 1 : 0, ...params]);
-    return result.affectedRows === 0 ? null : { content };
+    return result.affectedRows === 0 ? null : { content, inserted: true };
   } catch (error) {
     if (error.code !== 'ER_DUP_ENTRY') throw error;
     // A locking read sees the winner even inside a repeatable-read transaction.
@@ -64,7 +64,7 @@ async function saveFirstEdition(db, article, content, columns, includeLayout) {
       JOIN activity_article_archives c ON c.asset_id=a.id WHERE ${binding} FOR SHARE`, params);
     if (!winner) return;
     prepareStored(winner, includeLayout);
-    return { content: await storedContent(db, article, winner, true),
+    return { content: await storedContent(db, article, winner, true), inserted: false,
       imageKeys: winner.imageKeys, imageBytes: winner.imageBytes };
   }
 }
@@ -188,7 +188,9 @@ async function completeTextArchive(db, article, current, report, row) {
 
 // The caller has already checked every album binding and the linked state.
 // No external reads inside this transaction, including during confirmation.
-async function loadArchives(db, ctx, articles, { includeLayout = false, persist = true, capture = false, approvedReport, matchVersion = false } = {}) {
+async function loadArchives(db, ctx, articles, {
+  includeLayout = false, persist = true, capture = false, approvedReport, matchVersion = false, deferFirstFeedCapture = false,
+} = {}) {
   if (!articles.length) return;
   const upgrading = capture && persist && articles.some(({ revisionId, webId, url }) =>
     !revisionId && !webId && (approvedReport?.url === url || ctx.reports?.get(url)?.publisher));
@@ -200,7 +202,7 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
       ${capture ? `,(SELECT SUM(${sizeSQL('p.bytes')}) FROM activity_article_archive_images p WHERE p.asset_id=a.id) AS imageBytes` : ''}`;
   const [rows] = await db.query(`SELECT a.id,${archiveColumns},
       ${upgrading ? `a.event_id AS eventId,ir.intel_id AS intelId,ir.version AS editionVersion,
-        IF(c.partial=1,(${lastReview}),NULL) AS reviewId,` : ''}
+        IF(c.partial=1 OR (c.asset_id IS NULL AND i.id IS NOT NULL),(${lastReview}),NULL) AS reviewId,` : ''}
       w.blocks AS webBlocks,w.partial AS webPartial,w.wechat_layout AS webLayout,i.id AS currentFeed,
       IF(c.asset_id IS NULL,COALESCE(i.original_text,i.plain_text),NULL) AS feedText
     FROM activity_assets a
@@ -247,14 +249,17 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     else if (report?.blocks) content = { blocks: report.blocks, partial: false, ...(report.layout && { layout: report.layout }) };
     else if (row.feedText && row.feedText !== article.summary) content = { blocks: paragraphs(row.feedText), partial: true };
     if (!content?.blocks.length) continue;
+    let insertedFeed = false;
     if (!row.blocks && persist) {
       const saved = await saveFirstEdition(db, article, content, archiveColumns, includeLayout);
       if (!saved) continue;
+      // A duplicate-key winner was not part of our original review snapshot.
+      insertedFeed = saved.inserted && !!row.currentFeed && !row.webBlocks && !snapshot && content.partial;
       content = saved.content;
       row.imageKeys = saved.imageKeys ?? row.imageKeys;
       row.imageBytes = saved.imageBytes ?? row.imageBytes;
     }
-    if (row.blocks && upgrading && content.partial) {
+    if ((row.blocks || insertedFeed) && upgrading && content.partial) {
       content = await completeTextArchive(db, article, content, report || ctx.reports?.get(article.url), row);
     }
     if (row.needsLayout) {
@@ -265,6 +270,7 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
     article.archive = matchVersion
       ? { ...content, imageKeys: imageKeys.map(([key]) => key), matchVersion: hash(imageKeys) }
       : { ...content, imageKeys };
+    if (insertedFeed && deferFirstFeedCapture) continue;
     if (capture && (row.blocks || persist) && imageOrder(content.blocks).length) {
       article.capture = { id: article.id, url: article.url, title: article.title, blocks: content.blocks,
         imageKeys: article.archive.imageKeys, imageBytes: Number(row.imageBytes) || 0,
@@ -275,7 +281,9 @@ async function loadArchives(db, ctx, articles, { includeLayout = false, persist 
 
 async function archiveLinked(db, ctx, eventId, assetId, options) {
   const rows = await dao.linkedArticles(db, ctx.scope, [eventId], assetId);
-  await loadArchives(db, ctx, rows, options);
+  // Confirmation dispatches returned captures to the publisher. A newly
+  // illustrated feed stays local until an authorized retry uses the saved copy.
+  await loadArchives(db, ctx, rows, { ...options, deferFirstFeedCapture: true });
   return rows[0]?.capture;
 }
 

@@ -71,10 +71,13 @@ async function record(conn, job, [state, code, delay], now) {
 }
 
 function outcome(error, attempts) {
-  if (isRestricted(error)) return ['blocked', 'restricted', 24 * HOUR];
+  // The article reader supplies Retry-After in milliseconds, including on 503.
+  const retryAfter = Number.isFinite(error?.retryAfter) ? Math.ceil(error.retryAfter) : 0;
+  if (isRestricted(error)) return ['blocked', 'restricted', Math.max(24 * HOUR, retryAfter)];
   if (error?.permanent || [400, 404, 422].includes(error?.status) || error?.code === 'SOURCE_NOT_FOUND')
     return ['review', 'edition_mismatch', 0];
-  return attempts < MAX_ATTEMPTS ? ['retry', 'unavailable', retryDelay(attempts)] : ['review', 'unavailable', 0];
+  if (attempts >= MAX_ATTEMPTS) return ['review', 'unavailable', 0];
+  return ['retry', 'unavailable', Math.max(retryDelay(attempts), retryAfter)];
 }
 
 function imageOutcome(images, attempts) {
@@ -120,9 +123,6 @@ function createReplenisher({ db, feeds = configuredFeeds(), read = readPublicArt
         await lock.assertOwned();
         return cooldown || active();
       };
-      const exhausted = job.attempts >= MAX_ATTEMPTS;
-      if (!exhausted) job.attempts++;
-      const attempts = job.attempts;
       const finish = result => withTransaction(db, async conn => {
         // Even a blocked job may only be updated under its original approval.
         const cooldown = result[0] === 'blocked';
@@ -140,15 +140,16 @@ function createReplenisher({ db, feeds = configuredFeeds(), read = readPublicArt
       if (legacy) {
         if (!original.blocks.some(block => block.text?.trim())) return await finish(['review', 'edition_mismatch', 0]);
         const { saved, missing, pending } = archiveImagePlan(original);
-        if (!pending.length) return await finish(imageOutcome({ saved, missing, reason: 'limit' }, attempts));
+        if (!pending.length) return await finish(imageOutcome({ saved, missing, reason: 'limit' }, job.attempts));
       } else if (!job.partial) {
         const images = original && archiveImageResult(original);
-        if (!images?.retryable) return await finish(imageOutcome(images, attempts));
+        if (!images?.retryable) return await finish(imageOutcome(images, job.attempts));
       }
-      if (exhausted) return await finish(['review', 'unavailable', 0]);
+      if (job.attempts >= MAX_ATTEMPTS) return await finish(['review', 'unavailable', 0]);
       // Commit one attempt before any publisher I/O. A crash during either
       // phase leaves the same bounded retry, never a second charge for images.
-      if (!await finish(['retry', 'capturing', retryDelay(attempts)]) || !active()) return;
+      job.attempts++;
+      if (!await finish(['retry', 'capturing', retryDelay(job.attempts)]) || !active()) return;
       await lock.assertOwned();
       if (!active()) return;
       monitor = setInterval(active, 200);
@@ -181,10 +182,10 @@ function createReplenisher({ db, feeds = configuredFeeds(), read = readPublicArt
         const capture = createArchiveCapture({ wechat: true, verify: async () => edition, download,
           isActive: active, stopSignal: stopped.signal });
         const images = await capture(db, job.scope, article, authorize);
-        result = imageOutcome(images, attempts);
+        result = imageOutcome(images, job.attempts);
       } catch (error) {
         if (error.code === 'JOB_LOCK_LOST' || error.sqlState) throw error;
-        result = outcome(error, attempts);
+        result = outcome(error, job.attempts);
       }
       if (result[0] === 'blocked') {
         // Persist the queue deadline before rechecking the article. Its approval
