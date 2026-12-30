@@ -391,6 +391,194 @@ test('changing a late station album during a bulk read cancels selection and reu
   assert.deepEqual(stationReads.flatMap(read => read.ids), rows.map(row => row.id));
 });
 
+async function pendingStationAlbum(t) {
+  const settle = Promise.withResolvers();
+  t.after(settle.resolve);
+  const result = await fixture(t, {}, async ids => {
+    if (ids.includes(31)) await settle.promise;
+    return ids.map(id => picture(id, [1, 31].includes(id) ? 7 : 8));
+  });
+  const { page, dialog, pick } = result;
+  await page.evaluate(rows => window.addStationPhotos(rows), Array.from({ length: 31 }, (_, i) => picture(i + 1, 7)));
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  await button('中转站').click();
+  await pick(2).click();
+  await pick(3).click();
+  await album.selectOption('7');
+  await Promise.all([page.waitForRequest('**/api/photos/station-items'), button('选择本相册').click()]);
+  return { ...result, album, button, finish: settle.resolve };
+}
+
+test('reselecting the active station keeps the checked pages, filter and pending album selection', async t => {
+  const { page, dialog, album, button, finish, order, stationReads, pick } = await pendingStationAlbum(t);
+  await button('中转站').click();
+  finish();
+  await dialog.locator('.news-picker-grid[aria-busy="false"]').waitFor();
+  assert.deepEqual(stationReads.map(read => read.ids[0]), [1, 31]);
+  assert.equal(await album.inputValue(), '7');
+  await dialog.getByText('已选 4 / 30 张').waitFor();
+  assert.deepEqual(await order(), [2, 3, 1, 31]);
+  // New station data must still be picked up on the next click.
+  await page.evaluate(row => window.addStationPhotos([row]), picture(32, 7));
+  await button('中转站').click();
+  await button('加载更多').click();
+  await pick(32).waitFor();
+  assert.deepEqual(stationReads.at(-1).ids, [31, 32]);
+  assert.deepEqual(await order(), [2, 3, 1, 31]);
+});
+
+test('reordering the tray during station paging keeps both the new order and the album additions', async t => {
+  const { dialog, button, finish, order, stationReads, pick } = await pendingStationAlbum(t);
+  await button('将照片 3 前移').click();
+  assert.deepEqual(await order(), [3, 2]);
+  finish();
+  await pick(31).waitFor();
+  await dialog.getByRole('button', { name: '使用所选照片', disabled: false }).waitFor();
+  assert.deepEqual(await order(), [3, 2, 1, 31]);
+  assert.deepEqual(stationReads.map(read => read.ids[0]), [1, 31]);
+});
+
+test('reducing capacity to the current selection unblocks confirmation during a slow station page', async t => {
+  const { page, dialog, button, finish, order, pick } = await pendingStationAlbum(t);
+  await page.evaluate(() => window.renderPicker(8, undefined, false, 2));
+  await dialog.getByText('已选 2 / 2 张').waitFor();
+  assert.ok(await button('使用所选照片').isEnabled());
+  finish();
+  await pick(31).waitFor();
+  assert.deepEqual(await order(), [2, 3]);
+});
+
+test('a revoked station filter stays on all sources when its album reappears on the next page', async t => {
+  const { page, dialog, pick, order } = await fixture(t, {}, ids =>
+    ids.length === 1 && ids[0] === 1 ? [] : ids.map(id => picture(id, [1, 31].includes(id) ? 7 : 8)));
+  await page.evaluate(rows => window.addStationPhotos(rows), Array.from({ length: 31 }, (_, i) => picture(i + 1, 7)));
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  await button('中转站').click();
+  await album.selectOption('7');
+  await pick(1).click();
+  await button('使用所选照片').click();
+  await dialog.getByRole('alert').getByText(/已不可用/).waitFor();
+  assert.equal(await album.inputValue(), 'all');
+  await pick(2).click();
+  await button('加载更多').click();
+  await pick(31).waitFor();
+  assert.equal(await album.inputValue(), 'all');
+  assert.equal(await pick(2).count(), 1);
+  assert.deepEqual(await order(), [2]);
+});
+
+test('station page counts distinguish checked photos from a complete album', async t => {
+  const { page, dialog, stationReads, order } = await fixture(t, {}, ids =>
+    ids.filter(id => id === 1 || id === 61).map(id => picture(id, 7)));
+  await page.evaluate(rows => window.addStationPhotos(rows), Array.from({ length: 61 }, (_, i) => picture(i + 1, 7)));
+  await dialog.getByRole('button', { name: '中转站' }).click();
+  const album = dialog.getByRole('combobox', { name: '来源相册' });
+  await album.selectOption('7');
+  const label = album.locator('option:checked');
+  assert.match(await label.textContent(), /已核对 1 张/);
+  await dialog.getByRole('button', { name: '选择本相册' }).click();
+  await dialog.getByText('已选 2 / 30 张').waitFor();
+  assert.match(await label.textContent(), /（2 张）/);
+  assert.deepEqual(await order(), [1, 61]);
+  assert.deepEqual(stationReads.map(read => read.ids[0]), [1, 31, 61]);
+});
+
+test('station pagination skips records without a usable ID before splitting pages', async t => {
+  const { page, dialog, pick, stationReads } = await fixture(t);
+  const old = Array.from({ length: 29 }, (_, i) => ({ url: '/original/old-' + i + '.svg' }));
+  await page.evaluate(rows => window.addStationPhotos(rows), [...old, picture(1, 7), picture(2, 7)]);
+  await dialog.getByRole('button', { name: '中转站' }).click();
+  await pick(1).waitFor();
+  assert.deepEqual(stationReads.map(read => read.ids), [[1, 2]]);
+  assert.equal(await pick(2).count(), 1);
+  assert.equal(await dialog.getByRole('button', { name: '加载更多' }).count(), 0);
+});
+
+test('revoking the final station photo shows the empty state instead of a blank grid', async t => {
+  let revoked = false;
+  const { page, dialog, pick, order } = await fixture(t, {}, ids => revoked ? [] : ids.map(id => picture(id, 7)));
+  await page.evaluate(rows => window.addStationPhotos(rows), [picture(1, 7)]);
+  await dialog.getByRole('button', { name: '中转站' }).click();
+  await pick(1).click();
+  revoked = true;
+  await dialog.getByRole('button', { name: '使用所选照片' }).click();
+  await dialog.getByRole('alert').getByText(/已不可用/).waitFor();
+  assert.deepEqual(await order(), []);
+  assert.equal(await dialog.getByText('中转站暂无当前小组可用的照片').count(), 1);
+});
+
+test('sparse 1000-photo station spans every page exactly once and stays usable', { timeout: 30000 }, async t => {
+  const { page, dialog, pick, order, stationReads, originals } = await fixture(t, {}, ids =>
+    ids.map(id => picture(id, id === 1 || id === 1000 ? 7 : 8)));
+  const ids = Array.from({ length: 1000 }, (_, i) => i + 1);
+  await page.evaluate(rows => window.addStationPhotos(rows), ids.map(id => picture(id, 7)));
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  await button('中转站').click();
+  await pick(1).waitFor();
+  await dialog.getByRole('combobox', { name: '来源相册' }).selectOption('7');
+  await button('选择本相册').click();
+  await dialog.getByText('已选 2 / 30 张').waitFor({ timeout: 15000 });
+  assert.deepEqual(await order(), [1, 1000]);
+  assert.equal(stationReads.length, 34);
+  assert.deepEqual(stationReads.flatMap(x => x.ids), ids);
+  assert.deepEqual(originals, []);
+  assert.ok(await button('使用所选照片').isEnabled());
+});
+
+test('clearing the tray during a station fill cancels the batch and leaves checked pages reusable', async t => {
+  const { button, finish, order, stationReads, pick, dialog } = await pendingStationAlbum(t);
+  await button('清空选择').click();
+  finish();
+  await pick(31).waitFor();
+  assert.deepEqual(await order(), []);
+  await button('选择本相册').click();
+  await dialog.getByText('已选 2 / 30 张').waitFor();
+  assert.deepEqual(await order(), [1, 31]);
+  assert.equal(stationReads.length, 2);
+});
+
+test('a later station read can show newly granted photos without restoring a revoked selection', async t => {
+  let revoked = false;
+  const { page, dialog, pick, order, stationReads } = await fixture(t, {}, ids => revoked ? [] : ids.map(id => picture(id, 7)));
+  await page.evaluate(rows => window.addStationPhotos(rows), [picture(1, 7)]);
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  await button('中转站').click();
+  await pick(1).click();
+  revoked = true;
+  await button('使用所选照片').click();
+  await dialog.getByRole('alert').getByText(/已不可用/).waitFor();
+  await button('相册').click();
+  await dialog.getByRole('button', { name: /会议一/ }).waitFor();
+  revoked = false;
+  await button('中转站').click();
+  await dialog.locator('.news-picker-grid[aria-busy="false"]').waitFor({ state: 'attached' });
+  assert.deepEqual(stationReads.map(r => r.ids), [[1], [1], [1]]);
+  assert.equal(await pick(1).count(), 1);
+  assert.deepEqual(await order(), []);
+});
+
+test('a late station confirmation cannot close the picker after switching sources', async t => {
+  const settle = Promise.withResolvers();
+  t.after(settle.resolve);
+  const { page, dialog, pick, order } = await fixture(t, {}, async ids => {
+    if (ids.length === 1) await settle.promise;
+    return ids.map(id => picture(id, 7));
+  });
+  const button = name => dialog.getByRole('button', { name, exact: true });
+  await page.evaluate(rows => window.addStationPhotos(rows), [picture(1, 7), picture(2, 7)]);
+  await button('中转站').click();
+  await pick(1).click();
+  await Promise.all([page.waitForRequest('**/api/photos/station-items'), button('使用所选照片').click()]);
+  await button('相册').click();
+  await dialog.getByRole('button', { name: /会议一/ }).waitFor();
+  settle.resolve();
+  await dialog.getByRole('button', { name: '使用所选照片', disabled: false }).waitFor();
+  assert.equal(await page.evaluate(() => window.confirmed?.map(row => row.id)), undefined);
+  assert.deepEqual(await order(), [1]);
+});
+
 test('station album filtering on a narrow replacement picker exposes no bulk action or cached title', async t => {
   const { page, stationReads } = await fixture(t, {
     viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true,

@@ -56,7 +56,7 @@ function stationAlbumKey(photo) {
 }
 
 // Never group by a display name or by metadata cached in the transfer store.
-function stationAlbums(photos) {
+function stationAlbums(photos, hasMore) {
   const groups = new Map();
   for (const photo of photos) {
     const id = stationAlbumKey(photo);
@@ -64,7 +64,10 @@ function stationAlbums(photos) {
     if (!groups.has(id)) groups.set(id, { name: photo.projectTitle || '相册', count: 0 });
     groups.get(id).count++;
   }
-  return new Map([...groups].map(([id, { name, count }]) => [id, `${name} #${id}（${count} 张）`]));
+  for (const [id, { name, count }] of groups) {
+    groups.set(id, `${name} #${id}（${hasMore ? '已核对 ' : ''}${count} 张）`);
+  }
+  return groups;
 }
 
 function albumTimeline(album, photos, availableSections) {
@@ -204,7 +207,6 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const [keyword, setKeyword] = React.useState('');
   const [section, setSection] = React.useState('all');
   const [filling, setFilling] = React.useState(false);
-  const [limitNotice, setLimitNotice] = React.useState(false);
   const [preview, setPreview] = React.useState(null);
   const clearRef = React.useRef(null);
   const pickerRef = React.useRef(null);
@@ -217,6 +219,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const [unavailableIds, setUnavailableIds] = React.useState([]);
   React.useLayoutEffect(() => () => confirmingRequest.current?.abort(), []);
   const selectedOrder = React.useMemo(() => new Map(selected.map((photo, index) => [photo.id, single ? '✓' : index + 1])), [selected, single]);
+  const full = selected.length >= limit;
   const needsPhoto = single && selected.length !== 1;
   // Entering or leaving an album unmounts the button that opened the next view.
   React.useLayoutEffect(() => {
@@ -259,15 +262,15 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const photoPages = usePagedItems(loadPhotos, { enabled: !browsingAlbums });
   const pages = browsingAlbums ? albumPages : photoPages;
   const { items: rows, hasMore, busy } = pages;
-  const available = React.useMemo(() => browsingAlbums ? rows : rows.filter(photo => !unavailableIds.includes(photo.id)),
-    [browsingAlbums, rows, unavailableIds]);
-  const sections = React.useMemo(() => station ? stationAlbums(available) : album ? albumTimeline(album, rows, albumSections) : new Map(),
-    [station, available, album, rows, albumSections]);
+  const sections = React.useMemo(() => station ? stationAlbums(rows, hasMore) : album ? albumTimeline(album, rows, albumSections) : new Map(),
+    [station, hasMore, album, rows, albumSections]);
   const showFilter = sections.size > 0 || album?.timelineEnabled === true || album?.meta?.timelineEnabled === true;
   const filtering = section !== 'all' && (!station || sections.has(section));
-  // A request may reach an older server during a rolling update.
-  const visibleRows = filtering ? available.filter(photo =>
-    (station ? stationAlbumKey(photo) : timelineKey(photo)) === section) : available;
+  // The station authorizes each new page. Other sources can still contain
+  // revoked records, and older servers can ignore the timeline filter.
+  const visibleRows = browsingAlbums ? rows : rows.filter(photo =>
+    (station || !unavailableIds.includes(photo.id)) &&
+    (!filtering || (station ? stationAlbumKey(photo) : timelineKey(photo)) === section));
 
   const openAlbum = next => {
     setAlbum(next);
@@ -284,11 +287,11 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
     setConfirmNotice('');
   };
   React.useLayoutEffect(() => {
-    if (selected.length <= limit) return;
+    if (!full) return;
+    if (selected.length === limit) return setFilling(false);
     resetConfirmation();
     setSelected(selected.slice(0, limit));
-    setLimitNotice(true);
-  }, [selected, limit]);
+  }, [selected, limit, full]);
   const checkPhotos = async (candidates, onChecked, failure = '暂时无法核对所选照片，请重试。') => {
     if (confirmingRequest.current) return;
     const controller = new AbortController();
@@ -323,9 +326,10 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
     const checked = new Map(current.map(photo => [photo.id, photo]));
     const removed = selected.flatMap((photo, index) => checked.has(photo.id) ? [] : [{ id: photo.id, position: index + 1 }]);
     setSelected(current);
-    setLimitNotice(false);
     if (removed.length) {
-      if (station) photoPages.updateItems(rows => rows.map(row => checked.get(row.id) || row));
+      // Apply revocations to this query, including any page still in flight.
+      if (station) photoPages.updateItems(rows => rows.flatMap(row =>
+        selectedOrder.has(row.id) ? checked.get(row.id) || [] : row));
       setUnavailableIds(previous => [...previous, ...removed.map(photo => photo.id)]);
       if (single) {
         setConfirmNotice('这张照片在当前小组已不可用，请重新选图。');
@@ -347,19 +351,17 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   const remove = id => {
     resetConfirmation();
     setSelected(previous => previous.filter(photo => photo.id !== id));
-    setLimitNotice(false);
   };
   const choose = photo => {
     if (selectedOrder.has(photo.id)) remove(photo.id);
-    else if (single ? limit > 0 : selected.length < limit) {
+    else if (single ? limit > 0 : !full) {
       resetConfirmation();
       setSelected(previous => single ? [photo] : mergeNewsPhotos(previous, [photo]));
-      setLimitNotice(false);
     }
-    else setLimitNotice(true);
   };
   const move = (id, position) => {
-    resetConfirmation();
+    // Reordering preserves membership. Pending additions follow the new order.
+    if (!filling) resetConfirmation();
     setSelected(previous => {
       const index = previous.findIndex(photo => photo.id === id);
       if (index < 0 || index === position) return previous;
@@ -372,12 +374,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
   // The station reader restores author order and the pager deduplicates IDs.
   const additions = visibleRows.filter(photo => !selectedOrder.has(photo.id));
   const selectVisible = () => {
-    // A scope failure can clear the group while the next page is in flight.
-    if (station && (!filtering || pages.error)) {
-      setFilling(false);
-      if (!filtering) setSection('all');
-      return;
-    }
+    if (station && (!filtering || pages.error)) return setFilling(false);
     const next = selected.concat(additions);
     if (station && hasMore && next.length < limit) {
       setFilling(true);
@@ -385,9 +382,12 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
       return;
     }
     resetConfirmation();
-    setLimitNotice(next.length > limit || (station && next.length === limit));
     setSelected(next.slice(0, limit));
   };
+  // A revoked group must not silently reactivate when another page contains it.
+  React.useEffect(() => {
+    if (station && !filtering) setSection('all');
+  }, [station, filtering]);
   // Only an explicit album selection advances station pages. Commit once, after
   // all needed pages have been checked, so a failed read never adds a partial batch.
   React.useEffect(() => {
@@ -419,8 +419,8 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
             {selected.length > 0 && <Button theme="borderless" disabled={confirming} aria-describedby={selectionId}
               onClick={() => setPreview(selected[0])}>查看原图</Button>}
           </> : <>
-            <span role="status">已选 {selected.length} / {limit} 张{!limit || (limitNotice && selected.length === limit) ? '，已达上限' : ''}</span>
-            <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); setLimitNotice(false); }}>清空选择</Button>
+            <span role="status">已选 {selected.length} / {limit} 张{full ? '，已达上限' : ''}</span>
+            <Button ref={clearRef} theme="borderless" onClick={() => { resetConfirmation(); setSelected([]); }}>清空选择</Button>
           </>}
           <Button type="primary" ref={single ? confirmRef : undefined} aria-describedby={single ? selectionId : undefined}
             disabled={needsPhoto || filling} loading={confirming} onClick={confirm}>
@@ -432,7 +432,12 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
         <div className="news-picker-toolbar" data-with-materials={materials.length > 0 || undefined}>
           <SegmentedControl label="照片来源" value={source} options={sources}
             onChange={value => {
-              if (value === 'station') setStationPhotos(getTransferAll().filter(photo => getMediaKind(photo) !== 'video'));
+              if (value === 'station') {
+                const next = getTransferAll().filter(photo => parseRecordId(photo.id) && getMediaKind(photo) !== 'video');
+                if (station && next.length === stationPhotos.length && next.every((photo, i) => photo === stationPhotos[i])) return;
+                setStationPhotos(next);
+              }
+              if (confirming) resetConfirmation();
               setSource(value);
               openAlbum(null);
             }} />
@@ -452,7 +457,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
             {!station && <option value="unassigned">未归类</option>}
           </select></label>
           {station && !single && filtering && <Button size="small" theme="borderless"
-            disabled={busy || confirming || !!pages.error || selected.length >= limit || (!hasMore && !additions.length)}
+            disabled={busy || confirming || !!pages.error || full || (!hasMore && !additions.length)}
             onClick={selectVisible}>选择本相册</Button>}
           {hasMore && (station || (filtering && filteredSection === undefined)) &&
             <span>{station && filtering && !single ? '选择时会继续核对后续照片' : '仅筛选已加载的照片'}</span>}
@@ -470,7 +475,7 @@ function ScopedNewsPhotoPicker({ workspaceId, photos, materialPhotos, single = f
         {!station && !busy && !pages.error && filtering && !visibleRows.length && <p className="news-picker-message">
           {hasMore ? '已加载的照片中暂无此环节，可继续加载。' : '此环节暂无照片。'}
         </p>}
-        {station && !busy && !pages.error && hasMore && !available.length &&
+        {station && !busy && !pages.error && hasMore && !rows.length &&
           <p className="news-picker-message">已核对的照片在当前小组不可用，可继续加载。</p>}
         {!station && pagination}
       </div>
