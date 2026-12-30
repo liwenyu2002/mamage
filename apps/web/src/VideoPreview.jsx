@@ -273,11 +273,13 @@ export default React.forwardRef(function VideoPreview({
     if (masterFailed || masterMissing) { onStop(false); return undefined; }
     if (!clockReady && !masterVideo?.ended) return undefined;
     let frame;
+    let audioBoundary;
     let previous = performance.now();
     let published = previous;
     let blankTime = active.current.playhead;
     let lastSlot;
     const tick = now => {
+      window.clearTimeout(audioBoundary);
       const state = active.current;
       const { master, playhead } = state;
       if (!master || (!master.url && !blank(master.part))) { onStop(false); return; }
@@ -307,9 +309,26 @@ export default React.forwardRef(function VideoPreview({
       }
       if (end && part.end >= duration - 0.001) { onStop(false); return; }
       frame = window.requestAnimationFrame(tick);
+      // A display frame can arrive after an entire audio cut. Race the next
+      // frame with a wake-up, always re-reading the master before play/pause.
+      if (ready && !end && !blank(part)) {
+        let cut = Infinity;
+        for (const track of appliedAudioWindow.current.items) {
+          cut = Math.min(cut, time < track.start ? track.start : track.end);
+        }
+        if (cut <= part.end && cut - time <= 0.15) {
+          audioBoundary = window.setTimeout(() => {
+            window.cancelAnimationFrame(frame);
+            tick(performance.now());
+          }, Math.max(4, (cut - time) * 1000));
+        }
+      }
     };
     frame = window.requestAnimationFrame(tick);
-    return () => window.cancelAnimationFrame(frame);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      window.clearTimeout(audioBoundary);
+    };
   }, [clockReady, duration, masterFailed, masterMissing, masterKey, masterVideo?.ended, onStop, onTime, playing, syncPreviewAudio]);
 
   const onLimited = React.useCallback(reason => {

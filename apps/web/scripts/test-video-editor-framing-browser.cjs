@@ -420,6 +420,29 @@ test('editor previews overlapping captions, gain and transitions with bounded fa
     return media?.readyState >= 2 && !media.seeking && Math.abs(media.currentTime - 0.15) < 0.025;
   });
   assert.equal(await upcoming.evaluate(media => media.paused), true, 'A1 preloads and seeks before playback');
+  await onset.page.evaluate(() => {
+    // Drop display frames across both cuts without stopping the real media clock.
+    const master = document.querySelector('[data-preview-video]');
+    const request = window.requestAnimationFrame.bind(window);
+    const cancel = window.cancelAnimationFrame.bind(window);
+    const deferred = new Map();
+    window.requestAnimationFrame = callback => {
+      const id = request(function deliver(now) {
+        const time = master.currentTime;
+        if ((time >= 0.6 && time < 0.68) || (time >= 1.1 && time < 1.18)) {
+          deferred.set(id, request(deliver));
+          return;
+        }
+        deferred.delete(id);
+        callback(now);
+      });
+      return id;
+    };
+    window.cancelAnimationFrame = id => {
+      cancel(deferred.get(id) ?? id);
+      deferred.delete(id);
+    };
+  });
   await onset.page.getByRole('button', { name: '播放', exact: true }).click();
   // Keep Playwright polling and protocol round trips out of the measured frames.
   // The page timeout still applies if the first pause never arrives.
