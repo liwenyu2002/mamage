@@ -116,7 +116,7 @@ async function searchPages(provider, query, nearby) {
 }
 
 async function discover({ db, job, event, album, results, history, now, verify, fetchArticle, comparePhotos,
-  backoff, active, isCurrent, keys, groupFaces, listings, readListings, explore }) {
+  backoff, active, isCurrent, keys, groupFaces, listings, readListings, explore, fallbackOnly }) {
   const { previous } = history;
   if (!active()) return null;
   let nearby = [];
@@ -169,7 +169,11 @@ async function discover({ db, job, event, album, results, history, now, verify, 
     if (revoked) return null;
   }
   if (!active()) return [];
-  if (!fetched.some(Boolean)) throw Error('NO_READABLE_PAGES');
+  if (!fetched.some(Boolean)) {
+    // Let runBatch report the original search outage when no fallback page was readable.
+    if (fallbackOnly) return [];
+    throw Error('NO_READABLE_PAGES');
+  }
   const readable = fetched.filter(page => page && !page.skipped);
   // An edition can be replaced while its publisher is responding. Reserve the
   // image budget and optional group check for editions we can still review.
@@ -367,7 +371,7 @@ async function runBatch({ db, scopes, provider, feeds = new Map(), active = () =
           };
           accepted = await discover({ db, job, event, album, results, history, now, verify, explore,
             fetchArticle, comparePhotos: compareInJob, backoff, active, isCurrent, keys, groupFaces,
-            listings: config.listings, readListings });
+            listings: config.listings, readListings, fallbackOnly: Boolean(unavailable) });
           if (accepted === null) continue; // Keep the charge without recording a successful poll.
           // Keep independently verified leads in finish(), while retaining
           // the failure, quota and retry schedule of the interrupted search.

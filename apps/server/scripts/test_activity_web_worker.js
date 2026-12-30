@@ -136,6 +136,32 @@ test('only string error codes can trigger fallback or reach the logger', async t
   }
 });
 
+for (const code of ['HTTP_503', 'TIMEOUT', null]) {
+  test('unreadable directory pages after ' + (code || 'a successful search') + ' keep the failure stage', async t => {
+    const now = Date.parse('2026-06-04');
+    const poll = offlinePoll(t, { now, event: { name, date, organization: config.organization },
+      photos: [1, 2, 3].map(id => ({ id, thumbUrl: 'thumb-' + id })) });
+    const scopes = scopesFor({ ...config, listings: ['https://campus.example.org/news'] });
+    const calls = [], logs = [];
+    const result = await poll.run({ scopes, logger: { error: (...args) => logs.push(args) },
+      provider: { search: async () => {
+        calls.push('search');
+        if (code) throw Object.assign(Error(body), { code });
+        return [];
+      } },
+      readListings: async () => { calls.push('list'); return [{ url, publishedAt: date }]; },
+      fetchArticle: async () => { calls.push('article'); throw Error(url); },
+    });
+    assert.deepEqual(calls, ['search', 'list', 'article']);
+    assert.deepEqual(result, { searched: 1, added: 0, failed: 1 });
+    assert.equal(webDao.reserve.mock.callCount(), 1);
+    assert.equal(poll.state.failures, 1);
+    assert.equal(poll.state.lastSuccess, 0);
+    assert.ok(poll.state.nextRun >= now + 24 * hour);
+    assert.deepEqual(logs, [['[activity-web]', code || 'DISCOVERY_FAILED', code ? 'search' : 'discovery']]);
+  });
+}
+
 test('revocation during reservation keeps the charge without searching or finishing', async t => {
   const poll = offlinePoll(t, { now: Date.parse('2026-06-04'), event: { name, date, organization: config.organization } });
   webDao.reserve.mock.mockImplementation(async () => {
