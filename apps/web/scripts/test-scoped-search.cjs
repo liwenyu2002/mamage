@@ -215,6 +215,20 @@ async function main() {
       await page.locator('.detail-photo-item .search-match-evidence').first().waitFor();
       assert.deepEqual(await galleryIds(), ['11']);
       const readsBeforeClear = galleryReads;
+      const searchesBeforeEnter = requests.length;
+      await albumInput.fill('');
+      assert.equal(await page.locator('.mamage-search-clear').isVisible(), true, 'An active album filter can still be cleared');
+      await albumInput.press('Enter');
+      assert.equal(new URL(page.url()).searchParams.get('q'), null, 'Submitting an erased album query clears the active search');
+      await albumSummary.waitFor({ state: 'detached' });
+      assert.deepEqual(await galleryIds(), ['11', '14']);
+      assert.equal(await page.locator('.mamage-search-clear').count(), 0);
+      assert.equal(requests.length, searchesBeforeEnter);
+
+      await albumInput.fill('甲老师发言');
+      await albumInput.press('Enter');
+      await page.locator('.detail-photo-item .search-match-evidence').first().waitFor();
+      assert.deepEqual(await galleryIds(), ['11']);
       const searchesBeforeClear = requests.length;
       await page.locator('.mamage-search-clear').click();
       await page.waitForFunction(() => document.querySelectorAll('.detail-photo-item').length === 2);

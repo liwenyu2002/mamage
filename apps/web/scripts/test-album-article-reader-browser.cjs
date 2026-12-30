@@ -36,7 +36,7 @@ async function bundle() {
           bindTabWorkspace({ 'x-mamage-unit-id': '8' });
           window.localPreviews = 0;
           window.openReader = (id, options = {}) => root.render(<Reader
-            projectId={8}
+            projectId={options.visit?.projectId ?? 8} albums={options.albums} visit={options.visit}
             article={{ id, title: options.title ?? '离线论坛纪要', link: options.link ?? ${JSON.stringify(source)} }}
             locateMatchedPhotos={!options.local}
             matchImage={options.local ? key => key === ${JSON.stringify(kept)} ? {
@@ -90,6 +90,7 @@ function setup(page, { html, files }) {
   const frames = Array.from({ length: 8 }, (_, i) => ({ ...savedBlock, key: String(i).repeat(64), alt: '配图' + i }));
   detail[11] = { images: { saved: frames.length, missing: 0 }, blocks: [text, frames[0], ...frames] };
   const photoIds = Object.fromEntries(frames.map(({ key }, i) => [key, i === 2 ? 81 : 80 + i]));
+  const otherPhotoIds = Object.fromEntries(frames.map(({ key }, i) => [key, 90 + i]));
   const requests = [];
   const lookups = [];
   const external = [];
@@ -122,7 +123,7 @@ function setup(page, { html, files }) {
       return route.fulfill({ json: { images: detail[6].images } });
     }
     assert.equal(request.method(), 'GET');
-    const reading = /^\/api\/activity-assets\/albums\/8\/articles\/(\d+)(?:\/images\/([a-f0-9]+))?$/.exec(url.pathname);
+    const reading = /^\/api\/activity-assets\/albums\/[89]\/articles\/(\d+)(?:\/images\/([a-f0-9]+))?$/.exec(url.pathname);
     if (reading) {
       const [, id, key] = reading;
       if (!key) {
@@ -155,7 +156,8 @@ function setup(page, { html, files }) {
       }
       if (asset === 11) {
         assert.equal(url.searchParams.get('cached'), '1');
-        return route.fulfill({ json: { matches: [{ id: 11, state: 'ready', imageMatches: photoIds }] } });
+        const imageMatches = url.pathname.includes('/albums/9/') ? otherPhotoIds : photoIds;
+        return route.fulfill({ json: { matches: [{ id: 11, state: 'ready', imageMatches }] } });
       }
       if (lookupStates[asset]) {
         assert.equal(url.searchParams.get('cached'), '1');
@@ -284,16 +286,27 @@ async function verify(page, fixture, width) {
     await first.waitFor({ state: id === 12 ? 'hidden' : 'visible', timeout: 3000 });
     assert.equal(await reader.getByText('现场讨论按议程进行。').count(), 1);
   }
-  await page.evaluate(() => window.openReader(11));
-  await reader.getByRole('button', { name: '本册匹配 7 张', exact: true }).click();
+  const beforeSwitch = api.requests.length;
+  await page.evaluate(() => window.openReader(11, {
+    albums: [{ projectId: 8, title: '主会场' }, { projectId: 9, title: '分会场' }],
+    visit: { projectId: 9, assetId: 11, position: 0 },
+  }));
+  await reader.getByRole('button', { name: '本册匹配 8 张', exact: true }).click();
+  const across = strip.getByRole('button', { name: '下一页配图' });
+  await across.click();
+  await strip.getByText('7–8 / 8').waitFor();
+  await reader.getByRole('combobox', { name: '配图相册' }).click();
+  await page.getByRole('option', { name: '主会场' }).click();
+  const mainPhotos = reader.getByRole('button', { name: '本册匹配 7 张', exact: true });
+  assert.equal(await mainPhotos.getAttribute('aria-expanded'), 'false', '切换相册后不应沿用原相册的展开状态');
+  await mainPhotos.click();
+  assert.equal(await strip.getByRole('status').innerText(), '1–6 / 7', '新相册应从第一张配图开始');
   await strip.getByRole('button', { name: '在本册定位第 6 张配图：配图6' }).waitFor();
-  await strip.getByText('1–6 / 7').waitFor();
   // The reader fills these slots independently. The last existing img can
   // already be visible while the remaining slots are still loading.
   await strip.locator('img').nth(5).waitFor();
   assert.equal(await strip.locator('img').count(), 6, '按照片去重，页内最多六张');
   assert.ok(await strip.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
-  const across = strip.getByRole('button', { name: '下一页配图' });
   await across.click();
   await strip.getByText('7 / 7').waitFor();
   assert.equal(await across.isDisabled(), true);
@@ -304,6 +317,10 @@ async function verify(page, fixture, width) {
   await seventh.locator('img').waitFor();
   const images = api.requests.filter(url => url.includes('/11/images/'));
   assert.equal(new Set(images).size, images.length, '同图重复出现或翻页不重复下载');
+  assert.deepEqual(api.requests.slice(beforeSwitch).filter(url => url.includes('/article-photos')), [
+    '/api/activity-assets/albums/9/article-photos?cached=1&assetId=11',
+    '/api/activity-assets/albums/8/article-photos?cached=1&assetId=11',
+  ], '已就绪的配图展开和翻页不应重复匹配');
   await seventh.click();
   await page.waitForURL('**/?projectId=8&focusPhotoId=87');
   await reader.waitFor({ state: 'detached' });

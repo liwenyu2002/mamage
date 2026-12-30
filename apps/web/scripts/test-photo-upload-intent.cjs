@@ -484,6 +484,23 @@ test('picker collision groups share one digest per file with recovery and still 
   assert.deepEqual(Array.from(rows(), row => row.file), files);
 });
 
+test('removing a photo during cross-section comparison keeps it out of the pending upload', async () => {
+  const { ctx, rows, posts } = harness();
+  const staging = ctx.useUploadStaging();
+  const original = newPhoto();
+  const other = new File(['other'], original.name, { type: original.type, lastModified: original.lastModified });
+  await staging.add([original], '21');
+  const pending = staging.add([newPhoto(), other], '22');
+  assert.ok(staging.isCheckingFiles());
+  staging.remove(getUploadFileKey(original));
+  await pending;
+
+  ctx.reply = () => success(posts.length);
+  await ctx.uploadFileGroups(ctx.stagedFilesBySection(rows(), true), { projectId: 7 });
+  assert.deepEqual(await Promise.all(posts.map(async ({ fields }) =>
+    [fields.timelineSectionId, await fields.file.text()])), [['22', 'other']]);
+});
+
 test('clearing while a collision is being read cannot stage photos into the next batch', async () => {
   const { ctx, rows } = harness();
   const staging = ctx.useUploadStaging();

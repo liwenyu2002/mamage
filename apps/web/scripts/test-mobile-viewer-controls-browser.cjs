@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const { createRequire } = require('node:module');
-const { test } = require('node:test');
+const { after, before, test } = require('node:test');
 
 const root = path.resolve(__dirname, '..');
 const runtime = createRequire(path.join(root, '../server/package.json'));
@@ -196,24 +196,81 @@ async function verifyTone(page, viewer, keyboardHeight, renders, saves) {
   assert.ok(await button.evaluate(el => document.activeElement === el));
 }
 
+let app, browser;
+before(async () => {
+  app = await bundle();
+  browser = await chromium.launch();
+});
+after(() => browser?.close());
+
+async function openViewerPage(t, viewport, handleApi) {
+  const page = await browser.newPage({ viewport, isMobile: true, hasTouch: true, reducedMotion: 'reduce' });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5000);
+  await page.route('**/*', route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin !== origin) return route.abort();
+    if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
+    const asset = app.assets.get(url.pathname);
+    if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
+    return handleApi(route, req, url);
+  });
+  await page.goto(origin + '/?projectId=8');
+  return page;
+}
+
+test('slow direct storage eligibility only signs the active slide after switching or closing', { timeout: 15000 }, async t => {
+  const rows = Array.from({ length: 128 }, (_, i) => ({ ...photos[0], id: 101 + i, thumbUrl: `/api/image/${101 + i}.png` }));
+  const status = Promise.withResolvers();
+  t.after(() => status.resolve());
+  let checks = 0;
+  const signed = [];
+  const page = await openViewerPage(t, { width: 390, height: 844 }, async (route, req, url) => {
+    if (url.pathname === '/api/projects/8') return route.fulfill({ json: { id: 8, unitId: 11, photos: rows, count: rows.length } });
+    if (url.pathname.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/png', body: png });
+    if (url.pathname === '/api/photos/direct-status') {
+      checks++;
+      await status.promise;
+      return route.fulfill({ json: { eligible: true } });
+    }
+    const id = url.pathname.match(/^\/api\/photos\/(\d+)\/direct-url$/)?.[1];
+    if (id) {
+      signed.push(id);
+      return route.fulfill({ json: { url: `/api/image/signed-${id}.png`, expiresIn: 60 } });
+    }
+    return route.fulfill({ json: { list: [], total: 0 } });
+  });
+  const open = () => page.locator('[data-photo-id="101"] .detail-photo-open').tap();
+  const image = name => page.locator(`.viewer-slide img[src$="/${name}.png"]`).waitFor();
+  await Promise.all([page.waitForRequest('**/api/photos/direct-status'), open()]);
+  for (const id of [102, 103]) {
+    await page.keyboard.press('ArrowRight');
+    await image(id);
+  }
+  await page.keyboard.press('Escape');
+  await page.locator('.viewer-overlay').waitFor({ state: 'detached' });
+  await open();
+  await image(101);
+  await page.keyboard.press('ArrowRight');
+  await image(102);
+  status.resolve();
+  await image('signed-102');
+  assert.deepEqual(signed, ['102']);
+  await page.keyboard.press('ArrowRight');
+  await image('signed-103');
+  await page.keyboard.press('ArrowLeft');
+  await image('signed-102');
+  assert.deepEqual(signed, ['102', '103'], 'Returning to a live URL should reuse it');
+  assert.equal(checks, 1, 'All slides share the eligibility check');
+});
+
 test('mobile photo viewer and upload leave touch controls and full names reachable', { timeout: 45000 }, async t => {
-  const app = await bundle();
   const pixels = await runtime('sharp')({ create: { width: 640, height: 360, channels: 3, background: '#556677' } }).jpeg().toBuffer();
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
   for (const [width, height, keyboardHeight] of [[320, 568, 352], [360, 640, 385], [390, 844, 523], [568, 320, 180], [844, 390, 220]]) {
     await t.test(`${width}×${height}`, async t => {
-      const page = await browser.newPage({ viewport: { width, height }, isMobile: true, hasTouch: true, reducedMotion: 'reduce' });
-      t.after(() => page.close());
-      page.setDefaultTimeout(5000);
       const uploaded = [], edits = [], renders = [], saves = [];
       let photo = { ...photos[0], editRevision: 'fixture-v1' };
-      await page.route('**/*', async route => {
-        const req = route.request(), url = new URL(req.url());
-        if (url.origin !== origin) return route.abort();
-        if (req.isNavigationRequest()) return route.fulfill({ contentType: 'text/html', body: app.html });
-        const asset = app.assets.get(url.pathname);
-        if (asset) return route.fulfill({ contentType: asset.fileName.endsWith('.css') ? 'text/css' : 'text/javascript', body: asset.code || asset.source });
+      const page = await openViewerPage(t, { width, height }, async (route, req, url) => {
         if (url.pathname.startsWith('/api/image/')) return route.fulfill({ contentType: 'image/jpeg', body: pixels });
         if (url.pathname === '/api/photos/101/pixel-source' || url.pathname === '/api/photos/101/rendered') {
           if (req.method() === 'POST') renders.push(req.postDataJSON());
@@ -243,7 +300,6 @@ test('mobile photo viewer and upload leave touch controls and full names reachab
         }
         return route.fulfill({ json: { list: [], total: 0 } });
       });
-      await page.goto(origin + '/?projectId=8');
       await page.locator('.detail-photo-open').first().tap();
       const viewer = page.getByRole('dialog', { name: '媒体查看器' });
       const controls = viewer.getByRole('toolbar', { name: '媒体操作' }).getByRole('button');

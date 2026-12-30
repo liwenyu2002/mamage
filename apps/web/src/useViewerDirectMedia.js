@@ -23,8 +23,11 @@ export default function useViewerDirectMedia({ enabled, photoId, variant, proxyS
   useEffect(() => {
     if (!activation) return undefined;
     let active = true;
-    getDirectMediaLease(activation.photoId, activation.variant, { scope: activation.scope }).then(lease => {
-      if (!active || isGalleryDenied() || !lease?.isCurrent() || lease.expiresAt <= Date.now()) return;
+    const isCurrent = () => active && !isGalleryDenied();
+    getDirectMediaLease(activation.photoId, activation.variant, {
+      scope: activation.scope, isCurrent,
+    }).then(lease => {
+      if (!isCurrent() || !lease?.isCurrent() || lease.expiresAt <= Date.now()) return;
       // The authorized proxy may already be playing while the signing request runs.
       const video = videoRef?.current;
       if (videoRef && isImageUrl(lease.url)) {
@@ -34,7 +37,7 @@ export default function useViewerDirectMedia({ enabled, photoId, variant, proxyS
       if (video && video.getAttribute('src') !== lease.url && (!video.paused || video.currentTime > 0)) return;
       setResult({ activation, lease });
     }).catch(error => {
-      if (active && !isGalleryDenied() && isDirectMediaDenied(error)) {
+      if (isCurrent() && isDirectMediaDenied(error)) {
         setResult({ activation, denied: true });
       }
     });

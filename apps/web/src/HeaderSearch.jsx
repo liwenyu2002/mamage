@@ -10,6 +10,9 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
   const [preferredScope, setPreferredScope] = React.useState(defaultScope);
   const localScopeKey = scope?.key;
   const selected = localScopeKey ? preferredScope : 'global';
+  // Erasing the draft leaves the submitted album filter active until it is cleared.
+  const hasAlbumQuery = selected === 'local' && scope?.type === 'album' && Boolean(scope.query?.trim());
+  const showClear = Boolean(keyword || hasAlbumQuery);
   const localLabel = scope?.type === 'album' ? '当前相册' : scope?.type === 'workspace' ? '当前小组' : '当前文件夹';
   const panelId = React.useId();
   const panelRef = React.useRef(null);
@@ -38,7 +41,8 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
     setPreferredScope(target);
     const suggestionVisible = selected === 'global' && (!mobile || active) && Boolean(suggestion);
     const canSubmitSuggestion = target === 'global' && suggestionVisible;
-    if (revealOnSubmit || (!keyword.trim() && !canSubmitSuggestion)) {
+    const canClearAlbum = target === 'local' && hasAlbumQuery;
+    if (revealOnSubmit || (!keyword.trim() && !canSubmitSuggestion && !canClearAlbum)) {
       onActiveChange(true, true);
       setOpen(true);
       return;
@@ -85,7 +89,7 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) close(); }}
     onKeyDown={handleKeyDown} onSubmit={event => { event.preventDefault(); if (!composing.current) submit(); }}>
     {personal ? <span className="mamage-personal-header-label">MaMage · 个人工具</span> : <GlassLayer material="clear" swell={false} />}
-    <div className="mamage-nav-search-field" data-has-keyword={Boolean(keyword)}>
+    <div className="mamage-nav-search-field" data-has-keyword={showClear}>
       <input ref={inputRef} className="mamage-nav-search-input" aria-label={label} autoComplete="off"
         aria-controls={expanded ? panelId : undefined} placeholder={placeholder} value={keyword}
         onFocus={activate} onClick={activate} onChange={event => { onChange(event.target.value); activate(); }}
@@ -114,7 +118,7 @@ export default function HeaderSearch({ groupRef, inputRef, submitRef, keyword, o
           <span className="mamage-search-scope-copy"><strong>按报道找相册</strong><small>报道标题、正文、要点或链接</small></span>
         </button>}
       </div>}
-      {keyword && <button type="button" className="mamage-search-clear" aria-label="清空搜索"
+      {showClear && <button type="button" className="mamage-search-clear" aria-label="清空搜索"
         onPointerDown={event => { if (keepFocusOnClear && document.activeElement === inputRef.current) event.preventDefault(); }}
         onClick={() => {
           if (keepFocusOnClear) {

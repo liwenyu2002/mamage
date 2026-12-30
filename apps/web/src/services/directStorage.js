@@ -75,6 +75,8 @@ export async function getDirectMediaLease(photoId, variant = 'original', options
   const cache = getDirectMediaCache(scope);
   const status = await getDirectStorageStatus(scope);
   if (cache !== getDirectMediaCache(scope) || !status?.eligible) return null;
+  // Several slides can share the same pending check. Only sign a slide that is still needed.
+  if (options.isCurrent && !options.isCurrent()) return null;
 
   const download = options.download ? '1' : '0';
   const original = options.original ? '1' : '0';

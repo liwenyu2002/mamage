@@ -1126,7 +1126,7 @@ function AppSession() {
             <HeaderSearch groupRef={headerSearchGroupRef} inputRef={headerSearchRef} submitRef={headerSearchSubmitRef}
               keyword={keyword} onChange={setKeyword} onSearch={handleSearchSubmit} suggestion={searchSuggestion}
               onReportSearch={openReportLookup}
-              scope={currentProjectId ? { type: 'album', key: currentProjectId, name: projectHeaderTitle }
+              scope={currentProjectId ? { type: 'album', key: currentProjectId, name: projectHeaderTitle, query: routeQuery }
                 : folderSearchScope ? { type: folderSearchScope.folderId === 'all' ? 'workspace' : 'folder',
                   key: folderSearchScope.folderId, name: folderSearchScope.name } : null}
               defaultScope={folderSearchScope?.folderId === 'all' && !routeUrl.searchParams.has('folder') ? 'global' : 'local'}

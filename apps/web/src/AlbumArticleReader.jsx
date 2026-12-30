@@ -328,9 +328,12 @@ export default function AlbumArticleReader(props) {
   return <ArticleReader key={`${projectId}:${props.article.id}`} {...props} projectId={projectId} albums={albums}
     albumLabel={albums.find(album => album.value === projectId)?.label || props.albumLabel}
     onAlbumChange={value => {
+      if (value === projectId) return;
       if (props.visit) {
         props.visit.projectId = value;
         props.visit.position = 0;
+        props.visit.photosOpen = false;
+        props.visit.photoOffset = 0;
       }
       setChoice({ article: props.article, value });
     }} />;

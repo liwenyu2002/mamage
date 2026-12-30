@@ -113,6 +113,7 @@ export default function useUploadStaging() {
       const { newSelection, recovery } = selection;
       const started = generation.current;
       const isCurrent = () => started === generation.current;
+      let candidates = files;
       while (isCurrent()) {
         const previous = current.current;
         if (recovery && previous.some(row => row.recovery?.id === recovery.id)) return 0;
@@ -125,7 +126,7 @@ export default function useUploadStaging() {
         };
         previous.forEach(row => remember(row.file));
         const accepted = [];
-        for (const file of files) {
+        for (const file of candidates) {
           const matches = byMetadata.get(getUploadFileMetadataKey(file)) || [];
           const duplicate = newSelection && matches.length
             ? await isDuplicateStagedFile(file, matches, isCurrent)
@@ -136,7 +137,11 @@ export default function useUploadStaging() {
             accepted.push(file);
           }
         }
-        if (current.current !== previous) continue;
+        if (current.current !== previous) {
+          // Recheck against concurrent additions without reviving duplicates the user removed.
+          candidates = accepted;
+          continue;
+        }
         const fresh = accepted.map(file => {
           // Returning a failed direct drop to staging keeps its ordinary upload intent.
           if (newSelection) resetPhotoUploadIntent(file);
