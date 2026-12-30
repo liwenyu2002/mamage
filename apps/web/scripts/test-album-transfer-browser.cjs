@@ -627,6 +627,9 @@ async function revokedBetweenReads(browser, base, images, viewport, status) {
     ]);
     const showPreviews = exact(page, '预览相册');
     await showPreviews.waitFor();
+    // The app shell mounts the station on idle. Its chunks can otherwise
+    // arrive during the click even when previews need no extra code.
+    await page.locator('[data-transfer-station-root]').waitFor({ state: 'attached' });
     const extraCode = [];
     const trackPreview = request => {
       if (['script', 'stylesheet'].includes(request.resourceType())) extraCode.push(new URL(request.url()).pathname);
