@@ -19,39 +19,60 @@ function schoolConfiguration(kube, helm, sha, secretName, helmRevision) {
   return versions;
 }
 
-function schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL, secretName, indexSHA256, values}) {
+function schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL, secretName, indexSHA256, values,
+  images, guards, webAssetsClaim, verifyPodImage}) {
   // The guarded switch always installs the API first, then the Web revision.
   const revision = helmRevision + 2;
+  const configVersions = schoolConfiguration(kube,helm,sha,secretName,revision);
+  // Both selectors have been restored. A failure here still permits recovery via the detached guards.
+  verifySchoolWorkloads({sha,images,publicURL,secretName},{kube,verifyPodImage,guards,webAssetsClaim});
   return {receiptVersion:1, profile:'school', privateValues:Boolean(values), helmRevision:revision,
-    configVersions:schoolConfiguration(kube,helm,sha,secretName,revision),
-    publicURL, secretName, indexSHA256, apiBaseId:budget.apiBaseId, webBaseId:budget.webBaseId};
+    configVersions, publicURL, secretName, indexSHA256, apiBaseId:budget.apiBaseId, webBaseId:budget.webBaseId};
 }
 
 function verifyServing(receipt, webEntries) {
   const { execFileSync } = require('node:child_process');
-  const { isIP } = require('node:net');
-  const familyOf = ip => 'IPv'+isIP(ip);
   const run = (file,args,encoding='utf8') => execFileSync(file,args,
     {encoding,stdio:'pipe',maxBuffer:32*1024**2,timeout:15000});
   const sudo = (...args) => run('sudo',['-n',...args]);
   const kube = (...args) => sudo('k3s','kubectl','-n','mamage',...args);
-  const json = (...args) => JSON.parse(kube(...args,'-o','json'));
   const helm = (...args) => sudo('env','KUBECONFIG=/etc/rancher/k3s/k3s.yaml','helm',...args);
-  const verifyImage = createPodImageVerifier(
-    digest => sudo('k3s','ctr','content','get',digest), node => json('get','node',node));
+  const verifyPodImage = createPodImageVerifier(
+    digest => sudo('k3s','ctr','content','get',digest), node => JSON.parse(kube('get','node',node,'-o','json')));
+  const slices = verifySchoolWorkloads(receipt,{kube,helm,verifyPodImage});
+  verifyPublicWeb(receipt.publicURL,{indexSHA256:receipt.indexSHA256,webEntries});
+  const versions = schoolConfiguration(kube,helm,receipt.sha,receipt.secretName,receipt.helmRevision);
+  assert.deepEqual(versions,receipt.configVersions,'Release configuration changed');
+  // Recheck the exact slices validated before HTTP, without fetching full workloads a second time.
+  const latest = kube('get','endpointslice','-l','kubernetes.io/service-name in (school-mamage-api,school-mamage-web)',
+    '-o','jsonpath={range .items[*]}{.metadata.uid}{" "}{.metadata.resourceVersion}{"\\n"}{end}');
+  assert.ok(latest.trim().split('\n').sort().join('\n') === slices.sort().join('\n'),
+    'API/Web EndpointSlices changed during verification');
+}
+
+function verifySchoolWorkloads(receipt,{kube,helm,verifyPodImage,guards=[],webAssetsClaim}) {
+  const { isIP } = require('node:net');
+  const familyOf = ip => 'IPv'+isIP(ip);
+  const json = (...args) => JSON.parse(kube(...args,'-o','json'));
   const pods = json('get','pods').items;
-  assert.ok(!pods.some(pod => /^school-mamage-(api|web)-release-/.test(pod.metadata.name)), 'Release guard present');
+  for (const {metadata:{name,labels}} of pods) {
+    if (!/^school-mamage-(api|web)-release-/.test(name)) continue;
+    assert.ok(guards.includes(name) && labels?.['app.kubernetes.io/instance'] === 'release-guard' &&
+      labels['mamage.io/release-guard'] === receipt.sha, 'Release guard present');
+  }
   const ownedBy = (object,kind,uid) => uid && object.metadata.ownerReferences?.some(owner =>
     owner.controller && owner.kind === kind && owner.uid === uid);
   // Keep values local to this probe. Neither command errors nor JSON errors may echo them.
-  let webAssetsClaim;
-  try {
-    const {existingClaim} = JSON.parse(helm('get','values','school','-n','mamage',
-      '--revision',String(receipt.helmRevision),'--all','-o','json')).persistence.webAssets;
-    assert.ok(typeof existingClaim === 'string');
-    webAssetsClaim = existingClaim || 'school-mamage-webassets';
-  } catch { throw Error('Cannot verify Web asset claim'); }
+  if (webAssetsClaim === undefined) {
+    try {
+      const {existingClaim} = JSON.parse(helm('get','values','school','-n','mamage',
+        '--revision',String(receipt.helmRevision),'--all','-o','json')).persistence.webAssets;
+      assert.ok(typeof existingClaim === 'string');
+      webAssetsClaim = existingClaim || 'school-mamage-webassets';
+    } catch { throw Error('Cannot verify Web asset claim'); }
+  }
 
+  const slices = [];
   for (const component of ['api','web']) {
     const name = 'school-mamage-'+component;
     const selector = {'app.kubernetes.io/instance':'school','app.kubernetes.io/component':component};
@@ -95,13 +116,15 @@ function verifyServing(receipt, webEntries) {
         assert.ok(assets && assets === mounted(init,'/assets',false) &&
           assets.persistentVolumeClaim?.claimName === webAssetsClaim && !assets.persistentVolumeClaim.readOnly,
           'Unexpected Web assets mount');
-        if (pod) verifyImage(pod,init.name,image);
+        if (pod) verifyPodImage(pod,init.name,image);
       } else {
         assert.ok(!app.env.some(e => ['DB_HOST','DB_PORT','DB_NAME'].includes(e.name)),'Unexpected API database override');
+        assert.ok(app.env.every(e => e.name !== 'MAMAGE_RELEASE_SHA' || (e.value === receipt.sha && !e.valueFrom)),
+          'Unexpected API release revision override');
         assert.equal(app.env.find(e => e.name === 'MAMAGE_PUBLIC_URL')?.value,receipt.publicURL);
         assert.deepEqual(app.envFrom,[{configMapRef:{name:'school-mamage-config'}},{secretRef:{name:receipt.secretName}}]);
       }
-      if (pod) verifyImage(pod,component,image);
+      if (pod) verifyPodImage(pod,component,image);
     };
     verifyContainer(spec.template.spec);
     const selected = pods.filter(pod => !['Failed','Succeeded'].includes(pod.status?.phase) &&
@@ -127,6 +150,9 @@ function verifyServing(receipt, webEntries) {
       remaining.set(pod.metadata.uid,{name:pod.metadata.name,ips});
     }
     for (const slice of json('get','endpointslice','-l','kubernetes.io/service-name='+name).items) {
+      const {uid,resourceVersion} = slice.metadata;
+      assert.ok(uid && resourceVersion,'Missing EndpointSlice identity: '+name);
+      slices.push(uid+' '+resourceVersion);
       assert.ok(slice.ports.some(port => port.name === 'http' && port.port === 8080 && (port.protocol || 'TCP') === 'TCP'),
         'Unexpected endpoint port: '+name);
       for (const {targetRef,addresses,conditions} of slice.endpoints) {
@@ -142,9 +168,7 @@ function verifyServing(receipt, webEntries) {
     assert.equal(remaining.size,0,'Missing ready endpoint: '+name);
   }
 
-  verifyPublicWeb(receipt.publicURL,{indexSHA256:receipt.indexSHA256,webEntries});
-  const versions = schoolConfiguration(kube,helm,receipt.sha,receipt.secretName,receipt.helmRevision);
-  assert.deepEqual(versions,receipt.configVersions,'Release configuration changed');
+  return slices;
 }
 
 function checkCurrent(expected) {
@@ -241,7 +265,7 @@ function currentRelease(read, {sha,runId,webSHA256,indexSHA256,webEntries,target
   const expected = {sha,runId,webSHA256,indexSHA256,webEntries,apiBaseId,webBaseId,stageId};
   // Ship trusted local code in one SSH request. Successful releases remove their source tree.
   const script = [fs.readFileSync(require.resolve('./deploy-kubernetes-image.cjs'),'utf8'),
-    releaseDirectories,schoolConfiguration,webEvidence,verifyPublicWeb,verifyServing,checkCurrent,
+    releaseDirectories,schoolConfiguration,webEvidence,verifyPublicWeb,verifySchoolWorkloads,verifyServing,checkCurrent,
     'console.log(checkCurrent(JSON.parse(process.argv[1])))'].join('\n');
   // On the first release the private Node binary may not have been installed yet.
   // A missing interpreter must never hide an existing pointer, a lock or an inaccessible directory.
@@ -259,7 +283,11 @@ function currentRelease(read, {sha,runId,webSHA256,indexSHA256,webEntries,target
   try { result = read(command).trim(); }
   catch (error) {
     // SSH inherits stderr. Avoid printing the entire inline program again on failure.
-    if (error.message?.includes(command)) throw Error('School release verification failed. See SSH diagnostics.', {cause:error});
+    if (error.message?.includes(command)) {
+      throw Error(stageId === undefined
+        ? '当前版本复核失败，本次未上传或切换。请查看 SSH 诊断。'
+        : '发布后复核失败，版本可能已上线。请查看 SSH 诊断，先核对回执和服务状态再重试。', {cause:error});
+    }
     throw error;
   }
   assert.ok(result === 'true' || result === 'false','Invalid current release response');

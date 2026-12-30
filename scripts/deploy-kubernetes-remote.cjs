@@ -856,11 +856,12 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
     checkWebAssets(kube, webName, assetDirectory, Math.max(releaseCapacity(json, options.release).web.guards, webGuards));
     const { webEvidence, verifyPublicWeb } = require('./release-web.cjs');
     const evidence = webEvidence(file => fs.readFileSync(path.join(assetDirectory,file)));
+    const webAssetsClaim = next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets';
     await switchRelease({
       release: options.release, sha, images, guards, kube, json, waitFor, save,
       apiAutoscaling: next.api.autoscaling ? next.api : null,
       verifyBaselineApi, verifyPodImage, verifyApiDatabase: pods => verifyDatabaseReplicas(kube, pods, database),
-      webAssetsClaim: next.persistence.webAssets.existingClaim || releaseName(options.release) + '-webassets',
+      webAssetsClaim,
       checkWebHandoff: guard => verifyWebHandoff(kube, guard, artifactFiles),
       writePod: (pod, dryRun) => run('sudo', ['k3s', 'kubectl', '-n', options.namespace, 'create', '-f', '-',
         ...(dryRun ? ['--dry-run=server'] : [])], { input: JSON.stringify(pod) }),
@@ -882,6 +883,7 @@ async function main(sha = process.argv[2], options = JSON.parse(process.argv[3])
         if (offline && stageId) {
           const { schoolEvidence } = require('./release-current.cjs');
           Object.assign(receipt, schoolEvidence({kube, helm, sha, helmRevision, budget, publicURL:next.publicURL,
+            images, guards, webAssetsClaim, verifyPodImage,
             secretName:next.existingSecret, indexSHA256:evidence.indexSHA256, values:options.values}));
         }
         save('receipt.json', receipt);

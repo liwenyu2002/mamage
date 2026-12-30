@@ -6,6 +6,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { targetOptions } = require('./deploy-kubernetes.cjs');
+const { createPodImageVerifier } = require('./deploy-kubernetes-image.cjs');
 const { cleanStagedSource, candidateTag } = require('./deploy-kubernetes-remote.cjs');
 const { registerUploadStage, claimUploadStage } = require('./release-attempts.cjs');
 const { currentRelease, schoolEvidence } = require('./release-current.cjs');
@@ -76,19 +77,27 @@ function fixture(t) {
         initContainerStatuses:[{name:'retain-hashed-assets',imageID:digest}]}};
     data['get pods'].items.push(pod);
     data['get service '+name] = {spec:{selector:{...selector},ports:[{name:'http',port:component==='api'?8080:80,targetPort:'http'}]}};
-    data['get endpointslice '+component] = {items:[{ports:[{name:'http',port:8080}],endpoints:[{
+    data['get endpointslice '+component] = {items:[{metadata:{uid:name+'-slice',resourceVersion:'121'},
+      ports:[{name:'http',port:8080}],endpoints:[{
       addresses:[podIP],conditions:{ready:true},targetRef:{kind:'Pod',uid:pod.metadata.uid,name:pod.metadata.name}
     }]}]};
   }
   const kube = (...args) => {
     const [verb,kind,name,filter] = args;
+    if (kind === 'endpointslice' && filter.includes(' in ')) {
+      assert.equal(filter,'kubernetes.io/service-name in (school-mamage-api,school-mamage-web)');
+      assert.equal(args.at(-1),'jsonpath={range .items[*]}{.metadata.uid}{" "}{.metadata.resourceVersion}{"\\n"}{end}');
+      return ['web','api'].flatMap(c => data['get endpointslice '+c].items)
+        .map(({metadata:m}) => m.uid+' '+m.resourceVersion+'\n').join('');
+    }
     const key = name==='-l' ? [verb,kind,filter.endsWith('api')?'api':'web'] : args.slice(0,kind==='pods'?2:3);
     const value = data[key.join(' ')];
     assert.ok(value, 'Unexpected kubectl '+args.join(' '));
     return typeof value==='string'?value:JSON.stringify(value);
   };
   const budget = {apiBaseId:target.base,webBaseId:target.webBase};
-  const evidence = () => schoolEvidence({kube,helm:()=>JSON.stringify(helm),sha,helmRevision:7,
+  const evidence = (guards=[]) => schoolEvidence({kube,helm:()=>JSON.stringify(helm),sha,helmRevision:7,
+    images,guards,verifyPodImage:createPodImageVerifier(digest=>data[digest]),webAssetsClaim:'school-mamage-webassets',
     budget,publicURL,secretName:'runtime',indexSHA256:hash(index),values:false});
   const legacy = {sha,stageId,archive,images,at:new Date().toISOString(),dataVerified:true,ciRun:42,webSHA256:expected.webSHA256};
   const receipt = {...legacy,...evidence()};
@@ -115,7 +124,15 @@ function fixture(t) {
           if (missingEntry) throw Error('HTTP 404 for /bundle.abc.js');
           return Buffer.from(${JSON.stringify(boot)} + '200');
         }
-        if (url.endsWith('/bundle.123.css')) return Buffer.from((style ?? 'body{}')+'200');
+        if (url.endsWith('/bundle.123.css')) {
+          if (race==='webEndpoint') {
+            const slice = data['get endpointslice web'].items[0];
+            slice.endpoints.pop();
+            slice.metadata.resourceVersion = '122';
+          }
+          if (race==='apiSlice') data['get endpointslice api'].items.pop();
+          return Buffer.from((style ?? 'body{}')+'200');
+        }
         if (race==='lock') fs.writeFileSync('mamage-deploy/kubernetes-release.lock','busy');
         if (race==='pointer') fs.writeFileSync('mamage-deploy/current-kubernetes-release.json','{}');
         return Buffer.from((url.endsWith('/api/health/ready')?ready:index)+(httpStatus || '200'));
@@ -259,6 +276,20 @@ test('Helm, config, runtime version, HTTP checks and concurrent publication fail
 });
 
 for (const phase of ['proof','current']) {
+  test(phase+' rejects endpoint drift during the last public HTTP probe', t => {
+    const {check,state} = fixture(t);
+    const probe = () => check(phase==='proof' ? {stageId} : {});
+    assert.equal(probe(),true);
+    for (const race of ['webEndpoint','apiSlice']) {
+      state.race = race;
+      assert.throws(probe, error => {
+        assert.match(error.message,phase==='proof' ? /版本可能已上线/ : /本次未上传或切换/);
+        assert.match(String(error.cause.stderr),/EndpointSlices changed/);
+        return true;
+      });
+    }
+  });
+
   test(phase+' must reject a public 404 for the only entry script despite matching HTML and a ready API', t => {
     const {check,state,receipt,publish} = fixture(t);
     state.index = '<div id="root"></div><script defer src="/bundle.abc.js"></script>';
@@ -327,6 +358,45 @@ test('reject mixed workloads, stale owners, missing or foreign endpoints and inv
   blocked(check,/Release guard present/);
 });
 
+test('before recording success, verify both Services with only the current detached guards', t => {
+  const {evidence,check,data} = fixture(t);
+  const guards = ['api','web'].map(c=>'school-mamage-'+c+'-release-'+sha.slice(0,8));
+  for (const name of guards) data['get pods'].items.push({metadata:{name,labels:{
+    'app.kubernetes.io/instance':'release-guard','mamage.io/release-guard':sha
+  }}});
+  assert.equal(evidence(guards).receiptVersion,1);
+  blocked(check,/Release guard present/);
+  const endpoints = data['get endpointslice web'].items[0].endpoints;
+  const web = endpoints.pop();
+  assert.throws(()=>evidence(guards),/Missing ready endpoint: school-mamage-web/);
+  endpoints.push(web);
+  const api = data['get pods'].items[0];
+  api.status.conditions[0].status = 'False';
+  assert.throws(()=>evidence(guards),/Unready or stale Pod: school-mamage-api/);
+  api.status.conditions[0].status = 'True';
+  assert.throws(()=>evidence(guards.slice(1)),/Release guard present/);
+  data['get pods'].items.at(-1).metadata.labels['app.kubernetes.io/instance'] = 'school';
+  assert.throws(()=>evidence(guards),/Release guard present/);
+});
+
+test('API revision must agree with the receipt in the template and the running Pod', t => {
+  const {check,data,evidence} = fixture(t);
+  for (const spec of [data['get deployment school-mamage-api'].spec.template.spec, data['get pods'].items[0].spec]) {
+    const env = spec.containers[0].env;
+    env.push({name:'MAMAGE_RELEASE_SHA',value:'b'.repeat(40)});
+    assert.throws(evidence,/API release revision/);
+    blocked(check,/API release revision/);
+    blocked(()=>check({stageId}),/API release revision/);
+    env.pop();
+    env.push({name:'MAMAGE_RELEASE_SHA',valueFrom:{fieldRef:{fieldPath:'metadata.name'}}});
+    assert.throws(evidence,/API release revision/);
+    env.pop();
+    env.push({name:'MAMAGE_RELEASE_SHA',value:sha});
+    assert.equal(check(),true);
+    env.pop();
+  }
+});
+
 test('database targets must come from envFrom in both template and running API', t => {
   const {check,data} = fixture(t);
   const template = data['get deployment school-mamage-api'].spec.template.spec;
@@ -388,6 +458,7 @@ test('require one ready endpoint per Pod and Service address family, in either s
   service.ipFamilies.push('IPv6');
   blocked(check,/Missing ready endpoint/);
   const v6 = structuredClone(slices[0]);
+  v6.metadata.uid = 'api-v6';
   v6.addressType = 'IPv6';
   v6.endpoints[0].addresses = [status.podIPs[1].ip];
   slices.push(v6);
@@ -414,6 +485,7 @@ test('a second replica must have its own ready endpoint and verified runtime ima
   data['get pods'].items.push(second);
   blocked(check,/Missing ready endpoint/);
   const slice = structuredClone(data['get endpointslice api'].items[0]);
+  slice.metadata.uid = 'api-second';
   slice.endpoints[0].addresses = [second.status.podIP];
   Object.assign(slice.endpoints[0].targetRef,{uid:second.metadata.uid,name:second.metadata.name});
   data['get endpointslice api'].items.push(slice);
